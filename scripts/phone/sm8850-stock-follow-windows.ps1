@@ -191,6 +191,13 @@ if($Reported){Write-Host "FRAME_STALL_REPORT=$Report"}
 else{Write-Warning 'FRAME_REPORT_UNAVAILABLE; raw archive verified and preserved'}
 try{Set-Clipboard -Value $Archive;Write-Host 'CLIPBOARD=PASS'}catch{Write-Warning 'CLIPBOARD_UNAVAILABLE'}
 Write-Host "EVIDENCE=$Archive"
+# Open the verified local TAR in Explorer with the file selected.
+# This is optional UI convenience; never invalidate collected evidence.
+try {
+    $Explorer=Join-Path $env:WINDIR 'explorer.exe'
+    Start-Process -FilePath $Explorer -ArgumentList ('/select,"' + $Archive + '"')
+    Write-Host 'EXPLORER_SELECT=REQUESTED'
+} catch {Write-Warning "EXPLORER_SELECT_UNAVAILABLE: $_"}
 # Windows ADB receipts may use CRLF. A bare CR is not an owner fault.
 $faultReceipt=[regex]::Match($r.out,'(?m)^OWNER_FAULT=([^\r\n]*)\r?$')
 if(!$faultReceipt.Success){Write-Warning 'SESSION_RESULT=OWNER_FAULT_RECEIPT_MISSING'}

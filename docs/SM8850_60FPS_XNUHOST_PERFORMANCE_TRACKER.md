@@ -2741,3 +2741,34 @@ before launch. Same 180s first-boot trial, no legacy profile or 600s.
 Windows runner remains in foreground through recovery and verified archive
 collection; offline frame report falls back to Arch WSL Python if needed.
 No prompts or clipboard dependency for the direct host path handoff.
+
+
+### 2026-11-29 — real guest READY, stock owner survives full 180s trial
+
+OneiOS d7b4849, OneOS f5d25b9, token 989937ff8ebe4b0e97c96e3736645fd8.
+Local E2E 84 checks, setup IPC 33 checks, host/ARM64 owner build passed.
+Owner SHA256 5faa6a972ff9da0fff4274ceadb6aef94e92ffdf1e2f017666c0d5bbf34fc59a.
+Verified collected TAR SHA256 7f72ccc4264fc7a39560b8c7f2e7b6bf44605185788d92896a4d6f11ce8e183c.
+Framework stopped uptime 1374; CPU0 controller-authorized 1416.680
+(+42.680s); RAM lock 30032ms, KGSL probe 4279ms OK.
+Guest first own black frame 1446.917, first content frame and ready
+1454.240 (+80.240s). SpringBoard/backboardd process activity and
+GPU submissions observed. 671 ANativeWindow posts in 34 reported
+windows, including initial host buffer; zero post/copy errors.
+Peak five-second posted rate 20.08/s, not physical presented FPS.
+Interaction off, no observed manual touch, no screenshots or panel
+presentation proof; not a scrolling performance benchmark.
+175 current-session owner sample rows (119 runtime), peak CPU/GPU/DDR
+74.0/50.2/49.8 C; battery/LRP/AP 28.4/32.6/40.2 C; native severity
+0 throughout observed rows. Quota 10% startup, gradual increase to 90%,
+soft reduction to 80% at CPU 74C then 60% in next logged sample,
+subsequent ramp to 100%. No hard/hot-load quiesce qualification.
+Snapshot churn persisted (up to 215 members observed), but owner exit
+0, heartbeat seq631 at uptime1553, no owner fault file, fixed deadline
+1554 return; worker channel ended at 1554.424 during retirement.
+One UI recovered on boot 6a0c9a7c-518d-45e2-b076-b6d3bd04a59a.
+End-to-end Windows monitoring, verified TAR and offline report passed.
+False OWNER_FAULT console warning caused by empty CRLF receipt;
+9e17684 fixes classification. Collector now asks Explorer to select
+the verified local archive after collection/report; clipboard remains.
+No new physical test, thermal policy, runtime or admission change here.
