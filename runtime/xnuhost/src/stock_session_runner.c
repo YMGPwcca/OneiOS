@@ -93,7 +93,8 @@ enum oneios_thermal_result xh_stock_runner_tick(struct xh_stock_runner *r)
   }
   if(!r->activated){
     r->activated=true;
-    r->last=oneios_stock_session_activate_sample(r->session,&r->ops,&r->adapter,s,n);
+    r->last=oneios_stock_session_activate_held_sample(r->session,&r->ops,&r->adapter,s,n,
+        r->startup_hard,r->startup_paused);
   }else r->last=oneios_stock_session_tick_sample(r->session,s,n);
   return r->last;
 }

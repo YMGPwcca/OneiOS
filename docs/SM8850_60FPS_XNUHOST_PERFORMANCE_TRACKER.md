@@ -2505,3 +2505,33 @@ handoff to authenticated sealed-board quiescence and resume, and separate
 valid heat from real controller/device failures. This requires a real
 implementation and qualification; not another idle actuator test or a
 change to clock votes. No presented-FPS benchmark has been performed.
+
+
+### 2026-11-28 — cooperative startup hold source candidate
+
+The staged pair ce1770f/4eb9d0b and all previous physical prerequisite
+receipts remain valid for those exact artifacts. This is a new source
+candidate, NOT that device's new runtime. It replaces the pre-READY
+severe-temperature -ERANGE retirement branch with cooperative setup
+work grants. The authenticated seqpacket uses the existing root/worker
+identity, pidfds, exact sequence and session deadline; regular grants
+expire with the authorizing raw/native samples. No grant while held,
+sampling continues outside guest groups. XNUHost checkpoints before
+RAM, display, image read (64 MiB chunks), mapping, disks, KGSL,
+bridges, tree and boot placement; CPU0 remains behind START. The final
+checkpoint after actual board worker init transfers to real READY
+and controller quiescence even if hot, with pre-READY policy hard/paused
+latch retained, fresh cool streak, actual drain/freezer receipts.
+Existing independent deadline remains fixed. Stock-only helper/watcher
+startup wait changes prevent redundant 30/60/20 second timers from
+mistaking healthy cooperative holds for failure. Other resource guards
+and root/boot/identity checks retained; legacy path stays retired.
+
+This is cooperative, not an asynchronous interruption of a running
+ioctl, GPU probe or boot placement. An already executing setup call
+and background setup helpers can still run until their actual safe
+boundary; no claim of complete pre-READY GPU drain, physical startup
+qualification, or safe initial budget. A true controller/provider
+fault remains distinct from temperature. Gate remains CLOSED pending
+targeted local IPC/latch fixture, actual ARM64 link and separate
+qualification of these remaining bounds. No rearm or device access.

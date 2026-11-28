@@ -167,7 +167,14 @@ int main(int argc,char **argv)
   struct emulator e={s.groups.freezer,fp,false};pthread_t ack;
   CHECK(!pthread_create(&ack,NULL,emulate_freezer,&e));
   CHECK(xh_stock_runner_start_guest(&runner)==-EINVAL);
-  CHECK(xh_stock_runner_tick(&runner)==ONEIOS_THERMAL_RUNNING);
+  // A severe PRE-READY hold followed by a currently cool sample must
+  // not lose its latch at controller activation. The fixture still has
+  // to obtain real board receipts and the emulated kernel freeze ACK.
+  CHECK(!oneios_owned_cpu_set(&s.groups,10));
+  runner.startup_hard=runner.startup_paused=true;
+  CHECK(xh_stock_runner_tick(&runner)==ONEIOS_THERMAL_PAUSED);
+  CHECK(s.groups.freeze_confirmed&&peer.phase==XHQ_PARKED);
+  CHECK(xh_stock_runner_start_guest(&runner)==-EAGAIN);
   put(dir,"sys/class/thermal/thermal_zone2/temp","104800\n");
   CHECK(xh_stock_runner_tick(&runner)==ONEIOS_THERMAL_PAUSED);
   CHECK(s.groups.freeze_confirmed&&s.groups.cpu_pct==10&&peer.phase==XHQ_PARKED);

@@ -423,6 +423,8 @@ static int drive(struct owner *o,unsigned pct)
     int rc=xh_stock_runner_bind(&o->runner,&o->session,&o->launch,&o->peer,
         &o->raw,&o->native,o->deadline,verify_owner,verify_outer,o);
     if(rc)return rc;
+    o->runner.startup_hard=o->setup.hard;
+    o->runner.startup_paused=o->setup.paused;
     for(;;){
         uint64_t now;
         if(xhqs_now(&now)||now>=o->deadline||!current(o))return 0;

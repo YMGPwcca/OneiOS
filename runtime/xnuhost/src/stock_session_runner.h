@@ -26,6 +26,7 @@ struct xh_stock_runner {
   struct oneios_thermal_native_sample native_cache;
   bool native_valid;
   bool attempted,bound,activated;
+  bool startup_hard,startup_paused; // policy intent only; set before first tick
   enum oneios_thermal_result last;
 };
 int xh_stock_runner_bind(struct xh_stock_runner *,struct oneios_stock_session *,

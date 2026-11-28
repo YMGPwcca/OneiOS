@@ -70,6 +70,9 @@ put("sys/class/sec/sec-ap-thermistor/temperature", "400\n")
 PY
 "$D/e2e" "$D/raw"
 if [ "${1:-}" = --owner-only ]; then
+    echo "===== PRE-READY SETUP IPC ====="
+    make -C "$R/runtime/xnuhost" build/host/test_stock_setup_ipc
+    "$R/runtime/xnuhost/build/host/test_stock_setup_ipc"
     echo "===== ROOT OWNER AND SWITCHER ====="
     bash -n "$R/app/switcher/assets/oneios_switch.sh"
     bash -n "$R/runtime/build.sh"
