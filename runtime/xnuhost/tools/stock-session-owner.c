@@ -222,12 +222,12 @@ static void cpu_stat_sample(struct owner *o)
     if (clock_gettime(CLOCK_MONOTONIC, &ts)) return;
     unsigned long long ms = (unsigned long long)ts.tv_sec*1000u + (unsigned long long)ts.tv_nsec/1000000u;
     if (!ok) {
-        fprintf(stderr,"STOCK_CFS_SAMPLE mono_ms=%llu valid=0 quota_pct=%u\n",
-                ms,o->session.groups.cpu_pct);
+        fprintf(stderr,"STOCK_CFS_SAMPLE token=%s boot=%s mono_ms=%llu valid=0 quota_pct=%u\n",
+                o->id.token,o->id.boot,ms,o->session.groups.cpu_pct);
         return;
     }
-    fprintf(stderr,"STOCK_CFS_SAMPLE mono_ms=%llu valid=1 quota_pct=%u nr_periods=%llu nr_throttled=%llu throttled_time_ns=%llu\n",
-            ms,o->session.groups.cpu_pct,(unsigned long long)stat.nr_periods,
+    fprintf(stderr,"STOCK_CFS_SAMPLE token=%s boot=%s mono_ms=%llu valid=1 quota_pct=%u nr_periods=%llu nr_throttled=%llu throttled_time_ns=%llu\n",
+            o->id.token,o->id.boot,ms,o->session.groups.cpu_pct,(unsigned long long)stat.nr_periods,
             (unsigned long long)stat.nr_throttled,(unsigned long long)stat.throttled_time);
 }
 static void qualification_sample(struct owner *o,const struct oneios_thermal_sample *s,int severity)

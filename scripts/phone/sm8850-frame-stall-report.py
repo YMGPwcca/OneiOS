@@ -33,7 +33,7 @@ class MissingTraceInputs(Exception):
 
 def read_logs(
     archive: Path | None, folder: Path | None, archive_session: str | None = None,
-    *, expected_launch: str | None = None, metadata: dict | None = None,
+    *, expected_launch: str | None = None, metadata: dict | None = None, extra: dict | None = None,
 ) -> tuple[str, str]:
     # Never join current and archived sessions, or silently substitute a stale
     # launch when the collector knows the requested launch identifier.
@@ -44,6 +44,8 @@ def read_logs(
         ('boot_id', 'boot'), ('mode', 'framework.mode'), ('cpu_profile', 'framework.cpu-profile'),
         ('interaction_profile', 'framework.interaction-profile'))}
 
+    owner_name = prefix + 'stock-owner.log'
+    sf_name = prefix + 'launches/' + expected_launch + '/sf-present.log' if expected_launch else None
     def finish(read):
         meta = {key: read(name, 256, optional=True) for key, name in controls.items()}
         meta = {key: value.strip() if value is not None else None for key, value in meta.items()}
@@ -51,12 +53,19 @@ def read_logs(
             raise MissingTraceInputs(['launch metadata absent or mismatched'])
         if metadata is not None:
             metadata.update(meta)
+        if extra is not None:
+            extra['owner'] = read(owner_name, MAX_BYTES, optional=True)
+            extra['sf'] = read(sf_name, 4 * 1024 * 1024, optional=True) if sf_name else None
         return tuple(read(name, MAX_BYTES) for name in names)
 
     if archive:
         with tarfile.open(archive, 'r:*') as tf:
             members = {}
             relevant = set(names) | set(controls.values())
+            if extra is not None:
+                relevant.add(owner_name)
+                if sf_name:
+                    relevant.add(sf_name)
             for member in tf.getmembers():
                 if member.name not in relevant:
                     continue
@@ -291,11 +300,13 @@ def main() -> int:
                   file=sys.stderr)
             return 2
     try:
-        metadata = {}
+        metadata, extra = {}, {}
         xnu, display = read_logs(args.archive, args.folder, args.archive_session,
-                                 expected_launch=args.expected_launch, metadata=metadata)
+                                 expected_launch=args.expected_launch, metadata=metadata, extra=extra)
         data = analyze(xnu, display, thermal_csv=args.thermal_csv)
         data['session_metadata'] = metadata
+        from sm8850_stock_perf_evidence import analyze as stock_analyze
+        data['stock_perf'] = stock_analyze(xnu, display, extra.get('owner'), extra.get('sf'), metadata)
         data['interaction'] = interaction_summary(xnu, metadata)
         data['interaction_display'] = interaction_display_summary(display, data['interaction'])
         data['runtime_trace_observed'] = {

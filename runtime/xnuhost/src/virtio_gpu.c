@@ -1134,15 +1134,15 @@ static uint32_t work(gpu_state *g, uint16_t head, xh_viov *iov, unsigned n, uint
   if (may_wait && missing_resource(status) && slow_pending(g)) { free(reserved); return RESP_PENDING_RETRY; }
   // A command fenced on a context's ring is returned when the ring passes the fence; any other at once (a fence on
   // the device's own ring has nothing to wait for: the 2D commands are done when they return).
-  bool hold = written > 0 && status < RESP_ERR_UNSPEC && (in.flags & FLAG_FENCE) && (in.flags & FLAG_RING_IDX) && ctx_find(g, in.ctx);
+  // cmd protects the context table across the lookup and fence enqueue.
+  uint32_t *slot = written > 0 && status < RESP_ERR_UNSPEC && (in.flags & FLAG_FENCE) && (in.flags & FLAG_RING_IDX) ? ctx_find(g, in.ctx) : NULL;
   pending immediate = { .head = head, .written = (uint32_t)written, .ctx = in.ctx, .ring = in.ring, .fence = in.fence, .gen = gen };
-  if (!hold) { free(reserved); push_pending(g, &immediate); return status; }
+  if (!slot) { free(reserved); push_pending(g, &immediate); return status; }
   // serve() reserved this record before executing the fenced command.
   pending *p = reserved;
   *p = immediate;
   if (g->fence_trace) {
-    uint32_t *slot = ctx_find(g, in.ctx);
-    p->fence_fast = slot && g->ctx_fast[slot - g->ctx];
+    p->fence_fast = g->ctx_fast[slot - g->ctx];
     p->fence_started_ns = scanout_now_ns();
   }
   pthread_mutex_lock(&g->pl);
