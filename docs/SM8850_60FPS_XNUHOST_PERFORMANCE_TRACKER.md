@@ -2580,3 +2580,20 @@ Targeted host RAM/loader regression and ARM64 compile/link pending.
 Do not restage again until the startup qualification profile is decided.
 The already-staged binaries are still the earlier receipt, not this code.
 No startup-only or full-run admission, Data rearm or device action here.
+
+
+### 2026-11-29 — startup-only physical qualification candidate
+
+Operator asked for the command for the proposed 180-second, 10% initial
+CPU demand, 8-vCPU configured, GPU3D, no-CPU0 board startup trial.
+Separate stock-startup-v1 explicit profile, fixed arguments and legacy
+reboot-risk acknowledgement; full stock-ui-v1 admission stays closed.
+Owner and worker independently deny guest START, with runner-level
+regression. The owner logs current temperature/actual quota once per
+second and marks only authenticated board readiness after controller
+activation. No claim of full iOS boot, stable FPS, independent legacy
+watchdog qualification or unassisted normal return. An already running
+KGSL call has no proven bound. Tests/local build and the physical run
+are still pending. The package uses native Windows ADB, preserves
+previous Data and rollback, preflights before/after rearm, and launches
+only after successful preparation. No user data deletion/pruning.

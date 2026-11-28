@@ -37,7 +37,7 @@ struct owner {
     struct oneios_thermal_policy setup;
     bool native_valid, peer_open, ready, startup_only;
     int ctl, channel, helper_copy;
-    uint64_t deadline, owner_id, prearm_end;
+    uint64_t deadline, owner_id, prearm_end, log_ms;
     const char *busybox;
 };
 static int number(const char *s,uint64_t *n)
@@ -193,6 +193,14 @@ static int sample_setup(struct owner *o,uint64_t end,bool request_native)
  * the explicitly qualified initial demand before the full controller.
  * Valid severe heat holds new setup work at cooperative checkpoints.
  * It cannot certify an already executing syscall or a GPU drain. */
+static void qualification_sample(struct owner *o,const struct oneios_thermal_sample *s,int severity)
+{
+    if(!o->startup_only||!s->seq||(o->log_ms&&s->ms-o->log_ms<1000))return;
+    o->log_ms=s->ms;
+    fprintf(stderr,"STOCK_STARTUP_SAMPLE ms=%llu cpu_mc=%d gpu_mc=%d ddr_mc=%d battery_dc=%d lrp_dc=%d ap_dc=%d severity=%d quota_pct=%u ready=%d\n",
+      (unsigned long long)s->ms,s->cpu_mc,s->gpu_mc,s->ddr_mc,s->battery_dc,s->lrp_dc,s->board_ap_dc,
+      severity,o->session.groups.cpu_pct,(int)o->ready);
+}
 static int setup_reduce(struct owner *o)
 {
     enum oneios_thermal_action a=oneios_thermal_policy_step(&o->setup,&o->sample);
@@ -209,6 +217,7 @@ static int setup_reduce(struct owner *o)
     if(cap>o->session.groups.cpu_pct)cap=o->session.groups.cpu_pct;
     if(oneios_owned_cpu_set(&o->session.groups,cap))return -EPERM;
     o->setup.cpu_pct=cap;
+    qualification_sample(o,&o->sample,o->native_valid?o->native_sample.severity:-1);
     return a==ONEIOS_THERMAL_QUIESCE||
       (o->native_valid&&o->native_sample.severity>=4)?1:0;
 }
@@ -437,6 +446,8 @@ static int drive(struct owner *o,unsigned pct)
         if(r!=ONEIOS_THERMAL_RUNNING&&r!=ONEIOS_THERMAL_PAUSED)return -EIO;
         if(heartbeat(o,r==ONEIOS_THERMAL_PAUSED?"paused":"running",&o->session.controller.last))return -ESTALE;
         if(o->startup_only){
+            qualification_sample(o,&o->session.controller.last,
+                o->runner.native_valid?o->runner.native_cache.severity:-1);
             if(o->peer.guest_started)return -EPROTO;
             if(!reported){
                 fprintf(stderr,"STOCK_STARTUP_BOARD_READY=PASS; CPU0=NOT_STARTED; controller=%s\n",
