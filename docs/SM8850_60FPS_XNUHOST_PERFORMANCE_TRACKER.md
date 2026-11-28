@@ -2652,3 +2652,31 @@ Final deadline/return receipt not yet collected. Do not repeat
 startup or rebuild identical binaries solely to obtain that receipt.
 Full stock-ui-v1 gate stays closed until further source/admission
 review and return evidence. Legacy hardware watchdog remains unqualified.
+
+
+### 2026-11-29 — startup-only fixed deadline return observed; separate first boot
+
+Operator reported new boot fbd0cf2f-801d-4a4a-946a-41987c94a72b,
+boot completed, zygote running, system_server 9206, no owner fault.
+return.outcome: reboot-deadline-or-manual who=framework-deadline
+reason=framework deadline reached at 818 (deadline 818). At the
+same recorded second watcher observed guest retirement; both
+entered reboot-only return. framework.elapsed missing, consistent
+with concurrent retirement; do not fabricate that marker. This is
+a successful cool physical startup-only trial and bounded return
+observation, not an independent hardware watchdog fault-injection
+qualification. No CPU0 execution, no iOS frame-rate qualification.
+
+Admit ONLY the exact physically observed six runtime hashes to a
+separately authorized 180-second first real guest boot, with 10%
+initial demand and perf-frame. Pin current boot thermal manifest;
+retain all existing recovery/resource/identity checks, controller
+authorized START, Samsung/Qualcomm DVFS, independent raw sampling.
+No old thermal profile, arbitrary duration, 600-second run or
+operator-env bypass. New admission and package are source candidates;
+local syntax and actual preflight remain required. No native changes,
+rebuild or runtime reupload. Rearm Data from original benchmark
+seed using existing clone helper; retain archives and rollbacks.
+Explicit BOOT180 operator acknowledgement before staging/rearm or
+launch. No change to watchdog. Performance and hot-load pause/resume
+remain unqualified; record actual results, not claims of stable FPS.
