@@ -24,7 +24,12 @@ function Run-Adb {
 }
 $Files = @('image-copy','oneios_switch.sh','oneios_return.sh',
     'oneios_sm8850_thermal_cap.sh','oneios_sm8850_thermal_takeover_guard.sh','native.sha256','stage.sh','payload.sha256')
-foreach($File in ($Files + 'install.sh')){
+# Owner-only candidate packages carry the same qualified XNUHost,
+# a freshly built owner, and the previous exact six-artifact receipt.
+if(Test-Path -LiteralPath (Join-Path $Bundle 'previous-native.sha256') -PathType Leaf){
+    $Files += @('xnuhost','oneios-stock-session','previous-native.sha256')
+}
+foreach($File in ($Files + 'install.sh' + 'sm8850-stock-follow-windows.ps1')){
     if(-not (Test-Path (Join-Path $Bundle $File) -PathType Leaf)){throw "Missing $File"}
 }
 $MH = (Get-FileHash (Join-Path $Bundle 'payload.sha256')).Hash.ToLower()

@@ -2730,3 +2730,14 @@ thermal artifacts. Local host and ARM64 owner tests pending; new
 owner hash must be explicitly pinned by local package after those
 tests, not treated as already physically qualified. No change in
 thermal policy, startup quota, 180-second deadline or 600s gate.
+
+Owner retry packaging builds only host/ARM64 owner after E2E and setup IPC,
+reuses previous exact XNUHost and display/thermal artifacts. The canonical
+OneOS script remains pinned to the previous physically observed runtime.
+The generated trial bundle substitutes only the new locally built owner
+hash after tests and labels it a candidate, not a physical qualification.
+Verify previous exact manifest before stage update and new exact manifest
+before launch. Same 180s first-boot trial, no legacy profile or 600s.
+Windows runner remains in foreground through recovery and verified archive
+collection; offline frame report falls back to Arch WSL Python if needed.
+No prompts or clipboard dependency for the direct host path handoff.

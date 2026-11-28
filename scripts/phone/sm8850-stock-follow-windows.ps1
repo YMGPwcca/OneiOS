@@ -163,15 +163,32 @@ if($cleanup.rc -ne 0){Write-Warning "Export cleanup failed: $Remote"}
 Write-Host "COLLECTION=PASS SHA256=$Expected"
 $Report=Join-Path $Evidence 'frame-stall-report.json'
 $Analyzer=Join-Path $Bundle 'sm8850-frame-stall-report.py'
+function Try-Report {
+    param([string]$Exe,[string]$Args)
+    try{
+        $p=Start-Process -FilePath $Exe -ArgumentList $Args -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Evidence 'report.stdout') -RedirectStandardError (Join-Path $Evidence 'report.stderr')
+        if(!$p.WaitForExit(30000)){$p.Kill();return $false}
+        return ($p.ExitCode -eq 0 -and (Test-Path -LiteralPath $Report -PathType Leaf))
+    }catch{return $false}
+}
+$Reported=$false
 $Py=Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 if($Py -and (Test-Path -LiteralPath $Analyzer)){
-    try{
-        $p=Start-Process -FilePath $Py.Source -ArgumentList "`"$Analyzer`" --archive `"$Archive`" --expected-launch $Token --output `"$Report`"" -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Evidence 'report.stdout') -RedirectStandardError (Join-Path $Evidence 'report.stderr')
-        if(!$p.WaitForExit(30000)){$p.Kill();Write-Warning 'FRAME_REPORT_TIMEOUT'}
-        elseif($p.ExitCode -eq 0){Write-Host "FRAME_STALL_REPORT=$Report"}
-        else{Write-Warning "FRAME_REPORT_UNAVAILABLE rc=$($p.ExitCode); raw archive verified"}
-    }catch{Write-Warning "FRAME_REPORT_UNAVAILABLE: $_"}
-}else{Write-Warning 'FRAME_REPORT_UNAVAILABLE: Windows Python or analyzer missing; raw archive verified'}
+    $Reported=Try-Report $Py.Source "`"$Analyzer`" --archive `"$Archive`" --expected-launch $Token --output `"$Report`""
+}
+# The operator already has Arch WSL; use its Python for the offline
+# report if native Python is absent or fails. ADB stays entirely Windows.
+if(!$Reported -and $Analyzer -match '^C:\\Users\\Public\\' -and $Archive -match '^C:\\Users\\Public\\'){
+    $Wsl=Get-Command wsl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if($Wsl -and (Test-Path -LiteralPath $Analyzer)){
+        $WA='/mnt/c/'+$Analyzer.Substring(3).Replace('\','/')
+        $WT='/mnt/c/'+$Archive.Substring(3).Replace('\','/')
+        $WR='/mnt/c/'+$Report.Substring(3).Replace('\','/')
+        $Reported=Try-Report $Wsl.Source "-d archlinux -- python3 `"$WA`" --archive `"$WT`" --expected-launch $Token --output `"$WR`""
+    }
+}
+if($Reported){Write-Host "FRAME_STALL_REPORT=$Report"}
+else{Write-Warning 'FRAME_REPORT_UNAVAILABLE; raw archive verified and preserved'}
 try{Set-Clipboard -Value $Archive;Write-Host 'CLIPBOARD=PASS'}catch{Write-Warning 'CLIPBOARD_UNAVAILABLE'}
 Write-Host "EVIDENCE=$Archive"
 if($r.out -match '(?m)^OWNER_FAULT=.+\r?$'){Write-Warning 'SESSION_RESULT=OWNER_FAULT; guest boot NOT certified'}
