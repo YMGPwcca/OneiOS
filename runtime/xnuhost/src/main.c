@@ -196,6 +196,7 @@ static struct {
   char token[33], generation[96], boot[37];
   pthread_t thread;
   struct xhqb_worker worker;
+  struct xhqs_setup setup;
 } stock_boot={.fd=-1,.helper=-1};
 
 #ifdef __ANDROID__
@@ -277,6 +278,7 @@ static void stock_fork_child(void)
   // insufficient; never share the worker endpoint with guest tasks.
   if(stock_boot.fd>=0)close(stock_boot.fd);
   if(stock_boot.helper>=0)close(stock_boot.helper);
+  if(stock_boot.setup.initialized)close(stock_boot.setup.peer.pidfd);
   if(stock_boot.bound&&stock_boot.worker.ipc.peer.pidfd>=0)
     close(stock_boot.worker.ipc.peer.pidfd);
 }
@@ -306,10 +308,23 @@ static int stock_boot_parse(void)
   if(getsockopt(stock_boot.fd,SOL_SOCKET,SO_PASSCRED,&pass,&len)||!pass||
      fcntl(stock_boot.fd,F_SETFD,FD_CLOEXEC)||fcntl(stock_boot.helper,F_SETFD,FD_CLOEXEC)||
      !stock_runtime_admitted())return -EPERM;
+  if(xhqs_setup_init(&stock_boot.setup,stock_boot.fd,stock_boot.parent,0,0,
+       stock_boot.owner,stock_boot.deadline))return -EPERM;
   if(pthread_atfork(NULL,NULL,stock_fork_child))return -EPERM;
   for(unsigned i=0;i<8;i++)unsetenv(names[i]);
   stock_boot.enabled=true;
   return 0;
+}
+static int stock_setup_checkpoint(enum xhqs_setup_stage stage)
+{
+  if(!stock_boot.enabled||!stock_boot.setup.initialized)return 0;
+  int r;
+  do {
+    if(!stock_stage_current()||xh_stopping())return -ESTALE;
+    r=xhqs_setup_checkpoint(&stock_boot.setup,stage);
+  } while(r==-EAGAIN);
+  if(r)LOGE("stock setup: checkpoint %u failed (%d)",(unsigned)stage,r);
+  return r;
 }
 static int stock_worker_guard(void *ctx,uint64_t owner,uint64_t cycle,enum xhq_phase phase)
 {
@@ -343,6 +358,8 @@ static int stock_boot_start(uint64_t entry,uint64_t args)
   stock_boot.bound=true;
   close(stock_boot.helper);stock_boot.helper=-1;
   stock_boot.worker.ipc.start_guest=stock_guest_start;
+  if(stock_setup_checkpoint(XHQS_SETUP_HANDOFF))return -1;
+  xhqs_setup_detach(&stock_boot.setup);
   char blocks[32];
   snprintf(blocks,sizeof blocks,"%u\n",config.ndisk);
   session_file("stock.setup-ready", blocks); // hint only; READY IPC is mandatory
@@ -375,6 +392,8 @@ static void stock_boot_shutdown(void)
 static bool stock_runtime_admitted(void) { return false; }
 static int stock_boot_parse(void)
 { return getenv("ONEIOS_STOCK_CONTROL_FD")?-ENOTSUP:0; }
+static int stock_setup_checkpoint(enum xhqs_setup_stage stage)
+{ (void)stage;return 0; }
 static int stock_boot_start(uint64_t entry,uint64_t args)
 { (void)entry;(void)args;return -ENOTSUP; }
 static void stock_boot_shutdown(void) {}
@@ -492,7 +511,12 @@ static uint8_t *read_file(const char *path, size_t *size, size_t limit)
   if (fstat(fd, &st) == 0 && st.st_size > 0 && (size_t)st.st_size <= limit && (data = malloc((size_t)st.st_size))) {
     size_t done = 0;
     while (done < (size_t)st.st_size) {
-      ssize_t n = read(fd, data + done, (size_t)st.st_size - done);
+      size_t chunk=(size_t)st.st_size-done;
+      if(stock_boot.enabled&&stock_boot.setup.initialized){
+        if(stock_setup_checkpoint(XHQS_SETUP_READ)){free(data);data=NULL;break;}
+        if(chunk>(64u<<20))chunk=64u<<20;
+      }
+      ssize_t n = read(fd, data + done, chunk);
       if (n <= 0) { free(data); data = NULL; break; }
       done += (size_t)n;
     }
@@ -992,6 +1016,7 @@ static int boot(void)
     LOGE("SM8850_FULL_BRIDGES=BLOCKED_FRAMEWORK_OR_STAGE_NOT_VERIFIED; no host hardware opened");
     return -1;
   }
+  if(stock_setup_checkpoint(XHQS_SETUP_KERNEL))return -1;
   const char *error = NULL;
   static xl_kernel kernel;
   size_t image_size = 0;
@@ -1013,6 +1038,7 @@ static int boot(void)
   uint64_t window = config.ram_bytes - fb_bytes - pool_bytes - media_bytes;
   // 2 MiB host pages for the RAM where this kernel allows them (fix-ram-hugepages; ramfix.c xh_huge_choose): shmem THP
   // by madvise, only with the RAM held fixed (a give-back's pieces would split them).
+  if(stock_setup_checkpoint(XHQS_SETUP_MAP))return -1;
   xh_huge_choose("", config.ram_huge && !config.ram_giveback, &huge_choice);
   if (xh_mem_map(kernel.base, huge_choice.mode == XH_HUGE_SHMEM) || xh_mem_io(XL_BOARD_IO_BASE, XL_BOARD_IO_SIZE)) return -1;
   if (huge_choice.mode == XH_HUGE_SHMEM && !g_mem.huge)      // the line above it says why (qemu-user refuses the advice)
@@ -1040,8 +1066,10 @@ static int boot(void)
   xh_uart_init(XL_BOARD_UART);
   int board_rc = xhqb_begin(XL_BOARD_VIRTIO, XL_BOARD_VIRTIO_SIZE, XL_BOARD_VIRTIO_SPI, config.ndisk);
   if (board_rc) LOGI("quiescence: board capture unavailable (%s)", strerror(-board_rc));
+  if(stock_setup_checkpoint(XHQS_SETUP_DISKS))return -1;
   if (image_set_open()) return -1;
   for (unsigned i = 0; i < config.ndisk; i++) {
+    if(stock_setup_checkpoint(XHQS_SETUP_DISKS))return -1;
     xh_blk *disk = xh_blk_open(&config.disk[i], &error);
     if (!disk) { LOGE("disk %s: %s (%s)", config.disk[i].path, error, strerror(errno)); return -1; }
     if (image_set_disk(i, disk)) return -1;
@@ -1087,6 +1115,7 @@ static int boot(void)
     }
   } else if (script_pen) LOGI("pen: pen=off: the input script's pen lines are left out");
   // The GPU: the 2D scanout always; with it the 3D half on the phone's Adreno (drm2kgsl on KGSL), when the host has it.
+  if(stock_setup_checkpoint(XHQS_SETUP_GPU))return -1;
   xh_gpu3d *gpu3d = NULL;
   if (pool_bytes) {
     const char *why = "";
@@ -1104,6 +1133,7 @@ static int boot(void)
   }
   if (!input || !xh_virtio_gpu_create_3d(XL_BOARD_VIRTIO + ndev * XL_BOARD_VIRTIO_SIZE, XL_BOARD_VIRTIO_SPI + ndev, fb_width, fb_height, gpu3d)) return -1;
   kinds[ndev++] = XL_DEV_GPU;
+  if(stock_setup_checkpoint(XHQS_SETUP_BRIDGES))return -1;
   // The hardware backend of each bridge (hw-backend, bridges/hw_backend.h): set before any of them opens.
   br_hw_configure(&config.hw);
   if (config.input) {
@@ -1360,6 +1390,7 @@ static int boot(void)
   for (unsigned i = 0; i < config.ncpu && config.clusters[i]; i++) machine.cpu_cluster[i] = config.clusters[i];
 
   // The device tree.
+  if(stock_setup_checkpoint(XHQS_SETUP_TREE))return -1;
   board_rc = xhqb_seal(ndev);
   if (board_rc) LOGI("quiescence: board receipt unavailable (%s)", strerror(-board_rc));
   xl_machine_board(&machine, config.ncpu, kinds, ndev);
@@ -1466,6 +1497,7 @@ static int boot(void)
     .legacy_boot_args = config.legacy_boot_args, .ramdisk = ramdisk, .trustcache = trust, .gpu_addon = addon, .root_policies = policies,
   };
   xl_boot_layout layout;
+  if(stock_setup_checkpoint(XHQS_SETUP_PLACE))return -1;
   if (xl_boot_place(&request, &layout, &error)) { LOGE("placing the kernel: %s", error); return -1; }
   __builtin___clear_cache((char *)g_mem.host, (char *)g_mem.host + layout.used);
   LOGI("placed: entry 0x%llx, boot_args 0x%llx, device tree %llu bytes, %llu MiB of the window used; boot-args \"%s\"",
@@ -1771,6 +1803,13 @@ int main(int argc, char **argv)
 
   // Order matters: the RAM memfd and the task factory come first, while this process is still
   // single-threaded and has nothing of the guest mapped.
+  // Publish the actual PID before a cooperative hold, so the switcher
+  // does not misclassify a healthy startup wait as a missing process.
+  if(stock_boot.enabled&&*config.session){
+    char pid[32];snprintf(pid,sizeof pid,"%d\n",getpid());
+    session_file("xnuhost.pid",pid);
+  }
+  if(stock_setup_checkpoint(XHQS_SETUP_RAM))return EXIT_SETUP;
   xh_mem_map_limit();
   if (xh_mem_create(config.ram_bytes)) return EXIT_SETUP;
   if (config.tasks && xh_tasks_init(&config)) return EXIT_SETUP;
@@ -1789,6 +1828,7 @@ int main(int argc, char **argv)
     snprintf(pid, sizeof pid, "%d\n", getpid());
     session_file("xnuhost.pid", pid);
   }
+  if(stock_setup_checkpoint(XHQS_SETUP_DISPLAY))return EXIT_SETUP;
   if (xh_display_init(&config, &fb_width, &fb_height, &fb_hz)) return EXIT_SETUP;
   // The display driver's scale and refresh rate go on the kernel's command line (a value given there stays).
   if (xh_display_boot_args(config.boot_args, sizeof config.boot_args, config.scale, fb_hz, config.display_format)) { LOGE("no room in the boot arguments for the display's switches"); return EXIT_SETUP; }

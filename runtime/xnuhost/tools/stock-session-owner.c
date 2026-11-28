@@ -29,6 +29,7 @@ struct owner {
     struct oneios_guest_launch launch;
     struct xh_stock_reader raw,native;
     struct xhqs_owner peer;
+    struct xhqs_setup setup_ipc;
     struct xh_stock_runner runner;
     struct oneios_thermal_identity id;
     struct oneios_thermal_sample sample;
@@ -188,8 +189,8 @@ static int sample_setup(struct owner *o,uint64_t end,bool request_native)
 }
 /* Apply the existing raw policy during pre-guest setup, but never raise
  * the explicitly qualified initial demand before the full controller.
- * A severe setup sample requires terminal retirement: a not-yet-bound
- * board cannot claim a GPU drain. No automatic thaw or thermal reboot. */
+ * Valid severe heat holds new setup work at cooperative checkpoints.
+ * It cannot certify an already executing syscall or a GPU drain. */
 static int setup_reduce(struct owner *o)
 {
     enum oneios_thermal_action a=oneios_thermal_policy_step(&o->setup,&o->sample);
@@ -198,6 +199,11 @@ static int setup_reduce(struct owner *o)
     static const unsigned native_cap[]={100,80,60,25,10,10,10};
     if(o->native_valid&&cap>native_cap[o->native_sample.severity])
         cap=native_cap[o->native_sample.severity];
+    if(o->native_valid&&o->native_sample.severity>=4){
+        o->setup.hard=o->setup.paused=true;
+        o->setup.cool_samples=0;
+        o->setup.last_change_ms=o->sample.ms;
+    }
     if(cap>o->session.groups.cpu_pct)cap=o->session.groups.cpu_pct;
     if(oneios_owned_cpu_set(&o->session.groups,cap))return -EPERM;
     o->setup.cpu_pct=cap;
@@ -227,6 +233,7 @@ static int admitted_deadline(struct owner *o)
        number(text,&seconds)||seconds>UINT64_MAX/NS_PER_S||
        xhqs_now(&now)||seconds*NS_PER_S<=now||
        seconds*NS_PER_S-now>600u*NS_PER_S||!recovery_current(o))return -EPERM;
+    if(o->deadline&&o->deadline!=seconds*NS_PER_S)return -ESTALE;
     o->deadline=seconds*NS_PER_S;return 0;
 }
 static int verify_tree(struct owner *o)
@@ -346,6 +353,9 @@ static int drive(struct owner *o,unsigned pct)
     if(xh_stock_reader_raw(&o->raw,&o->session.raw)||
        xh_stock_reader_native(&o->native,&o->id,oneios_stock_hal_read))return -EIO;
     for(;;){
+        uint64_t now;
+        if(xhqs_now(&now))return -EIO;
+        if(o->deadline&&now>=o->deadline)return 0;
         if(!current(o))return -ECANCELED;
         int r=admitted_deadline(o);
         if(r&&r!=-EAGAIN)return r;
@@ -358,18 +368,56 @@ static int drive(struct owner *o,unsigned pct)
         nap();
     }
     if(launch_roots(o))return -EPERM;
+    if(xhqs_setup_init(&o->setup_ipc,o->channel,
+       o->launch.root[ONEIOS_GUEST_XNUHOST].pid,0,0,o->owner_id,o->deadline))return -EPERM;
+    bool handed=false,holding=false;
     for(;;){
+        uint64_t now;
+        if(xhqs_now(&now))return -EIO;
+        if(now>=o->deadline)return 0; // fixed independent deadline, not thermal
         if(!current(o)||!recovery_current(o))return -ECANCELED;
         int r=sample_setup(o,o->deadline,!o->ready);
         if(r)return r;
         r=setup_reduce(o);
         if(r<0)return r;
-        if(r>0){fprintf(stderr,"STOCK_SETUP_RETIRE=THERMAL_NO_GUEST_ENTRY\n");return -ERANGE;}
+        bool cool=setup_cool(o);
+        if(!handed&&holding==cool){
+            holding=!cool;
+            fprintf(stderr,"STOCK_SETUP_NEW_WORK=%s cpu_pct=%u\n",
+                holding?"HELD":"PERMITTED",o->session.groups.cpu_pct);
+        }
         if(verify_tree(o)||heartbeat(o,"setup",&o->sample))return -ESTALE;
-        r=bind_ready(o);
-        if(r&&r!=-EAGAIN)return r;
-        if(o->ready&&!o->native.pending)break;
-        nap();
+        if(!handed){
+            r=xhqs_setup_poll(&o->setup_ipc);
+            if(r&&r!=-EAGAIN)return r;
+            if(!r){
+                bool final=o->setup_ipc.stage==XHQS_SETUP_HANDOFF;
+                // The final boundary follows actual worker init. Allow
+                // transfer to the full controller even when hot, which
+                // can prove provider drain before freezing. No CPU0 START.
+                if(final||cool){
+                    uint64_t fresh=o->deadline;
+                    if(!final){
+                        uint64_t oldest=o->sample.ms<o->native_sample.ms?
+                            o->sample.ms:o->native_sample.ms;
+                        uint64_t end=(oldest+ONEIOS_THERMAL_MAX_SAMPLE_AGE_MS)*1000000u;
+                        if(end<fresh)fresh=end;
+                    }
+                    r=xhqs_setup_grant(&o->setup_ipc,fresh);
+                    if(r&&r!=-EAGAIN)return r;
+                    if(!r&&final){xhqs_setup_detach(&o->setup_ipc);handed=true;}
+                }
+            }
+            if(!handed&&o->native.fault)return -ENODATA;
+        }
+        if(handed){
+            r=bind_ready(o);
+            if(r&&r!=-EAGAIN)return r;
+            if(o->ready&&!o->native.pending)break;
+        }
+        // Keep monitoring during hold. No fake READY, thermal-triggered
+        // return, cgroup freeze without provider receipt, or new clock vote.
+        nanosleep(&(struct timespec){.tv_nsec=100000000L},NULL);
     }
     if(o->native.fault)return -ENODATA;
     int rc=xh_stock_runner_bind(&o->runner,&o->session,&o->launch,&o->peer,
@@ -399,6 +447,7 @@ static void stop_child(pid_t pid)
 }
 static void cleanup(struct owner *o)
 {
+    xhqs_setup_detach(&o->setup_ipc);
     if(o->peer_open)xhqs_owner_close(&o->peer);
     if(o->channel>=0)close(o->channel);
     if(o->helper_copy>=0)close(o->helper_copy);
@@ -421,7 +470,7 @@ static void cleanup(struct owner *o)
 int main(int argc,char **argv)
 {
     if(argc==2&&!strcmp(argv[1],"--build-info")){
-        puts("SM8850_STOCK_OWNER_ABI=1; SETUP_PROTECTION=SOURCE_CANDIDATE; DEVICE_ACCESS=NONE");
+        puts("SM8850_STOCK_OWNER_ABI=1; SETUP_PROTECTION=COOPERATIVE_CHECKPOINT_CANDIDATE; DEVICE_ACCESS=NONE");
         return 0;
     }
     if(argc!=7||strcmp(argv[1],"--prearm")||geteuid()!=0||getegid()!=0||

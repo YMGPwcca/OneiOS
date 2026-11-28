@@ -450,3 +450,105 @@ int xhqs_worker_once(struct xhqs_worker *w)
   if (r && r != -EAGAIN) worker_fault(w, r);
   return 0;
 }
+
+
+#define SETUP_REQUEST UINT32_C(0x100)
+static int setup_fault(struct xhqs_setup *s,int r)
+{
+  s->fault=r<0?r:-EPROTO;
+  (void)shutdown(s->peer.fd,SHUT_RDWR);
+  return s->fault;
+}
+int xhqs_setup_init(struct xhqs_setup *s,int fd,pid_t pid,uid_t uid,gid_t gid,
+                    uint64_t owner,uint64_t deadline)
+{
+  if(!s||s->initialized||!owner)return -EINVAL;
+  int r=before(deadline);
+  if(r)return r;
+  struct xhqs_setup n={.owner=owner,.deadline=deadline};
+  if((r=peer_init(&n.peer,fd,pid,uid,gid)))return r;
+  n.initialized=true;*s=n;return 0;
+}
+static int setup_current(struct xhqs_setup *s)
+{
+  if(!s||!s->initialized||s->finished)return -EINVAL;
+  if(s->fault)return s->fault;
+  int r=before(s->deadline);
+  if(!r)r=alive(&s->peer);
+  return r?setup_fault(s,r):0;
+}
+int xhqs_setup_checkpoint(struct xhqs_setup *s,enum xhqs_setup_stage stage)
+{
+  int r=setup_current(s);
+  if(r)return r;
+  if(s->pending||stage<XHQS_SETUP_RAM||stage>XHQS_SETUP_HANDOFF||
+     s->seq==UINT64_MAX)return setup_fault(s,-EINVAL);
+  struct packet m={.owner=s->owner,.seq=++s->seq,.deadline=s->deadline,
+    .magic=MAGIC,.op=SETUP_REQUEST,.phase=(unsigned)stage},a;
+  if((r=send_packet(&s->peer,&m)))return setup_fault(s,r);
+  for(;;){
+    if((r=setup_current(s)))return r;
+    struct pollfd p[]={{.fd=s->peer.fd,.events=POLLIN},
+      {.fd=s->peer.pidfd,.events=POLLIN}};
+    int n=poll(p,2,100);
+    if(n<0){if(errno==EINTR)continue;return setup_fault(s,-errno);}
+    if(p[1].revents||p[0].revents&(POLLHUP|POLLERR|POLLNVAL))
+      return setup_fault(s,-ENOTCONN);
+    if(!(p[0].revents&POLLIN))continue;
+    r=recv_packet(&s->peer,&a);
+    if(r==-EAGAIN||r==-EINTR)continue;
+    if(r)return setup_fault(s,r);
+    if(a.magic!=MAGIC||a.op!=(SETUP_REQUEST|ACK)||a.owner!=m.owner||
+       a.seq!=m.seq||a.phase!=m.phase||!a.deadline||a.deadline>s->deadline||
+       a.cycle||a.closed||a.verified||a.attempted||a.reopened||a.result||
+       (stage==XHQS_SETUP_HANDOFF&&a.deadline!=s->deadline))
+      return setup_fault(s,-EPROTO);
+    if((r=setup_current(s)))return r;
+    if(before(a.deadline))return -EAGAIN; // request a new fresh grant
+    if(stage==XHQS_SETUP_HANDOFF)s->finished=true;
+    return 0;
+  }
+}
+int xhqs_setup_poll(struct xhqs_setup *s)
+{
+  int r=setup_current(s);
+  if(r)return r;
+  struct pollfd p={.fd=s->peer.fd,.events=POLLIN};
+  int n=poll(&p,1,0);
+  if(n<0)return errno==EINTR?-EAGAIN:setup_fault(s,-errno);
+  if(p.revents&(POLLHUP|POLLERR|POLLNVAL))return setup_fault(s,-ENOTCONN);
+  if(s->pending)return n?setup_fault(s,-EPROTO):0;
+  if(!n)return -EAGAIN;
+  struct packet m;
+  r=recv_packet(&s->peer,&m);
+  if(r==-EAGAIN||r==-EINTR)return -EAGAIN;
+  if(r)return setup_fault(s,r);
+  if(s->seq==UINT64_MAX||m.magic!=MAGIC||m.op!=SETUP_REQUEST||
+     m.owner!=s->owner||m.seq!=s->seq+1||m.deadline!=s->deadline||
+     m.phase<XHQS_SETUP_RAM||m.phase>XHQS_SETUP_HANDOFF||
+     m.cycle||m.closed||m.verified||m.attempted||m.reopened||m.result)
+    return setup_fault(s,-EPROTO);
+  s->seq=m.seq;s->stage=m.phase;s->pending=true;
+  return 0;
+}
+int xhqs_setup_grant(struct xhqs_setup *s,uint64_t fresh_until)
+{
+  int r=setup_current(s);
+  if(r)return r;
+  if(!s->pending||!fresh_until||fresh_until>s->deadline||
+     (s->stage==XHQS_SETUP_HANDOFF&&fresh_until!=s->deadline))return -EINVAL;
+  if(before(fresh_until))return -EAGAIN;
+  if((r=xhqs_setup_poll(s)))return r;
+  struct packet a={.owner=s->owner,.seq=s->seq,.deadline=fresh_until,
+    .magic=MAGIC,.op=SETUP_REQUEST|ACK,.phase=s->stage};
+  if((r=send_packet(&s->peer,&a)))return setup_fault(s,r);
+  s->pending=false;
+  if(s->stage==XHQS_SETUP_HANDOFF)s->finished=true;
+  return 0;
+}
+void xhqs_setup_detach(struct xhqs_setup *s)
+{
+  if(s&&s->initialized){
+    close(s->peer.pidfd);s->peer.pidfd=-1;s->initialized=false;
+  }
+}

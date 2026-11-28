@@ -43,6 +43,34 @@ struct xhqs_worker {
   int (*start_guest)(void *);
   void *start_ctx;
 };
+/* Pre-READY cooperative startup protocol, on the same credentialed
+ * endpoint before board IPC. A checkpoint is a main-thread work boundary,
+ * NOT an all-producer/GPU drain receipt. No new setup step is authorized
+ * while the owner holds the request. Already executing calls can finish.
+ * The final handoff is only after real board/worker init, so valid heat
+ * then goes through the full controller rather than this startup gate. */
+enum xhqs_setup_stage {
+  XHQS_SETUP_RAM=1, XHQS_SETUP_DISPLAY, XHQS_SETUP_KERNEL,
+  XHQS_SETUP_READ, XHQS_SETUP_MAP, XHQS_SETUP_DISKS,
+  XHQS_SETUP_GPU, XHQS_SETUP_BRIDGES, XHQS_SETUP_TREE,
+  XHQS_SETUP_PLACE, XHQS_SETUP_HANDOFF
+};
+struct xhqs_setup {
+  struct xhqs_peer peer;
+  uint64_t owner, deadline, seq;
+  unsigned stage;
+  bool pending, finished, initialized;
+  int fault;
+};
+int xhqs_setup_init(struct xhqs_setup *,int fd,pid_t peer,uid_t,gid_t,
+                    uint64_t owner,uint64_t deadline);
+int xhqs_setup_checkpoint(struct xhqs_setup *,enum xhqs_setup_stage);
+/* Owner: 0 means a request is pending, EAGAIN means no request.
+ * Repeated calls while pending check liveness/no unsolicited packets. */
+int xhqs_setup_poll(struct xhqs_setup *);
+int xhqs_setup_grant(struct xhqs_setup *,uint64_t fresh_until);
+/* Close only the extra pidfd; the endpoint is handed to the board IPC. */
+void xhqs_setup_detach(struct xhqs_setup *);
 int xhqs_pair(int fd[2]);
 int xhqs_now(uint64_t *ns);
 /* Successful init takes ownership of fd. On failure caller retains fd.

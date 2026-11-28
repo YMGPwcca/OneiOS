@@ -370,3 +370,8 @@ $(A)/oneios-stock-session: $(STOCK_SRC) $(STOCK_HDR)
 $(H)/oneios-stock-session: $(STOCK_SRC) $(STOCK_HDR)
 	@mkdir -p $(H)
 	$(CC) -std=gnu11 -O1 -g $(WARN) $(STOCK_INC) -fsanitize=address,undefined $(STOCK_SRC) -lpthread -lm -o $@
+
+
+$(H)/test_stock_setup_ipc: tests/test_stock_setup_ipc.c src/quiesce_supervisor.c src/quiesce.c $(HDR)
+	@mkdir -p $(H)
+	$(CC) -std=gnu11 -O1 -g $(WARN) $(INC) -fsanitize=address,undefined tests/test_stock_setup_ipc.c src/quiesce_supervisor.c src/quiesce.c -o $@
