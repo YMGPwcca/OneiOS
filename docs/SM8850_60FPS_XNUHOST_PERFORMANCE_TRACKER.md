@@ -2680,3 +2680,19 @@ seed using existing clone helper; retain archives and rollbacks.
 Explicit BOOT180 operator acknowledgement before staging/rearm or
 launch. No change to watchdog. Performance and hot-load pause/resume
 remain unqualified; record actual results, not claims of stable FPS.
+
+
+### 2026-11-29 — first guest START and host lifecycle regression
+
+Token 9385c5280c0d45e485c5228887d8b4b3: preflights, rearm and exact
+artifacts PASS; controller START ACK observed. Owner fault -5 (EIO),
+independent recovery requested; Android new boot
+eb4786a0-4817-40e4-bdec-83b99fc1cb9c, system_server 9202.
+Manual gzip stream collection failed Windows tar validation; exact
+cause unknown. Do not repeat live boot to collect existing evidence.
+Restore the old takeover.py lifecycle on Windows native ADB:
+launch, bounded monitor, original boot and exact token, new healthy
+One UI, on-device plain tar + adb pull, SHA256/size/member validation,
+automatic offline frame report if Windows Python available, clipboard.
+Collect-only never launches. No interactive confirmation, native
+changes or thermal policy change. Windows execution remains untested.

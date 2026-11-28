@@ -40,6 +40,15 @@ $Install = Join-Path $Bundle 'install.sh'
 $Prepare = "shell -T " + '"' + "su -c 'timeout -k 10 1800 /system/bin/sh -s $Token $MH'" + '"'
 Run-Adb 1830 $Prepare $Install
 Run-Adb 15 "shell rm -r $Remote"
+# The follower needs the actual boot captured before the detached launch.
+$BootOut=Join-Path $Evidence 'session-boot.txt'
+$bp=Start-Process -FilePath $ADB -ArgumentList "-s $Serial shell cat /proc/sys/kernel/random/boot_id" -NoNewWindow -PassThru -RedirectStandardOutput $BootOut
+if(!$bp.WaitForExit(15000)){$bp.Kill();throw 'BASELINE_BOOT_TIMEOUT'}
+if($bp.ExitCode -ne 0){throw 'BASELINE_BOOT_FAILED'}
+$SessionBoot=([IO.File]::ReadAllText($BootOut)).Trim()
+if($SessionBoot -cnotmatch '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'){throw 'Invalid baseline boot'}
+$Follow=Join-Path $Bundle 'sm8850-stock-follow-windows.ps1'
+if(!(Test-Path -LiteralPath $Follow -PathType Leaf)){throw 'Missing follower; launch refused'}
 $Launch = @'
 set -eu
 umask 077
@@ -67,7 +76,12 @@ $LaunchCommand = "shell -T " + '"' + "su -c 'timeout -k 2 15 /system/bin/sh -s $
 Write-Host "FIRST STOCK BOOT: real iOS boot with frame trace; reboot recovery expected. Do NOT press both volume keys with USB connected."
 Write-Host "LAUNCH_TOKEN=$Token"
 Write-Host "EVIDENCE=$Evidence"
-Run-Adb 20 $LaunchCommand $LaunchFile
-Write-Host "FIRST_STOCK_BOOT_LAUNCH_REQUESTED (not yet PASS)"
 Set-Content -LiteralPath (Join-Path $Bundle 'last-launch.token') -Value $Token -Encoding ascii
-Write-Host "After One UI returns, collect using the token printed above."
+try {
+    Run-Adb 20 $LaunchCommand $LaunchFile
+    Write-Host "FIRST_STOCK_BOOT_LAUNCH_REQUESTED (not yet PASS)"
+} catch {
+    # A transport timeout can happen after launch. Never issue a second launch.
+    Write-Warning "Launch acknowledgement uncertain: $_"
+}
+& ([scriptblock]::Create([IO.File]::ReadAllText($Follow))) -Bundle $Bundle -Token $Token -SessionBoot $SessionBoot

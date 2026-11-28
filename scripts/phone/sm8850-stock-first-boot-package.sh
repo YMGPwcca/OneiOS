@@ -21,6 +21,9 @@ done
 cp "$R/scripts/phone/framework-stage.sh" "$D/stage.sh"
 cp "$R/scripts/phone/sm8850-stock-first-boot-install.sh" "$D/install.sh"
 cp "$R/scripts/phone/sm8850-stock-first-boot-windows.ps1" "$D/run.ps1"
+for f in sm8850-stock-follow-windows.ps1 sm8850-frame-stall-report.py sm8850_perf_metrics.py; do
+    cp "$R/scripts/phone/$f" "$D/"
+done
 cd "$D"
 cat > native.sha256 <<'HASH'
 edc22242ab58f625e78c651afa6a2390bc2eefcbbfbfa6097a1c9a64a0222c41  xnuhost
