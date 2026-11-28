@@ -63,7 +63,7 @@ old_o=aa0e102a00210a1d6a2100595e32d02f8df3701a6d241f11c098c7149ef08d0d
 test "$(grep -Fc "$old_x:xnuhost" oneios_switch.sh)" = 1
 test "$(grep -Fc "$old_o:oneios-stock-session" oneios_switch.sh)" = 1
 sed -i "s/$old_x:xnuhost/$X:xnuhost/; s/$old_o:oneios-stock-session/$O:oneios-stock-session/" oneios_switch.sh
-sed -i "s/CPU0=CONTROLLER_AUTHORIZED_ONLY/PERF_CANDIDATE_XNUHOST=$X; PERF_CANDIDATE_OWNER=$O; CPU0=CONTROLLER_AUTHORIZED_ONLY/" oneios_switch.sh
+sed -i "s/CPU0=CONTROLLER_AUTHORIZED_ONLY/PERF_CANDIDATE_ONEIOS=$ONEIOS; PERF_CANDIDATE_ONEOS=$ONEOS; PERF_CANDIDATE_XNUHOST=$X; PERF_CANDIDATE_OWNER=$O; CPU0=CONTROLLER_AUTHORIZED_ONLY/" oneios_switch.sh
 sha256sum xnuhost oneios-stock-session > native.sha256
 tail -n +3 previous-native.sha256 >> native.sha256
 sha256sum -c --ignore-missing native.sha256

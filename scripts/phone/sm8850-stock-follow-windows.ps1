@@ -161,6 +161,7 @@ for f in \
  control/framework.cpu-profile control/framework.interaction-profile \
  control/stock.owner.heartbeat control/stock.owner.fault control/stock.roots \
  control/stock.startup-board-ready control/framework.guard control/framework.watcher \
+ runtime.sha256 image.sha256 image.ids runtime.conf image.conf \
  stock-owner.log return.log return.outcome
 do
     if [ -f "$f" ] && [ ! -L "$f" ]; then set -- "$@" "$f"; fi
