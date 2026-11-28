@@ -2597,3 +2597,28 @@ KGSL call has no proven bound. Tests/local build and the physical run
 are still pending. The package uses native Windows ADB, preserves
 previous Data and rollback, preflights before/after rearm, and launches
 only after successful preparation. No user data deletion/pruning.
+
+
+### 2026-11-29 — first startup-only physical trial stopped before board
+
+At 6c14fd0 / 1aef0c3, token 40e923adebad4471854b131def4f1db9,
+verified staging/rearm/preflight; Framework stopped at uptime 25728,
+deadline 25908. Stock owner heartbeat setup seq 36 at 25729 then
+owner-fault -116, STOCK_OWNER_EXIT=-116. Both xnuhost/display logs
+empty, no board READY; no evidence of KGSL startup or thermal limit.
+Recorded sample maxima CPU 55.3 C, GPU/DDR 40.5 C, native severity 0
+after initial unknown. Reboot reason oneios-sm8850-reboot-return,
+new boot bbbae506-0bde-497b-ba7f-db1d5bf6fab5, boot completed and
+system_server running; no owner/xnuhost or private leaves after reboot.
+Actual recovery reason owner fault, not expiry or heat. Independent
+watchdog still not fully qualified. Do not claim the workload ran.
+Previous code collapsed both tree verification and heartbeat failures
+to ESTALE. The exact cause cannot be established from that log alone.
+The early bootstrap shell subprocess churn can invalidate a non-atomic
+PID/ancestry snapshot: separate exact errno and failure sites, early
+shell bootstrap traces, treat procfs exit EOF as inconclusive, and
+bounded 3s reconciliation ONLY for EAGAIN before READY. Keep sampling,
+do not grant any new checkpoint or bind READY on inconsistent evidence,
+never relax an actual fault or extend the fixed deadline. Full-run
+gate remains closed; preserve same 180s startup-only/10% profile.
+No changes to thermal policy or XNUHost hot path. New local checks pending.

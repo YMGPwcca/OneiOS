@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include "stock_session_runner.h"
 #include "stock_hal.h"
+#include "stock_setup_reconcile.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -253,7 +254,11 @@ static int verify_tree(struct owner *o)
     pid_t controls[]={o->raw.child,o->native.child};
     for(unsigned attempt=0;attempt<3;attempt++){
         if(!oneios_guest_launch_check_tree(&o->launch,controls,2))return 0;
-        if(errno!=EAGAIN)return -EPERM;
+        int saved=errno;
+        if(saved!=EAGAIN){
+            fprintf(stderr,"STOCK_TREE_CHECK=FAULT errno=%d (%s)\n",saved,strerror(saved));
+            return saved?-saved:-EIO;
+        }
         nanosleep(&(struct timespec){.tv_nsec=2000000L},NULL);
     }
     return -EAGAIN;
@@ -339,7 +344,8 @@ static int bind_ready(struct owner *o)
     int r=line_at(AT_FDCWD,SESSION "/stock.setup-ready",b,sizeof b,false);
     if(r==-ENOENT)return -EAGAIN;
     if(r||number(b,&blocks)||!blocks||blocks>XHQ_MAX_BLOCKS)return -EPROTO;
-    if(verify_owner(o,&o->id))return -EPERM;
+    r=verify_owner(o,&o->id);
+    if(r){fprintf(stderr,"STOCK_OWNER_READY_VERIFY_RC=%d\n",r);return r;}
     if(!o->peer_open){
         r=xhqs_owner_init(&o->peer,o->channel,o->launch.root[ONEIOS_GUEST_XNUHOST].pid,
              0,0,o->owner_id,(unsigned)blocks);
@@ -375,14 +381,19 @@ static int drive(struct owner *o,unsigned pct)
         if((r=sample_setup(o,end,true)))return r;
         r=setup_reduce(o);
         if(r<0)return r;
-        if(heartbeat(o,"prearm",&o->sample))return -ESTALE;
+        r=heartbeat(o,"prearm",&o->sample);
+        if(r){fprintf(stderr,"STOCK_OWNER_FAULT_STAGE=PREARM_HEARTBEAT rc=%d\n",r);return r;}
         if(o->deadline&&setup_cool(o))break;
         nap();
     }
-    if(launch_roots(o))return -EPERM;
+    int launch_rc=launch_roots(o);
+    if(launch_rc){fprintf(stderr,"STOCK_OWNER_FAULT_STAGE=LAUNCH_ROOTS rc=%d errno=%d\n",launch_rc,errno);return launch_rc;}
+    fprintf(stderr,"STOCK_ROOTS_RELEASED xnuhost=%ld display=%ld\n",
+        (long)o->launch.root[ONEIOS_GUEST_XNUHOST].pid,(long)o->launch.root[ONEIOS_GUEST_DISPLAY].pid);
     if(xhqs_setup_init(&o->setup_ipc,o->channel,
        o->launch.root[ONEIOS_GUEST_XNUHOST].pid,0,0,o->owner_id,o->deadline))return -EPERM;
     bool handed=false,holding=false;
+    struct xh_stock_reconcile reconcile={0};
     for(;;){
         uint64_t now;
         if(xhqs_now(&now))return -EIO;
@@ -398,7 +409,27 @@ static int drive(struct owner *o,unsigned pct)
             fprintf(stderr,"STOCK_SETUP_NEW_WORK=%s cpu_pct=%u\n",
                 holding?"HELD":"PERMITTED",o->session.groups.cpu_pct);
         }
-        if(verify_tree(o)||heartbeat(o,"setup",&o->sample))return -ESTALE;
+        // A fresh thermal/owner heartbeat is not a containment receipt.
+        // Keep sampling through a bounded inconclusive /proc snapshot.
+        // In particular, neither grant a checkpoint nor bind READY until
+        // both private PID sets and the complete ancestry proof agree.
+        r=heartbeat(o,"setup",&o->sample);
+        if(r){fprintf(stderr,"STOCK_OWNER_FAULT_STAGE=SETUP_HEARTBEAT rc=%d\n",r);return r;}
+        r=verify_tree(o);
+        uint64_t checked;
+        if(xhqs_now(&checked))return -EIO;
+        bool was_retrying=reconcile.active;
+        int result=xh_stock_setup_reconcile(&reconcile,r,checked,o->deadline);
+        if(result==-EAGAIN){
+            if(!was_retrying)fprintf(stderr,"STOCK_SETUP_TREE=RECONCILING; GRANTS=HELD\n");
+            nanosleep(&(struct timespec){.tv_nsec=100000000L},NULL);
+            continue;
+        }
+        if(result){
+            fprintf(stderr,"STOCK_OWNER_FAULT_STAGE=SETUP_TREE rc=%d original_rc=%d\n",result,r);
+            return result;
+        }
+        if(was_retrying)fprintf(stderr,"STOCK_SETUP_TREE=RECONCILED\n");
         if(!handed){
             r=xhqs_setup_poll(&o->setup_ipc);
             if(r&&r!=-EAGAIN)return r;

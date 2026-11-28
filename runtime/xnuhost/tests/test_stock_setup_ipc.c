@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #define _GNU_SOURCE
 #include "quiesce_supervisor.h"
+#include "stock_setup_reconcile.h"
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -24,6 +25,16 @@ static void pending(struct xhqs_setup *s,unsigned stage)
 int main(void)
 {
     alarm(12);
+    struct xh_stock_reconcile tree={0};
+    uint64_t end=UINT64_C(9000000000);
+    CHECK(xh_stock_setup_reconcile(&tree,-EAGAIN,100,end)==-EAGAIN&&tree.active);
+    CHECK(xh_stock_setup_reconcile(&tree,-EAGAIN,100+XH_STOCK_RECONCILE_NS-1,end)==-EAGAIN);
+    CHECK(xh_stock_setup_reconcile(&tree,-EAGAIN,100+XH_STOCK_RECONCILE_NS,end)==-ESTALE);
+    CHECK(!xh_stock_setup_reconcile(&tree,0,100+XH_STOCK_RECONCILE_NS,end)&&!tree.active);
+    CHECK(xh_stock_setup_reconcile(&tree,-ESRCH,4000000000ULL,end)==-ESRCH);
+    CHECK(xh_stock_setup_reconcile(&tree,-EPERM,4000000000ULL,end)==-EPERM);
+    CHECK(xh_stock_setup_reconcile(&tree,-EAGAIN,end-1,end)==-EAGAIN);
+    CHECK(xh_stock_setup_reconcile(&tree,0,end,end)==-ETIMEDOUT);
     int fd[2];CHECK(!xhqs_pair(fd));
     uint64_t deadline=now()+8000000000ULL;
     pid_t parent=getpid(),child=fork();CHECK(child>=0);
@@ -43,6 +54,11 @@ int main(void)
     struct xhqs_setup s={0};
     CHECK(!xhqs_setup_init(&s,fd[0],child,getuid(),getgid(),42,deadline));
     pending(&s,XHQS_SETUP_RAM);
+    tree=(struct xh_stock_reconcile){0};
+    CHECK(xh_stock_setup_reconcile(&tree,-EAGAIN,now(),deadline)==-EAGAIN);
+    CHECK(s.pending&&!s.finished);
+    // No grant is sent while the process observation is inconclusive.
+    CHECK(!xh_stock_setup_reconcile(&tree,0,now(),deadline));
     // Valid heat: do not grant. The worker remains blocked while the
     // owner is free to monitor and there is no terminal fault.
     nanosleep(&(struct timespec){.tv_nsec=200000000L},NULL);
