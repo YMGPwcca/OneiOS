@@ -27,6 +27,7 @@ function Capture {
     return @{rc=$rc;out=[IO.File]::ReadAllText($Out);err=[IO.File]::ReadAllText($Err)}
 }
 $Status=@'
+test "$(id -u)" = 0 || exit 2
 S=/data/adb/oneios-m3q-framework
 C="$S/control"
 echo "boot=$(cat /proc/sys/kernel/random/boot_id)"
@@ -44,8 +45,14 @@ if [ -f "$S/session/stock.setup-ready" ]; then echo board_hint=1; else echo boar
 exit 0
 '@
 $Clock=[Diagnostics.Stopwatch]::StartNew()
-$Max=if($CollectOnly){30}else{420}
+# Host observation only: never extend the device's 180s deadline.
+# After Android reports boot-complete, allow root manager/CE startup
+# a bounded grace period before concluding evidence is inaccessible.
+$Max=if($CollectOnly){150}else{540}
+$RootGraceSeconds=120
+$RootWaitSince=$null
 $Recovered=$false
+$NewBootObserved=$false
 while($Clock.Elapsed.TotalSeconds -lt $Max){
     $r=Capture 12 "shell -T `"su -c 'timeout -k 2 8 /system/bin/sh -s'`"" $Status 'status'
     $kv=@{}
@@ -53,10 +60,19 @@ while($Clock.Elapsed.TotalSeconds -lt $Max){
     if(!$kv.boot){
         $passive=Capture 8 "shell -T `"cat /proc/sys/kernel/random/boot_id; getprop sys.boot_completed; getprop init.svc.zygote`"" '' 'passive'
         $rows=@($passive.out.Trim() -split '\r?\n')
-        if($passive.rc -eq 0 -and $rows.Count -ge 3 -and $rows[0] -ne $SessionBoot -and $rows[1] -eq '1' -and $rows[2] -eq 'running'){
-            throw 'ONEUI_BOOT_OBSERVED_ROOT_UNAVAILABLE; original logs retained; no relaunch'
-        }
         $line="ADB/ROOT unavailable rc=$($r.rc)"
+        if($passive.rc -eq 0 -and $rows.Count -ge 3 -and
+            $rows[0] -cmatch '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$' -and
+            $rows[0] -ne $SessionBoot -and $rows[1] -eq '1' -and $rows[2] -eq 'running'){
+            $NewBootObserved=$true
+            [IO.File]::WriteAllText((Join-Path $Evidence 'post-reboot-no-root.txt'),$passive.out,$Utf8)
+            if($null -eq $RootWaitSince){
+                $RootWaitSince=$Clock.Elapsed.TotalSeconds
+                Write-Warning 'New One UI boot observed. Waiting for existing root access; unlock One UI if needed. No new launch.'
+            }
+            $left=[Math]::Max(0,[int]($RootGraceSeconds-($Clock.Elapsed.TotalSeconds-$RootWaitSince)))
+            $line="One UI boot complete; root access pending; grace=$($left)s"
+        }
     }elseif($kv.launch -eq $Token){
         $left='?'
         if($kv.boot -eq $SessionBoot -and $kv.deadline -match '^\d+$' -and $kv.uptime -match '^\d+$'){$left=[Math]::Max(0,[long]$kv.deadline-[long]$kv.uptime)}
@@ -64,15 +80,24 @@ while($Clock.Elapsed.TotalSeconds -lt $Max){
         if($kv.boot -ne $SessionBoot -and $kv.complete -eq '1' -and $kv.zygote -eq 'running' -and $kv.system_server -match '^\d+$'){$Recovered=$true}
     }else{
         $line="Waiting for exact launch $Token (current=$($kv.launch))"
-        if($kv.boot -ne $SessionBoot -and $kv.complete -eq '1'){throw 'SESSION_TOKEN_MISMATCH; unrelated logs not collected'}
+        if($kv.boot -ne $SessionBoot -and $kv.complete -eq '1'){
+            if($kv.launch){throw 'SESSION_TOKEN_MISMATCH; unrelated logs not collected'}
+            $NewBootObserved=$true
+            if($null -eq $RootWaitSince){$RootWaitSince=$Clock.Elapsed.TotalSeconds}
+            $line='New One UI boot observed; exact stage metadata not readable yet'
+        }
     }
     $stamp=Get-Date -Format o
     [IO.File]::AppendAllText($Timeline,"$stamp $line`n$($r.out)$($r.err)`n",$Utf8)
     Write-Host "$stamp $line"
     if($Recovered){break}
+    if($null -ne $RootWaitSince -and ($Clock.Elapsed.TotalSeconds-$RootWaitSince) -ge $RootGraceSeconds){break}
     Start-Sleep -Seconds 4
 }
-if(!$Recovered){throw "FOLLOW_TIMEOUT; original logs retained; no relaunch. Timeline=$Timeline"}
+if(!$Recovered){
+    if($NewBootObserved){throw "ONEUI_BOOT_OBSERVED_ROOT_OR_STAGE_UNAVAILABLE; restore existing root access then collect-only; original logs retained; no relaunch. Timeline=$Timeline"}
+    throw "FOLLOW_TIMEOUT; original logs retained; no relaunch. Timeline=$Timeline"
+}
 Write-Host 'ONEUI_RECOVERED=OBSERVED'
 $Nonce=[guid]::NewGuid().ToString('N')
 $Remote="/data/local/tmp/oneios-evidence.$Token.$Nonce"

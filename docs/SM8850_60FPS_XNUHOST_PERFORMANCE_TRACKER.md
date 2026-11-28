@@ -2772,3 +2772,27 @@ False OWNER_FAULT console warning caused by empty CRLF receipt;
 9e17684 fixes classification. Collector now asks Explorer to select
 the verified local archive after collection/report; clipboard remains.
 No new physical test, thermal policy, runtime or admission change here.
+
+
+### 2026-11-29 — manual UI interaction observed; post-reboot collection pending
+
+Token 9dfe0281ff1c4b6b9444bef5cc883bf9, OneiOS host 6b80fe9,
+same owner 5faa6a97 and same native runtime as previous successful
+180s session. Operator directly observed lockscreen clock, unlocked,
+opened Settings, waited for icons, returned to Home repeatedly,
+swiped page 1/2 both ways, adjusted brightness, and exited Settings.
+This is physical UI/input/brightness interaction evidence, not a
+measured frame-rate or thermal result. Host polling observed guest
+READY at approximately +81s and still READY at remaining=0s with
+no fault reported in sampled status. Passive ADB observed new
+boot-complete Android with zygote running; collector stopped on the
+first root status failure after reboot. Exact return receipt,
+owner final outcome, thermal telemetry and frame timing pending TAR.
+Do not relaunch or rebuild solely for collection.
+Follower now checks actual root UID and retries existing root access
+for up to 120s after observing boot-complete, preserving the passive
+receipt and refusing mismatched launch metadata. Host-only wait,
+no recovery deadline/thermal/runtime change; root loss still possible
+and requires operator restoration if access does not return. Retry
+collect-only for the existing token, automatically report and select
+verified archive in Explorer. Windows grace-path execution pending.
