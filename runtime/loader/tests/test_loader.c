@@ -363,6 +363,13 @@ static void test_sidecars(void)
   free(rd);
 }
 
+struct place_gate { unsigned calls, deny_at; };
+static int place_gate(void *ctx)
+{
+  struct place_gate *g=ctx;
+  return ++g->calls==g->deny_at ? -1 : 0;
+}
+
 static void test_place(void)
 {
   const char *err = NULL;
@@ -419,6 +426,28 @@ static void test_place(void)
         xl_adt_free(placed);
       }
       CHECK(l.used % 0x4000 == 0 && l.used <= window - 0x200000);
+      // New tree: placement fills its memory-map entries. The guarded
+      // path must produce byte-identical layout and memory contents.
+      uint8_t *baseline=malloc(l.used);
+      CHECK(baseline!=NULL);
+      if(baseline){
+        memcpy(baseline,ram,l.used);
+        xl_adt_free(tree);
+        tree=xl_machine_tree(&m,&err);
+        r.tree=tree;
+        struct place_gate gate={0};
+        r.checkpoint=place_gate;r.checkpoint_ctx=&gate;
+        xl_boot_layout guarded;
+        CHECK(xl_boot_place(&r,&guarded,&err)==0);
+        CHECK(gate.calls>=4&&guarded.used==l.used&&
+              !memcmp(ram,baseline,l.used)&&!memcmp(&guarded,&l,sizeof l));
+        free(baseline);
+        xl_adt_free(tree);
+        tree=xl_machine_tree(&m,&err);r.tree=tree;
+        gate=(struct place_gate){.deny_at=2};
+        CHECK(xl_boot_place(&r,&guarded,&err)==-1&&gate.calls==2);
+        CHECK(err&&strstr(err,"checkpoint")!=NULL&&guarded.entry_va==0);
+      }
       xl_adt_free(tree);
     }
   }

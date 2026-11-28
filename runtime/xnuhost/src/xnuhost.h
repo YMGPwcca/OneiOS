@@ -355,6 +355,11 @@ typedef struct {
   uint64_t step;            // bytes per step; 0 = XH_RAMFIX_STEP
   uint64_t unlock_below;    // the valve: host MemAvailable under this while locked: munlock once; 0 = never
   const char *meminfo;      // where the prefault and the valve read MemAvailable; NULL: the prefault does not look
+  // Optional synchronous startup permission before each existing bounded
+  // step. Never share the stock owner's IPC endpoint with a RAM thread.
+  int (*checkpoint)(void *);
+  void *checkpoint_ctx;
+  int checkpoint_error;
   // done (written by the prefault, read by the log)
   uint64_t size, prefaulted, locked;     // bytes; [0, locked) is locked
   int lock_error;           // the errno of the mlock that failed (EPERM, ENOMEM, EAGAIN); what was locked before stays
@@ -376,6 +381,9 @@ bool xh_ramfix_valve(xh_ramfix *r, uint8_t *base, uint64_t available);
 bool xh_ramfix_valve_tick(xh_ramfix *r, uint8_t *base, uint64_t *available);
 // The prefault on a thread of its own at nice 19 (SCHED_OTHER); the thread ends with the prefault.
 int  xh_ramfix_start(xh_ramfix *r, uint8_t *base, uint64_t size, const char *meminfo);
+// Stock startup only: synchronous, every prefault step guarded; fail if
+// the fixed RAM lock is incomplete. No new worker thread.
+int xh_ramfix_start_guarded(xh_ramfix *r, uint8_t *base, uint64_t size, const char *meminfo);
 void xh_ramfix_stop(xh_ramfix *r);
 // Whether a lock of the whole RAM can work here: CAP_IPC_LOCK in CapEff, or RLIMIT_MEMLOCK unlimited. A pointer: the
 // tests put their own answer here.

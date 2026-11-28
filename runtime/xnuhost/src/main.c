@@ -636,17 +636,32 @@ static xh_huge_choice huge_choice;     // 2 MiB host pages for the RAM: what xh_
 static xh_ramfix_counters was;         // the `memory: fixed RAM` line's counters at its last line (first: the start)
 static bool have_was;
 
-static void ram_fix_start(void)
+static int stock_ram_checkpoint(void *ctx)
+{
+  (void)ctx;
+  return stock_setup_checkpoint(XHQS_SETUP_RAM);
+}
+static int stock_place_checkpoint(void *ctx)
+{
+  (void)ctx;
+  return stock_setup_checkpoint(XHQS_SETUP_PLACE);
+}
+
+static int ram_fix_start(void)
 {
   char facts[400];
   xh_ramfix_sample(&was);
   have_was = true;
+  if (stock_boot.enabled && (config.ram_giveback || !config.ram_prefault || !config.ram_lock)) {
+    LOGE("stock setup: fixed, locked, prefaulted RAM required");
+    return -1;
+  }
   if (config.ram_giveback) {
     LOGI("memory: ram-giveback=1: the guest's RAM is faulted in as it is used and its free pages are given back (0058); not prefaulted, not locked");
-    return;
+    return 0;
   }
   g_info.features |= XH_FEATURE_RAM_FIXED;
-  if (!config.ram_prefault) { LOGI("memory: the guest's RAM is held for the session, not prefaulted (ram-prefault=0); free pages are not given back"); return; }
+  if (!config.ram_prefault) { LOGI("memory: the guest's RAM is held for the session, not prefaulted (ram-prefault=0); free pages are not given back"); return 0; }
   xh_ramfix_facts(facts, sizeof facts);
   g_ramfix.lock = config.ram_lock;
   g_ramfix.lock_why = config.ram_lock ? NULL : "ram-lock=0";
@@ -661,7 +676,17 @@ static void ram_fix_start(void)
     // No prefault runs: done, so that the `memory: fixed RAM` line says "held, not locked" (it said "prefault running"
     // for the whole session before 2026-11-15) and the 2 MiB pages line comes at once.
     __atomic_store_n(&g_ramfix.done, true, __ATOMIC_RELEASE);
-    return;
+    return stock_boot.enabled ? -1 : 0;
+  }
+  if (stock_boot.enabled) {
+    // One IPC worker before READY: keep the actual mlock work on
+    // this thread. A main-thread hold must not leave prefault running.
+    g_ramfix.checkpoint=stock_ram_checkpoint;
+    LOGI("STOCK_SETUP_RAM=GUARDED_SYNC; STEP_MIB=16");
+    int rc=xh_ramfix_start_guarded(&g_ramfix,g_mem.host,g_mem.size,config.ram_meminfo);
+    g_ramfix.checkpoint=NULL;
+    if(rc)LOGE("stock setup: guarded RAM lock incomplete (%d)",rc);
+    return rc;
   }
   char valve[160] = "";
   if (g_ramfix.lock)
@@ -671,6 +696,7 @@ static void ram_fix_start(void)
        "not given back (ram-giveback=0); %s", (unsigned long long)(g_mem.size >> 20), (unsigned long long)(XH_RAMFIX_STEP >> 20),
        g_ramfix.lock ? "locked as it goes (mlock)" : g_ramfix.lock_why, valve, facts);
   if (xh_ramfix_start(&g_ramfix, g_mem.host, g_mem.size, config.ram_meminfo)) LOGE("memory: the guest's RAM is not prefaulted");
+  return 0;
 }
 
 // The pool behind /arm-io/virtio-gpu drm-host-pool, as Droid-VM's boards size it (--pre-alloc drm-host-mb=8):
@@ -1055,7 +1081,7 @@ static int boot(void)
   LOGI("memory: %llu MiB at 0x%llx, physical = virtual (slide 0x%llx); I/O aperture 0x%llx",
        (unsigned long long)(window >> 20), (unsigned long long)phys,
        (unsigned long long)((uintptr_t)g_mem.host - kernel.base), (unsigned long long)(uintptr_t)g_mem.io_host);
-  ram_fix_start();
+  if (ram_fix_start()) return -1;
 
   // The board: GIC, console, disks, input, display.
   xl_device_kind kinds[XL_MAX_DEVICES];
@@ -1122,7 +1148,18 @@ static int boot(void)
     // The GPU's level and priorities (gpu3d_kgsl.c, drm2kgsl patch 0008; docs/gpu.md 2.2b) read these.
     setenv("ONEIOS_GPU_LEVEL", *config.gpu_level ? config.gpu_level : "deadline", 1);
     if (!config.gpu_priority) setenv("ONEIOS_GPU_PRIORITY", "off", 1);
+    uint64_t gpu_setup_begin=0,gpu_setup_end=0;
+    if(stock_boot.enabled) {
+      if(xhqs_now(&gpu_setup_begin))return -1;
+      LOGI("STOCK_SETUP_KGSL_PROBE=BEGIN");
+    }
     gpu3d = xh_gpu3d_kgsl_open(g_mem.fd, g_mem.fd_phys, g_mem.head + g_mem.size, xh_ram(phys + window, pool_bytes), phys + window, pool_bytes, gpu_log, &why);   // the memfd from its offset 0 (mem.c)
+    if(stock_boot.enabled) {
+      if(xhqs_now(&gpu_setup_end)||gpu_setup_end<gpu_setup_begin)return -1;
+      LOGI("STOCK_SETUP_KGSL_PROBE=END elapsed_ms=%llu result=%s",
+        (unsigned long long)((gpu_setup_end-gpu_setup_begin)/1000000u),gpu3d?"OK":"FAIL");
+      if(stock_setup_checkpoint(XHQS_SETUP_GPU))return -1;
+    }
     if (!gpu3d && !strcmp(config.gpu, "3d")) { LOGE("gpu: no 3D: %s", why); return -1; }
     if (!gpu3d) LOGI("gpu: 2D only: %s", why);
   }
@@ -1495,11 +1532,22 @@ static int boot(void)
     .virt_base = (uint64_t)(uintptr_t)g_mem.host, .tree = tree, .command_line = config.boot_args,
     .video = { boot_fb_pa, 1, (uint64_t)fb_width * 4, fb_width, fb_height, 32 },
     .legacy_boot_args = config.legacy_boot_args, .ramdisk = ramdisk, .trustcache = trust, .gpu_addon = addon, .root_policies = policies,
+    .checkpoint = stock_boot.enabled ? stock_place_checkpoint : NULL,
   };
   xl_boot_layout layout;
   if(stock_setup_checkpoint(XHQS_SETUP_PLACE))return -1;
   if (xl_boot_place(&request, &layout, &error)) { LOGE("placing the kernel: %s", error); return -1; }
-  __builtin___clear_cache((char *)g_mem.host, (char *)g_mem.host + layout.used);
+  if (stock_boot.enabled) {
+    for (uint64_t at=0;at<layout.used;) {
+      if(stock_setup_checkpoint(XHQS_SETUP_PLACE))return -1;
+      uint64_t n=layout.used-at;
+      if(n>(16u<<20))n=16u<<20;
+      __builtin___clear_cache((char *)g_mem.host+at,(char *)g_mem.host+at+n);
+      at+=n;
+    }
+  } else {
+    __builtin___clear_cache((char *)g_mem.host, (char *)g_mem.host + layout.used);
+  }
   LOGI("placed: entry 0x%llx, boot_args 0x%llx, device tree %llu bytes, %llu MiB of the window used; boot-args \"%s\"",
        (unsigned long long)layout.entry_va, (unsigned long long)layout.args_va, (unsigned long long)layout.tree_size,
        (unsigned long long)(layout.used >> 20), config.boot_args);

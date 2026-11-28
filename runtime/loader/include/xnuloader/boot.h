@@ -86,6 +86,10 @@ typedef struct {
   // (RAMDisk or PackedRAMDisk, TrustCache, GpuAddon, RootPolicies), 16 zero bytes; a tree that
   // names one whose sidecar is absent is refused, as DarwinBoot refuses it.
   xl_blob          ramdisk, trustcache, gpu_addon, root_policies;
+  // Optional caller-owned startup permission before each bounded copy
+  // or zeroing step. A failure leaves the window unspecified; never boot.
+  int (*checkpoint)(void *);
+  void *checkpoint_ctx;
 } xl_boot_request;
 
 typedef struct {

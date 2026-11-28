@@ -3106,6 +3106,13 @@ static int test_ram(uint64_t size, uint8_t **base)
 
 static uint64_t shmem_now(void) { uint64_t v = 0; return xh_meminfo_value("/proc/meminfo", "Shmem", &v) ? 0 : v; }
 
+struct ramfix_gate { unsigned calls,deny_at; };
+static int ramfix_gate(void *ctx)
+{
+  struct ramfix_gate *g=ctx;
+  return ++g->calls==g->deny_at ? -ECANCELED : 0;
+}
+
 static void test_ramfix(const char *dir)
 {
   const uint64_t M = 1ull << 20, size = 32 * M;
@@ -3188,6 +3195,21 @@ static void test_ramfix(const char *dir)
   r = (xh_ramfix){ .stop = true };
   xh_ramfix_prefault(&r, base, size);
   CHECK(r.done && r.prefaulted == 0);
+  // Synchronous stock prefault must not run a single additional mlock
+  // past the owner permission boundary. Normal async start rejects it.
+  CHECK(xh_ram_discard_fd(fd,0,0,size,0,size,4096)==0);
+  struct ramfix_gate gate={.deny_at=3};
+  fake_mlocks=0;fake_mlock_ok=100;
+  r=(xh_ramfix){.lock=true,.step=4*M,.checkpoint=ramfix_gate,.checkpoint_ctx=&gate};
+  CHECK(xh_ramfix_start(&r,base,size,"/proc/meminfo")==-EINVAL);
+  CHECK(xh_ramfix_start_guarded(&r,base,size,"/proc/meminfo")==-ECANCELED);
+  CHECK(gate.calls==3&&fake_mlocks==2&&r.done&&r.checkpoint_error==-ECANCELED&&
+        r.prefaulted==8*M&&r.locked==8*M);
+  gate=(struct ramfix_gate){0};
+  fake_mlocks=0;
+  r=(xh_ramfix){.lock=true,.step=4*M,.checkpoint=ramfix_gate,.checkpoint_ctx=&gate};
+  CHECK(!xh_ramfix_start_guarded(&r,base,size,"/proc/meminfo"));
+  CHECK(gate.calls==8&&fake_mlocks==8&&r.done&&r.locked==size);
   xh_ramfix_mlock = sys_mlock; xh_ramfix_munlock = sys_munlock;
   munmap(base, size); close(fd);
 

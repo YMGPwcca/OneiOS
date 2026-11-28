@@ -2557,3 +2557,26 @@ existing rollback and boot manifest mechanisms. No rebuild of unchanged
 artifacts. New stage-only helper not yet physically tested. Live admission
 remains closed, and Data rearm remains separate. Do not claim pre-READY
 complete GPU drain or physical startup budget from offline tests.
+
+
+### 2026-11-29 — refreshed checkpoint runtime physical stage PASS
+
+Exact stage helper f855e6e / runtime from local receipt 35bcbae /
+OneOS c05cd3a. Operator result STOCK_CHECKPOINT_STAGE=PASS,
+WINDOWS_STOCK_REFRESH=PASS, FRAMEWORK_PRESERVED=YES,
+DATA_CONSUMED=PRESERVED, LIVE_ADMISSION=NONE. All six hashes match
+the intended manifest. Rollbacks: runtime.wTD8rDXF and
+oneos-compat.t0tRwUZV. No repeat of HAL/actuator tests.
+
+Follow-up source audit found an independent RAM prefault thread could
+continue while the main startup thread awaited its owner grant.
+This source-only candidate changes stock startup to synchronous,
+guarded mlock in existing 16 MiB steps and requires complete locked RAM.
+Guard boot placement's bulk zero/copies and cache maintenance in 16 MiB
+steps. Keep unguarded legacy loader/normal asynchronous RAM paths.
+Record actual KGSL open/probe duration and insert a post-probe checkpoint.
+These are work bounds, not a guarantee of individual ioctl latency.
+Targeted host RAM/loader regression and ARM64 compile/link pending.
+Do not restage again until the startup qualification profile is decided.
+The already-staged binaries are still the earlier receipt, not this code.
+No startup-only or full-run admission, Data rearm or device action here.

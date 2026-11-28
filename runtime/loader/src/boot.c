@@ -92,6 +92,44 @@ static void fill(xl_adt_node *map, const xl_adt_prop *slot, uint64_t address, ui
   if (slot) xl_adt_set(map, slot->name, value, sizeof value);
 }
 
+// Do not impose chunking overhead on normal loader callers. The
+// stock startup path uses the same bytes/layout, with explicit work
+// permission before each bounded copy or zeroing operation.
+#define XL_PLACE_STEP (16u << 20)
+static int place_bytes(const xl_boot_request *r,uint8_t *dst,const uint8_t *src,uint64_t length)
+{
+  if(!length)return 0;
+  if(!r->checkpoint){
+    if(src)memcpy(dst,src,(size_t)length);
+    else memset(dst,0,(size_t)length);
+    return 0;
+  }
+  for(uint64_t at=0;at<length;){
+    if(r->checkpoint(r->checkpoint_ctx))return -1;
+    uint64_t n=length-at;
+    if(n>XL_PLACE_STEP)n=XL_PLACE_STEP;
+    if(src)memcpy(dst+at,src+at,(size_t)n);
+    else memset(dst+at,0,(size_t)n);
+    at+=n;
+  }
+  return 0;
+}
+
+static int place_ramdisk(const xl_boot_request *r,uint8_t *dst,bool packed)
+{
+  const uint8_t *data=r->ramdisk.data;
+  size_t size=r->ramdisk.size;
+  if(!r->checkpoint){xl_ramdisk_copy(dst,data,size,packed);return 0;}
+  if(!packed)return place_bytes(r,dst,data,size);
+  uint64_t count=u64(data+24),cursor=32+count*16;
+  for(uint64_t i=0;i<count;i++){
+    uint64_t off=u64(data+32+i*16),n=u64(data+40+i*16);
+    if(place_bytes(r,dst+off,data+cursor,n))return -1;
+    cursor+=n;
+  }
+  return 0;
+}
+
 int xl_boot_place(const xl_boot_request *r, xl_boot_layout *out, const char **error)
 {
   const char *ignored;
@@ -156,17 +194,24 @@ int xl_boot_place(const xl_boot_request *r, xl_boot_layout *out, const char **er
   fill(map, addon_slot, pa + addon, r->gpu_addon.size);
   fill(map, policy_slot, pa + policy, r->root_policies.size);
 
-  memset(r->ram, 0, used);
+  if(place_bytes(r,r->ram,NULL,used))FAIL("boot placement checkpoint refused");
   for (unsigned i = 0; i < k->nseg; i++)
-    memcpy(r->ram + (k->seg[i].vmaddr - k->base), r->image.data + k->seg[i].fileoff, k->seg[i].filesize);
+    if(place_bytes(r,r->ram+(k->seg[i].vmaddr-k->base),r->image.data+k->seg[i].fileoff,k->seg[i].filesize))
+      FAIL("boot placement checkpoint refused");
+  if(r->checkpoint&&r->checkpoint(r->checkpoint_ctx))FAIL("boot placement checkpoint refused");
   xl_adt_flatten(r->tree, r->ram + tree);
   if (r->ramdisk.data) {
-    if (keep_packed) memcpy(r->ram + ramdisk, r->ramdisk.data, r->ramdisk.size);
-    else xl_ramdisk_copy(r->ram + ramdisk, r->ramdisk.data, r->ramdisk.size, ramdisk_packed);
+    int rc=keep_packed?place_bytes(r,r->ram+ramdisk,r->ramdisk.data,r->ramdisk.size):
+      place_ramdisk(r,r->ram+ramdisk,ramdisk_packed);
+    if(rc)FAIL("boot placement checkpoint refused");
   }
-  if (r->trustcache.data) memcpy(r->ram + trust, r->trustcache.data, r->trustcache.size);
-  if (r->gpu_addon.data) memcpy(r->ram + addon, r->gpu_addon.data, r->gpu_addon.size);
-  if (r->root_policies.data) memcpy(r->ram + policy, r->root_policies.data, r->root_policies.size);
+  if(r->trustcache.data&&place_bytes(r,r->ram+trust,r->trustcache.data,r->trustcache.size))
+    FAIL("boot placement checkpoint refused");
+  if(r->gpu_addon.data&&place_bytes(r,r->ram+addon,r->gpu_addon.data,r->gpu_addon.size))
+    FAIL("boot placement checkpoint refused");
+  if(r->root_policies.data&&place_bytes(r,r->ram+policy,r->root_policies.data,r->root_policies.size))
+    FAIL("boot placement checkpoint refused");
+  if(r->checkpoint&&r->checkpoint(r->checkpoint_ctx))FAIL("boot placement checkpoint refused");
 
   if (r->legacy_boot_args) {
     xl_boot_args_legacy a;

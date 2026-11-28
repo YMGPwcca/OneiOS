@@ -67,7 +67,9 @@ void xh_ramfix_prefault(xh_ramfix *r, uint8_t *base, uint64_t size)
   r->size = size;
   r->locking = r->lock;
   r->lock_error = 0;
+  r->checkpoint_error = 0;
   for (uint64_t at = 0; at < size && !__atomic_load_n(&r->stop, __ATOMIC_RELAXED); at += chunk) {
+    if (r->checkpoint && (r->checkpoint_error = r->checkpoint(r->checkpoint_ctx))) break;
     uint64_t length = size - at < chunk ? size - at : chunk;
     // The host's MemAvailable before each step (one read of /proc/meminfo per 16 MiB): what fits was reckoned at the
     // start, and if the host is short now the prefault stops where it is; the valve then decides about what is locked.
@@ -325,8 +327,23 @@ static void *ramfix_main(void *arg)
   return NULL;
 }
 
+int xh_ramfix_start_guarded(xh_ramfix *r, uint8_t *base, uint64_t size, const char *meminfo)
+{
+  if (!r || !base || !size || !r->checkpoint || !r->lock ||
+      (r->step && r->step > XH_RAMFIX_STEP)) return -EINVAL;
+  if (meminfo && *meminfo) r->meminfo = meminfo;
+  else if (!r->meminfo || !*r->meminfo) r->meminfo = "/proc/meminfo";
+  xh_ramfix_prefault(r, base, size);
+  say_done(r);
+  if (r->checkpoint_error) return r->checkpoint_error;
+  if (r->prefaulted != size || r->locked != size)
+    return r->lock_error ? -r->lock_error : -ENOMEM;
+  return 0;
+}
+
 int xh_ramfix_start(xh_ramfix *r, uint8_t *base, uint64_t size, const char *meminfo)
 {
+  if (r->checkpoint) return -EINVAL;
   ram_base = base;
   r->size = size;
   if (meminfo && *meminfo) r->meminfo = meminfo;
