@@ -37,4 +37,15 @@ sha256sum xnuhost oneios-stock-session image-copy oneios_switch.sh oneios_return
   oneios_sm8850_thermal_cap.sh oneios_sm8850_thermal_takeover_guard.sh native.sha256 stage.sh > payload.sha256
 for f in stage.sh install.sh oneios_switch.sh; do bash -n "$f"; done
 echo "STARTUP_PACKAGE=PASS DEVICE_ACCESS=NONE"
-echo "WINDOWS_PATH=$(wslpath -w "$D")"
+WIN_PATH=$(wslpath -w "$D")
+echo "WINDOWS_PATH=$WIN_PATH"
+# Windows clipboard is a convenience, not a prerequisite to packaging.
+# Earlier WSL Windows-process discovery stalled; bound interop and always
+# retain the printed path if clip.exe is unavailable or times out.
+if [ -x /mnt/c/Windows/System32/clip.exe ] &&
+    printf '%s' "$WIN_PATH" | timeout -k 1s 3s /mnt/c/Windows/System32/clip.exe
+then
+    echo "WINDOWS_CLIPBOARD=PASS"
+else
+    echo "WINDOWS_CLIPBOARD=UNAVAILABLE; use printed WINDOWS_PATH"
+fi
