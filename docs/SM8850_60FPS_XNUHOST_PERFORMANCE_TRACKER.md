@@ -2622,3 +2622,33 @@ do not grant any new checkpoint or bind READY on inconsistent evidence,
 never relax an actual fault or extend the fixed deadline. Full-run
 gate remains closed; preserve same 180s startup-only/10% profile.
 No changes to thermal policy or XNUHost hot path. New local checks pending.
+
+
+### 2026-11-29 — startup-only retry physically reaches authenticated board READY
+
+Exact runtime from OneiOS 2e2b92d (XNUHost retained from 6c14fd0),
+OneOS e81d577; launch 5642ff20a07b4c66980a5c49fe6f6b85, boot
+bbbae506-0bde-497b-ba7f-db1d5bf6fab5. Runtime SHA256 XNUHost
+edc22242ab58f625e78c651afa6a2390bc2eefcbbfbfa6097a1c9a64a0222c41,
+owner aa0e102a00210a1d6a2100595e32d02f8df3701a6d241f11c098c7149ef08d0d.
+Rollback runtime.qAOyk1kS, previous Data archived consumed.DqQHnENc.
+Both preflights and Data rearm PASS. Framework stopped uptime 638,
+deadline 818. Guest root 19796 and display root 19795 established.
+4096 MiB synchronous guarded prefault+mlock 29185 ms, KGSL probe
+4506 ms OK, actual drm2kgsl backend, eight distinct configured host
+core masks. Board setup complete uptime 679.913, authenticated
+STOCK_STARTUP_BOARD_READY=PASS; CPU0=NOT_STARTED; controller=running.
+Quota 10% during setup; gradually 100% after READY with CPU0 still
+forbidden. Display connected, layer up, initial host buffer posted,
+no subsequent guest frames expected. Black display is consistent
+with no guest execution. Snapshot at uptime 758: owner fresh,
+no fault, board ready, still original boot and Framework stopped.
+99 visible sampled rows (tail, not full session) from 650.551 to
+758.240: CPU/GPU/DDR maxima 44.4/33.6/33.2 C, HAL severity 0.
+This establishes actual cool board startup at initial 10% demand
+on this hardware. It does NOT establish high-temperature hold/resume
+under load, individual GPU ioctl bounds, guest boot or presented FPS.
+Final deadline/return receipt not yet collected. Do not repeat
+startup or rebuild identical binaries solely to obtain that receipt.
+Full stock-ui-v1 gate stays closed until further source/admission
+review and return evidence. Legacy hardware watchdog remains unqualified.
