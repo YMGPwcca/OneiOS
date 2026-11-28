@@ -191,6 +191,9 @@ if($Reported){Write-Host "FRAME_STALL_REPORT=$Report"}
 else{Write-Warning 'FRAME_REPORT_UNAVAILABLE; raw archive verified and preserved'}
 try{Set-Clipboard -Value $Archive;Write-Host 'CLIPBOARD=PASS'}catch{Write-Warning 'CLIPBOARD_UNAVAILABLE'}
 Write-Host "EVIDENCE=$Archive"
-if($r.out -match '(?m)^OWNER_FAULT=.+\r?$'){Write-Warning 'SESSION_RESULT=OWNER_FAULT; guest boot NOT certified'}
+# Windows ADB receipts may use CRLF. A bare CR is not an owner fault.
+$faultReceipt=[regex]::Match($r.out,'(?m)^OWNER_FAULT=([^\r\n]*)\r?$')
+if(!$faultReceipt.Success){Write-Warning 'SESSION_RESULT=OWNER_FAULT_RECEIPT_MISSING'}
+elseif($faultReceipt.Groups[1].Value.Trim().Length -gt 0){Write-Warning 'SESSION_RESULT=OWNER_FAULT; guest boot NOT certified'}
 elseif($r.out -match '(?m)^GUEST_READY=YES\r?$'){Write-Host 'SESSION_RESULT=GUEST_READY_OBSERVED; inspect return and FPS evidence'}
 else{Write-Warning 'SESSION_RESULT=GUEST_READY_NOT_OBSERVED'}
