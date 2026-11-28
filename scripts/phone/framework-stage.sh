@@ -169,7 +169,7 @@ install_stage() {
 
 case "$operation" in
     install|upgrade) install_stage; exit ;;
-    probe|prepare|rearm-data|upgrade-runtime|upgrade-stock-runtime|upgrade-kernel|prune-retired-data) ;;
+    probe|prepare|rearm-data|upgrade-runtime|upgrade-stock-runtime|refresh-stock-runtime|upgrade-kernel|prune-retired-data) ;;
     *) fail "unknown staging operation" ;;
 esac
 
@@ -181,6 +181,12 @@ esac
 # BEGIN SM8850_NATIVE_RUNTIME_UPGRADE
 upgrade_native_runtime() {
     stock_runtime=0
+    stock_refresh=0
+    if [ "$operation" = refresh-stock-runtime ]; then
+        stock_runtime=1
+        stock_refresh=1
+        operation=upgrade-stock-runtime
+    fi
     if [ "$operation" = upgrade-stock-runtime ]; then
         stock_runtime=1
         # Refresh the boot-pinned manifest and source switcher in the
@@ -210,13 +216,18 @@ upgrade_native_runtime() {
         names="$names oneios-stock-session thermalctl"
         expected_count=6
     fi
+    old_names="xnuhost oneios-display oneios-display.dex liboneios-display.so"
+    old_count=4
+    if [ "$stock_refresh" = 1 ]; then
+        old_names="$names"
+        old_count=6
+    fi
     [ -f "$incoming/native.sha256" ] && [ ! -L "$incoming/native.sha256" ] &&
         [ "$(wc -l < "$incoming/native.sha256")" -eq "$expected_count" ] &&
-        [ "$(wc -l < "$stage/runtime.sha256")" -eq 4 ] ||
-        fail "runtime upgrade requires complete native hashes and original four-file runtime"
-    # Revalidate the entire previous runtime before adding files. The
-    # stock upgrade is a one-time operation, not an unverified overwrite.
-    for name in xnuhost oneios-display oneios-display.dex liboneios-display.so; do
+        [ "$(wc -l < "$stage/runtime.sha256")" -eq "$old_count" ] ||
+        fail "runtime upgrade requires complete native hashes and matching previous runtime"
+    # Revalidate every previous artifact before replacing anything.
+    for name in $old_names; do
         old="$stage/runtime/bin/$name"
         installed=$(awk -v n="bin/$name" '$2 == n && length($1) == 64 {print $1}' "$stage/runtime.sha256")
         case "$installed" in ''|*[!0-9a-f]*) fail "invalid installed digest: $name" ;; esac
@@ -226,11 +237,13 @@ upgrade_native_runtime() {
             fail "old runtime integrity failure: $name"
     done
     if [ "$stock_runtime" = 1 ]; then
-        for name in oneios-stock-session thermalctl; do
-            [ ! -e "$stage/runtime/bin/$name" ] && [ ! -L "$stage/runtime/bin/$name" ] ||
-                fail "unexpected existing stock binary: $name"
-        done
-        [ "$(find "$stage/runtime" -type f | wc -l)" -eq 4 ] &&
+        if [ "$stock_refresh" = 0 ]; then
+            for name in oneios-stock-session thermalctl; do
+                [ ! -e "$stage/runtime/bin/$name" ] && [ ! -L "$stage/runtime/bin/$name" ] ||
+                    fail "unexpected existing stock binary: $name"
+            done
+        fi
+        [ "$(find "$stage/runtime" -type f | wc -l)" -eq "$old_count" ] &&
             [ -z "$(find "$stage/runtime" -type l -print -quit)" ] ||
             fail "unexpected runtime contents; preserve and inspect"
     fi
@@ -241,6 +254,12 @@ upgrade_native_runtime() {
         source="$incoming/native/$name"
         old="$stage/runtime/bin/$name"
         dest="$incoming/runtime-next/bin/$name"
+        if [ "$stock_refresh" = 1 ]; then
+            case "$name" in
+                xnuhost|oneios-stock-session) ;;
+                *) source="$old" ;;
+            esac
+        fi
         [ -f "$source" ] && [ ! -L "$source" ] &&
             [ "$(stat -c %s "$source")" -ge 256 ] ||
             fail "invalid incoming native artifact: $name"
@@ -297,7 +316,8 @@ upgrade_native_runtime() {
     echo "LIVE_FRAMEWORK_STOP=NO"
 }
 # END SM8850_NATIVE_RUNTIME_UPGRADE
-if [ "$operation" = upgrade-runtime ] || [ "$operation" = upgrade-stock-runtime ]; then
+if [ "$operation" = upgrade-runtime ] || [ "$operation" = upgrade-stock-runtime ] ||
+   [ "$operation" = refresh-stock-runtime ]; then
     upgrade_native_runtime
     exit 0
 fi

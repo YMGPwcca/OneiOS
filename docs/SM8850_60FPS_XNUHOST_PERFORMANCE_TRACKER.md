@@ -2535,3 +2535,25 @@ qualification, or safe initial budget. A true controller/provider
 fault remains distinct from temperature. Gate remains CLOSED pending
 targeted local IPC/latch fixture, actual ARM64 link and separate
 qualification of these remaining bounds. No rearm or device access.
+
+
+### 2026-11-28 — startup checkpoint local receipt
+
+Exact OneiOS 35bcbaeababa10698266c6ea6c353b895209b4c6 /
+OneOS c05cd3a209242aa725cc1dfdf7edb1add3714f27:
+STOCK_SESSION_E2E_OFFLINE=PASS (78 parent checks),
+STOCK_SETUP_IPC=PASS (20 parent checks), STOCK_OWNER_LINK=PASS,
+STOCK_SWITCHER_SYNTAX=PASS, STOCK_OWNER_INTEGRATION_OFFLINE=PASS,
+DEVICE_ACCESS=NONE. Local evidence /tmp/oneios-stock-setup.N78flg,
+fixture /tmp/oneios-stock-e2e.07BPhi; elapsed 33.161s. ARM64
+drm2kgsl XNUHost SHA256
+1b2558e8065cced13d04a9ef2905717df9f1076cd48cc760a44bac8a194ee8b6,
+owner SHA256
+f17538fc58cd0b4713e77f78ab664b2aa3d778706236e29008d9e2ce6e9927b9.
+Add refresh-stock-runtime to reuse the four already staged display/thermal
+artifacts, validate all six previous artifacts and the six intended
+hashes, replace only XNUHost/owner plus updated switcher, and retain the
+existing rollback and boot manifest mechanisms. No rebuild of unchanged
+artifacts. New stage-only helper not yet physically tested. Live admission
+remains closed, and Data rearm remains separate. Do not claim pre-READY
+complete GPU drain or physical startup budget from offline tests.
