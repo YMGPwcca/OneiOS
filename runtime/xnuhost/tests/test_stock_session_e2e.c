@@ -188,6 +188,9 @@ int main(int argc,char **argv)
   }
   CHECK(result==ONEIOS_THERMAL_RUNNING&&!s.groups.freeze_confirmed&&peer.phase==XHQ_DONE);
   CHECK(s.groups.cpu_pct==10&&!s.controller.freq_applied);
+  runner.startup_only=true;
+  CHECK(xh_stock_runner_start_guest(&runner)==-EPERM&&!peer.guest_started);
+  runner.startup_only=false; // separately exercise the ordinary fixture's START
   CHECK(!xh_stock_runner_start_guest(&runner)&&peer.guest_started);
   CHECK(xh_stock_runner_start_guest(&runner)==-EINVAL);
   put(dir,"sys/class/thermal/thermal_zone2/type","wrong-cpu\n");

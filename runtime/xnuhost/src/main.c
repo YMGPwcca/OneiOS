@@ -189,7 +189,7 @@ static void session_file(const char *, const char *);
  * retired Framework run. The root owner must supply the actual held child,
  * helper pidfd, generation and independent session deadline. */
 static struct {
-  bool enabled, bound, threaded;
+  bool enabled, bound, threaded, startup_only;
   int fd, helper;
   pid_t parent;
   uint64_t owner, deadline, entry, args;
@@ -253,7 +253,9 @@ static bool stock_stage_current(void)
     stock_line("/data/control/boot",stock_boot.boot)&&
     stock_line("/data/control/watchdog.generation",stock_boot.generation)&&
     stock_line("/data/control/framework.launch",stock_boot.token)&&
-    stock_line("/data/control/framework.stock-profile","ui-v1")&&
+    stock_line("/data/control/framework.stock-profile",stock_boot.startup_only?"startup-v1":"ui-v1")&&
+    (!stock_boot.startup_only||(stock_line("/data/control/framework.duration","180")&&
+      stock_line("/data/control/framework.stock-budget","10")))&&
     (stock_line("/data/control/state","starting")||stock_line("/data/control/state","running"))&&
     stock_self_membership();
 }
@@ -302,6 +304,7 @@ static int stock_boot_parse(void)
   stock_boot.fd=(int)n[0];stock_boot.helper=(int)n[1];stock_boot.parent=(pid_t)n[2];
   stock_boot.owner=n[3];stock_boot.deadline=n[4];
   strcpy(stock_boot.token,val[5]);strcpy(stock_boot.generation,val[6]);strcpy(stock_boot.boot,val[7]);
+  stock_boot.startup_only=stock_line("/data/control/framework.stock-profile","startup-v1");
   int type=0,pass=0;socklen_t len=sizeof type;
   if(getsockopt(stock_boot.fd,SOL_SOCKET,SO_TYPE,&type,&len)||type!=SOCK_SEQPACKET)return -EPROTO;
   len=sizeof pass;
@@ -334,6 +337,7 @@ static int stock_worker_guard(void *ctx,uint64_t owner,uint64_t cycle,enum xhq_p
 static int stock_guest_start(void *ctx)
 {
   (void)ctx;
+  if(stock_boot.startup_only)return -EPERM;
   if(!stock_stage_current()||xh_stopping()||xhqv_ready())return -EPERM;
   return xh_cpu_start(0,stock_boot.entry,stock_boot.args,
     (uint64_t)(uintptr_t)xh_vector(),(uint64_t)(uintptr_t)&g_vcpu[0].cpu)?-EIO:0;
@@ -364,6 +368,7 @@ static int stock_boot_start(uint64_t entry,uint64_t args)
   snprintf(blocks,sizeof blocks,"%u\n",config.ndisk);
   session_file("stock.setup-ready", blocks); // hint only; READY IPC is mandatory
   LOGI("STOCK_RUNTIME_SETUP_COMPLETE=YES; CPU0_WAITING_FOR_OWNER=YES");
+  if(stock_boot.startup_only)LOGI("STOCK_STARTUP_QUALIFICATION_ONLY=CPU0_FORBIDDEN");
   while(!stock_boot.worker.ipc.guest_started){
     uint64_t now;
     if(xhqs_now(&now)||now>=stock_boot.deadline||!stock_stage_current()||xh_stopping())return -1;

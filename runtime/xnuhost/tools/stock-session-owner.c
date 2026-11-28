@@ -35,7 +35,7 @@ struct owner {
     struct oneios_thermal_sample sample;
     struct oneios_thermal_native_sample native_sample;
     struct oneios_thermal_policy setup;
-    bool native_valid, peer_open, ready;
+    bool native_valid, peer_open, ready, startup_only;
     int ctl, channel, helper_copy;
     uint64_t deadline, owner_id, prearm_end;
     const char *busybox;
@@ -86,7 +86,9 @@ static bool current(struct owner *o)
     return same_ctl(o)&&!line_at(AT_FDCWD,"/proc/sys/kernel/random/boot_id",boot,sizeof boot,false)&&
       !strcmp(boot,o->id.boot)&&ctl_is(o,"boot",o->id.boot)&&
       ctl_is(o,"watchdog.generation",o->id.generation)&&ctl_is(o,"framework.launch",o->id.token)&&
-      ctl_is(o,"framework.stock-profile","ui-v1")&&
+      ctl_is(o,"framework.stock-profile",o->startup_only?"startup-v1":"ui-v1")&&
+      (!o->startup_only||(ctl_is(o,"framework.duration","180")&&
+        ctl_is(o,"framework.stock-budget","10")))&&
       (ctl_is(o,"state","starting")||ctl_is(o,"state","running"))&&
       access(SESSION "/return.request",F_OK)!=0;
 }
@@ -233,6 +235,7 @@ static int admitted_deadline(struct owner *o)
        number(text,&seconds)||seconds>UINT64_MAX/NS_PER_S||
        xhqs_now(&now)||seconds*NS_PER_S<=now||
        seconds*NS_PER_S-now>600u*NS_PER_S||!recovery_current(o))return -EPERM;
+    if(o->startup_only&&seconds*NS_PER_S-now>180u*NS_PER_S)return -EPERM;
     if(o->deadline&&o->deadline!=seconds*NS_PER_S)return -ESTALE;
     o->deadline=seconds*NS_PER_S;return 0;
 }
@@ -425,13 +428,23 @@ static int drive(struct owner *o,unsigned pct)
     if(rc)return rc;
     o->runner.startup_hard=o->setup.hard;
     o->runner.startup_paused=o->setup.paused;
+    o->runner.startup_only=o->startup_only;
+    bool reported=false;
     for(;;){
         uint64_t now;
         if(xhqs_now(&now)||now>=o->deadline||!current(o))return 0;
         enum oneios_thermal_result r=xh_stock_runner_tick(&o->runner);
         if(r!=ONEIOS_THERMAL_RUNNING&&r!=ONEIOS_THERMAL_PAUSED)return -EIO;
         if(heartbeat(o,r==ONEIOS_THERMAL_PAUSED?"paused":"running",&o->session.controller.last))return -ESTALE;
-        if(!o->peer.guest_started){
+        if(o->startup_only){
+            if(o->peer.guest_started)return -EPROTO;
+            if(!reported){
+                fprintf(stderr,"STOCK_STARTUP_BOARD_READY=PASS; CPU0=NOT_STARTED; controller=%s\n",
+                    r==ONEIOS_THERMAL_PAUSED?"paused":"running");
+                if(record(o,"stock.startup-board-ready","CPU0=NOT_STARTED\n"))return -EIO;
+                reported=true;
+            }
+        }else if(!o->peer.guest_started){
             rc=xh_stock_runner_start_guest(&o->runner);
             if(rc&&rc!=-EAGAIN)return rc;
             if(!rc)fprintf(stderr,"STOCK_OWNER_GUEST_START=ACK\n");
@@ -472,7 +485,7 @@ static void cleanup(struct owner *o)
 int main(int argc,char **argv)
 {
     if(argc==2&&!strcmp(argv[1],"--build-info")){
-        puts("SM8850_STOCK_OWNER_ABI=1; SETUP_PROTECTION=COOPERATIVE_CHECKPOINT_CANDIDATE; DEVICE_ACCESS=NONE");
+        puts("SM8850_STOCK_OWNER_ABI=1; SETUP_PROTECTION=GUARDED_WORK_CANDIDATE; STOCK_STARTUP_QUALIFICATION_ONLY=1; DEVICE_ACCESS=NONE");
         return 0;
     }
     if(argc!=7||strcmp(argv[1],"--prearm")||geteuid()!=0||getegid()!=0||
@@ -490,6 +503,7 @@ int main(int argc,char **argv)
     o.prearm_end=now+45u*NS_PER_S;
     o.ctl=open(CTL,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
     struct stat st;
+    if(o.ctl>=0)o.startup_only=ctl_is(&o,"framework.stock-profile","startup-v1");
     if(o.ctl<0||fstat(o.ctl,&st)||st.st_uid!=0||(st.st_mode&0022)||
        !current(&o)||!ctl_is(&o,"framework.stock-budget",argv[5])){cleanup(&o);return 2;}
     int rc=drive(&o,(unsigned)pct);

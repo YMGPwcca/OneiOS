@@ -27,6 +27,7 @@ struct xh_stock_runner {
   bool native_valid;
   bool attempted,bound,activated;
   bool startup_hard,startup_paused; // policy intent only; set before first tick
+  bool startup_only; // permanently deny CPU0 START for this session
   enum oneios_thermal_result last;
 };
 int xh_stock_runner_bind(struct xh_stock_runner *,struct oneios_stock_session *,

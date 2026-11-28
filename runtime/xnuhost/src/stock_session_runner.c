@@ -103,6 +103,7 @@ enum oneios_thermal_result xh_stock_runner_tick(struct xh_stock_runner *r)
 int xh_stock_runner_start_guest(struct xh_stock_runner *r)
 {
   if(!r||!r->bound||!r->activated||r->peer->guest_started)return -EINVAL;
+  if(r->startup_only)return -EPERM;
   if(r->last!=ONEIOS_THERMAL_RUNNING)return r->last==ONEIOS_THERMAL_PAUSED?-EAGAIN:-EPERM;
   struct oneios_thermal_controller *c=&r->session->controller;
   uint64_t now;

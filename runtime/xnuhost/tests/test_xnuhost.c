@@ -3532,8 +3532,19 @@ static void test_usb(const char *dir)
   CHECK(c.usb_log == -1 && xh_config_set(&c, "usb-log", "0") == 0 && c.usb_log == 0 && xh_config_set(&c, "usb-log", "3601") != 0);
 }
 
-int main(void)
+int main(int argc,char **argv)
 {
+  if(argc==2&&!strcmp(argv[1],"--ramfix-only")){
+    char dir[]="/tmp/xnuhost-ramfix-XXXXXX";
+    if(!mkdtemp(dir))return 2;
+    xh_log_open(NULL,XH_LOG_ERROR);
+    test_ramfix(dir);
+    char command[300];snprintf(command,sizeof command,"rm -rf %s",dir);
+    if(system(command))failures++;
+    printf("STOCK_RAMFIX_REGRESSION=%s checks=%d failed=%d\n",failures?"FAIL":"PASS",checks,failures);
+    return failures!=0;
+  }
+  if(argc!=1)return 2;
   // A normal failure must be visible even when a sanitizer aborts before
   // stdio's final flush (e.g., during the configuration checks).
   setvbuf(stdout, NULL, _IONBF, 0);
