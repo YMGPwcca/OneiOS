@@ -40,7 +40,7 @@ sed -i "s/CPU0=CONTROLLER_AUTHORIZED_ONLY/OWNER_RETRY_CANDIDATE_SHA=$NEW_SHA; CP
 cp "$R/scripts/phone/framework-stage.sh" "$D/stage.sh"
 cp "$R/scripts/phone/sm8850-stock-owner-retry-install.sh" "$D/install.sh"
 cp "$R/scripts/phone/sm8850-stock-first-boot-windows.ps1" "$D/run.ps1"
-for f in sm8850-stock-follow-windows.ps1 sm8850-frame-stall-report.py sm8850_perf_metrics.py; do
+for f in sm8850-stock-follow-windows.ps1 sm8850-frame-stall-report.py sm8850_perf_metrics.py sm8850_stock_perf_evidence.py; do
     cp "$R/scripts/phone/$f" "$D/"
 done
 cd "$D"

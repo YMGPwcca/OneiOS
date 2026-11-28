@@ -2892,3 +2892,36 @@ assume zero-copy import is supported. P2-01 actual panel presentation
 measurement still required for final P4 stable-60 acceptance.
 This is a documentation-only receipt; no new runtime, policy,
 admission, test or launch change.
+
+
+### 2026-11-29 — consolidated stock performance candidate, offline admission pending
+
+Continue PERF-P1/P2 rather than another standalone hardware or recovery
+probe. Candidate 45e5195/e30f90c and followup: exact tick scaling,
+contained identical deferred maps, avoid redundant fence context
+lookup under cmd, reuse scanout timestamps, guest damage accounting,
+private CPU v1 cpu.stat read-only samples tagged with launch and boot.
+No new timer coalescing, scheduling profile, GPU synchronization or
+frequency vote. Integrate portable helper regression in make test.
+Package builds from exact isolated Git exports, runs native/QEMU
+correctness tests, loader, stock owner E2E and parser tests before
+generating exact hash-pinned replacements for XNUHost and owner. The
+previous six runtime hashes must match the observed manual trial.
+Preserve four other native binaries, guest kernel/image, Data rearm
+and rollback, deadline and stock thermal policy. Local-first; no
+GitHub Actions or phone access during build.
+
+PERF-P1-05/P2/P3/P4 evidence: existing manual workload, exact-session
+CFS deltas in whole display windows, manual touch-span post statistics,
+RAM/page tables/KGSL imports/blob lifecycle samples, and optional exact
+layer SurfaceFlinger FrameTracker latency snapshots in the existing
+host observation loop. No latency-clear, refresh policy or new service.
+4s polling may miss history; identical intervals deduped, no bridging
+missing rows or snapshots. Layer latency can be unavailable on vendor
+BLAST. No touch-to-visible pairing, animation-only sampling, complete
+coverage, zero-copy import or optical measurement claim. Keep default
+CPU topology (F1 did not establish a win for prime-first), preserve
+guest services, and do not alter fence behavior without causal evidence.
+No assertion of measured improvement or stable 60 FPS. Subsequent
+explicit 180s candidate trial is experimental; independent hardware
+watchdog and hard hot-quiesce qualification remain open.

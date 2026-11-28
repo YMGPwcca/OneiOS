@@ -307,6 +307,14 @@ def main() -> int:
         data['session_metadata'] = metadata
         from sm8850_stock_perf_evidence import analyze as stock_analyze
         data['stock_perf'] = stock_analyze(xnu, display, extra.get('owner'), extra.get('sf'), metadata)
+        # The interactive analyzer is optional for older collected bundles.
+        import importlib.util
+        perf_path = Path(__file__).with_name('sm8850-ios-interactive-perf.py')
+        if perf_path.is_file():
+            spec = importlib.util.spec_from_file_location('stock_interactive_perf', perf_path)
+            perf = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(perf)
+            data['interactive_perf'] = perf.analyze_logs(xnu, display)
         data['interaction'] = interaction_summary(xnu, metadata)
         data['interaction_display'] = interaction_display_summary(display, data['interaction'])
         data['runtime_trace_observed'] = {

@@ -142,6 +142,30 @@ def present(log, meta, touch):
             "status":"COMPOSITOR_PRESENT_TIMESTAMPS_PARTIAL" if intervals else "UNAVAILABLE",
             "scope":"exact-layer SF FrameTracker history; incomplete coverage, no optical measurement or unique rendered-frame proof"}
 
+def lifecycle(host):
+    # Keep the actual samples with their own monotonic timestamps. Host
+    # and guest allocations overlap; do not add them or label growth leak.
+    patterns = {
+        "available_mib": r"memory: host MemAvailable (\d+) MiB",
+        "page_tables_mib": r"page tables (\d+) MiB",
+        "guest_ram_swapped_mib": r"guest's RAM: \d+ MiB in the host's RAM, (\d+) MiB swapped",
+        "host_swap_used_mib": r"host swap (\d+) of \d+ MiB used",
+        "kgsl_imported_bytes": r"\bimported_mem (\d+)",
+        "host_blob_count": r"gpu: \d+ s: host blobs (\d+)",
+        "host_blob_mib": r"gpu: \d+ s: host blobs \d+ \((\d+) MiB\)",
+        "guest_blob_count": r"oneios-gpu-memory:.*?live (\d+):",
+        "guest_memorystatus_available_mib": r"memorystatus available (\d+) MiB",
+    }
+    series = {key: [] for key in patterns}
+    for line in host.splitlines():
+        stamp = re.match(r"^\[\s*(\d+\.\d+)\]", line)
+        if not stamp:
+            continue
+        for key, pattern in patterns.items():
+            if match := re.search(pattern,line):
+                series[key].append({"mono_ms":round(float(stamp[1])*1000),"value":int(match[1])})
+    return {"series":series,"scope":"observed snapshots; no allocation ownership or leak attribution"}
+
 def analyze(host, display, owner, sf, meta):
     rows = []
     for line in display.splitlines():
@@ -157,5 +181,5 @@ def analyze(host, display, owner, sf, meta):
     damage=[ints(line) for line in host.splitlines() if "display-damage:" in line]
     return {"cfs":cfs(owner,meta,rows),"manual_interaction":touch,
             "surfaceflinger_present":present(sf,meta,touch),
-            "blob_damage_windows":damage,
+            "blob_damage_windows":damage, "memory_lifecycle":lifecycle(host),
             "acceptance":"NOT_QUALIFIED_60FPS"}

@@ -42,6 +42,32 @@ echo "fault=$(cat "$C/stock.owner.fault" 2>/dev/null)"
 echo "heartbeat=$(cat "$C/stock.owner.heartbeat" 2>/dev/null)"
 if [ -f "$S/session/ready" ]; then echo ready=1; else echo ready=0; fi
 if [ -f "$S/session/stock.setup-ready" ]; then echo board_hint=1; else echo board_hint=0; fi
+# Optional read-only compositor observation during the existing poll.
+# Never clear history, sample another boot, or select an ambiguous layer.
+if [ "$#" = 2 ] && [ -f "$S/session/ready" ] &&
+   [ "$(cat "$C/framework.launch" 2>/dev/null)" = "$1" ] &&
+   [ "$(cat /proc/sys/kernel/random/boot_id)" = "$2" ]; then
+    now=$(cut -d. -f1 /proc/uptime)
+    end=$(cat "$C/framework.deadline" 2>/dev/null)
+    case "$end:$now" in *[!0-9:]*|:*|*:) ;; *)
+      if [ "$((end-now))" -gt 6 ]; then
+        dir="$S/launches/$1"
+        file="$dir/sf-present.log"
+        if [ -d "$dir" ] && [ ! -L "$dir" ] && [ ! -L "$file" ]; then
+          layer=$(timeout -k 1 2 dumpsys -t 1 SurfaceFlinger --list 2>/dev/null |
+                  grep -E '^OneiOS display(#[0-9]+)?$')
+          if [ -n "$layer" ] && [ "$(printf '%s\n' "$layer" | wc -l)" = 1 ]; then
+            umask 077
+            {
+              printf 'SF_BEGIN token=%s boot=%s layer=%s\n' "$1" "$2" "$layer"
+              timeout -k 1 2 dumpsys -t 1 SurfaceFlinger --latency "$layer" 2>/dev/null
+              printf 'SF_END rc=%s\n' "$?"
+            } >> "$file"
+          fi
+        fi
+      fi ;;
+    esac
+fi
 exit 0
 '@
 $Clock=[Diagnostics.Stopwatch]::StartNew()
@@ -54,7 +80,8 @@ $RootWaitSince=$null
 $Recovered=$false
 $NewBootObserved=$false
 while($Clock.Elapsed.TotalSeconds -lt $Max){
-    $r=Capture 12 "shell -T `"su -c 'timeout -k 2 8 /system/bin/sh -s'`"" $Status 'status'
+    $ObserveArgs=if($CollectOnly){''}else{" $Token $SessionBoot"}
+    $r=Capture 12 "shell -T `"su -c 'timeout -k 2 8 /system/bin/sh -s$ObserveArgs'`"" $Status 'status'
     $kv=@{}
     if($r.rc -eq 0){foreach($line in ($r.out -split '\r?\n')){if($line -match '^([a-z_]+)=(.*)$'){$kv[$Matches[1]]=$Matches[2]}}}
     if(!$kv.boot){
@@ -125,7 +152,7 @@ mkdir -m 700 "$dir"
 archive="$dir/device-logs.tar"
 set --
 for f in \
- "launches/$token/switch.log" "launches/$token/exit" \
+ "launches/$token/switch.log" "launches/$token/exit" "launches/$token/sf-present.log" \
  session/xnuhost.log session/ready session/stock.setup-ready session/return.request \
  control/display.log control/boot control/state control/framework.launch \
  control/framework.mode control/framework.return control/framework.duration \
