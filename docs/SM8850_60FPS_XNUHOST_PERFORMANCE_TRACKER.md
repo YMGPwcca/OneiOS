@@ -2796,3 +2796,99 @@ no recovery deadline/thermal/runtime change; root loss still possible
 and requires operator restoration if access does not return. Retry
 collect-only for the existing token, automatically report and select
 verified archive in Explorer. Windows grace-path execution pending.
+
+
+### 2026-11-29 — manual interaction benchmark complete, return to PERF-P1/P2
+
+Archive device-logs(6).tar, 513024 bytes, SHA256
+7033a07f3010859e1014fe8701e384395564b96ce7f7cedea9eb95366355ba45.
+Exact launch 9dfe0281ff1c4b6b9444bef5cc883bf9, session boot
+6a0c9a7c-518d-45e2-b076-b6d3bd04a59a; previous qualified runtime
+unchanged (XNUHost edc22242..., owner 5faa6a97..., OneOS f5d25b9
+with generated exact owner hash pin). Host package 6b80fe9; collector
+9b1e3d3 recovered the existing archive without re-launching.
+Operator manually performed, in order: wait for lockscreen clock,
+unlock, Settings, wait for icons, Home, Settings, Home, page 2,
+page 1, Settings, brightness slider, Home, page 2, page 1, Settings,
+Home. Physical UI observation is operator evidence; no camera or
+hardware present timestamps. Automatic interaction profile off.
+
+Framework stopped uptime 923, deadline 1103. CPU0 START 963.785
+(+40.785s); 4096 MiB prefault+mlock 29295 ms, guest first content
+1001.913 (+78.913s). Last heartbeat seq625 at 1102, owner exit 0,
+no owner fault marker, return.request exact deadline 1103; passive
+new One UI boot observed by host runner. No independent watchdog
+qualification. Two reboot-only return callers concurrent as before.
+Initial root access unavailable after reboot; existing session archive
+subsequently collected, not a repeat benchmark.
+
+Display: guest 1080x2340 BGRX8888, 60 Hz configured, host layer scaled
+to panel 1440x3120 (active mode reported up to 120 Hz). 1508 successful
+posts, 1509 traced flushes, 1 coalesced, zero sequence gaps, copy
+errors or post errors; 1508 full copies, only 1 post-lock damage
+packet, zero partial post-lock attempts. Peak whole-window post
+rate 30.27/s. After first-content READY: 19 whole display windows,
+1315 posts, median active cadence 28.99/s over 17 active windows;
+peak active cadence 54.58/s (before first reported touch).
+Manual interval proxy: first touch summary ends 1028.334 with
+1007ms duration, last ends 1089.622. Select 12 whole windows inside
+that span (bound ends conservatively before 1090), 982 posts,
+median active cadence 27.38/s, 951 active gaps, 660 over 16.667ms
+(69.4%), 832 over 8.333ms, max 246.535ms. Includes pauses between
+manual actions; not an animation-only distribution or physical FPS.
+All-window peak not comparable as a controlled A/B with old hot
+legacy runs. No claim of stable 60 FPS.
+
+Touch: 28 summaries (835 input frames), nine explicit next-guest-frame
+latencies 23.6/23.9/38.5/60.4/73.1/107/114.8/189/538.2ms
+(sorted), median 73.1ms; one explicit no-next-frame before summary
+closure, eighteen without that field (do not count as lost touches).
+Host scan-to-read max 12.838ms. Brightness slider/nits requests
+observed from backboardd; Samsung backlight backend opened. No
+instrumented physical luminance measurement.
+
+Thermal: 178 rows in exact owner session including prearm, maxima
+CPU/GPU/DDR 72.9/56.0/55.6 C, battery/LRP/AP 29.9/34.6/43.1 C,
+native severity 0 throughout logged samples. Quota rose from 10 to
+70%, then fell through 60/50/40/35 and later 30%, ending 40%.
+Only 3 logged CPU samples >=70C; intermediate controller samples
+not all logged. Soft control observed; no hard >=80C or parked
+resume qualification. Post-ready quota range 30–70%, unlike prior
+idle trial's eventual 100%. Do not use quota alone as proof of CFS
+throttle stalls: this archive lacks nr_periods/nr_throttled and
+throttled_time deltas. Keep current limits and stock DVFS unchanged.
+
+CPU/VM: 7,530,721 traps across complete reported intervals
+(4,338,489 faults, 3,127,600 syscalls, 64,632 interrupts),
+1,322,165 timer requests / 1,307,860 actual host timer programs,
+not a full-duration total due to reporting windows. vCPU0/1
+frequently 0% guest-idle while other vCPUs retain substantial idle;
+backboardd up to 128% guest CPU in the relevant 10s samples.
+RAM remained locked, guest RAM swap 0; host swap exists separately.
+GPU backboardd fence window means approximately 1.0–9.5ms
+after render begins, maximum 38.323ms; not pure GPU execution time.
+Display full-frame helper copy max 16.305ms after READY, post
+max 14.578ms; latest flush-to-post max 16.556ms in post-ready
+reported windows (initial host buffer excluded). Host-side
+xnuhost flush-copy mean roughly 1.5–2.2ms in active UI windows,
+max 14.229ms. Maxima not additive; no frame critical-path causal
+proof. Most UI stalls are much longer than the observed
+flush-to-post endpoint delay. All-full-copy workload (about
+15.24 GB logical copied pixels at 4 bytes/pixel in helper,
+not physical memory bus bandwidth) is a remaining optimization
+opportunity; late-damage coalescing rarely exercised.
+
+**Next work, no additional identical benchmark required:** prioritize
+PERF-P1-01/02/03/04 CPU/VM/scheduling and timer overhead within the
+existing thermal budget. Use source inspection and targeted local
+regressions, not new recovery/peripheral qualification loops.
+Pair current owner quota and actual CFS cpu.stat deltas with existing
+frame/touch report in the next changed candidate, if feasible.
+Retain existing timer cache / queue semantics and verify exact
+hot paths before further changes; avoid blanket timer suppression,
+unproven affinity tuning or disabling guest services. Evaluate
+PERF-P2-03/04 fence tails and full-copy scanout next; do not
+assume zero-copy import is supported. P2-01 actual panel presentation
+measurement still required for final P4 stable-60 acceptance.
+This is a documentation-only receipt; no new runtime, policy,
+admission, test or launch change.
