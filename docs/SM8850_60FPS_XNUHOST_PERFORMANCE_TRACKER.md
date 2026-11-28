@@ -2469,3 +2469,39 @@ remains closed. Display launcher/JNI/DEX must be built from the same
 revision as the current performance runtime, not silently retained from
 the old stage. No repetition of offline controller tests. Stage-only
 source candidate; actual staging receipt still pending.
+
+
+### 2026-11-28 — six-artifact physical stage PASS; explicit startup blocker
+
+Operator native Windows ADB result at exact OneiOS ce1770f0fbcc7806c573504a0c2081c686ab06bb /
+OneOS 4eb9d0bf897c2c1c4c7621938a016c5705d0470d:
+STOCK_RUNTIME_STAGE=PASS, STOCK_STAGE=PASS, WINDOWS_STOCK_STAGE=PASS,
+FRAMEWORK_PRESERVED=YES, DATA_CONSUMED=PRESERVED, LIVE_ADMISSION=NONE.
+All six installed runtime hashes independently checked. Native XNUHost and
+owner hashes match the previous successful local ARM64 link. The display
+launcher/JNI/DEX were built from the current runtime sources.
+Manifest is boot-pinned to 9174562a-239c-478d-9d7c-15c3801c9aac,
+28 actual junction sensors (16 CPU, 11 GPU, 1 DDR). Runtime backup:
+ /data/adb/oneios-m3q-framework/.rollback/runtime.tkuln0vA
+Recovery-script and manifest backup:
+ /data/adb/oneios-m3q-framework/.rollback/oneos-compat.XGO0r9bo
+Consumed Data, kernel, existing watchdog and live Android Framework preserved.
+No repeated physical actuator or HAL probe, no unchanged build/upload.
+
+**Admission remains CLOSED.** The setup path in
+runtime/xnuhost/tools/stock-session-owner.c presently returns -ERANGE
+on valid severe setup heat before board READY, and the independent
+recovery path can consequently reboot the device. This is incompatible
+with AGENTS.md's prohibition of temperature-triggered return/reboot.
+It cannot be excused as a qualified startup fault. Likewise the present
+idle actuator readbacks at 10/20 percent are not evidence of a suitable
+startup budget. Do not enable framework_stock_startup_qualified(), set
+FW_STOCK_BUDGET arbitrarily, construct an admission marker, rearm the
+8 GiB Data, or launch an experiment on this basis.
+The remaining implementation target is a protected startup lifecycle:
+bound actual setup work, park at real producer-safe boundaries (including
+before/after GPU setup), retain independent sampling through hold,
+handoff to authenticated sealed-board quiescence and resume, and separate
+valid heat from real controller/device failures. This requires a real
+implementation and qualification; not another idle actuator test or a
+change to clock votes. No presented-FPS benchmark has been performed.
