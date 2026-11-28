@@ -164,9 +164,9 @@ Write-Host "COLLECTION=PASS SHA256=$Expected"
 $Report=Join-Path $Evidence 'frame-stall-report.json'
 $Analyzer=Join-Path $Bundle 'sm8850-frame-stall-report.py'
 function Try-Report {
-    param([string]$Exe,[string]$Args)
+    param([string]$Exe,[string]$ArgumentLine)
     try{
-        $p=Start-Process -FilePath $Exe -ArgumentList $Args -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Evidence 'report.stdout') -RedirectStandardError (Join-Path $Evidence 'report.stderr')
+        $p=Start-Process -FilePath $Exe -ArgumentList $ArgumentLine -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Evidence 'report.stdout') -RedirectStandardError (Join-Path $Evidence 'report.stderr')
         if(!$p.WaitForExit(30000)){$p.Kill();return $false}
         return ($p.ExitCode -eq 0 -and (Test-Path -LiteralPath $Report -PathType Leaf))
     }catch{return $false}
