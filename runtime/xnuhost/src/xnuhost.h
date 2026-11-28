@@ -118,7 +118,8 @@ typedef struct {
   bool  frame_trace;        // frame-trace=1: opt-in versioned XHDF timestamps; legacy 20-byte prefix preserved
   int   spin_host, spin_task;   // task.c: microseconds a vCPU (spin-host) and an iOS thread (spin-task) spin for the other
                             // side of a hand-off before they sleep in a futex; -1 = unset (the defaults in task.c)
-  bool  sm8850_prime_first; // full-bridges-only experiment: vCPU0/1 on qualified Prime cores
+  bool  sm8850_prime_first; // SM8850 full-bridges default: vCPU0/1 on qualified Prime cores
+  bool  sm8850_prime_first_explicit; // explicit 0 selects legacy; non-SM8850 defaults unchanged
   bool  cpu_affinity_bench; // strictly bench/shm/exclusive-touch/bridges=0: opt-in one host core per vCPU + its guest threads;
                              // only sched_setaffinity on our threads (no cpu governor/uclamp/frequency/thermal mutations)
   int   cpu_pin;            // main.c: a vCPU and the iOS thread it runs share one host CPU of the vCPU's mask: 1, 0, -1 = unset (1);
@@ -474,6 +475,7 @@ typedef struct {
   uint64_t timer_sets, timer_calls;       // the kernel's timer_set calls; those that reached timer_settime
   uint64_t ticks_user, ticks_idle;        // counter ticks spent inside thread_run (the iOS thread's turn) and cpu_idle
   uint64_t empty_flush_skipped;           // proven empty service flushes, no IPC
+  uint64_t map_ack_trap_ready;             // trap published while host retired a map ACK
   uint64_t ops_joined;                    // task_map/task_unmap calls joined to the queue's last entry (stub_abi.h xs_queue_join)
   uint64_t uclamp_sets;                   // sched_setattr calls that gave an iOS thread its vCPU's uclamp.min (task.c)
   uint64_t kicks, kicks_skipped;          // raises of another vCPU's line that signalled or woke it; those it had up already

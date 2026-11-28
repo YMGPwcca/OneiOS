@@ -133,11 +133,12 @@ typedef struct {
   bool unmaps_out;
   struct xs_op pending[XS_PENDING_MAX];
   xh_task_profile profile;                // opt-in per-host-task/per-vCPU counters, atomic relaxed; no default writes
-  uint8_t service_placed, service_epoch;     // the vCPU + 1 its service thread was last put with (xh_cpu_place)
+  uint8_t service_placed;                    // the vCPU + 1 its service thread was last put with
+  unsigned service_epoch;
 } task;
 
 typedef struct {
-  bool used; uint16_t task; uint16_t area; uint8_t placed; /* vCPU + 1 it was last put with */ uint8_t epoch;
+  bool used; uint16_t task; uint16_t area; uint8_t placed; /* vCPU + 1 it was last put with */ unsigned epoch;
   uint32_t uclamp;                           // the uclamp it carries, (min | max << 11) + 1 (0: never set; xh_cpu_uclamp)
   uint64_t released_at;                      // counter: its last release (perf.c, "down")
 } thread;
@@ -475,7 +476,7 @@ static int64_t order(task *t, const struct xs_op *ops, unsigned count)
   // The service thread on the ordering vCPU's host CPU, as an iOS thread is (cpu-pin): the order is then a switch
   // on that core and back, not the wake-up of another core.
   xh_vcpu *v = xh_cpu_self();
-  const uint8_t epoch = (uint8_t)__atomic_load_n(&xh_cpu_place_epoch, __ATOMIC_ACQUIRE);
+  const unsigned epoch = __atomic_load_n(&xh_cpu_place_epoch, __ATOMIC_ACQUIRE);
   if (xh_cpu_place && v && (t->service_placed != v->cpu.index + 1 || t->service_epoch != epoch)) {
     xh_cpu_place(t->pid, v->cpu.index, XH_PLACE_SERVICE);
     t->service_placed = (uint8_t)(v->cpu.index + 1);
@@ -867,14 +868,18 @@ int64_t xh_task_unmap(uint64_t handle, uint64_t va, uint64_t size)
     if (!t->dead && (joined || n < XS_PENDING_MAX)) {
       if (!joined) t->pending[n] = op;
       t->nunmaps++;
-      __atomic_store_n(&t->npending, joined ? n : n + 1, __ATOMIC_SEQ_CST);
+      // A joined entry already has a published nonzero count. A release
+      // that observes it must acquire qlock before taking the modified entry.
+      // Only a new entry changes the published count. The running load
+      // remains sequentially consistent with release's increment.
+      if (!joined) __atomic_store_n(&t->npending, n + 1, __ATOMIC_SEQ_CST);
       queued = __atomic_load_n(&t->running, __ATOMIC_SEQ_CST) == 0;
       // A thread is counted: take the unmap back (a release that saw it waits for qlock to take the queue).
       if (!queued) {
         task_running = true;
         t->nunmaps--;
         if (joined) t->pending[n - 1] = saved;
-        __atomic_store_n(&t->npending, n, __ATOMIC_SEQ_CST);
+        else __atomic_store_n(&t->npending, n, __ATOMIC_SEQ_CST);
         joined = false;
       }
     }
@@ -1142,7 +1147,7 @@ int64_t xh_thread_run(xh_vcpu *v, uint64_t handle, struct xh_user_state *state, 
   // An interrupt already waiting is taken before any user instruction runs.
   if (v->cpu.irq_pending) { trap->kind = XH_TRAP_INTERRUPT; run_done(v, t, trap->kind); return 0; }
   // iOS code runs on the task's Linux thread, not on the vCPU's: it follows the vCPU's host CPUs.
-  const uint8_t epoch = (uint8_t)__atomic_load_n(&xh_cpu_place_epoch, __ATOMIC_ACQUIRE);
+  const unsigned epoch = __atomic_load_n(&xh_cpu_place_epoch, __ATOMIC_ACQUIRE);
   if (xh_cpu_place && (th->placed != v->cpu.index + 1 || th->epoch != epoch)) {
     uint32_t tid = __atomic_load_n(&tp->tid, __ATOMIC_ACQUIRE);
     if (tid) { xh_cpu_place((int)tid, v->cpu.index, XH_PLACE_GUEST); th->placed = (uint8_t)(v->cpu.index + 1); th->epoch = epoch; }
@@ -1161,10 +1166,12 @@ int64_t xh_thread_run(xh_vcpu *v, uint64_t handle, struct xh_user_state *state, 
       else if (XH_HINT_FLOOR(hint) > lo) lo = XH_HINT_FLOOR(hint) > 1024 ? 1024 : XH_HINT_FLOOR(hint);
     }
     const uint32_t want = (lo | hi << 11) + 1;
-    uint32_t tid = __atomic_load_n(&tp->tid, __ATOMIC_ACQUIRE);
-    if (th->uclamp != want && tid) {
-      if (set_uclamp((int)tid, lo, hi) == 0 || errno != EINTR) th->uclamp = want;
-      p->uclamp_sets++;
+    if (th->uclamp != want) {
+      uint32_t tid = __atomic_load_n(&tp->tid, __ATOMIC_ACQUIRE);
+      if (tid) {
+        if (set_uclamp((int)tid, lo, hi) == 0 || errno != EINTR) th->uclamp = want;
+        p->uclamp_sets++;
+      }
     }
   }
   // The task's deferred maps and unmaps go with this release: the thread carries them out before it runs. The task's
@@ -1212,7 +1219,7 @@ int64_t xh_thread_run(xh_vcpu *v, uint64_t handle, struct xh_user_state *state, 
     // Keep this exact acquire snapshot for FUTEX_WAIT below. The stub
     // publishes completed ops on the futex word itself, so an ACK arriving
     // after this load but before enqueue makes the wait return EAGAIN.
-    const uint32_t event = xs_host_event_read(&tp->to_host);
+    uint32_t event = xs_host_event_read(&tp->to_host);
     if (draining && xs_host_event_has_ack(event)) {
       uint64_t ack = T.profile_tasks ? xh_counter() : 0;
       struct xs_op *ops = (struct xs_op *)((uint8_t *)tp + XS_OPS_OFF);
@@ -1222,6 +1229,13 @@ int64_t xh_thread_run(xh_vcpu *v, uint64_t handle, struct xh_user_state *state, 
       draining = false;
       xh_hist_add(&p->h[XP_DRAIN], xh_ticks_ns(xh_counter() - released));
       if (T.profile_tasks) profile_timing(t, XH_TT_RELEASE_ACK, true, released, ack);
+      // The stub may have trapped while we retired the acknowledged batch.
+      // Refresh only after that retirement; never use the stale ACK value
+      // for FUTEX_WAIT or send a kick to a thread already back.
+      if (event == XS_HOST_MAP_ACK) {
+        event = xs_host_event_read(&tp->to_host);
+        if (event == XS_HOST_TRAPPED) p->map_ack_trap_ready++;
+      }
     }
     if (!draining && event == XS_HOST_TRAPPED) break;
     if (t->dead) {

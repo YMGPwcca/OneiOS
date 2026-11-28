@@ -114,16 +114,16 @@ static bool sm8850_full_bridge_admitted(void)
       !sm8850_stage_line("/data/control/watchdog.generation", generation, sizeof generation))
     return false;
 
-  // Match opt-in runtime flags against the root-owned session record.
-  // Older default-only stages have no profile files and remain compatible.
+  // Profile ABI v2: require the root-owned CPU profile explicitly.
+  // Old archives are evidence, not admission to the new CPU layout.
   char perf_profile[32], cpu_profile[32];
   const char *want_perf = config.frame_trace ? (config.perf_task ? "frame-task" : "frame") :
                            (config.perf_task ? "task" : "off");
-  const char *want_cpu = config.sm8850_prime_first ? "prime-first" : "default";
+  const char *want_cpu = config.sm8850_prime_first ? "default" : "legacy";
   if (sm8850_stage_line("/data/control/framework.perf-profile", perf_profile, sizeof perf_profile) ?
       strcmp(perf_profile, want_perf) : strcmp(want_perf, "off")) return false;
-  if (sm8850_stage_line("/data/control/framework.cpu-profile", cpu_profile, sizeof cpu_profile) ?
-      strcmp(cpu_profile, want_cpu) : strcmp(want_cpu, "default")) return false;
+  if (!sm8850_stage_line("/data/control/framework.cpu-profile", cpu_profile, sizeof cpu_profile) ||
+      strcmp(cpu_profile, want_cpu)) return false;
 
   // The built-in workload is only admitted by the root-owned, current-session
   // profile. Arbitrary input files are not accepted in a full takeover.
@@ -270,6 +270,8 @@ static bool stock_runtime_admitted(void)
     !lstat("/data/control/stopped",&st)&&S_ISREG(st.st_mode)&&
     stock_line("/data/control/framework.mode","run")&&
     stock_line("/data/control/framework.return","reboot")&&
+    (stock_boot.startup_only||stock_line("/data/control/framework.cpu-profile",
+      config.sm8850_prime_first?"default":"legacy"))&&
     sm8850_prop_stopped("init.svc.zygote",false)&&
     sm8850_prop_stopped("init.svc.zygote_next",false)&&
     sm8850_prop_stopped("init.svc.zygote_secondary",true)&&sm8850_server_absent();
@@ -769,7 +771,11 @@ static void place(int tid, unsigned vcpu, enum xh_cpu_place_role role)
   uint64_t mask = place_mask(vcpu);
   cpu_set_t set;
   CPU_ZERO(&set);
-  for (unsigned i = 0; i < 64 && i < CPU_SETSIZE; i++) if (mask >> i & 1) CPU_SET(i, &set);
+  // Singleton masks are the common case with Prime-first pinning.
+  for (uint64_t bits = mask; bits; bits &= bits - 1) {
+    unsigned i = (unsigned)__builtin_ctzll(bits);
+    if (i < CPU_SETSIZE) CPU_SET(i, &set);
+  }
   int rc = sched_setaffinity(tid, sizeof set, &set);
   int saved_errno = errno;
   if (rc && (tid == 0 || config.cpu_affinity_bench))
@@ -1225,6 +1231,7 @@ static int boot(void)
     br_cpu_topology host;
     if (br_cpu_read("/sys", &host) == 0 && br_cpu_plan_make(&host, config.ncpu, false, &cpu_plan) == 0) {
       cpu_host = host;
+      if (config.sm8850_full_bridges) LOGI("SM8850_CPU_PROFILE_ABI=2");
       if (config.sm8850_prime_first) {
         cpu_set_t allowed;
         uint64_t mask = 0;
@@ -1233,12 +1240,13 @@ static int boot(void)
             if (CPU_ISSET(i, &allowed)) mask |= UINT64_C(1) << i;
         if (!br_cpu_plan_prime_first(&host, mask, &cpu_plan)) {
           cpu_prime_first_active = true;
-          LOGI("SM8850_CPU_PROFILE=PRIME_FIRST_ACTIVE (experimental; guest 2E/6P order, mapped host descriptors)");
+          LOGI("SM8850_CPU_PROFILE=PRIME_FIRST_ACTIVE (default; guest 2E/6P order, mapped host descriptors)");
         } else {
-          LOGI("SM8850_CPU_PROFILE=DEFAULT_FALLBACK (topology or inherited CPU mask not qualified)");
+          LOGE("SM8850_CPU_PROFILE=PRIME_FIRST_REJECTED (topology or inherited CPU mask not qualified; no legacy fallback)");
+          return -1;
         }
       } else if (config.sm8850_full_bridges) {
-        LOGI("SM8850_CPU_PROFILE=DEFAULT");
+        LOGI("SM8850_CPU_PROFILE=LEGACY");
       }
       cpu_plan_base = cpu_plan;
       cpu_planned = true;

@@ -2355,6 +2355,14 @@ static void test_queue_join(void)
   CHECK(!xs_queue_join(&last, &op));
   op = qop(XS_OP_MAP, 0x100000, P, 3, 0x8000);
   CHECK(xs_queue_join(&last, &op) && last.va == 0x100000 && last.size == 3 * P && last.offset == 0x8000);
+  // Later identical superset subsumes the earlier queued map.
+  last = qop(XS_OP_MAP, 0x100000 + P, P, 3, 0x8000 + P);
+  op = qop(XS_OP_MAP, 0x100000, 3 * P, 3, 0x8000);
+  CHECK(xs_queue_join(&last, &op) && last.va == 0x100000 && last.size == 3 * P && last.offset == 0x8000);
+  last = qop(XS_OP_MAP, 0x100000 + P, P, 1, 0x8000 + P);
+  CHECK(!xs_queue_join(&last, &op) && last.size == P);
+  last = qop(XS_OP_MAP, 0x100000 + P, P, 3, 0x40000);
+  CHECK(!xs_queue_join(&last, &op) && last.offset == 0x40000);
   // the same range mapped again: the later map
   last = qop(XS_OP_MAP, 0x200000, P, 1, 0x1000 * 4);
   op = qop(XS_OP_MAP, 0x200000, P, 3, 0x40000);
@@ -2505,8 +2513,10 @@ static void test_config(const char *dir)
   CHECK(xh_config_finish(&c) == 0 &&
         c.sm8850_full_bridges && c.bridges == 1 && c.touch_exclusive &&
         !c.touch_sleep && !c.cpu_affinity_bench && c.cpu_pin == 1 &&
-        c.ncpu == 8);
-  // An opt-in candidate still has to pass the exact full-bridge gate.
+        c.ncpu == 8 && c.sm8850_prime_first && !c.sm8850_prime_first_explicit);
+  CHECK(xh_config_set(&c, "sm8850-prime-first", "0") == 0);
+  CHECK(xh_config_finish(&c) == 0 && !c.sm8850_prime_first && c.sm8850_prime_first_explicit);
+  // Explicit Prime-first still has to pass the exact full-bridge gate.
   xh_config_defaults(&c);
   CHECK(xh_config_args(&c, 11, touch_bridges) == 0);
   CHECK(xh_config_set(&c, "sm8850-full-bridges", "1") == 0);

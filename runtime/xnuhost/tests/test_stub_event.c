@@ -60,6 +60,9 @@ int main(void)
   stale_wait(&s->event, expected);
   assert(xs_host_event_read(&s->event) == XS_HOST_TRAPPED);
   assert(xs_host_event_has_ack(XS_HOST_TRAPPED));
+  // The host can see ACK, retire its maps, then refresh before waiting:
+  // no futex syscall is needed if the trap has already been published.
+  assert(expected == XS_HOST_MAP_ACK && xs_host_event_read(&s->event) == XS_HOST_TRAPPED);
   stale_wait(&s->event, XS_HOST_PENDING);
   __atomic_store_n(&s->event, XS_HOST_PENDING, __ATOMIC_RELEASE);
 

@@ -13,3 +13,7 @@ Do not silently substitute an implementation choice for an operator requirement.
 - The previous CFS-only live startup sampled 95.7 C; the legacy hybrid policy retained 40% for an entire session and requested thermal emergency return. Neither is an acceptable replacement. Do not re-enable either as the current thermal policy.
 
 Current source status: legacy full-run admission is retired. The replacement prefers stock-managed clocks plus independent workload/guard and bounded guest-quiesce integration; it is not yet a qualified live runner. Independent PerfLock readback is required only for an optional owned frequency actuator, not for stock-managed mode. The pure policy reference is not a live controller. Existing recovery paths are retained for already active/legacy sessions, historical evidence, and separate explicitly selected recovery operations.
+
+## CPU profile requirement (2026-11-29)
+
+The operator explicitly selects Prime-first as the SM8850 full-bridges `default`. The old mapping is `legacy`, explicit only; `prime-first` is a compatibility alias for `default`. Do not silently switch to legacy when an experiment is inconclusive. Reject an unqualified Prime topology rather than silently falling back. This does not change the independent thermal controller, exact artifact hashes, deadline, stock protections or live-admission rules. Historical `default` log markers retain their old meaning; profile ABI v2 distinguishes new runs.
