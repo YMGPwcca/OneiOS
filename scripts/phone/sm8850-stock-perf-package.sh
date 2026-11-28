@@ -6,6 +6,7 @@ R=$PWD
 OUT=$1
 ONEIOS=$2
 ONEOS=$3
+OLD=$(realpath "$4")
 test -d "$OUT" && test -z "$(ls -A "$OUT")"
 D=$(realpath "$OUT")
 export NDK="${ANDROID_NDK_ROOT:-${NDK:-$HOME/Android/Sdk/ndk/28.2.13676358}}"
@@ -14,7 +15,16 @@ export ASAN_OPTIONS=detect_leaks=0
 test -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
 test -f external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c
 JOBS="${JOBS:-8}"
-echo "===== LOCAL PERF REGRESSION / ARM64 ====="
+# Reuse the exact owner from the last observed candidate, not a rebuild.
+(cd "$OLD"; sha256sum -c host.sha256; sha256sum -c payload.sha256;
+ sha256sum -c <<'HASH'
+b45e19b2130dd0ec3de34b7a225c950ea1fa7802df899fd7dcd07a11ca0ad535  xnuhost
+018f3a934c6f3dadfab5984a8f3b70c77aecab4ffc7d6e21a3410f371e5ff5be  oneios-stock-session
+HASH
+)
+echo "===== LOCAL CPU REGRESSION / ARM64 ====="
+python3 app/tests/test_sm8850_perf_profile.py
+python3 scripts/phone/test-sm8850-perf-phase-a.py
 make -C runtime/xnuhost -j"$JOBS" NDK="$NDK" test
 make -C runtime/loader build/host/test_loader
 (cd runtime/loader; build/host/test_loader)
@@ -28,23 +38,24 @@ python3 scripts/phone/test-sm8850-perf-phase-a.py \
     PhaseA.test_placement_evidence_does_not_pool_cumulative_values
 JOBS="$JOBS" bash scripts/phone/sm8850-stock-session-e2e-local-ci.sh --owner-only
 test "$(cat runtime/xnuhost/build/android/gpu3d.mode)" = drm2kgsl
-cp runtime/xnuhost/build/android/{xnuhost,oneios-stock-session} "$D/"
+cp runtime/xnuhost/build/android/xnuhost "$D/"
+cp "$OLD/oneios-stock-session" "$D/"
+grep -aFq 'SM8850_CPU_PROFILE_ABI=2' "$D/xnuhost"
 "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" \
   -std=c11 -Wall -Wextra -Werror -O2 scripts/phone/framework-image-copy.c -o "$D/image-copy"
 for f in oneios_switch.sh oneios_return.sh oneios_sm8850_thermal_cap.sh oneios_sm8850_thermal_takeover_guard.sh; do
     cp "$R/app/switcher/assets/$f" "$D/"
 done
 cp scripts/phone/framework-stage.sh "$D/stage.sh"
-cp scripts/phone/sm8850-stock-owner-retry-install.sh "$D/install.sh"
-sed -i 's/REFRESH OWNER CANDIDATE; XNUHOST UNCHANGED/REFRESH STOCK PERF CANDIDATE; XNUHOST AND OWNER REBUILT/' "$D/install.sh"
-cp scripts/phone/sm8850-stock-first-boot-windows.ps1 "$D/run.ps1"
+cp scripts/phone/sm8850-stock-cpu-install.sh "$D/install.sh"
+cp scripts/phone/sm8850-stock-cpu-windows.ps1 "$D/run.ps1"
 for f in sm8850-stock-follow-windows.ps1 sm8850-frame-stall-report.py sm8850-ios-interactive-perf.py sm8850_perf_metrics.py sm8850_stock_perf_evidence.py; do
     cp "scripts/phone/$f" "$D/"
 done
 cd "$D"
 cat > previous-native.sha256 <<'HASH'
-edc22242ab58f625e78c651afa6a2390bc2eefcbbfbfa6097a1c9a64a0222c41  xnuhost
-5faa6a972ff9da0fff4274ceadb6aef94e92ffdf1e2f017666c0d5bbf34fc59a  oneios-stock-session
+b45e19b2130dd0ec3de34b7a225c950ea1fa7802df899fd7dcd07a11ca0ad535  xnuhost
+018f3a934c6f3dadfab5984a8f3b70c77aecab4ffc7d6e21a3410f371e5ff5be  oneios-stock-session
 b670ddbc1d9fbcb02fe40e74553cff4ac73d939ea9cb64bbe9e4528a0f07a24c  oneios-display
 44cc35c41dfeeea389301cd01f54bbdc8813a1515565650af9887ea3f3e98ced  oneios-display.dex
 62728b9cbcbb1b16c7154abea4d90df3febb454bc4263c71afb10b523ba790c6  liboneios-display.so
@@ -52,6 +63,7 @@ b670ddbc1d9fbcb02fe40e74553cff4ac73d939ea9cb64bbe9e4528a0f07a24c  oneios-display
 HASH
 X=$(sha256sum xnuhost | cut -d' ' -f1)
 O=$(sha256sum oneios-stock-session | cut -d' ' -f1)
+test "$O" = 018f3a934c6f3dadfab5984a8f3b70c77aecab4ffc7d6e21a3410f371e5ff5be
 for sha in "$X" "$O"; do
     test "${#sha}" = 64
     case "$sha" in *[!0-9a-f]*) exit 2 ;; esac
@@ -67,7 +79,7 @@ sed -i "s/CPU0=CONTROLLER_AUTHORIZED_ONLY/PERF_CANDIDATE_ONEIOS=$ONEIOS; PERF_CA
 sha256sum xnuhost oneios-stock-session > native.sha256
 tail -n +3 previous-native.sha256 >> native.sha256
 sha256sum -c --ignore-missing native.sha256
-printf 'ONEIOS=%s\nONEOS=%s\nVIRGLRENDERER=7e17c8e814e963912fc1e4e737137a31b5efa027\nPROFILE=180s-stock-ui-v1-perf-frame\n' "$ONEIOS" "$ONEOS" > source-revisions.txt
+printf 'ONEIOS=%s\nONEOS=%s\nVIRGLRENDERER=7e17c8e814e963912fc1e4e737137a31b5efa027\nPROFILE=180s-stock-ui-v1-perf-frame\nCPU_PROFILE_ABI=2\nCPU_PROFILE=default\n' "$ONEIOS" "$ONEOS" > source-revisions.txt
 sha256sum xnuhost oneios-stock-session image-copy oneios_switch.sh oneios_return.sh \
     oneios_sm8850_thermal_cap.sh oneios_sm8850_thermal_takeover_guard.sh \
     previous-native.sha256 native.sha256 stage.sh > payload.sha256

@@ -679,8 +679,8 @@ def main() -> int:
                     help="Seconds after verified Framework stop, 60..600 (default 600)")
     ap.add_argument("--perf-profile", choices=("off", "frame", "task", "frame-task"), default="off",
                     help="opt-in bounded runtime instrumentation; does not change admission or thermal policy")
-    ap.add_argument("--cpu-profile", choices=("default", "prime-first"), default="default",
-                    help="experimental topology-aware placement; no thermal or recovery change")
+    ap.add_argument("--cpu-profile", choices=("default", "prime-first", "legacy"), default="default",
+                    help="default=Prime-first (prime-first alias); legacy=previous layout")
     ap.add_argument("--own-presence", choices=("off", "on"), default="off",
                     help="opt-in kernel patch 0082; guarded performance branch 180s only")
     ap.add_argument("--interaction-profile", choices=("off", "swipe-60s"), default="off",
@@ -692,6 +692,8 @@ def main() -> int:
     ap.add_argument("--preflight-only", action="store_true",
                     help="read-only exact-duration root admission; never rearm or stop Framework")
     args = ap.parse_args()
+    if args.cpu_profile == "prime-first":
+        args.cpu_profile = "default"
     if not 60 <= args.duration <= 600:
         ap.error("--duration must be between 60 and 600 seconds")
     if args.self_test:
@@ -786,7 +788,7 @@ def main() -> int:
             args.adb, args.serial,
             prefix + "/system/bin/sh /data/adb/oneios-m3q-framework/oneios_switch.sh --framework-check run " +
             str(args.duration) + profile_token + (" perf-" + args.perf_profile if args.perf_profile != "off" else "") +
-            (" cpu-prime-first" if args.cpu_profile == "prime-first" else "") +
+            (" cpu-legacy" if args.cpu_profile == "legacy" else "") +
             (" own-presence-1" if args.own_presence == "on" else "") +
             (" interaction-swipe-60s" if args.interaction_profile == "swipe-60s" else ""),
             root=True, timeout=120,

@@ -4,7 +4,8 @@ set -Eeuo pipefail
 repo=$(realpath "$1")
 rev=$2
 out=$(realpath "$3")
-branch=feat/sm8850-stock-session-integration
+old=$(realpath "$4")
+branch=feat/sm8850-cpu-hotpath
 virgl=7e17c8e814e963912fc1e4e737137a31b5efa027
 test "$(git -C "$repo" rev-parse FETCH_HEAD)" = "$rev"
 oneos=$(git -C "$repo" rev-parse "$rev:app")
@@ -27,7 +28,7 @@ fi
 cd "$work"
 log="$work/local-ci.log"
 echo "LOCAL_CI_LOG=$log"
-if ! JOBS="${JOBS:-8}" bash scripts/phone/sm8850-stock-perf-package.sh "$out" "$rev" "$oneos" 2>&1 | tee "$log"; then
+if ! JOBS="${JOBS:-8}" bash scripts/phone/sm8850-stock-perf-package.sh "$out" "$rev" "$oneos" "$old" 2>&1 | tee "$log"; then
     cp "$log" "$out/local-ci.log"
     echo "LOCAL_CI_OR_PACKAGE=FAIL; DEVICE_ACCESS=NONE"
     exit 1

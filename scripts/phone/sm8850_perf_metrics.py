@@ -70,7 +70,7 @@ def placement_evidence(host):
     call outcomes. Never sum cumulative counters or infer CPU residency."""
     plans, targets, affinities, outcomes, profiles = [], [], [], [], []
     for line in host.splitlines():
-        if m := re.search(r"SM8850_CPU_PROFILE=(PRIME_FIRST_ACTIVE|DEFAULT_FALLBACK|DEFAULT)\b", line):
+        if m := re.search(r"SM8850_CPU_PROFILE=(PRIME_FIRST_ACTIVE|PRIME_FIRST_REJECTED|DEFAULT_FALLBACK|DEFAULT|LEGACY)\b", line):
             profiles.append(m.group(1))
         if m := re.search(r"cpu: vCPU (\d+) \(([EP])\) is described to iOS as host CPU (\d+): (\d+)-(\d+) kHz, (\d+) table entries, capacity (\d+)", line):
             vcpu, cluster, cpu, low, high, nfreq, capacity = m.groups()

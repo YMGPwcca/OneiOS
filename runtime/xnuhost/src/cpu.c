@@ -112,6 +112,15 @@ void xh_cpu_timer_set(xh_vcpu *v, uint64_t deadline)
   }
   bool skipped;
   if (deadline == UINT64_MAX) {
+    // A successful cached disarm and already-clear guest state need
+    // neither another timer syscall nor a redundant release-store. Always
+    // recompute the GIC line, including any pending non-timer interrupt.
+    if (v->host_timer_program == XH_TIMER_ZERO &&
+        !__atomic_load_n(&v->timer_armed, __ATOMIC_ACQUIRE)) {
+      if (xh_perf_detail_enabled) xh_detail_timer_result(&v->detail, XH_DT_CANCEL_SKIPPED, 0);
+      xh_cpu_line(v->cpu.index, false);
+      return;
+    }
     bool was_armed = xh_perf_detail_enabled && __atomic_load_n(&v->timer_armed, __ATOMIC_ACQUIRE);
     __atomic_store_n(&v->timer_armed, false, __ATOMIC_RELEASE);
     int rc = xh_timer_apply(&v->host_timer_program, *(timer_t *)v->timer, &spec, &v->perf.timer_calls, &skipped);

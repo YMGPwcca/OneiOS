@@ -531,9 +531,11 @@ def launch(phone, mode, output, *, reboot_only=False, duration=600,
     if perf_profile not in ("off", "frame", "task", "frame-task") or (perf_profile != "off" and mode != "run"):
         raise ValueError("performance instrumentation profile is restricted to full run")
     perf_token = f" perf-{perf_profile}" if perf_profile != "off" else ""
-    if cpu_profile not in ("default", "prime-first") or (cpu_profile != "default" and mode != "run"):
+    if cpu_profile not in ("default", "prime-first", "legacy") or (cpu_profile != "default" and mode != "run"):
         raise ValueError("CPU placement profile is restricted to full run")
-    cpu_token = " cpu-prime-first" if cpu_profile == "prime-first" else ""
+    if cpu_profile == "prime-first":
+        cpu_profile = "default"
+    cpu_token = " cpu-legacy" if cpu_profile == "legacy" else ""
     if own_presence not in ("off", "on") or (own_presence == "on" and
             (mode != "run" or duration != 180 or passive_soft_thermal)):
         raise ValueError("own-presence requires guarded 180s run")
@@ -854,8 +856,8 @@ def main():
                         help="exact 180s full-bridges: no on-device thermal guard, nonfatal best-effort 28pct CPU cap; kernel thermal unchanged")
     parser.add_argument("--perf-profile", choices=("off", "frame", "task", "frame-task"), default="off",
                         help="full run only: bounded frame/fence/queue trace and/or task profiler; default off")
-    parser.add_argument("--cpu-profile", choices=("default", "prime-first"), default="default",
-                        help="full run only: experimental topology-aware CPU placement; default unchanged")
+    parser.add_argument("--cpu-profile", choices=("default", "prime-first", "legacy"), default="default",
+                        help="full run only: default=Prime-first (prime-first alias); legacy=previous layout")
     parser.add_argument("--own-presence", choices=("off", "on"), default="off",
                         help="opt-in kernel patch 0082; guarded 180s run only")
     parser.add_argument("--interaction-profile", choices=("off", "swipe-60s"), default="off",

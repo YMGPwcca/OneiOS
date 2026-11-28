@@ -15,7 +15,7 @@ Usage:
   bash scripts/phone/sm8850-full-takeover.sh prepare [SERIAL]
   bash scripts/phone/sm8850-full-takeover.sh rearm [SERIAL]
   bash scripts/phone/sm8850-full-takeover.sh stage-runtime [SERIAL]
-  bash scripts/phone/sm8850-full-takeover.sh run [SERIAL] --i-accept-10-minute-legacy-watchdog-risk [--duration SECONDS] [--perf-profile off|frame|task|frame-task] [--cpu-profile default|prime-first] [--own-presence off|on] [--interaction-profile off|swipe-60s]
+  bash scripts/phone/sm8850-full-takeover.sh run [SERIAL] --i-accept-10-minute-legacy-watchdog-risk [--duration SECONDS] [--perf-profile off|frame|task|frame-task] [--cpu-profile default|prime-first|legacy] [--own-presence off|on] [--interaction-profile off|swipe-60s]
 stage-runtime: root-only stage update, no build/test, no APFS rearm and no
 Framework stop; requires previously consumed Data and prebuilt 3D artifacts.
 Full-bridges experimental branch: rearm and run are explicitly gated by
@@ -75,7 +75,7 @@ if [ "$mode" = run ]; then
                 [ "$cpu_seen" = 0 ] || usage
                 cpu_seen=1
                 cpu_profile=$2
-                case "$cpu_profile" in default|prime-first) ;; *) usage ;; esac ;;
+                case "$cpu_profile" in default|prime-first|legacy) ;; *) usage ;; esac ;;
             --own-presence)
                 [ "$own_seen" = 0 ] || usage
                 own_seen=1

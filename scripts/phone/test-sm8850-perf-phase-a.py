@@ -151,7 +151,7 @@ class PhaseA(unittest.TestCase):
             phone.root.assert_not_called()
 
     def test_cpu_profile_detached_and_acknowledged(self):
-        for acknowledged in ("prime-first", "default", None):
+        for acknowledged in ("legacy", "default", None):
             with self.subTest(acknowledged=acknowledged), tempfile.TemporaryDirectory() as d, \
                     patch.object(takeover, "audit", return_value=0), patch.object(takeover, "upload", return_value=0), \
                     patch.object(takeover, "status", return_value="boot=mock\n"), \
@@ -163,21 +163,21 @@ class PhaseA(unittest.TestCase):
                 phone.root.side_effect = [subprocess.CompletedProcess([], 0, lines.encode()),
                                           subprocess.CompletedProcess([], 0, b"")]
                 rc = takeover.launch(phone, "run", Path(d), duration=180, perf_profile="frame-task",
-                                     cpu_profile="prime-first")
+                                     cpu_profile="legacy")
                 calls = [c.args[0] for c in phone.root.call_args_list]
-                if acknowledged == "prime-first":
+                if acknowledged == "legacy":
                     self.assertEqual(4, rc)
                     self.assertEqual(2, len(calls))
-                    self.assertIn("180 perf-frame-task cpu-prime-first", calls[0])
-                    self.assertIn("180 perf-frame-task cpu-prime-first", calls[1])
-                    self.assertEqual("prime-first", json.loads((Path(d) / "performance-profile.json").read_text())["preflight_cpu_profile"])
+                    self.assertIn("180 perf-frame-task cpu-legacy", calls[0])
+                    self.assertIn("180 perf-frame-task cpu-legacy", calls[1])
+                    self.assertEqual("legacy", json.loads((Path(d) / "performance-profile.json").read_text())["preflight_cpu_profile"])
                 else:
                     self.assertEqual(2, rc)
                     self.assertEqual(1, len(calls))
         with tempfile.TemporaryDirectory() as d:
             phone = Mock()
             with self.assertRaises(ValueError):
-                takeover.launch(phone, "smoke", Path(d), cpu_profile="prime-first")
+                takeover.launch(phone, "smoke", Path(d), cpu_profile="legacy")
             phone.root.assert_not_called()
 
     def test_placement_evidence_does_not_pool_cumulative_values(self):
