@@ -86,11 +86,16 @@ static int worker_child(int fd,pid_t parent)
   xhqb_worker_close(&w);
   _exit(0);
 }
-struct ownership { struct oneios_guest_launch *launch; struct xhqs_owner *peer; pid_t controls[2]; };
+struct ownership { struct oneios_guest_launch *launch; struct xhqs_owner *peer; pid_t controls[2];
+  unsigned transient,outer_transient,calls; int inject;
+};
 static int verify_owner(void *ctx,const struct oneios_thermal_identity *id)
 {
   struct ownership *o=ctx;
   if(strcmp(id->token,test_id.token))return -ESTALE;
+  o->calls++;
+  if(o->inject)return o->inject;
+  if(o->transient){o->transient--;return -EAGAIN;}
   for(unsigned i=0;i<3;i++){
     if(!oneios_guest_launch_check_tree(o->launch,o->controls,2))return 0;
     if(errno!=EAGAIN)break;
@@ -100,6 +105,7 @@ static int verify_owner(void *ctx,const struct oneios_thermal_identity *id)
 static int verify_outer(void *ctx,bool paused)
 {
   struct ownership *o=ctx;
+  if(o->outer_transient){o->outer_transient--;return -EAGAIN;}
   return paused?(o->peer->phase==XHQ_PARKED?0:-EPERM):
     (o->peer->phase==XHQ_IDLE||o->peer->phase==XHQ_DONE?0:-EPERM);
 }
@@ -193,6 +199,20 @@ int main(int argc,char **argv)
   runner.startup_only=false; // separately exercise the ordinary fixture's START
   CHECK(!xh_stock_runner_start_guest(&runner)&&peer.guest_started);
   CHECK(xh_stock_runner_start_guest(&runner)==-EINVAL);
+  // Real post-START controller path must tolerate more than the former
+  // three transient snapshots, including the outer producer proof.
+  proof.transient=8;proof.outer_transient=8;
+  CHECK(xh_stock_runner_tick(&runner)==ONEIOS_THERMAL_RUNNING);
+  CHECK(!proof.transient&&!proof.outer_transient&&!s.controller.fault);
+  // A persistent inconclusive proof never becomes success. Hard faults
+  // are not retried, and an expired verification is not a cached receipt.
+  proof.inject=-EAGAIN;
+  CHECK(runner.ops.session_verify(&runner.adapter,&s.id)==-ETIMEDOUT);
+  proof.inject=-EPERM;
+  unsigned calls=proof.calls;
+  CHECK(runner.ops.session_verify(&runner.adapter,&s.id)==-EPERM&&proof.calls==calls+1);
+  proof.inject=0;
+  CHECK(!runner.ops.session_verify(&runner.adapter,&s.id));
   put(dir,"sys/class/thermal/thermal_zone2/type","wrong-cpu\n");
   CHECK(xh_stock_runner_tick(&runner)==ONEIOS_THERMAL_FAULT_QUIESCED);
   CHECK(s.controller.fault&&s.groups.freeze_confirmed&&peer.phase==XHQ_PARKED);

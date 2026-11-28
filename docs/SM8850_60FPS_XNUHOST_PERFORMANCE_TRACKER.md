@@ -2696,3 +2696,37 @@ One UI, on-device plain tar + adb pull, SHA256/size/member validation,
 automatic offline frame report if Windows Python available, clipboard.
 Collect-only never launches. No interactive confirmation, native
 changes or thermal policy change. Windows execution remains untested.
+
+
+### 2026-11-29 — complete first boot archive: runtime proof contention
+
+Token 9385c5280c0d45e485c5228887d8b4b3, exact paired archive.
+Framework stop uptime 392, deadline 572; guarded 4 GiB lock 30343 ms,
+KGSL probe 4139 ms OK; board 435.157, CPU0 authorized 435.381.
+Launchd early boot complete 460.714, controller channel ended
+460.986 (-107). No session/ready and no complete UI evidence.
+Last owner heartbeat uptime 460, seq 429. The append-only owner log
+contains prior startup-only sample rows: do NOT attribute those to
+this session. Current roots 19254/19253; setup reconciliation succeeded;
+after START repeated MEMBER_CHANGED snapshots with live sets growing
+6 to 21 immediately preceded owner EIO (-5). This strongly implicates
+runtime verification contention, but the old collapsed controller
+result cannot uniquely identify the exact failing callback. Display
+posted scanout during boot; 6.30 posts/s final five-second window is
+not steady UI FPS. Recovery observed on new Android boot, early fault
+not expiry. No thermal-threshold cause established.
+
+Source correction: post-READY verify_session and outer_verify retry
+only EAGAIN to a 250 ms absolute per-proof budget (never beyond session
+deadline); no stale/cached proof, no acceptance on expiry, no retry
+of hard identity or actuator errors. Keep pre-READY reconciliation,
+independent controller freshness and IPC limits. E2E adds eight
+transient failures in both proof paths, persistent EAGAIN expiry,
+immediate EPERM and fresh successful recheck. Log actual current
+full-boot thermal samples, explicit controller result and per-session
+owner marker. Collector stops attributing previous owner ACKs to new
+launches. Changes only owner; preserve exact qualified XNUHost/display/
+thermal artifacts. Local host and ARM64 owner tests pending; new
+owner hash must be explicitly pinned by local package after those
+tests, not treated as already physically qualified. No change in
+thermal policy, startup quota, 180-second deadline or 600s gate.

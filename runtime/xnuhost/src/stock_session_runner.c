@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: MIT */
+#define _POSIX_C_SOURCE 200809L
 #include "stock_session_runner.h"
 #include <errno.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdio.h>
+#include <time.h>
 
 static bool same(const struct oneios_thermal_identity *a,const struct oneios_thermal_identity *b)
 {
@@ -10,26 +13,66 @@ static bool same(const struct oneios_thermal_identity *a,const struct oneios_the
     !memcmp(a->generation,b->generation,sizeof a->generation)&&
     !memcmp(a->token,b->token,sizeof a->token);
 }
-static int verify_session(void *ctx,const struct oneios_thermal_identity *id)
+/* A live launchd fork/exit burst invalidates non-atomic snapshots.
+ * Retry ONLY EAGAIN, within one short absolute proof budget. Never cache
+ * a successful proof across operations or accept an unresolved tree.
+ * Controller freshness, per-IPC deadlines and the fixed session
+ * deadline remain independent and are not extended by reconciliation. */
+#define XH_STOCK_PROOF_NS UINT64_C(250000000)
+typedef int (*proof_fn)(struct xh_stock_runner *,const void *);
+static int verify_bounded(struct xh_stock_runner *r,proof_fn check,const void *arg,const char *label)
 {
-  struct xh_stock_runner *r=ctx;
-  if(!r||!same(id,&r->session->id)||r->launch->owner_pid!=getpid()||
+  uint64_t begin,now;
+  if(!r||xhqs_now(&begin))return -EIO;
+  if(begin>=r->deadline)return -ETIMEDOUT;
+  uint64_t end=r->deadline-begin<XH_STOCK_PROOF_NS?r->deadline:begin+XH_STOCK_PROOF_NS;
+  unsigned attempts=0;
+  for(;;){
+    if(xhqs_now(&now))return -EIO;
+    if(now>=end)break;
+    int rc=check(r,arg);
+    attempts++;
+    if(xhqs_now(&now))return -EIO;
+    if(rc&&rc!=-EAGAIN){
+      fprintf(stderr,"STOCK_RUNTIME_PROOF_FAULT site=%s rc=%d attempts=%u\n",label,rc,attempts);
+      return rc;
+    }
+    if(now>=end)break;
+    if(!rc){
+      if(attempts>3)fprintf(stderr,"STOCK_RUNTIME_PROOF_RECONCILED site=%s attempts=%u elapsed_ms=%llu\n",
+        label,attempts,(unsigned long long)((now-begin)/1000000u));
+      return 0;
+    }
+    uint64_t delay=end-now;
+    if(delay>2000000u)delay=2000000u;
+    (void)nanosleep(&(struct timespec){.tv_nsec=(long)delay},NULL);
+  }
+  fprintf(stderr,"STOCK_RUNTIME_PROOF_EXPIRED site=%s attempts=%u; NOT_VERIFIED\n",label,attempts);
+  return -ETIMEDOUT;
+}
+static int session_once(struct xh_stock_runner *r,const void *arg)
+{
+  const struct oneios_thermal_identity *id=arg;
+  if(!id||!same(id,&r->session->id)||r->launch->owner_pid!=getpid()||
      r->launch->groups!=&r->session->groups||r->launch->phase!=ONEIOS_LAUNCH_RELEASED||
      r->peer->peer.pid!=r->launch->root[ONEIOS_GUEST_XNUHOST].pid)return -ESTALE;
-  // Cross-hierarchy snapshots can race ordinary guest task creation.
-  // Retry a few times without modifying membership or treating drift
-  // as a successful verification. The external owner still proves
-  // descendants that might have escaped BOTH groups.
-  for(unsigned i=0;i<3;i++){
-    if(!oneios_guest_launch_check_roots(r->launch))return r->verify(r->ctx,id);
-    if(errno!=EAGAIN)return -EPERM;
+  if(oneios_guest_launch_check_roots(r->launch)){
+    int saved=errno;
+    return saved?-saved:-EIO;
   }
-  return -EPERM;
+  return r->verify(r->ctx,id);
+}
+static int verify_session(void *ctx,const struct oneios_thermal_identity *id)
+{
+  return verify_bounded(ctx,session_once,id,"session");
+}
+static int outer_once(struct xh_stock_runner *r,const void *arg)
+{
+  return r->outer(r->ctx,*(const bool *)arg);
 }
 static int outer_verify(void *ctx,bool parked)
 {
-  struct xh_stock_runner *r=ctx;
-  return r->outer(r->ctx,parked);
+  return verify_bounded(ctx,outer_once,&parked,"outer");
 }
 static bool reader_ok(const struct xh_stock_reader *a,const struct oneios_thermal_identity *id,
     enum xh_stock_sample_kind kind)
@@ -96,6 +139,11 @@ enum oneios_thermal_result xh_stock_runner_tick(struct xh_stock_runner *r)
     r->last=oneios_stock_session_activate_held_sample(r->session,&r->ops,&r->adapter,s,n,
         r->startup_hard,r->startup_paused);
   }else r->last=oneios_stock_session_tick_sample(r->session,s,n);
+  if(r->last!=ONEIOS_THERMAL_RUNNING&&r->last!=ONEIOS_THERMAL_PAUSED){
+    if(s)fprintf(stderr,"STOCK_RUNTIME_TICK_FAULT result=%d sample_seq=%llu sample_ms=%llu cpu_mc=%d gpu_mc=%d ddr_mc=%d severity=%d\n",
+       r->last,(unsigned long long)s->seq,(unsigned long long)s->ms,s->cpu_mc,s->gpu_mc,s->ddr_mc,n?n->severity:-1);
+    else fprintf(stderr,"STOCK_RUNTIME_TICK_FAULT result=%d raw_sample=UNAVAILABLE\n",r->last);
+  }
   return r->last;
 }
 

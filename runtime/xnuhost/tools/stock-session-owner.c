@@ -196,9 +196,10 @@ static int sample_setup(struct owner *o,uint64_t end,bool request_native)
  * It cannot certify an already executing syscall or a GPU drain. */
 static void qualification_sample(struct owner *o,const struct oneios_thermal_sample *s,int severity)
 {
-    if(!o->startup_only||!s->seq||(o->log_ms&&s->ms-o->log_ms<1000))return;
+    if(!s->seq||(o->log_ms&&s->ms-o->log_ms<1000))return;
     o->log_ms=s->ms;
-    fprintf(stderr,"STOCK_STARTUP_SAMPLE ms=%llu cpu_mc=%d gpu_mc=%d ddr_mc=%d battery_dc=%d lrp_dc=%d ap_dc=%d severity=%d quota_pct=%u ready=%d\n",
+    fprintf(stderr,"STOCK_%s_SAMPLE ms=%llu cpu_mc=%d gpu_mc=%d ddr_mc=%d battery_dc=%d lrp_dc=%d ap_dc=%d severity=%d quota_pct=%u ready=%d\n",
+      o->startup_only||!o->ready?"STARTUP":"RUNTIME",
       (unsigned long long)s->ms,s->cpu_mc,s->gpu_mc,s->ddr_mc,s->battery_dc,s->lrp_dc,s->board_ap_dc,
       severity,o->session.groups.cpu_pct,(int)o->ready);
 }
@@ -252,7 +253,10 @@ static int admitted_deadline(struct owner *o)
 static int verify_tree(struct owner *o)
 {
     pid_t controls[]={o->raw.child,o->native.child};
-    for(unsigned attempt=0;attempt<3;attempt++){
+    // Pre-READY uses the existing bounded reconciliation loop. Once
+    // READY, the runner owns the absolute per-proof retry budget.
+    unsigned attempts=o->ready?1u:3u;
+    for(unsigned attempt=0;attempt<attempts;attempt++){
         if(!oneios_guest_launch_check_tree(&o->launch,controls,2))return 0;
         int saved=errno;
         if(saved!=EAGAIN){
@@ -474,11 +478,13 @@ static int drive(struct owner *o,unsigned pct)
         uint64_t now;
         if(xhqs_now(&now)||now>=o->deadline||!current(o))return 0;
         enum oneios_thermal_result r=xh_stock_runner_tick(&o->runner);
-        if(r!=ONEIOS_THERMAL_RUNNING&&r!=ONEIOS_THERMAL_PAUSED)return -EIO;
+        if(r!=ONEIOS_THERMAL_RUNNING&&r!=ONEIOS_THERMAL_PAUSED){
+            fprintf(stderr,"STOCK_OWNER_CONTROLLER_RESULT=%d\n",r);return -EIO;
+        }
         if(heartbeat(o,r==ONEIOS_THERMAL_PAUSED?"paused":"running",&o->session.controller.last))return -ESTALE;
+        qualification_sample(o,&o->session.controller.last,
+            o->runner.native_valid?o->runner.native_cache.severity:-1);
         if(o->startup_only){
-            qualification_sample(o,&o->session.controller.last,
-                o->runner.native_valid?o->runner.native_cache.severity:-1);
             if(o->peer.guest_started)return -EPROTO;
             if(!reported){
                 fprintf(stderr,"STOCK_STARTUP_BOARD_READY=PASS; CPU0=NOT_STARTED; controller=%s\n",
@@ -548,6 +554,8 @@ int main(int argc,char **argv)
     if(o.ctl>=0)o.startup_only=ctl_is(&o,"framework.stock-profile","startup-v1");
     if(o.ctl<0||fstat(o.ctl,&st)||st.st_uid!=0||(st.st_mode&0022)||
        !current(&o)||!ctl_is(&o,"framework.stock-budget",argv[5])){cleanup(&o);return 2;}
+    fprintf(stderr,"STOCK_OWNER_SESSION_BEGIN token=%s boot=%s profile=%s\n",
+        o.id.token,o.id.boot,o.startup_only?"startup-v1":"ui-v1");
     int rc=drive(&o,(unsigned)pct);
     if(rc&&current(&o)){
         char b[64];snprintf(b,sizeof b,"owner-fault %d\n",rc);

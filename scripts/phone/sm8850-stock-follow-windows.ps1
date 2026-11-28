@@ -127,7 +127,17 @@ echo "CURRENT_BOOT=$boot"
 echo "SESSION_BOOT=$old"
 echo "RETURN_OUTCOME=$(cat return.outcome 2>/dev/null || true)"
 echo "OWNER_FAULT=$(cat control/stock.owner.fault 2>/dev/null || true)"
-if grep -qF 'STOCK_OWNER_GUEST_START=ACK' stock-owner.log 2>/dev/null; then echo CPU0_START=ACK; fi
+# The legacy owner log is append-only across sessions. Do not report a
+# prior owner's ACK for this launch. The paired xnuhost log is exact.
+if grep -qF 'STOCK_GUEST_START=AUTHORIZED_BY_CONTROLLER' session/xnuhost.log 2>/dev/null; then
+    echo CPU0_START=OBSERVED
+fi
+if awk -v tok="$token" -v old="$old" '
+    $0=="STOCK_OWNER_SESSION_BEGIN token="tok" boot="old" profile=ui-v1" {active=1;next}
+    /^STOCK_OWNER_SESSION_BEGIN / {active=0}
+    active && /^STOCK_OWNER_GUEST_START=ACK$/ {ack=1}
+    END {exit !ack}
+' stock-owner.log 2>/dev/null; then echo CURRENT_OWNER_START=ACK; fi
 if [ -f session/ready ]; then echo GUEST_READY=YES; else echo GUEST_READY=NO; fi
 '@
 $r=Capture 130 "shell -T `"su -c 'timeout -k 5 120 /system/bin/sh -s $Token $SessionBoot $Nonce'`"" $Collect 'collection'

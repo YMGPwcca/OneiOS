@@ -17,8 +17,8 @@ common=(-std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -pt
   -I"$R/runtime/loader/include" -I"$R/runtime/bridges/include"
   -I"$R/runtime/bridges/encoder" -I"$R/drivers/bridge" -I"$R/drivers/camera")
 export ASAN_OPTIONS=detect_leaks=0
-case "${1:-}" in ""|--owner-only) ;; *) exit 2 ;; esac
-if [ "${1:-}" != --owner-only ]; then
+case "${1:-}" in ""|--owner-only|--owner-no-xnuhost) ;; *) exit 2 ;; esac
+if [ -z "${1:-}" ]; then
 echo "===== SUPERVISOR / BOARD REGRESSION ====="
 make -C "$R/runtime/xnuhost" -j"${JOBS:-8}" \
   build/host/test_quiesce_supervisor build/host/test_quiesce_board \
@@ -69,7 +69,7 @@ put("sys/class/power_supply/battery/lrp", "300\n")
 put("sys/class/sec/sec-ap-thermistor/temperature", "400\n")
 PY
 "$D/e2e" "$D/raw"
-if [ "${1:-}" = --owner-only ]; then
+if [ "${1:-}" = --owner-only ] || [ "${1:-}" = --owner-no-xnuhost ]; then
     echo "===== PRE-READY SETUP IPC ====="
     make -C "$R/runtime/xnuhost" build/host/test_stock_setup_ipc
     "$R/runtime/xnuhost/build/host/test_stock_setup_ipc"
@@ -77,6 +77,15 @@ if [ "${1:-}" = --owner-only ]; then
     bash -n "$R/app/switcher/assets/oneios_switch.sh"
     bash -n "$R/runtime/build.sh"
     NDK="${ANDROID_NDK_ROOT:-${NDK:-$HOME/Android/Sdk/ndk/28.2.13676358}}"
+    if [ "${1:-}" = --owner-no-xnuhost ]; then
+        make -C "$R/runtime/xnuhost" -j"${JOBS:-8}" NDK="$NDK" \
+            build/host/oneios-stock-session build/android/oneios-stock-session
+        "$R/runtime/xnuhost/build/host/oneios-stock-session" --build-info
+        sha256sum "$R/runtime/xnuhost/build/android/oneios-stock-session"
+        echo "STOCK_OWNER_RETRY_OFFLINE=PASS DEVICE_ACCESS=NONE XNUHOST_BUILD=NONE"
+        echo "EVIDENCE=$D"
+        exit 0
+    fi
     test -f "$R/external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c"
     make -C "$R/runtime/xnuhost" -j"${JOBS:-8}" NDK="$NDK" \
         build/host/oneios-stock-session build/android/oneios-stock-session \
