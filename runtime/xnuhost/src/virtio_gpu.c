@@ -300,16 +300,25 @@ static uint64_t flush_now_us(void)
   return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
 }
 
-static void flush_note(uint64_t took, uint64_t bytes)
+// Share the monotonic start/end with the trace; distinguish guest blob
+// damage from the helper's granted ANativeWindow rectangle.
+static void flush_note(uint64_t start_ns, uint64_t end_ns, uint64_t bytes, bool valid, bool full)
 {
-  static uint64_t since, n, sum, max, total;
-  uint64_t now = flush_now_us();
-  if (!since) since = now;
+  static uint64_t since, n, sum, max, total, full_n, partial_n, invalid_n;
+  if (!start_ns || end_ns < start_ns) return;
+  uint64_t now = end_ns / 1000u, took = (end_ns - start_ns) / 1000u;
+  if (!since) since = start_ns / 1000u;
   n++; sum += took; total += bytes; if (took > max) max = took;
-  if (now - since >= 10000000u) {
+  if (!valid) invalid_n++;
+  else if (full) full_n++;
+  else partial_n++;
+  if (now >= since && now - since >= 10000000u) {
     LOGI("display: %llu s: flushes %llu, copy mean %llu us max %llu us (%llu MiB)", (unsigned long long)((now - since) / 1000000u),
          (unsigned long long)n, (unsigned long long)(sum / n), (unsigned long long)max, (unsigned long long)(total >> 20));
-    since = now; n = sum = max = total = 0;
+    LOGI("display-damage: mono_ms=%llu window_ms=%llu blob_full=%llu blob_partial=%llu blob_invalid_or_empty=%llu",
+         (unsigned long long)(now/1000u),(unsigned long long)((now-since)/1000u),
+         (unsigned long long)full_n,(unsigned long long)partial_n,(unsigned long long)invalid_n);
+    since = now; n = sum = max = total = full_n = partial_n = invalid_n = 0;
   }
 }
 
@@ -353,8 +362,8 @@ static uint32_t flush_blob(gpu_state *g, const blob *b, const gpu_rect *rect)
   // A half-float scanout is 8 bytes a pixel in the guest; the display's pixels are d->format's (display-format=).
   uint32_t status = RESP_OK_NODATA;
   const bool trace_scanout = xh_display_trace_enabled() && w && hgt;
-  const uint64_t scanout_start_ns = trace_scanout ? scanout_now_ns() : 0;
-  uint64_t t0 = flush_now_us();
+  const uint64_t copy_start_ns = scanout_now_ns();
+  const uint64_t scanout_start_ns = trace_scanout ? copy_start_ns : 0;
   unsigned seg = 0, gbpp = format_bpp(g->scan.format), dformat = display_format(), dbpp = xh_pixels_bpp(dformat);
   uint64_t seg_start = 0;                            // the blob offset at which entries[seg] begins
   // A same-layout, full-width unpadded rectangle is one logical span,
@@ -400,8 +409,11 @@ static uint32_t flush_blob(gpu_state *g, const blob *b, const gpu_rect *rect)
       at += n; left -= n;
     }
   }
-  const uint64_t scanout_copied_ns = trace_scanout ? scanout_now_ns() : 0;
-  flush_note(flush_now_us() - t0, (uint64_t)w * hgt * gbpp);
+  const uint64_t copy_end_ns = scanout_now_ns();
+  const uint64_t scanout_copied_ns = trace_scanout ? copy_end_ns : 0;
+  flush_note(copy_start_ns, copy_end_ns, (uint64_t)w * hgt * gbpp,
+             status == RESP_OK_NODATA && w && hgt,
+             rect->x == 0 && rect->y == 0 && w == d->width && hgt == d->height);
   if (status == RESP_OK_NODATA && w && hgt) {
     frame_shown(g, b->entries, b->nentries);     // first: session/ready before the helper is told of the frame
     const struct xh_frame_scanout sample = {

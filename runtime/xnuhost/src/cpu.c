@@ -30,6 +30,7 @@ unsigned xh_gpu_vcpu_boost;
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include "timer_program.h"
+#include "tick_scale.h"
 
 #define SIG_KICK  (SIGRTMIN + 1)      // another thread raised this CPU's interrupt line
 #define SIG_TIMER (SIGRTMIN + 2)      // this CPU's timer is due
@@ -129,7 +130,7 @@ void xh_cpu_timer_set(xh_vcpu *v, uint64_t deadline)
   }
   // Counter ticks to nanoseconds without overflow for any realistic deadline.
   uint64_t hz = g_info.timebase_hz, ticks = deadline - now;
-  uint64_t ns = ticks / hz * 1000000000ull + ticks % hz * 1000000000ull / hz;
+  uint64_t ns = xh_ticks_to_ns(ticks, hz);
   spec.it_value.tv_sec = (time_t)(ns / 1000000000ull);
   spec.it_value.tv_nsec = (long)(ns % 1000000000ull) + 1;
   if (spec.it_value.tv_nsec >= 1000000000l) { spec.it_value.tv_sec++; spec.it_value.tv_nsec -= 1000000000l; }

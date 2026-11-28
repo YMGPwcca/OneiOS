@@ -85,6 +85,7 @@ struct xs_trap_page {
 // did, in the same order (host-overhead, 2026-11-15). Returns 1 and rewrites `last` when they join, else 0:
 //   map + map     adjacent VA/file ranges with the same protection, in either direction: one longer map;
 //                 the same range again: the later map (MAP_FIXED replaces);
+//                 a contained, identical translation: keep the existing larger map;
 //   unmap + unmap adjacent or overlapping ranges: one unmap of both;
 //   unmap + map   of the same range: the map alone (MAP_FIXED replaces the old mapping in one step);
 //   map + unmap   of the same range: the unmap alone (nothing ran between them that could use the map).
@@ -95,6 +96,15 @@ static inline int xs_queue_join(struct xs_op *last, const struct xs_op *op)
   const int same = last->va == op->va && last->size == op->size;
   if (op->op == XS_OP_MAP && last->op == XS_OP_MAP) {
     if (same) { *last = *op; return 1; }
+    // Only discard a redundant subset of the immediately preceding
+    // pending map. No new coverage, no reordering, no change to backing
+    // or protection; overlapping extensions still stay separate.
+    if (last->prot == op->prot && op->va >= last->va) {
+      uint64_t delta = op->va - last->va;
+      if (delta <= last->size && op->size <= last->size - delta &&
+          delta <= UINT64_MAX - last->offset && last->offset + delta == op->offset)
+        return 1;
+    }
     if (last->prot == op->prot && end == op->va && last->offset + last->size == op->offset) { last->size += op->size; return 1; }
     // Descending fills are contiguous too. Only combine immediately adjacent
     // non-overlapping ranges of the same file and protection; never reorder

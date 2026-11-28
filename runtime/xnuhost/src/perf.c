@@ -8,6 +8,7 @@
 // A step is a histogram of nanoseconds with four buckets per power of two, so a quantile is good to 19%.
 #define _GNU_SOURCE
 #include "xnuhost.h"
+#include "tick_scale.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,7 +59,7 @@ uint64_t xh_hist_quantile(const xh_hist *h, double q)
 uint64_t xh_ticks_ns(uint64_t ticks)
 {
   uint64_t hz = g_info.timebase_hz ? g_info.timebase_hz : xh_counter_hz();
-  return ticks / hz * 1000000000ull + ticks % hz * 1000000000ull / hz;
+  return xh_ticks_to_ns(ticks, hz);
 }
 
 xh_perf *xh_perf_self(void)

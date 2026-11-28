@@ -7,6 +7,7 @@
 #include "stock_session_runner.h"
 #include "stock_hal.h"
 #include "stock_setup_reconcile.h"
+#include "stock_cpu_stat.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -194,6 +195,41 @@ static int sample_setup(struct owner *o,uint64_t end,bool request_native)
  * the explicitly qualified initial demand before the full controller.
  * Valid severe heat holds new setup work at cooperative checkpoints.
  * It cannot certify an already executing syscall or a GPU drain. */
+// Read the already-open private CPU leaf, not a guessed path.
+// Measurement only: failure cannot change the controller's policy.
+static void cpu_stat_sample(struct owner *o)
+{
+    if (!o->ready || o->session.groups.cpu < 0) return;
+    char buf[1024];
+    size_t used = 0;
+    int fd = openat(o->session.groups.cpu, "cpu.stat", O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    bool ok = fd >= 0;
+    if (ok) {
+        while (used < sizeof(buf)-1) {
+            ssize_t n = read(fd, buf+used, sizeof(buf)-1-used);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) { ok = false; break; }
+            if (!n) break;
+            used += (size_t)n;
+        }
+        close(fd);
+    }
+    if (used == sizeof(buf)-1 || memchr(buf, 0, used)) ok = false;
+    buf[used] = 0;
+    struct xh_stock_cpu_stat stat = {0};
+    ok = ok && xh_stock_cpu_stat_parse(buf, &stat);
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return;
+    unsigned long long ms = (unsigned long long)ts.tv_sec*1000u + (unsigned long long)ts.tv_nsec/1000000u;
+    if (!ok) {
+        fprintf(stderr,"STOCK_CFS_SAMPLE mono_ms=%llu valid=0 quota_pct=%u\n",
+                ms,o->session.groups.cpu_pct);
+        return;
+    }
+    fprintf(stderr,"STOCK_CFS_SAMPLE mono_ms=%llu valid=1 quota_pct=%u nr_periods=%llu nr_throttled=%llu throttled_time_ns=%llu\n",
+            ms,o->session.groups.cpu_pct,(unsigned long long)stat.nr_periods,
+            (unsigned long long)stat.nr_throttled,(unsigned long long)stat.throttled_time);
+}
 static void qualification_sample(struct owner *o,const struct oneios_thermal_sample *s,int severity)
 {
     if(!s->seq||(o->log_ms&&s->ms-o->log_ms<1000))return;
@@ -202,6 +238,7 @@ static void qualification_sample(struct owner *o,const struct oneios_thermal_sam
       o->startup_only||!o->ready?"STARTUP":"RUNTIME",
       (unsigned long long)s->ms,s->cpu_mc,s->gpu_mc,s->ddr_mc,s->battery_dc,s->lrp_dc,s->board_ap_dc,
       severity,o->session.groups.cpu_pct,(int)o->ready);
+    cpu_stat_sample(o);
 }
 static int setup_reduce(struct owner *o)
 {
