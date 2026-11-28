@@ -33,6 +33,15 @@ class Tests(unittest.TestCase):
         r=present(sf(a)+sf("1 1020000000 2\n1 1040000000 2",rc=1),META,{"start_ms":0,"end_ms":5000})
         self.assertEqual(r["all_observed"]["gaps"],0)
         self.assertEqual(r["status"],"UNAVAILABLE")
+    def test_panel_observations(self):
+        from sm8850_stock_perf_evidence import panel_observations
+        p = f"PANEL_SAMPLE token={TOKEN} boot={BOOT} uptime_s=42 ready=1 brightness=22 actual_brightness=NA max_brightness=12750 bl_power=0"
+        probe = f"SF_PROBE token={TOKEN} boot={BOOT} uptime_s=42 list_rc=0 exact_matches=0"
+        r = panel_observations(p+"\n"+p.replace(TOKEN,"b"*32)+"\n"+probe,META)
+        self.assertEqual(len(r["samples"]),1)
+        self.assertEqual(r["samples"][0]["brightness"],22)
+        self.assertNotIn("actual_brightness",r["samples"][0])
+        self.assertEqual(r["sf_probes"][0]["exact_matches"],0)
     def test_manual_proxy(self):
         host="[ 2.000] xnuhost I input: touch: 15 frames in 1000 ms, 1 contact\n[ 9.000] xnuhost I input: touch: 12 frames in 1000 ms, 1 contact"
         display="oneios-display: perf: mono_ms=7000 window_ms=5000 posts=100 active_cadence=27.38 active_gaps=99 active_over_60=60 active_over_120=80"

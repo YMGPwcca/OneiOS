@@ -166,6 +166,20 @@ def lifecycle(host):
                 series[key].append({"mono_ms":round(float(stamp[1])*1000),"value":int(match[1])})
     return {"series":series,"scope":"observed snapshots; no allocation ownership or leak attribution"}
 
+def panel_observations(log, meta):
+    token, boot = meta.get("launch_id"), meta.get("boot_id")
+    rows, probes = [], []
+    if token and boot:
+        for line in (log or "").splitlines():
+            for kind, dest in (("PANEL_SAMPLE", rows), ("SF_PROBE", probes)):
+                prefix = f"{kind} token={token} boot={boot} "
+                if line.startswith(prefix):
+                    fields = ints(line[len(prefix):])
+                    if "uptime_s" in fields:
+                        dest.append(fields)
+    return {"samples": rows, "sf_probes": probes,
+            "scope": "read-only sysfs/SurfaceFlinger samples; uptime is boottime, not frame CLOCK_MONOTONIC; no optical proof"}
+
 def analyze(host, display, owner, sf, meta):
     rows = []
     for line in display.splitlines():
@@ -181,5 +195,6 @@ def analyze(host, display, owner, sf, meta):
     damage=[ints(line) for line in host.splitlines() if "display-damage:" in line]
     return {"cfs":cfs(owner,meta,rows),"manual_interaction":touch,
             "surfaceflinger_present":present(sf,meta,touch),
+            "panel_observations":panel_observations(sf,meta),
             "blob_damage_windows":damage, "memory_lifecycle":lifecycle(host),
             "acceptance":"NOT_QUALIFIED_60FPS"}

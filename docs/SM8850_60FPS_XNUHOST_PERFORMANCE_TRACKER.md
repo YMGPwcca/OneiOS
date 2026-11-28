@@ -2925,3 +2925,38 @@ guest services, and do not alter fence behavior without causal evidence.
 No assertion of measured improvement or stable 60 FPS. Subsequent
 explicit 180s candidate trial is experimental; independent hardware
 watchdog and hard hot-quiesce qualification remain open.
+
+
+### 2026-11-29 — candidate local CI passed, physical black-screen observation
+
+OneiOS a124c0a / OneOS f4d446e, launch
+2ae70a6b19524579aaa84a0f38b3df86, archive SHA256
+ecbf9f392fc3501fd31fc0204fd8fc2eb0b28e3bead698b3b6d108b130afe9d8.
+Local regression 106193, XNUHost 19872, timer 14028, owner E2E 84,
+setup IPC 33, loader 180, Python fixtures and ARM64 build passed;
+QEMU process_vm and real udmabuf tests skipped. Native XNUHost
+b45e19b2130dd0ec3de34b7a225c950ea1fa7802df899fd7dcd07a11ca0ad535,
+owner 018f3a934c6f3dadfab5984a8f3b70c77aecab4ffc7d6e21a3410f371e5ff5be.
+CPU0 1967.960 mono, guest content-ready 1999.064 mono, 722 helper
+posts in 34 reported windows, no post/copy errors, owner exit 0,
+deadline return 5525 boottime, no owner fault. Operator observed
+black screen; cannot certify physical visible UI or compare against
+the earlier 16-action workload. Only five touch bursts in this log.
+Panel's saved brightness 22/12750, guest initial 10/255; previous
+visible manual trial had 194/12750 and 31/255. Brightness bridge
+only substitutes a start level when saved==0. A low but nonzero
+level is a plausible cause, not proof; no actual_brightness sample
+or SurfaceFlinger latency archive. Previous noninteractive boot
+also used 22/12750 and was not visually observed.
+Current-session raw peaks CPU/GPU/DDR 68.5/49.4/49.8 C,
+severity 0; 119 valid CFS samples, first-to-last delta 6727 periods,
+913 throttled, 25.836721020 s aggregate throttled time. No increment
+after sample mono_ms=2024269; not a per-frame or wall stall metric.
+Preserve all candidate binaries/policy. Repeat with manually visible
+One UI brightness and adaptive brightness off, exact runtime pin,
+fresh Data and same 180s admission. New host-only repeat package
+runs parser tests, verifies existing bundle and all installed native
+hashes, uploads no replacement runtime. Read-only panel readbacks
+and SF probe status in exact-token archive; no screenshots, no
+brightness writes or deadline change. No further build for this
+repeat; new observer path still needs Windows/device validation.

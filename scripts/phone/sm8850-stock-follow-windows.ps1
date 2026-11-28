@@ -42,9 +42,9 @@ echo "fault=$(cat "$C/stock.owner.fault" 2>/dev/null)"
 echo "heartbeat=$(cat "$C/stock.owner.heartbeat" 2>/dev/null)"
 if [ -f "$S/session/ready" ]; then echo ready=1; else echo ready=0; fi
 if [ -f "$S/session/stock.setup-ready" ]; then echo board_hint=1; else echo board_hint=0; fi
-# Optional read-only compositor observation during the existing poll.
-# Never clear history, sample another boot, or select an ambiguous layer.
-if [ "$#" = 2 ] && [ -f "$S/session/ready" ] &&
+# Optional, read-only panel/compositor observations, in the existing poll.
+# Keep evidence even if the vendor service or exact layer is unavailable.
+if [ "$#" = 2 ] &&
    [ "$(cat "$C/framework.launch" 2>/dev/null)" = "$1" ] &&
    [ "$(cat /proc/sys/kernel/random/boot_id)" = "$2" ]; then
     now=$(cut -d. -f1 /proc/uptime)
@@ -54,15 +54,34 @@ if [ "$#" = 2 ] && [ -f "$S/session/ready" ] &&
         dir="$S/launches/$1"
         file="$dir/sf-present.log"
         if [ -d "$dir" ] && [ ! -L "$dir" ] && [ ! -L "$file" ]; then
-          layer=$(timeout -k 1 2 dumpsys -t 1 SurfaceFlinger --list 2>/dev/null |
-                  grep -E '^OneiOS display(#[0-9]+)?$')
-          if [ -n "$layer" ] && [ "$(printf '%s\n' "$layer" | wc -l)" = 1 ]; then
-            umask 077
-            {
-              printf 'SF_BEGIN token=%s boot=%s layer=%s\n' "$1" "$2" "$layer"
-              timeout -k 1 2 dumpsys -t 1 SurfaceFlinger --latency "$layer" 2>/dev/null
-              printf 'SF_END rc=%s\n' "$?"
-            } >> "$file"
+          umask 077
+          panel=/sys/class/backlight/panel0-backlight
+          read_num() {
+            v=$(cat "$panel/$1" 2>/dev/null)
+            case "$v" in ''|*[!0-9]*) printf 'NA';; *) printf '%s' "$v";; esac
+          }
+          ready=0
+          [ ! -f "$S/session/ready" ] || ready=1
+          printf 'PANEL_SAMPLE token=%s boot=%s uptime_s=%s ready=%s brightness=%s actual_brightness=%s max_brightness=%s bl_power=%s\n' \
+            "$1" "$2" "$now" "$ready" "$(read_num brightness)" "$(read_num actual_brightness)" \
+            "$(read_num max_brightness)" "$(read_num bl_power)" >> "$file"
+          if [ "$ready" = 1 ]; then
+            listed=$(timeout -k 1 2 dumpsys -t 1 SurfaceFlinger --list 2>/dev/null)
+            list_rc=$?
+            layer=$(printf '%s\n' "$listed" | grep -E '^OneiOS display(#[0-9]+)?$')
+            count=$(printf '%s\n' "$layer" | grep -c .)
+            printf 'SF_PROBE token=%s boot=%s uptime_s=%s list_rc=%s exact_matches=%s\n' \
+              "$1" "$2" "$now" "$list_rc" "$count" >> "$file"
+            if [ "$list_rc" = 0 ] && [ "$count" = 1 ]; then
+              {
+                printf 'SF_BEGIN token=%s boot=%s layer=%s\n' "$1" "$2" "$layer"
+                timeout -k 1 2 dumpsys -t 1 SurfaceFlinger --latency "$layer" 2>/dev/null
+                printf 'SF_END rc=%s\n' "$?"
+              } >> "$file"
+            else
+              printf '%s\n' "$listed" | grep -E '^OneiOS display' |
+                head -n 12 | cut -c 1-240 | sed 's/^/SF_LAYER_CANDIDATE /' >> "$file"
+            fi
           fi
         fi
       fi ;;
