@@ -169,7 +169,7 @@ install_stage() {
 
 case "$operation" in
     install|upgrade) install_stage; exit ;;
-    probe|prepare|rearm-data|upgrade-runtime|upgrade-kernel|prune-retired-data) ;;
+    probe|prepare|rearm-data|upgrade-runtime|upgrade-stock-runtime|upgrade-kernel|prune-retired-data) ;;
     *) fail "unknown staging operation" ;;
 esac
 
@@ -180,7 +180,17 @@ esac
 # untouched, so a separate rearm-data is still required for the next launch.
 # BEGIN SM8850_NATIVE_RUNTIME_UPGRADE
 upgrade_native_runtime() {
-    install_stage
+    stock_runtime=0
+    if [ "$operation" = upgrade-stock-runtime ]; then
+        stock_runtime=1
+        # Refresh the boot-pinned manifest and source switcher in the
+        # existing rollback-preserving install path. No watchdog swap.
+        operation=upgrade
+        install_stage
+        operation=upgrade-stock-runtime
+    else
+        install_stage
+    fi
     [ -f "$stage/data.consumed" ] && [ ! -L "$stage/data.consumed" ] &&
         [ "$(stat -c '%u:%a:%h' "$stage/data.consumed")" = 0:600:1 ] ||
         fail "native upgrade requires already-consumed one-shot Data (rearm separately)"
@@ -194,32 +204,52 @@ upgrade_native_runtime() {
         [ -d "$stage/runtime/bin" ] && root_dir "$stage/runtime/bin" &&
         [ ! -L "$stage/runtime.sha256" ] && [ -f "$stage/runtime.sha256" ] ||
         fail "existing runtime stage is not trusted"
+    names="xnuhost oneios-display oneios-display.dex liboneios-display.so"
+    expected_count=4
+    if [ "$stock_runtime" = 1 ]; then
+        names="$names oneios-stock-session thermalctl"
+        expected_count=6
+    fi
     [ -f "$incoming/native.sha256" ] && [ ! -L "$incoming/native.sha256" ] &&
-        [ "$(wc -l < "$incoming/native.sha256")" -eq 4 ] &&
+        [ "$(wc -l < "$incoming/native.sha256")" -eq "$expected_count" ] &&
         [ "$(wc -l < "$stage/runtime.sha256")" -eq 4 ] ||
-        fail "runtime upgrade requires four complete native hashes"
+        fail "runtime upgrade requires complete native hashes and original four-file runtime"
+    # Revalidate the entire previous runtime before adding files. The
+    # stock upgrade is a one-time operation, not an unverified overwrite.
+    for name in xnuhost oneios-display oneios-display.dex liboneios-display.so; do
+        old="$stage/runtime/bin/$name"
+        installed=$(awk -v n="bin/$name" '$2 == n && length($1) == 64 {print $1}' "$stage/runtime.sha256")
+        case "$installed" in ''|*[!0-9a-f]*) fail "invalid installed digest: $name" ;; esac
+        [ "${#installed}" = 64 ] && [ -f "$old" ] && [ ! -L "$old" ] &&
+            [ "$(stat -c '%u:%h' "$old")" = 0:1 ] &&
+            [ "$(hash_of "$old")" = "$installed" ] ||
+            fail "old runtime integrity failure: $name"
+    done
+    if [ "$stock_runtime" = 1 ]; then
+        for name in oneios-stock-session thermalctl; do
+            [ ! -e "$stage/runtime/bin/$name" ] && [ ! -L "$stage/runtime/bin/$name" ] ||
+                fail "unexpected existing stock binary: $name"
+        done
+        [ "$(find "$stage/runtime" -type f | wc -l)" -eq 4 ] &&
+            [ -z "$(find "$stage/runtime" -type l -print -quit)" ] ||
+            fail "unexpected runtime contents; preserve and inspect"
+    fi
     mkdir -m 700 "$incoming/runtime-next" "$incoming/runtime-next/bin" ||
         fail "cannot allocate replacement native runtime"
     : > "$incoming/runtime-next.sha256"
-    for name in xnuhost oneios-display oneios-display.dex liboneios-display.so; do
+    for name in $names; do
         source="$incoming/native/$name"
         old="$stage/runtime/bin/$name"
         dest="$incoming/runtime-next/bin/$name"
         [ -f "$source" ] && [ ! -L "$source" ] &&
             [ "$(stat -c %s "$source")" -ge 256 ] ||
             fail "invalid incoming native artifact: $name"
-        [ -f "$old" ] && [ ! -L "$old" ] && [ "$(stat -c %h "$old")" = 1 ] ||
-            fail "untrusted installed native artifact: $name"
         expected=$(awk -v n="$name" '$2 == n && length($1) == 64 {print $1}' "$incoming/native.sha256")
-        installed=$(awk -v n="bin/$name" '$2 == n && length($1) == 64 {print $1}' "$stage/runtime.sha256")
-        case "$expected:$installed" in *[!0-9a-f:]*|'':*|*:'') fail "invalid native digest entry: $name" ;; esac
-        [ "${#expected}" = 64 ] && [ "${#installed}" = 64 ] ||
-            fail "duplicate or truncated native digest entry: $name"
-        [ "$(hash_of "$source")" = "$expected" ] &&
-            [ "$(hash_of "$old")" = "$installed" ] ||
-            fail "native source or installed runtime hash mismatch: $name"
+        case "$expected" in ''|*[!0-9a-f]*) fail "invalid native digest entry: $name" ;; esac
+        [ "${#expected}" = 64 ] && [ "$(hash_of "$source")" = "$expected" ] ||
+            fail "native source hash mismatch: $name"
         perm=400
-        case "$name" in xnuhost|oneios-display) perm=700 ;; esac
+        case "$name" in xnuhost|oneios-display|oneios-stock-session|thermalctl) perm=700 ;; esac
         install -m "$perm" "$source" "$dest" ||
             fail "cannot install replacement native artifact: $name"
         [ "$(hash_of "$dest")" = "$expected" ] ||
@@ -228,6 +258,12 @@ upgrade_native_runtime() {
             fail "cannot record replacement native digest"
         printf 'NATIVE_RUNTIME_SHA256=%s:%s\n' "$name" "$expected"
     done
+    if [ "$stock_runtime" = 1 ]; then
+        grep -Fq 'STOCK_GUEST_START=AUTHORIZED_BY_CONTROLLER' "$incoming/runtime-next/bin/xnuhost" ||
+            fail "missing stock startup integration marker"
+        "$incoming/runtime-next/bin/oneios-stock-session" --build-info |
+            grep -q 'SM8850_STOCK_OWNER_ABI=1' || fail "stock owner ABI mismatch"
+    fi
     [ ! -e "$stage/image.ready.runtime-pending" ] &&
         [ ! -L "$stage/image.ready.runtime-pending" ] ||
         fail "previous interrupted native runtime upgrade: manual recovery required"
@@ -255,10 +291,13 @@ upgrade_native_runtime() {
         fail "cannot re-enable stage after native runtime upgrade"
     echo "NATIVE_RUNTIME_UPGRADE=PASS_BACKUP_PRESERVED:$archive"
     echo "APFS_DATA=CONSUMED_STILL_REQUIRES_SEPARATE_REARM"
+    if [ "$stock_runtime" = 1 ]; then
+        echo "STOCK_RUNTIME_STAGE=PASS; LIVE_ADMISSION=NONE"
+    fi
     echo "LIVE_FRAMEWORK_STOP=NO"
 }
 # END SM8850_NATIVE_RUNTIME_UPGRADE
-if [ "$operation" = upgrade-runtime ]; then
+if [ "$operation" = upgrade-runtime ] || [ "$operation" = upgrade-stock-runtime ]; then
     upgrade_native_runtime
     exit 0
 fi

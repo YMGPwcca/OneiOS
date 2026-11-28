@@ -2441,3 +2441,31 @@ demand. Scratch files only; the existing runtime/manifest/Data and
 control state are not replaced. Do not infer full guest startup or FPS
 from this diagnostic. The admission gate remains closed. No rerun of
 the previously passing offline suites.
+
+
+### 2026-11-28 — actual device private actuator prerequisite PASS
+
+Operator native Windows ADB probe: both previously built artifacts
+uploaded and verified by device hash; raw diagnostic valid CPU/GPU/DDR
+and auxiliary readings from 28 zones; HAL severity 0, status OK.
+Actual private cgroup creation, held-root launch, quota 10/20 readback,
+freeze and thaw ACK, tree readback, terminal private leaf kill and removal
+all PASS. FRAMEWORK_PRESERVED=YES, GUEST_BOOT=NONE, LIVE_ADMISSION=NONE,
+STOCK_PHYSICAL_PREREQUISITES=PASS, WINDOWS_NATIVE_PROBE=PASS.
+Boot 9174562a-239c-478d-9d7c-15c3801c9aac differs from old stage.
+CPU/GPU/DDR maxima 37.4/36.3/36.6 C; battery/LRP/AP 30.6/32.5/32.5 C.
+WSL USB transport previously stalled after successful-looking adb push
+and also on shell stream. Use WSL builds, native Windows ADB from
+PowerShell with files on Windows filesystem; this workaround passed.
+The precise USBIPD failure cause is unproven. Idle 10/20 percent quota
+is NOT a qualified guest startup budget or a benchmark.
+
+Add explicit stage-only upgrade-stock-runtime operation to the existing
+rollback-preserving framework staging helper, with all six native
+artifacts (including owner and thermalctl). Keep the existing watchdog
+binary, boot-pinned sensor manifest rebuilt and old runtime archived;
+no image, kernel or consumed Data modifications. Source launcher gate
+remains closed. Display launcher/JNI/DEX must be built from the same
+revision as the current performance runtime, not silently retained from
+the old stage. No repetition of offline controller tests. Stage-only
+source candidate; actual staging receipt still pending.
