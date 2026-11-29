@@ -25,18 +25,47 @@ int main(void)
         for(unsigned n=0;n<sizeof(edge)/sizeof(*edge);n++)
             CHECK(xh_ticks_to_ns(edge[n],hz[i])==reference(edge[n],hz[i]));
     }
-    for (unsigned start=0;start<8;start++) for(unsigned size=1;size<=8;size++)
-      for(unsigned offset=0;offset<16;offset++) for(unsigned prot=1;prot<=3;prot++) {
-        const uint64_t page=4096;
-        struct xs_op a={.op=XS_OP_MAP,.va=0x100000,.size=8*page,.offset=8*page,.prot=3};
-        struct xs_op b={.op=XS_OP_MAP,.va=a.va+start*page,.size=size*page,.offset=offset*page,.prot=prot};
-        struct xs_op old=a;
-        int same=start==0&&size==8;
-        int contained=start+size<=8&&offset==8+start&&prot==3;
-        int merged=xs_queue_join(&a,&b);
-        CHECK(!!merged==!!(same||contained));
-        if (same) CHECK(!memcmp(&a,&b,sizeof a));
-        else CHECK(!memcmp(&a,&old,sizeof a));
+    // The original mapping covers pages [10,18), backed by file pages [16,24).
+    // Vary the second range on both sides (including gaps and supersets), and
+    // check both insertion orders. Exact replacement is always allowed;
+    // otherwise require touching ranges with unchanged translation/protection.
+    const uint64_t page=4096, base=0x100000;
+    for (unsigned start=0;start<=20;start++) for(unsigned size=1;size<=18;size++)
+      for(unsigned offset=0;offset<=32;offset++) for(unsigned prot=1;prot<=3;prot++) {
+        const struct xs_op pair[2]={
+            {.op=XS_OP_MAP,.va=base+10*page,.size=8*page,.offset=16*page,.prot=3},
+            {.op=XS_OP_MAP,.va=base+start*page,.size=size*page,.offset=offset*page,.prot=prot},
+        };
+        const int same=start==10&&size==8;
+        const int compatible=start<=18&&start+size>=10&&offset==6+start&&prot==3;
+        for(unsigned reverse=0;reverse<2;reverse++) {
+            const struct xs_op *first=&pair[reverse], *second=&pair[1-reverse];
+            struct xs_op a=*first;
+            int merged=xs_queue_join(&a,second);
+            CHECK(!!merged==!!(same||compatible));
+            if (!merged) {
+                CHECK(!memcmp(&a,first,sizeof a));
+                continue;
+            }
+            if (same) CHECK(!memcmp(&a,second,sizeof a));
+            CHECK(a.op==XS_OP_MAP && a.size && a.va>=base &&
+                  a.va<base+40*page && a.size<=base+40*page-a.va);
+            CHECK(a.va%page==0 && a.size%page==0 && a.offset%page==0);
+            // Independent page oracle: apply the two MAP_FIXED operations in
+            // order, then verify coverage, backing and protection of the union.
+            for(unsigned p=0;p<40;p++) {
+                uint64_t va=base+p*page;
+                const struct xs_op *want=NULL;
+                if (va>=first->va && va-first->va<first->size) want=first;
+                if (va>=second->va && va-second->va<second->size) want=second;
+                int mapped=va>=a.va && va-a.va<a.size;
+                CHECK(mapped==(want!=NULL));
+                if (mapped) {
+                    CHECK(a.offset+(va-a.va)==want->offset+(va-want->va));
+                    CHECK(a.prot==want->prot);
+                }
+            }
+        }
       }
     struct xh_stock_cpu_stat s;
     CHECK(xh_stock_cpu_stat_parse("nr_periods 100\nnr_throttled 8\nthrottled_time 987654321\nnr_bursts 0\n",&s));
