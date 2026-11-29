@@ -8,6 +8,7 @@ import struct
 import subprocess
 import tarfile
 import tempfile
+import uuid
 
 NAMES = ("kernel.kc", "kernel.kc.hashes", "manifest.json")
 SIDECARS = ("kernel.kc.gpuaddon", "kernel.kc.trustcache")
@@ -138,24 +139,82 @@ def upgrade_kernel(phone, candidate, pins, stager):
     payload = make_payload(candidate, read("image/manifest.json"),
                            read("image.sha256"), read("image.ids"), pins)
     payload["stage.sh"] = stager.read_bytes()
-    # Check free space before accepting the tar, and again under the stage
-    # lock in framework-stage.sh. The existing 30 GiB reserve is unchanged.
-    reserve = 31457280 + 65536 + (sum(map(len, payload.values())) + 1048575) // 1024
     print("KERNEL_CANDIDATE_SHA256=" + digest(candidate["kernel.kc"]), flush=True)
-    with tempfile.TemporaryFile() as packet:
-        with tarfile.open(fileobj=packet, mode="w") as tar:
+    return upload_kernel_payload(phone, payload)
+
+
+def upload_kernel_payload(phone, payload):
+    """Transfer a regular, hash-verified tar; never stream binary into adb shell."""
+    with tempfile.TemporaryDirectory(prefix="oneios-kernel-upload-") as directory:
+        packet = Path(directory) / "packet.tar"
+        # Closed regular file before invoking adb.exe (Windows sharing semantics).
+        # Only regular files and the single explicit directory are emitted.
+        with tarfile.open(packet, "w", format=tarfile.USTAR_FORMAT) as tar:
+            entry = tarfile.TarInfo("new")
+            entry.type, entry.mode = tarfile.DIRTYPE, 0o700
+            tar.addfile(entry)
             for name, data in payload.items():
+                require(valid_path(name) and name != "packet.tar", "Unsafe payload path")
                 entry = tarfile.TarInfo(name)
                 entry.size, entry.mode = len(data), 0o600
                 tar.addfile(entry, io.BytesIO(data))
-        packet.seek(0)
-        return phone.root(f"""set -eu
+        size = packet.stat().st_size
+        h = hashlib.sha256()
+        with packet.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(CHUNK), b""):
+                h.update(chunk)
+        sha = h.hexdigest()
+        kib = (size + 1023) // 1024
+        # /data/local/tmp upload, root-owned tar copy and extracted files
+        # temporarily coexist. Preserve the existing 30 GiB + 64 MiB margin.
+        reserve = 31457280 + 65536
+        remote = "/data/local/tmp/oneios-kernel-upload." + uuid.uuid4().hex
+        packet_remote = remote + "/packet.tar"
+        print(f"KERNEL_UPLOAD_TAR_SHA256={sha} BYTES={size}", flush=True)
+        phone.root(f"""set -eu
+[ "$(id -u)" = 0 ] && [ ! -L /data/adb ] && [ "$(stat -c '%u:%a' /data/adb)" = 0:700 ]
+[ "$(cat {STAGE}/image.ready)" = sm8850-ios27-3d-8cpu-600s ]
+[ -f {STAGE}/data.consumed ]
+for pending in {STAGE}/image.ready.*-pending; do
+    [ ! -e "$pending" ] && [ ! -L "$pending" ]
+done
+free=$(df -Pk /data/adb | awk 'NR==2 {{print $4}}')
+[ "$free" -ge {reserve + 3 * kib} ] || {{ echo 'STAGING REFUSED: insufficient kernel upload reserve' >&2; exit 2; }}
+""", stdin=subprocess.DEVNULL, check=True, timeout=30)
+        phone.call(["shell", "-T", f"umask 077; mkdir -m 700 {remote}"],
+                   stdin=subprocess.DEVNULL, check=True, timeout=30)
+        try:
+            phone.call(["push", "-Z", str(packet), packet_remote],
+                       stdin=subprocess.DEVNULL, check=True, timeout=300)
+            # Copy to a root-only regular file and verify that copy, not a
+            # shell-controlled pathname, before tar can interpret any bytes.
+            # No retry after invoking the transaction, even on a transport error.
+            return phone.root(f"""set -eu
 umask 077
 [ "$(id -u)" = 0 ] && [ ! -L /data/adb ] && [ "$(stat -c '%u:%a' /data/adb)" = 0:700 ]
 free=$(df -Pk /data/adb | awk 'NR==2 {{print $4}}')
-[ "$free" -ge {reserve} ] || {{ echo 'STAGING REFUSED: insufficient kernel upload reserve' >&2; exit 2; }}
+[ "$free" -ge {reserve + 2 * kib} ] || {{ echo 'STAGING REFUSED: insufficient kernel copy/extract reserve' >&2; exit 2; }}
+[ -f {packet_remote} ] && [ ! -L {packet_remote} ]
+[ "$(stat -c %s {packet_remote})" = {size} ]
 incoming=$(mktemp -d /data/adb/.oneios-m3q-upload.XXXXXX)
 trap 'rm -rf "$incoming"' EXIT
-tar -xf - -C "$incoming"
+cp {packet_remote} "$incoming/packet.tar"
+chmod 600 "$incoming/packet.tar"
+[ "$(stat -c %s "$incoming/packet.tar")" = {size} ]
+printf '%s  %s\\n' '{sha}' "$incoming/packet.tar" | sha256sum -c -
+echo 'KERNEL_UPLOAD=VERIFIED_REGULAR_FILE'
+tar -xf "$incoming/packet.tar" -C "$incoming"
+rm -f "$incoming/packet.tar"
+echo 'KERNEL_UPLOAD_EXTRACT=PASS'
 /system/bin/sh "$incoming/stage.sh" "$incoming" upgrade-kernel
-""", stdin=packet, timeout=1200).returncode
+""", stdin=subprocess.DEVNULL, timeout=1200).returncode
+        finally:
+            # Only clean the unique shell upload, never the stage or rollback.
+            # A disconnect must not mask the original transaction result.
+            try:
+                clean = phone.call(["shell", "-T", f"rm -f {packet_remote} && rmdir {remote}"],
+                                   stdin=subprocess.DEVNULL, timeout=30)
+                if clean.returncode:
+                    print(f"KERNEL_UPLOAD_CLEANUP_PENDING={remote}", flush=True)
+            except (OSError, subprocess.SubprocessError):
+                print(f"KERNEL_UPLOAD_CLEANUP_PENDING={remote}", flush=True)

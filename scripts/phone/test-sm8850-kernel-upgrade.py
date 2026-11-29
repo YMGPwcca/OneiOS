@@ -8,9 +8,11 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import tarfile
 import unittest
+from unittest.mock import Mock
 
-from sm8850_kernel_upgrade import CHUNK, CACHE_SHA, NAMES, SIDECARS, digest, make_payload, validate_candidate
+from sm8850_kernel_upgrade import CHUNK, CACHE_SHA, NAMES, SIDECARS, digest, make_payload, validate_candidate, upload_kernel_payload
 
 HERE = Path(__file__).resolve().parent
 
@@ -101,6 +103,64 @@ df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfixtur
 
 
 class KernelUpgrade(unittest.TestCase):
+    def test_upload_pushes_closed_regular_tar_and_verifies_before_extract(self):
+        phone = Mock()
+        calls = []
+        payload = {"new/kernel.kc": b"\\x00\\x1a\\xff" * 100000,
+                   "stage.sh": b"#!/system/bin/sh\\n"}
+        def root(script, **kw):
+            self.assertEqual(kw["stdin"], subprocess.DEVNULL)
+            calls.append(("root", script))
+            if "upgrade-kernel" in script:
+                self.assertIn(expected["sha"], script)
+                self.assertIn(f'= {expected["size"]} ]', script)
+                self.assertLess(script.index("sha256sum -c -"), script.index('tar -xf "$incoming/packet.tar"'))
+                self.assertLess(script.index("KERNEL_UPLOAD_EXTRACT=PASS"), script.index("upgrade-kernel"))
+                self.assertNotIn("tar -xf - ", script)
+            return subprocess.CompletedProcess([], 0)
+        expected = {}
+        def call(args, **kw):
+            self.assertEqual(kw["stdin"], subprocess.DEVNULL)
+            calls.append(("call", args))
+            if args[0] == "push":
+                self.assertEqual("-Z", args[1])
+                path = Path(args[2])
+                expected.update(sha=digest(path.read_bytes()), size=path.stat().st_size)
+                with tarfile.open(path, "r:") as tar:
+                    self.assertEqual(["new", *payload], tar.getnames())
+                    self.assertTrue(tar.getmember("new").isdir())
+                    for name, data in payload.items():
+                        self.assertEqual(data, tar.extractfile(name).read())
+                        self.assertEqual(0o600, tar.getmember(name).mode)
+                self.assertTrue(args[3].startswith("/data/local/tmp/oneios-kernel-upload."))
+            return subprocess.CompletedProcess([], 0)
+        phone.root.side_effect, phone.call.side_effect = root, call
+        self.assertEqual(0, upload_kernel_payload(phone, payload))
+        self.assertEqual(["root", "call", "call", "root", "call"], [x[0] for x in calls])
+        self.assertIn("image.ready.*-pending", calls[0][1])
+        self.assertIn("rmdir /data/local/tmp/oneios-kernel-upload.", calls[-1][1][-1])
+
+    def test_failed_push_never_invokes_root_extraction_or_stage(self):
+        phone = Mock()
+        phone.root.return_value = subprocess.CompletedProcess([], 0)
+        phone.call.side_effect = [subprocess.CompletedProcess([], 0),
+                                  subprocess.CalledProcessError(1, ["adb", "push"]),
+                                  subprocess.CompletedProcess([], 0)]
+        with self.assertRaises(subprocess.CalledProcessError):
+            upload_kernel_payload(phone, {"new/kernel.kc": b"test"})
+        self.assertEqual(1, phone.root.call_count)
+        self.assertEqual(3, phone.call.call_count)
+        self.assertIn("rmdir ", phone.call.call_args.args[0][-1])
+
+    def test_failed_transaction_is_returned_without_retry(self):
+        phone = Mock()
+        phone.root.side_effect = [subprocess.CompletedProcess([], 0),
+                                  subprocess.CompletedProcess([], 2)]
+        phone.call.return_value = subprocess.CompletedProcess([], 0)
+        self.assertEqual(2, upload_kernel_payload(phone, {"new/kernel.kc": b"test"}))
+        self.assertEqual(2, phone.root.call_count)
+        self.assertEqual(3, phone.call.call_count)
+
     def test_candidate_rejects_wrong_hash_chunk_or_record(self):
         with tempfile.TemporaryDirectory() as folder:
             _, _, local, _, _, _, candidate, _ = fixture(Path(folder))
