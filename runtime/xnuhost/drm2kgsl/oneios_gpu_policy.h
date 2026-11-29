@@ -288,6 +288,16 @@ static inline void og_frame_done(struct og_policy *p, const struct og_frame *f, 
   }
 }
 
+// Consume a real TOP -> GOVERNOR transition at retirement, not the
+// temporary boost that ends a background context's lowest-level episode.
+static inline bool og_take_step_down(struct og_policy *p, enum og_level before)
+{
+  if (before != OG_LEVEL_TOP || p->level != OG_LEVEL_GOVERNOR || p->told != OG_LEVEL_TOP)
+    return false;
+  p->told = OG_LEVEL_GOVERNOR;
+  return true;
+}
+
 // Whether background contexts get the lowest level now: no counted frame for quiet_us (the screen is still).
 static inline bool og_background_min(struct og_policy *p, uint64_t now_ns)
 {

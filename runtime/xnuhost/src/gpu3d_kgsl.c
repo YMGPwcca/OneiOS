@@ -236,9 +236,16 @@ static void stat_report(uint64_t now)         // with st.lock held
   st.blob_n = st.blob_sum = st.blob_max = st.udma_sum = 0;
 }
 
+// Serialize policy decisions with the backend level updates from both
+// the submit and retire lanes. Never hold this across a guest callback
+// or submit_cmd (which may synchronously call fence_retired).
+static pthread_mutex_t level_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static void fence_retired(struct virgl_context *ctx, uint32_t ring, uint64_t fence)
 {
   uint64_t now = now_us();
+  bool step_down = false;
+  pthread_mutex_lock(&level_lock);
   pthread_mutex_lock(&st.lock);
   stat_ctx *c = stat_find(ctx->ctx_id);
   if (c && ring < STAT_RINGS) {
@@ -261,12 +268,16 @@ static void fence_retired(struct virgl_context *ctx, uint32_t ring, uint64_t fen
     if (newest.at) {
       uint64_t from = newest.at > c->last_retire[ring] ? newest.at : c->last_retire[ring];
       uint64_t gpu = now > from ? now - from : 0;
+      enum og_level before = st.pol.level;
       og_frame_done(&st.pol, &newest.frame, gpu > UINT32_MAX ? UINT32_MAX : (uint32_t)gpu);
+      step_down = og_take_step_down(&st.pol, before);
     }
     c->last_retire[ring] = now;
   }
   const uint32_t id = ctx->ctx_id;
   pthread_mutex_unlock(&st.lock);
+  if (step_down) drm2kgsl_renderer_set_level(0);
+  pthread_mutex_unlock(&level_lock);
   // Publish the real backend completion before the periodic report, which
   // can format several lines and acquire backend statistics locks. No
   // change to KGSL wait/retirement ordering or fence lifetime.
@@ -404,6 +415,7 @@ static int submit(xh_gpu3d *b, uint32_t id, const void *commands, size_t size)
   // The level for this work, before it reaches KGSL (drm2kgsl/oneios_gpu_policy.h): a frame of the render server, or of a
   // foreground context within a second of one, gets the top level only if it would miss its deadline at the governor's clock.
   if (has_gem_submit(commands, size)) {
+    pthread_mutex_lock(&level_lock);
     pthread_mutex_lock(&st.lock);
     stat_ctx *c = stat_find(id);
     enum og_action action = OG_ACTION_NONE;
@@ -424,6 +436,7 @@ static int submit(xh_gpu3d *b, uint32_t id, const void *commands, size_t size)
     enum og_class cls = c ? c->cls : OG_CLASS_DEFAULT;
     pthread_mutex_unlock(&st.lock);
     if (action != OG_ACTION_NONE) drm2kgsl_renderer_set_level(action == OG_ACTION_TOP);
+    pthread_mutex_unlock(&level_lock);
     if (lowest != lowest_was) drm2kgsl_renderer_set_class(ctx, cls, lowest);
   }
   // drm_context reads the stream as 32-bit words in place: the device's copy is malloc'ed, so aligned.

@@ -215,6 +215,10 @@ int __wrap_open(const char *path, int flags, ...)
 typedef struct { uint32_t cmd, len, seqno, rsp_off; } ccmd_req;
 typedef struct { uint32_t seqno, rsp_mem_offset, async_error, global_faults; } msm_shmem;
 static unsigned checks, failed;
+static uint32_t test_clamp;
+int drm2kgsl_vcpu_uclamp(uint32_t value);
+int drm2kgsl_vcpu_uclamp(uint32_t value) { __atomic_store_n(&test_clamp, value, __ATOMIC_RELEASE); return 1; }
+static uint32_t clamp_now(void) { return __atomic_load_n(&test_clamp, __ATOMIC_ACQUIRE); }
 #define CHECK(x) do { checks++; if (!(x)) { failed++; printf("FAILED %s:%d: %s\n", __FILE__, __LINE__, #x); } } while (0)
 static char last_error[512];
 static char last_context[512];   // the last "gpu: context" line (the policy's)
@@ -543,6 +547,57 @@ static int gpu_submit_ep_proto(void)
   return 0;
 }
 
+// A live constrained queue can outlive an animation. Check the VMM hook
+// without any real KGSL access or a working CP_NOP keepalive mapping.
+static int idle_boost(void)
+{
+  setenv("ONEIOS_GPU_LEVEL", "hold", 1);
+  setenv("DRM2KGSL_PWR_HOLD_MS", "0", 1);
+  setenv("DRM2KGSL_VCPU_UCLAMP_MIN", "1024", 1);
+  setenv("DRM2KGSL_VCPU_UCLAMP_FILE", "/dev/null", 1);
+  CHECK(renderer());
+  if (!gpu) return 1;
+  context c;
+  if (!context_named(&c, 1, 1, "xnu:backboardd")) { CHECK(false); return 1; }
+  const xh_gpu_entry pages = { .addr = RAM_PHYS + (4u << 20), .length = 0x4000 };
+  CHECK(guest_buffer(&c, 2, 1, c.slice + (16u << 20), 0x4000, &pages, 1) == 0);
+  uint32_t q = queue_new(&c, 0x80000000u);
+  CHECK(q != 0);
+  struct {
+    ccmd_req hdr;
+    uint32_t flags, queue_id, nr_bos, nr_cmds, fence;
+    struct { uint32_t flags, handle; uint64_t presumed; } bo;
+    struct { uint32_t type, submit_idx, submit_offset, size, pad, nr_relocs; uint64_t relocs; } ib;
+    uint32_t trailing_padding; // vdrm context command alignment is 8
+  } __attribute__((packed, aligned(4))) request = {
+    .hdr.cmd = 7, // MSM_CCMD_GEM_SUBMIT
+    .queue_id = q, .nr_bos = 1, .nr_cmds = 1, .fence = 1,
+    .bo.handle = 2,
+    .ib.type = 1, // MSM_SUBMIT_CMD_BUF
+    .ib.size = 16,
+  };
+  CHECK(sizeof request % 8 == 0); // drm_context.ccmd_alignment
+  CHECK(ccmd(&c, &request, sizeof request) == 0);
+  CHECK(clamp_now() == 1024);
+  drm2kgsl_renderer_set_level(0);
+  CHECK(clamp_now() == 0);
+  request.fence++;
+  CHECK(ccmd(&c, &request, sizeof request) == 0);
+  CHECK(clamp_now() == 1024);
+  // No destroy or subsequent submission: the CPU boost must expire by itself.
+  for (unsigned i = 0; i < 200 && clamp_now(); i++) usleep(10000);
+  CHECK(clamp_now() == 0);
+  request.fence++;
+  CHECK(ccmd(&c, &request, sizeof request) == 0);
+  CHECK(clamp_now() == 1024);
+  drm2kgsl_renderer_set_level(0);
+  CHECK(clamp_now() == 0);
+  gpu->unref(gpu, 2);
+  gpu->unref(gpu, 1);
+  gpu->ctx_destroy(gpu, 1);
+  return 0;
+}
+
 static bool scenario(const char *name, int (*run)(void))
 {
   fflush(stdout);
@@ -563,6 +618,7 @@ int main(void)
     bool ok = scenario("queue priorities by the owner's class (patch 0008)", classes);
     ok = scenario("a context whose surfaces the render server reads is not background", shown_surfaces) && ok;
     ok = scenario("GPU_COMMAND EPROTO: no retry, async error and reset fault", gpu_submit_ep_proto) && ok;
+  ok = scenario("CPU boost expires while a constrained queue remains alive", idle_boost) && ok;
     return ok ? 0 : 1;
   }
   close(node);
@@ -572,5 +628,6 @@ int main(void)
   ok = scenario("queue priorities by the owner's class (patch 0008)", classes) && ok;
   ok = scenario("a context whose surfaces the render server reads is not background", shown_surfaces) && ok;
   ok = scenario("GPU_COMMAND EPROTO: no retry, async error and reset fault", gpu_submit_ep_proto) && ok;
+  ok = scenario("CPU boost expires while a constrained queue remains alive", idle_boost) && ok;
   return ok ? 0 : 1;
 }

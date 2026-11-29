@@ -106,6 +106,32 @@ static enum og_action frame(struct og_policy *p, enum og_class c, uint64_t at, u
   return a;
 }
 
+static void retirement_step_down(void)
+{
+  struct og_policy p;
+  og_policy_init(&p, OG_MODE_DEADLINE);
+  uint64_t t = 1000 * MS;
+  for (unsigned i = 0; i < p.down_frames; i++, t += 8 * MS) {
+    struct og_frame f;
+    CHECK(og_frame_start(&p, OG_CLASS_RENDER, t, 0, &f) == OG_ACTION_TOP);
+    enum og_level before = p.level;
+    og_frame_done(&p, &f, 300);
+    CHECK(og_take_step_down(&p, before) == (i + 1 == p.down_frames));
+  }
+  CHECK(p.told == OG_LEVEL_GOVERNOR);
+  CHECK(!og_take_step_down(&p, OG_LEVEL_GOVERNOR));
+  struct og_frame f;
+  CHECK(og_frame_start(&p, OG_CLASS_RENDER, t, 0, &f) == OG_ACTION_NONE);
+  // A temporary TOP used to end a background-low episode is not a
+  // retirement-driven downshift. Hold mode must not downshift either.
+  p.told = OG_LEVEL_TOP;
+  CHECK(!og_take_step_down(&p, OG_LEVEL_GOVERNOR));
+  og_policy_init(&p, OG_MODE_HOLD);
+  CHECK(og_frame_start(&p, OG_CLASS_RENDER, t, 0, &f) == OG_ACTION_TOP);
+  og_frame_done(&p, &f, 300);
+  CHECK(!og_take_step_down(&p, OG_LEVEL_TOP));
+}
+
 static void levels(void)
 {
   struct og_policy p;
@@ -455,6 +481,7 @@ int main(void)
   classes();
   pages();
   levels();
+  retirement_step_down();
   lowest();
   before_after();
   starvation();
