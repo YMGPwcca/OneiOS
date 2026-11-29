@@ -127,6 +127,16 @@ EOF
   if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/trace-turnip-init.patch" 2>/dev/null; then
     git -C "$R/.cache/mesa-work" apply "$HERE/trace-turnip-init.patch"
   fi
+  # Only the explicit experimental profile adds the rebased A8xx change.
+  # The upstream verifier checks the entire recorded sequence, including
+  # overlapping patches, before compilation. No edits to external Mesa.
+  if [ "$PROFILE" = sm8850-interactive ]; then
+    p="$HERE/patches/mesa/a8xx-lrz-end-pass-reset.patch"
+    cp "$p" "$R/patches/mesa/"
+    if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$p" 2>/dev/null; then
+      git -C "$R/.cache/mesa-work" apply "$p"
+    fi
+  fi
   cp "$HERE/trace-metal-vulkan-init.patch" "$R/patches/metal2vulkan/"
   cp "$HERE/trace-metal-surfaces.patch" "$R/patches/"
   [ -d "$R/.cache/gpu-reference/metal2vulkan/.git" ] || git clone -q "$EXT/metal2vulkan" "$R/.cache/gpu-reference/metal2vulkan"
@@ -138,13 +148,14 @@ EOF
   python3 - "$R" "$HOOKS" "$JOBS" "$knows" "$PROFILE" <<'EOF'
 import json, re, sys
 from pathlib import Path
-from driver_profile import stage_bridge, stage_frontend
+from driver_profile import stage_bridge, stage_frontend, mesa_patch_names
 root, hooks, jobs, knows = Path(sys.argv[1]), json.load(open(sys.argv[2])), sys.argv[3], sys.argv[4] == '1'
 profile = sys.argv[5]
 
 pins = root / 'scripts/data/adreno-compiler-inputs.json'
 source = json.loads(pins.read_text())
 source['patches'].append('patches/mesa/trace-turnip-init.patch')
+source['patches'].extend('patches/mesa/' + name for name in mesa_patch_names(profile))
 pins.write_text(json.dumps(source, indent=2) + '\n')
 
 def edit(path, pairs):
@@ -249,11 +260,11 @@ plugin() {
   python3 - "$BUILT" "$RECEIPT" "$PROFILE" "$TARGET_ID" "$R" <<'PYPROFILE'
 import json, sys
 from pathlib import Path
-from driver_profile import binary_hashes, patch_names
+from driver_profile import binary_hashes, patch_names, mesa_patch_names
 bundle, receipt, profile, target, staged = sys.argv[1:]
 turnip = json.loads((Path(staged) / 'build/mesa-tu-ios27/builtin-build-profile.json').read_text())
 Path(receipt).write_text(json.dumps(dict(profile=profile, target=target, files=binary_hashes(bundle),
-    local_shader_patches=list(patch_names(profile)), turnip=turnip), indent=2) + '\n')
+    local_shader_patches=list(patch_names(profile)), local_mesa_patches=list(mesa_patch_names(profile)), turnip=turnip), indent=2) + '\n')
 PYPROFILE
 }
 
@@ -264,10 +275,10 @@ finish() {
   python3 - "$built" "$RECEIPT" "$PROFILE" "$TARGET_ID" <<'PYPROFILE'
 import json, sys
 from pathlib import Path
-from driver_profile import binary_hashes, patch_names
+from driver_profile import binary_hashes, patch_names, mesa_patch_names
 bundle, receipt, profile, target = sys.argv[1:]
 record = json.loads(Path(receipt).read_text())
-if record['profile'] != profile or record['target'] != target or record['files'] != binary_hashes(bundle) or record['local_shader_patches'] != list(patch_names(profile)):
+if record['profile'] != profile or record['target'] != target or record['files'] != binary_hashes(bundle) or record['local_shader_patches'] != list(patch_names(profile)) or record['local_mesa_patches'] != list(mesa_patch_names(profile)):
     raise SystemExit('metal: stale or different driver build receipt')
 PYPROFILE
   mkdir -p "$OUT"
@@ -279,7 +290,7 @@ PYPROFILE
   python3 - "$ROOT" "$R" "$bundle" "$OUT/NativeAdrenoMetal.build.json" "$HOOKS" "$TARGET_ID" "$PROFILE" "$RECEIPT" <<'EOF'
 import json, os, subprocess, sys
 from pathlib import Path
-from driver_profile import describe_binaries, patch_names
+from driver_profile import describe_binaries, patch_names, mesa_patch_names
 root, staged, bundle, record, hooks, target, profile, receipt = sys.argv[1:9]
 sys.path.insert(0, os.path.join(root, 'userland'))
 from roottweak import macho
@@ -289,6 +300,7 @@ files = describe_binaries(bundle, macho.describe)
 build = json.loads(Path(receipt).read_text())
 manifest = dict(schema=1, target=target, profile=profile, transport='darwin-virtgpu-drm',
                 files=files, local_shader_patches=list(patch_names(profile)),
+                local_mesa_patches=list(mesa_patch_names(profile)),
                 turnip=build['turnip'])
 Path(bundle, 'oneios-driver.json').write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
 env = os.environ
@@ -357,6 +369,14 @@ EOF2
 
 say "profile $PROFILE; SDK $IOS_SDK_VERSION ($IOS_SDK); stubs $([ -f "$IOS_TBD/usr/lib/libSystem.B.tbd" ] && echo "$IOS_TBD" || echo "none: the SDK's own"); target $IOS_TARGET"
 case "${1:-all}" in
+  verify)
+    python3 - "$OUT/NativeAdrenoMetal.bundle" "$TARGET_ID" "$PROFILE" <<'PYPROFILE'
+import json, sys
+from driver_profile import verify_manifest
+from roottweak import macho
+print(json.dumps(verify_manifest(*sys.argv[1:], macho.describe), indent=2))
+PYPROFILE
+    ;;
   stage) stage ;;
   turnip) turnip ;;
   plugin) plugin ;;

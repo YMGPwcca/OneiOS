@@ -8,6 +8,7 @@ PROFILES = ('baseline', 'sm8850-interactive')
 # METAL2VULKAN_BLOCK_MIB and its block_bytes implementation.
 SHADER_PATCHES = ('0101-large-indexed-constants-to-blob.patch',
                   '0102-blob-constant-gep-pointers.patch')
+MESA_PATCHES = ('a8xx-lrz-end-pass-reset.patch',)
 BINARIES = {'NativeAdrenoMetal': 8, 'libvulkan_freedreno.dylib': 6}
 
 
@@ -15,6 +16,11 @@ def patch_names(profile):
     if profile not in PROFILES:
         raise ValueError('unknown Metal profile: ' + profile)
     return SHADER_PATCHES if profile == 'sm8850-interactive' else ()
+
+
+def mesa_patch_names(profile):
+    patch_names(profile)
+    return MESA_PATCHES if profile == 'sm8850-interactive' else ()
 
 
 def replace_once(text, old, new):
@@ -95,6 +101,8 @@ def verify_manifest(bundle, target, profile, describe):
     record = json.loads(p.read_text())
     if (record.get('schema'), record.get('target'), record.get('profile'), record.get('transport')) != (1, target, profile, 'darwin-virtgpu-drm'):
         raise ValueError('driver manifest target/profile mismatch')
+    if record.get('local_shader_patches') != list(patch_names(profile)) or record.get('local_mesa_patches') != list(mesa_patch_names(profile)):
+        raise ValueError('driver manifest patch profile mismatch')
     if record.get('files') != describe_binaries(bundle, describe):
         raise ValueError('driver manifest binary mismatch')
     return record

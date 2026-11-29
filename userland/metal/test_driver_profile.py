@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from driver_profile import (BINARIES, SHADER_PATCHES, binary_hashes, describe_binaries,
-                            patch_names, stage_bridge, stage_frontend, verify_manifest)
+                            patch_names, mesa_patch_names, stage_bridge, stage_frontend, verify_manifest)
 
 FRONTEND = '''  dispatch_source_t source=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE
   dispatch_source_t timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER
@@ -15,6 +15,8 @@ class Profiles(unittest.TestCase):
     def test_patch_list(self):
         self.assertEqual(patch_names('baseline'), ())
         self.assertEqual(patch_names('sm8850-interactive'), SHADER_PATCHES)
+        self.assertEqual(mesa_patch_names('baseline'), ())
+        self.assertEqual(mesa_patch_names('sm8850-interactive'), ('a8xx-lrz-end-pass-reset.patch',))
         with self.assertRaises(ValueError):
             patch_names('arbitrary')
         src = 'PATCHES = []\n\ndef git_tree(*steps):'
@@ -47,7 +49,9 @@ class Profiles(unittest.TestCase):
                 (bundle / name).write_bytes(b'\xcf\xfa\xed\xfe' + bytes([kind]))
             files = describe_binaries(bundle, describe)
             manifest = dict(schema=1, target='iPhone18,2 24A446', profile='sm8850-interactive',
-                            transport='darwin-virtgpu-drm', files=files)
+                            transport='darwin-virtgpu-drm', files=files,
+                            local_shader_patches=list(patch_names('sm8850-interactive')),
+                            local_mesa_patches=list(mesa_patch_names('sm8850-interactive')))
             (bundle / 'oneios-driver.json').write_text(json.dumps(manifest))
             self.assertEqual(verify_manifest(bundle, manifest['target'], manifest['profile'], describe), manifest)
             with self.assertRaises(ValueError):

@@ -177,6 +177,7 @@ export ASAN_OPTIONS=detect_leaks=0
 JOBS="${JOBS:-8}"
 test -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
 echo "===== LOCAL ARM64 / STOCK OWNER CI ====="
+python3 -m unittest discover -s userland/metal -p test_driver_profile.py
 python3 app/tests/test_sm8850_perf_profile.py
 python3 scripts/phone/test-sm8850-stock-edge.py
 python3 scripts/phone/test-sm8850-stock-follower.py
