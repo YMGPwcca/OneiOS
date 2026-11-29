@@ -182,7 +182,7 @@ for f in \
  control/framework.mode control/framework.return control/framework.duration \
  control/framework.deadline control/framework.elapsed control/framework.takeover-confirmed \
  control/framework.stock-profile control/framework.stock-budget control/framework.perf-profile \
- control/framework.cpu-profile control/framework.interaction-profile \
+ control/framework.cpu-profile control/framework.interaction-profile control/framework.own-presence control/framework.edge-spill \
  control/stock.owner.heartbeat control/stock.owner.fault control/stock.roots \
  control/stock.startup-board-ready control/framework.guard control/framework.watcher \
  runtime.sha256 image.sha256 image.ids runtime.conf image.conf \

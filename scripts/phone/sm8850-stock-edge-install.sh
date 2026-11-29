@@ -1,0 +1,95 @@
+#!/system/bin/sh
+set -eu
+umask 077
+token=$1
+expected=$2
+profile=$3
+own=$4
+edge=$5
+case "$profile:$own:$edge" in default:1:0|default:1:1|default:1:2) ;; *) exit 2 ;; esac
+case "$token" in ''|*[!0-9a-f]*) exit 2 ;; esac
+test "${#token}" = 32
+src="/data/local/tmp/oneios-first-stock-boot.$token"
+stage=/data/adb/oneios-m3q-framework
+test "$(id -u)" = 0
+test "$(getenforce)" = Enforcing
+test "$(getprop ro.product.model):$(getprop ro.product.device):$(getprop ro.soc.model)" = SM-S948B:m3q:SM8850
+test "$(getprop ro.build.fingerprint)" = samsung/m3qxxx/m3q:17/CP2A.260605.016/S948BXXS4BZIG_OXM4BZIG:user/release-keys
+test "$(getprop sys.boot_completed)" = 1
+test "$(getprop init.svc.zygote)" = running
+test "$(getprop init.svc.zygote_next)" = running
+before=$(pidof system_server)
+test -n "$before"
+test -z "$(pidof xnuhost 2>/dev/null || true)"
+test -z "$(pidof oneios-stock-session 2>/dev/null || true)"
+test -f "$stage/data.consumed"
+test "$(readlink /proc/$$/ns/mnt)" = "$(readlink /proc/1/ns/mnt)"
+for base in /dev/cpuctl /sys/fs/cgroup; do
+    for leaf in "$base"/oneios_guest.*; do
+        test ! -e "$leaf" || { echo "REFUSE_EXISTING_GUEST_LEAF=$leaf"; exit 3; }
+    done
+done
+incoming=$(mktemp -d /data/adb/oneios-first-stock-boot.XXXXXXXX)
+echo "ROOT_INCOMING=$incoming"
+for f in image-copy oneios_switch.sh oneios_return.sh \
+    oneios_sm8850_thermal_cap.sh oneios_sm8850_thermal_takeover_guard.sh previous-switch.sha256 native.sha256 stage.sh payload.sha256; do
+    test -f "$src/$f" && test ! -L "$src/$f"
+    cp "$src/$f" "$incoming/$f"
+done
+cd "$incoming"
+test "$(sha256sum payload.sha256 | cut -d' ' -f1)" = "$expected"
+sha256sum -c payload.sha256
+echo "===== VERIFY EXACT INSTALLED VM/SCHED BASELINE ====="
+test "$(stat -c '%u:%a' "$stage")" = 0:700
+test ! -L "$stage"
+for pending in "$stage"/image.ready.*-pending; do
+    test ! -e "$pending" && test ! -L "$pending" || exit 2
+done
+test "$(cat "$stage/image.ready")" = sm8850-ios27-3d-8cpu-600s
+free=$(df -Pk "$stage" | awk 'NR==2 {print $4}')
+test "$free" -ge 37748736 || { echo 'STORAGE_REFUSED: at least 36 GiB free required before rearm'; exit 2; }
+(cd "$stage/runtime/bin"; sha256sum -c "$incoming/native.sha256")
+(cd "$stage/runtime"; sha256sum -c "$stage/runtime.sha256")
+sha256sum -c <<'HASH'
+6473ff53fe5dc7aeed6ce86ebdb015af9c086e24f5edc0cd6e597184a628e319  /data/adb/oneios-m3q-framework/image/kernel.kc
+3ff98790cf07f7f761a3865b951fa7d19c660125dd6a4dd0ab60b6e9172ddb7a  /data/adb/oneios-m3q-framework/runtime/bin/xnuhost
+08c3e5fe97467e6ddee22c8a11bcbaedf02b959e034dbb601105c820d4fc03f3  /data/adb/oneios-m3q-framework/runtime/bin/oneios-stock-session
+7ee34201d95d2b4d2a04f9acad7f8c31a1dd983409fa1fb34e57141955ea0a65  /data/adb/oneios-m3q-framework/image/kernel.kc.gpuaddon
+7b69dcc3b31adf376c51d4c9ac4330417bfeed34ee321fa852c1482a59855e02  /data/adb/oneios-m3q-framework/image/kernel.kc.trustcache
+HASH
+for f in oneios_switch.sh oneios_return.sh oneios_sm8850_thermal_cap.sh oneios_sm8850_thermal_takeover_guard.sh oneios-watchdog; do
+    test ! -L "$stage/$f"
+    test "$(stat -c '%u:%a' "$stage/$f")" = 0:700
+done
+for f in oneios_return.sh oneios_sm8850_thermal_cap.sh oneios_sm8850_thermal_takeover_guard.sh; do
+    cmp -s "$incoming/$f" "$stage/$f"
+done
+# Only old or already-installed new switcher is admitted.
+if ! cmp -s "$incoming/oneios_switch.sh" "$stage/oneios_switch.sh"; then
+    (cd "$stage"; sha256sum -c "$incoming/previous-switch.sha256")
+fi
+cp -p "$stage/oneios-watchdog" .
+echo "===== INSTALL SWITCHER ONLY (PRESERVE ROLLBACK) ====="
+/system/bin/sh stage.sh "$incoming" upgrade
+cmp -s "$incoming/oneios_switch.sh" "$stage/oneios_switch.sh"
+echo "EDGE_SWITCHER_UPGRADE=PASS KERNEL_REINSTALL=NONE NATIVE_REINSTALL=NONE"
+(cd "$stage/runtime/bin"; sha256sum -c "$incoming/native.sha256")
+(cd "$stage/runtime"; sha256sum -c "$stage/runtime.sha256")
+test "$(pidof system_server)" = "$before"
+test "$(cat /proc/sys/kernel/random/boot_id)" = "$(awk 'NR==1 {print $2}' "$stage/thermal.guard.manifest")"
+echo "===== FIRST BOOT PREFLIGHT BEFORE REARM ====="
+set -- --framework-check run 180 stock-ui-v1 perf-frame "cpu-$profile"
+set -- "$@" own-presence-1 "edge-spill-$edge"
+/system/bin/sh "$stage/oneios_switch.sh" "$@"
+echo "===== REARM DATA (PRESERVE OLD) ====="
+/system/bin/sh stage.sh "$incoming" rearm-data
+test ! -e "$stage/data.consumed"
+test "$(pidof system_server)" = "$before"
+(cd "$stage/runtime/bin"; sha256sum -c "$incoming/native.sha256")
+echo "===== FIRST BOOT PREFLIGHT AFTER REARM ====="
+set -- --framework-check run 180 stock-ui-v1 perf-frame "cpu-$profile"
+set -- "$@" own-presence-1 "edge-spill-$edge"
+/system/bin/sh "$stage/oneios_switch.sh" "$@"
+echo "FIRST_STOCK_BOOT_PREPARATION=PASS"
+# Do not launch here. The host explicitly issues the detached launch only
+# after this command returns success. No retry or implicit Data deletion.
