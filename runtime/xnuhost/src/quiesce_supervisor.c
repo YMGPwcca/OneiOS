@@ -546,6 +546,29 @@ int xhqs_setup_grant(struct xhqs_setup *s,uint64_t fresh_until)
   if(s->stage==XHQS_SETUP_HANDOFF)s->finished=true;
   return 0;
 }
+/* Readiness is only a wake-up hint. The next owner iteration must still
+ * sample raw/native temperatures, verify containment and authenticate the
+ * request before granting work. Polling a held request does not consume
+ * it, extend its deadline, or admit another operation. */
+int xhqs_setup_wait(struct xhqs_setup *s)
+{
+  int r=setup_current(s);
+  if(r)return r;
+  uint64_t now;
+  if((r=xhqs_now(&now)))return setup_fault(s,r);
+  if(now>=s->deadline)return -ETIMEDOUT;
+  uint64_t remaining_ms=(s->deadline-now)/1000000u;
+  int ms=remaining_ms<100? (int)remaining_ms : 100;
+  struct pollfd p[]={{.fd=s->peer.fd,.events=POLLIN},
+    {.fd=s->peer.pidfd,.events=POLLIN}};
+  int n=poll(p,2,ms);
+  if(n<0)return errno==EINTR?0:setup_fault(s,-errno);
+  if(p[1].revents)return setup_fault(s,-ESRCH);
+  if(p[0].revents&(POLLHUP|POLLERR|POLLNVAL))
+    return setup_fault(s,-ENOTCONN);
+  return 0;
+}
+
 void xhqs_setup_detach(struct xhqs_setup *s)
 {
   if(s&&s->initialized){

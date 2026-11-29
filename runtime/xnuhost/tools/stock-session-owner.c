@@ -448,6 +448,7 @@ static int drive(struct owner *o,unsigned pct)
     if(xhqs_setup_init(&o->setup_ipc,o->channel,
        o->launch.root[ONEIOS_GUEST_XNUHOST].pid,0,0,o->owner_id,o->deadline))return -EPERM;
     bool handed=false,holding=false;
+    fprintf(stderr,"STOCK_SETUP_WAIT=EVENT_DRIVEN_MAX_100MS\n");
     struct xh_stock_reconcile reconcile={0};
     for(;;){
         uint64_t now;
@@ -513,9 +514,20 @@ static int drive(struct owner *o,unsigned pct)
             if(r&&r!=-EAGAIN)return r;
             if(o->ready&&!o->native.pending)break;
         }
-        // Keep monitoring during hold. No fake READY, thermal-triggered
-        // return, cgroup freeze without provider receipt, or new clock vote.
-        nanosleep(&(struct timespec){.tv_nsec=100000000L},NULL);
+        // Wake on the next authenticated setup request instead of imposing
+        // a 100 ms sleep on every 16 MiB RAM chunk. Still run the complete
+        // current/thermal/containment/grant path on the next iteration.
+        // During a hold, no new request is expected; the same 100 ms
+        // monitor interval remains the upper bound. After HANDOFF keep
+        // the existing READY polling cadence.
+        if(!handed){
+            r=xhqs_setup_wait(&o->setup_ipc);
+            if(r){
+                uint64_t at;
+                if(r==-ETIMEDOUT&&!xhqs_now(&at)&&at>=o->deadline)return 0;
+                return r;
+            }
+        }else nanosleep(&(struct timespec){.tv_nsec=100000000L},NULL);
     }
     if(o->native.fault)return -ENODATA;
     int rc=xh_stock_runner_bind(&o->runner,&o->session,&o->launch,&o->peer,

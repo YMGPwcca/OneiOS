@@ -85,47 +85,36 @@ struct xs_trap_page {
 // did, in the same order (host-overhead, 2026-11-15). Returns 1 and rewrites `last` when they join, else 0:
 //   map + map     adjacent VA/file ranges with the same protection, in either direction: one longer map;
 //                 the same range again: the later map (MAP_FIXED replaces);
-//                 a contained, identical translation in either direction: keep the larger map;
+//                 overlapping or contained ranges with identical translation and protection: map their union;
 //   unmap + unmap adjacent or overlapping ranges: one unmap of both;
 //   unmap + map   of the same range: the map alone (MAP_FIXED replaces the old mapping in one step);
 //   map + unmap   of the same range: the unmap alone (nothing ran between them that could use the map).
-// Anything else (a protect, a clone, ranges that only overlap) stays as two entries.
+// Anything else (a protect, a clone, conflicting overlaps or gaps) stays as two entries.
 static inline int xs_queue_join(struct xs_op *last, const struct xs_op *op)
 {
+  if (!last->size || !op->size || last->size > UINT64_MAX - last->va ||
+      op->size > UINT64_MAX - op->va) return 0;
   const uint64_t end = last->va + last->size, op_end = op->va + op->size;
   const int same = last->va == op->va && last->size == op->size;
   if (op->op == XS_OP_MAP && last->op == XS_OP_MAP) {
     if (same) { *last = *op; return 1; }
-    // Only discard a redundant subset of two immediately adjacent queue
-    // entries. No new coverage, no reordering, no backing/protection change.
-    // Partial overlaps/extensions still stay separate.
-    if (last->prot == op->prot && op->va >= last->va) {
-      uint64_t delta = op->va - last->va;
-      if (delta <= last->size && op->size <= last->size - delta &&
-          delta <= UINT64_MAX - last->offset && last->offset + delta == op->offset)
-        return 1;
-    }
-    if (last->prot == op->prot && last->va >= op->va) {
-      uint64_t delta = last->va - op->va;
-      if (delta <= op->size && last->size <= op->size - delta &&
-          delta <= UINT64_MAX - op->offset && op->offset + delta == last->offset) {
-        *last = *op;
-        return 1;
-      }
-    }
-    if (last->prot == op->prot && end == op->va && last->offset + last->size == op->offset) { last->size += op->size; return 1; }
-    // Descending fills are contiguous too. Only combine immediately adjacent
-    // non-overlapping ranges of the same file and protection; never reorder
-    // across another queue entry. Inputs have already passed task_map validation.
-    if (last->prot == op->prot && op_end == last->va &&
-        last->offset >= op->offset && last->offset - op->offset == op->size &&
-        last->size <= UINT64_MAX - op->size) {
-      last->va = op->va;
-      last->offset = op->offset;
-      last->size += op->size;
-      return 1;
-    }
-    return 0;
+    // A contiguous union, including a partial overlap, is one MAP_FIXED
+    // only when both entries have exactly the same VA -> file translation
+    // and permissions. No intervening entry, gap, or changed backing.
+    if (last->prot != op->prot || op->va > end || last->va > op_end ||
+        last->size > UINT64_MAX - last->offset ||
+        op->size > UINT64_MAX - op->offset) return 0;
+    const struct xs_op *lo = last->va <= op->va ? last : op;
+    const struct xs_op *hi = lo == last ? op : last;
+    uint64_t delta = hi->va - lo->va;
+    if (delta > UINT64_MAX - lo->offset || lo->offset + delta != hi->offset)
+      return 0;
+    uint64_t size = (end > op_end ? end : op_end) - lo->va;
+    if (size > UINT64_MAX - lo->offset) return 0;
+    struct xs_op merged = *lo;
+    merged.size = size;
+    *last = merged;
+    return 1;
   }
   if (op->op == XS_OP_UNMAP && last->op == XS_OP_UNMAP) {
     if (op->va > end || op_end < last->va) return 0;

@@ -69,6 +69,8 @@ int xhqs_setup_checkpoint(struct xhqs_setup *,enum xhqs_setup_stage);
  * Repeated calls while pending check liveness/no unsolicited packets. */
 int xhqs_setup_poll(struct xhqs_setup *);
 int xhqs_setup_grant(struct xhqs_setup *,uint64_t fresh_until);
+/* Owner only: wait up to 100 ms for readiness, without consuming or granting. */
+int xhqs_setup_wait(struct xhqs_setup *);
 /* Close only the extra pidfd; the endpoint is handed to the board IPC. */
 void xhqs_setup_detach(struct xhqs_setup *);
 int xhqs_pair(int fd[2]);

@@ -2326,8 +2326,33 @@ static struct xs_op qop(uint32_t kind, uint64_t va, uint64_t size, uint32_t prot
   return (struct xs_op){ .op = kind, .prot = prot, .va = va, .size = size, .offset = offset };
 }
 
+static void queue_model_apply(uint64_t pages[8], struct xs_op op)
+{
+  for (uint64_t i=op.va/0x4000; i<(op.va+op.size)/0x4000; i++) {
+    pages[i] = op.op == XS_OP_UNMAP ? 0 :
+      ((op.offset/0x4000 + i-op.va/0x4000 + 1) << 3) | op.prot;
+  }
+}
+static void test_queue_overlap_model(void)
+{
+  const uint64_t P=0x4000;
+  for (unsigned a=0;a<8;a++) for (unsigned an=1;an<=8-a;an++)
+  for (unsigned b=0;b<8;b++) for (unsigned bn=1;bn<=8-b;bn++)
+  for (unsigned ap=1;ap<=3;ap+=2) for (unsigned bp=1;bp<=3;bp+=2)
+  for (unsigned ao=0;ao<4;ao++) for (unsigned bo=0;bo<4;bo++) {
+    struct xs_op x=qop(XS_OP_MAP,a*P,an*P,ap,ao*P);
+    struct xs_op y=qop(XS_OP_MAP,b*P,bn*P,bp,bo*P), merged=x;
+    if (!xs_queue_join(&merged,&y)) continue;
+    uint64_t separate[8],joined[8];
+    for(unsigned k=0;k<8;k++)separate[k]=joined[k]=UINT64_C(0x100)+k;
+    queue_model_apply(separate,x);queue_model_apply(separate,y);
+    queue_model_apply(joined,merged);
+    CHECK(!memcmp(separate,joined,sizeof joined));
+  }
+}
 static void test_queue_join(void)
 {
+  test_queue_overlap_model();
   const uint64_t P = 0x4000;
   struct xs_op last = qop(XS_OP_MAP, 0x100000, P, 3, 0x8000), op;
   // the next page of the same file range, same protection: one map of two pages
@@ -2341,7 +2366,7 @@ static void test_queue_join(void)
   op = qop(XS_OP_MAP, 0x100000 + 3 * P, P, 3, 0x8000 + 3 * P);
   CHECK(!xs_queue_join(&last, &op));
   // Descending adjacent ranges, including a third page; different backing or
-  // permissions and a gap/overlap are not equivalent and must stay separate.
+  // permissions, a gap and conflicting overlaps must stay separate.
   last = qop(XS_OP_MAP, 0x100000 + 2 * P, P, 3, 0x8000 + 2 * P);
   op = qop(XS_OP_MAP, 0x100000 + P, P, 3, 0x8000 + P);
   CHECK(xs_queue_join(&last, &op) && last.va == 0x100000 + P && last.size == 2 * P && last.offset == 0x8000 + P);
@@ -2352,9 +2377,14 @@ static void test_queue_join(void)
   op = qop(XS_OP_MAP, 0x100000 - P, P, 3, 0x8000 - P);
   CHECK(!xs_queue_join(&last, &op));
   op = qop(XS_OP_MAP, 0x100000, 2 * P, 3, 0x8000);
-  CHECK(!xs_queue_join(&last, &op));
-  op = qop(XS_OP_MAP, 0x100000, P, 3, 0x8000);
   CHECK(xs_queue_join(&last, &op) && last.va == 0x100000 && last.size == 3 * P && last.offset == 0x8000);
+  // The forward partial overlap has the same exact union.
+  op = qop(XS_OP_MAP, 0x100000 + 2 * P, 2 * P, 3, 0x8000 + 2 * P);
+  CHECK(xs_queue_join(&last, &op) && last.va == 0x100000 && last.size == 4 * P);
+  op = qop(XS_OP_MAP, 0x100000 + 3 * P, 2 * P, 1, 0x8000 + 3 * P);
+  CHECK(!xs_queue_join(&last, &op) && last.size == 4 * P);
+  op = qop(XS_OP_MAP, 0x100000 + 3 * P, 2 * P, 3, 0x8000 + 4 * P);
+  CHECK(!xs_queue_join(&last, &op) && last.size == 4 * P);
   // Later identical superset subsumes the earlier queued map.
   last = qop(XS_OP_MAP, 0x100000 + P, P, 3, 0x8000 + P);
   op = qop(XS_OP_MAP, 0x100000, 3 * P, 3, 0x8000);
