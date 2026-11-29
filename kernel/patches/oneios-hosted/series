@@ -279,3 +279,5 @@
 # 0085/0086: upstream scheduler Edge spill and exactly-once SMP completion (same XNU pin).
 0085-edge-e-to-p-spill.patch
 0086-smp-scheduler-init-completed.patch
+# 0087: bounded cold contiguous data fill; explicit oneios-cold-run=2/4 only.
+0087-cold-contiguous-fill.patch

@@ -1,0 +1,125 @@
+diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
+--- a/osfmk/arm64/hosted/hosted_pmap.h
++++ b/osfmk/arm64/hosted/hosted_pmap.h
+@@ -958,5 +958,61 @@
+ static bool hosted_user_fill_soft(pmap_t pmap, uint64_t va, uint32_t access, bool *soft);
+ 
++#include <arm64/hosted/hosted_cold_run.h>
++
++/* This candidate is off unless selected explicitly at boot. Unlike the old
++ * fault-around, submit one contiguous range, never extra per-page map calls.
++ * Sticky presence is deliberately conservative: no speculative remapping
++ * of pages ever submitted to the host. Do not touch executable/GPU pages,
++ * absent AF/write permissions, or the refmod/unmap semantics. */
++static TUNABLE(uint32_t, hosted_cold_run, "oneios-cold-run", 0);
++static uint64_t hosted_cold_runs, hosted_cold_pages, hosted_cold_fallbacks;
++
++static bool
++hosted_user_map_demand_locked(pmap_t pmap, uint64_t va, uint32_t prot, pmap_paddr_t pa)
++{
++    unsigned pages = 1;
++    if ((hosted_cold_run == 2 || hosted_cold_run == 4) &&
++        pmap->type == PMAP_TYPE_USER && hosted_fanout_presence != 0 &&
++        hosted_fault_around == 0 && !hosted_check_on &&
++        (prot & XH_PROT_READ) && !(prot & XH_PROT_EXEC) &&
++        pa_valid(pa) && hosted_pa_in_window(pa) &&
++        !hosted_presence_maybe(pmap->hosted_present_tags, pmap->hosted_present_bits,
++            va / ARM_PGBYTES, va / ARM_PGBYTES + 1)) {
++        unsigned limit = hosted_cold_run_limit(hosted_cold_run, va, pa,
++            ARM_PGBYTES, hosted_info.user_va_limit);
++        for (; pages < limit; pages++) {
++            uint64_t at = va + (uint64_t)pages * ARM_PGBYTES;
++            pt_entry_t entry = hosted_walk(pmap, at);
++            pmap_paddr_t next = pte_to_pa(entry);
++            if (!hosted_cold_run_match(pa + (uint64_t)pages * ARM_PGBYTES, prot,
++                next, hosted_pte_prot(entry, true),
++                (entry & ARM_PTE_TYPE_MASK) == ARM_PTE_TYPE_VALID &&
++                pa_valid(next) && hosted_pa_in_window(next),
++                hosted_presence_maybe(pmap->hosted_present_tags, pmap->hosted_present_bits,
++                    at / ARM_PGBYTES, at / ARM_PGBYTES + 1)))
++                break;
++        }
++    }
++
++    /* Mark every attempted page under the same UTLB word BEFORE publication.
++     * Preserve sticky history even if the host rejects the range. */
++    for (unsigned i = 0; i < pages; i++)
++        hosted_nested_mark(pmap, va + (uint64_t)i * ARM_PGBYTES);
++
++    for (;;) {
++        bool filled = HPC(task_map, pmap->hosted_task, va,
++            (uint64_t)pages * ARM_PGBYTES, prot, pa) == 0;
++        if (filled && pages > 1) {
++            os_atomic_inc(&hosted_cold_runs, relaxed);
++            os_atomic_add(&hosted_cold_pages, pages - 1, relaxed);
++        }
++        if (filled || pages == 1)
++            return filled;
++        os_atomic_inc(&hosted_cold_fallbacks, relaxed);
++        pages = 1; /* original demand mapping on immediate rejection */
++    }
++}
++
+ bool
+ hosted_user_fill(pmap_t pmap, uint64_t va, uint32_t access)
+ {
+@@ -980,7 +1036,6 @@
+ 	if (prot != 0 && !(access & ~prot) && (hosted_pa_in_window(pte_to_pa(pte)) || hosted_pa_in_gpu_pool(pte_to_pa(pte))) &&
+ 	    pmap->hosted_task != 0) {
+-		hosted_nested_mark(pmap, va);           /* 0045: before the map, under the same word a flush takes */
+-		filled = HPC(task_map, pmap->hosted_task, va, ARM_PGBYTES, prot, pte_to_pa(pte)) == 0;
++		filled = hosted_user_map_demand_locked(pmap, va, prot, pte_to_pa(pte));
+ 		os_atomic_add(&hosted_pmap_stats.user_maps, filled, relaxed);
+ 		if (filled && hosted_pa_in_window(pte_to_pa(pte))) {
+ 			hosted_check_filled(pmap, va, pte_to_pa(pte), prot);
+@@ -1060,6 +1115,14 @@
+     printf("oneios-vm-fast: upgrades_kept=%llu fast_fills=%llu misses=%llu upgrade_flush=%u fill_fast_fault=%u\n",
+         kept-last_kept, fast[0]-last_fast[0], fast[1]-last_fast[1], hosted_upgrade_flush, hosted_fill_fast_fault);
+     last_kept=kept; last_fast[0]=fast[0]; last_fast[1]=fast[1];
++    static uint64_t last_runs, last_pages, last_fallbacks;
++    uint64_t runs=os_atomic_load(&hosted_cold_runs, relaxed);
++    uint64_t pages=os_atomic_load(&hosted_cold_pages, relaxed);
++    uint64_t fallback=os_atomic_load(&hosted_cold_fallbacks, relaxed);
++    if (hosted_cold_run)
++        printf("oneios-cold-run: max=%u ranges=%llu extra_pages=%llu fallback=%llu\n",
++            hosted_cold_run, runs-last_runs, pages-last_pages, fallback-last_fallbacks);
++    last_runs=runs; last_pages=pages; last_fallbacks=fallback;
+ }
+ 
+ /* ---- flushes -------------------------------------------------------------------------------- */
+diff --git a/osfmk/arm64/hosted/hosted_cold_run.h b/osfmk/arm64/hosted/hosted_cold_run.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/hosted/hosted_cold_run.h
+@@ -0,0 +1,31 @@
++/* 0087: bounds and eligibility for a cold contiguous host mapping.
++ * No PTE state changes; the caller holds the original pmap and UTLB locks. */
++#ifndef ONEIOS_HOSTED_COLD_RUN_H
++#define ONEIOS_HOSTED_COLD_RUN_H
++static inline unsigned
++hosted_cold_run_limit(unsigned requested, uint64_t va, uint64_t pa,
++    uint64_t page, uint64_t va_limit)
++{
++    if ((requested != 2 && requested != 4) || !page ||
++        (page & (page - 1)) || ((va | pa) & (page - 1)) ||
++        va >= va_limit || va_limit - va < page)
++        return 1;
++    unsigned n = requested - (unsigned)((va / page) & (requested - 1));
++    uint64_t room = (va_limit - va) / page;
++    if (room < n)
++        n = (unsigned)room;
++    /* Do not wrap the physical address or the exclusive end of a run. */
++    room = (~(uint64_t)0 - pa) / page;
++    if (room < n)
++        n = (unsigned)room;
++    return n ? n : 1;
++}
++static inline bool
++hosted_cold_run_match(uint64_t expected_pa, uint32_t prot,
++    uint64_t actual_pa, uint32_t actual_prot, bool ordinary_ram,
++    bool maybe_mapped)
++{
++    return ordinary_ram && !maybe_mapped && prot != 0 &&
++        actual_prot == prot && actual_pa == expected_pa;
++}
++#endif

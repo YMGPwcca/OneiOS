@@ -56,6 +56,8 @@ ok "0082 conservative own-pmap model"
 
 python3 kernel/tests/test-protect-ranges.py || fail "0080 sparse protect ranges"
 ok "0080 sparse protect ranges"
+python3 kernel/tests/test-cold-run.py || fail "0087 cold contiguous fill"
+ok "0087 cold contiguous fill"
 
 # The series and profile checks are `oneios-tool kernel series-check` (kernel/tests/series-check.py until 2026-11-13),
 # and the build record writer is `oneios-tool kernel build-record` (kernel/build-record.py until then). Both run
