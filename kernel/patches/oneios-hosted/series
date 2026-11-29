@@ -272,3 +272,10 @@
 
 # CPU regression: distinguish Mach error returns from valid port names; opt-in diagnostic only.
 0083-mach-result-attribution.patch
+
+# 0084: selected upstream 0101 ref/mod fast-fill, permission-only upgrades, cause diagnostics.
+# Keep local sticky presence until host unmap completion is acknowledged.
+0084-sm8850-refmod-fast-fill.patch
+# 0085/0086: upstream scheduler Edge spill and exactly-once SMP completion (same XNU pin).
+0085-edge-e-to-p-spill.patch
+0086-smp-scheduler-init-completed.patch
