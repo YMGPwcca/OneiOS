@@ -18,6 +18,58 @@ SPEC.loader.exec_module(TAKEOVER)
 
 
 class TakeoverTest(unittest.TestCase):
+    def test_windows_usb_metadata_missing_uses_adb_usb_selector(self):
+        for requested in ("R5TEST", None):
+            with self.subTest(requested=requested), patch.object(
+                    TAKEOVER.subprocess, "check_output", side_effect=[
+                        "List of devices attached\nR5TEST device product:m3q model:SM_S948B transport_id:4\n",
+                        "R5TEST\n", "device\n"]) as probe, patch.object(
+                    TAKEOVER.subprocess, "run", return_value=subprocess.CompletedProcess(
+                        [], 0, b"SM-S948B:m3q:SM8850\n")) as call:
+                phone = TAKEOVER.Phone("adb.exe", requested)
+                self.assertEqual(["adb.exe", "-s", "R5TEST"], phone.command)
+                self.assertEqual(["adb.exe", "-d", "get-serialno"], probe.call_args_list[1].args[0])
+                self.assertEqual(["adb.exe", "-d", "get-state"], probe.call_args_list[2].args[0])
+                self.assertEqual(["adb.exe", "-s", "R5TEST"], call.call_args.args[0][:3])
+
+    def test_usb_metadata_preserves_explicit_selection(self):
+        listing = ("List of devices attached\n"
+                   "R5TEST device usb:1-2 transport_id:2\n"
+                   "OTHER device usb:1-3 transport_id:3\n")
+        with patch.object(TAKEOVER.subprocess, "check_output", return_value=listing) as probe, \
+                patch.object(TAKEOVER.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, b"SM-S948B:m3q:SM8850\n")):
+            self.assertEqual(["adb", "-s", "R5TEST"], TAKEOVER.Phone("adb", "R5TEST").command)
+            self.assertEqual(1, probe.call_count)
+            with self.assertRaisesRegex(RuntimeError, "Specify exactly one"):
+                TAKEOVER.Phone("adb", None)
+
+    def test_usb_metadata_fallback_rejects_mismatch_offline_or_tcp_only(self):
+        listing = "List of devices attached\nR5TEST device transport_id:4\n"
+        cases = [
+            (listing, ["OTHER\n", "device\n"]),
+            (listing, ["R5TEST\n", "offline\n"]),
+            (listing, [subprocess.CalledProcessError(1, ["adb", "-d"])]),
+            (listing.replace("device transport", "unauthorized transport"), []),
+            (listing + "R5TEST offline transport_id:5\n", ["R5TEST\n", "device\n"]),
+            ("List of devices attached\nR5TEST device transport_id:4\nR5TEST device transport_id:5\n", []),
+        ]
+        for rows, responses in cases:
+            with self.subTest(rows=rows, responses=responses), patch.object(
+                    TAKEOVER.subprocess, "check_output", side_effect=[rows, *responses]), \
+                    patch.object(TAKEOVER.subprocess, "run") as call:
+                with self.assertRaises(RuntimeError):
+                    TAKEOVER.Phone("adb.exe", "R5TEST")
+                call.assert_not_called()
+
+    def test_usb_fallback_does_not_skip_model_check(self):
+        with patch.object(TAKEOVER.subprocess, "check_output", side_effect=[
+                "R5TEST device transport_id:4\n", "R5TEST\n", "device\n"]), \
+                patch.object(TAKEOVER.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, b"OTHER:other:other\n")):
+            with self.assertRaisesRegex(RuntimeError, "Unexpected device"):
+                TAKEOVER.Phone("adb.exe", "R5TEST")
+
     def test_change_requires_opt_in_before_contacting_a_device(self):
         for action in ("--recovery-smoke", "--reboot-stage-check", "--reboot-smoke", "--run", "--storage-probe", "--prepare", "--upgrade-kernel"):
             with self.subTest(action=action), patch.object(TAKEOVER, "Phone") as phone, \

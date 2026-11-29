@@ -80,15 +80,40 @@ grep -E '^(MemAvailable|SwapFree):' /proc/meminfo
 class Phone:
     def __init__(self, adb, serial):
         self.adb = str(adb)
-        listing = subprocess.check_output([self.adb, "devices", "-l"], text=True)
-        usb = [line.split()[0] for line in listing.splitlines()
-               if re.search(r"\sdevice\s+.*\busb:", line)]
-        if not usb:
-            raise RuntimeError("No authorized USB ADB device is connected")
+        listing = subprocess.check_output([self.adb, "devices", "-l"], text=True, timeout=15)
+        # Some Windows ADB backends omit the optional usb: path even for
+        # physical USB transports. A device-state row alone is NOT proof of USB.
+        rows = [line.split() for line in listing.splitlines()]
+        authorized = [row for row in rows if len(row) >= 2 and row[1] == "device"]
+        usb = [row[0] for row in authorized
+               if any(field.startswith("usb:") and len(field) > 4 for field in row[2:])]
         if serial is None and len(usb) == 1:
             serial = usb[0]
-        if serial not in usb:
+        elif serial is None and len(usb) > 1:
             raise RuntimeError("Specify exactly one authorized USB device with --serial")
+        if serial not in usb:
+            if serial is not None and sum(row[0] == serial for row in authorized) != 1:
+                raise RuntimeError("Requested ADB serial is absent, unauthorized or ambiguous")
+            # Ask ADB itself to select a USB transport, never -e or a
+            # network serial fallback. -d fails if USB selection is ambiguous.
+            try:
+                selected = subprocess.check_output(
+                    [self.adb, "-d", "get-serialno"], text=True, timeout=15,
+                    stderr=subprocess.PIPE).strip()
+                state = subprocess.check_output(
+                    [self.adb, "-d", "get-state"], text=True, timeout=15,
+                    stderr=subprocess.PIPE).strip()
+            except subprocess.SubprocessError as error:
+                raise RuntimeError("No unique authorized USB ADB transport; check adb -d get-serialno") from error
+            if (not selected or selected == "unknown" or state != "device" or
+                    (serial is not None and serial != selected) or
+                    sum(row[0] == selected for row in authorized) != 1):
+                raise RuntimeError("USB ADB transport does not match the requested authorized serial")
+            serial = selected
+        # Do not silently target a different device after USB disconnect.
+        # Require uniqueness across the whole snapshot, including offline rows.
+        if sum(len(row) >= 2 and row[0] == serial for row in rows) != 1:
+            raise RuntimeError("ADB serial is ambiguous")
         self.command = [self.adb, "-s", serial]
         target = self.call(["shell", "-T", "echo $(getprop ro.product.model):$(getprop ro.product.device):$(getprop ro.soc.model)"],
                            stdout=subprocess.PIPE, check=True).stdout.decode().strip()
