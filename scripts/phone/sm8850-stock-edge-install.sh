@@ -29,6 +29,28 @@ for base in /dev/cpuctl /sys/fs/cgroup; do
         test ! -e "$leaf" || { echo "REFUSE_EXISTING_GUEST_LEAF=$leaf"; exit 3; }
     done
 done
+# BEGIN AUX_STARTUP_GATE
+# Read-only early rejection using the SAME auxiliary limits as setup_cool.
+# This is not a full thermal admission: native severity, CPU/GPU/DDR,
+# freshness and controller checks remain exclusively with the stock owner.
+read_aux() { cat "$1"; }
+check_aux_cool() {
+    bat=$(read_aux /sys/class/power_supply/battery/temp) || return 2
+    lrp=$(read_aux /sys/class/power_supply/battery/lrp) || return 2
+    ap=$(read_aux /sys/class/sec/sec-ap-thermistor/temperature) || return 2
+    for value in "$bat" "$lrp" "$ap"; do
+        case "$value" in ''|*[!0-9]*) echo 'AUX_STARTUP_SENSOR_INVALID'; return 2 ;; esac
+        [ "${#value}" -le 4 ] && [ "$value" -le 1200 ] || { echo 'AUX_STARTUP_SENSOR_INVALID'; return 2; }
+    done
+    printf 'AUX_STARTUP_SAMPLE battery_dc=%s lrp_dc=%s board_ap_dc=%s\n' "$bat" "$lrp" "$ap"
+    if [ "$bat" -ge 340 ] || [ "$lrp" -ge 370 ] || [ "$ap" -ge 450 ]; then
+        echo 'AUX_STARTUP_REFUSED: need battery<34C, LRP<37C, AP<45C; no rearm or takeover'
+        return 2
+    fi
+    echo 'AUX_STARTUP_PREFLIGHT=PASS (raw auxiliary readings only; owner still authoritative)'
+}
+# END AUX_STARTUP_GATE
+check_aux_cool
 incoming=$(mktemp -d /data/adb/oneios-first-stock-boot.XXXXXXXX)
 echo "ROOT_INCOMING=$incoming"
 for f in image-copy oneios_switch.sh oneios_return.sh \
@@ -81,6 +103,7 @@ echo "===== FIRST BOOT PREFLIGHT BEFORE REARM ====="
 set -- --framework-check run 180 stock-ui-v1 perf-frame "cpu-$profile"
 set -- "$@" own-presence-1 "edge-spill-$edge"
 /system/bin/sh "$stage/oneios_switch.sh" "$@"
+check_aux_cool
 echo "===== REARM DATA (PRESERVE OLD) ====="
 /system/bin/sh stage.sh "$incoming" rearm-data
 test ! -e "$stage/data.consumed"

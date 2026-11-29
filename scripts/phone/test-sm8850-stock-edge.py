@@ -18,6 +18,39 @@ class EdgeHost(unittest.TestCase):
         self.assertLess(s.index('stage.sh "$incoming" upgrade'), s.index('stage.sh "$incoming" rearm-data'))
         self.assertNotIn("prune-retired", s)
 
+    def test_aux_gate_matches_stock_owner_and_rejects_before_rearm(self):
+        s = (HERE / "sm8850-stock-edge-install.sh").read_text()
+        body = s.split("# BEGIN AUX_STARTUP_GATE", 1)[1].split("# END AUX_STARTUP_GATE", 1)[0]
+        body += '''
+read_aux() {
+    case "$1" in
+        */battery/temp) printf '%s\\n' "$B" ;;
+        */battery/lrp) printf '%s\\n' "$L" ;;
+        */temperature) printf '%s\\n' "$A" ;;
+        *) return 2 ;;
+    esac
+}
+B=$1; L=$2; A=$3; check_aux_cool
+'''
+        cases = (
+            ("339","369","449",0), ("320","350","430",0),
+            ("340","369","449",2), ("339","370","449",2),
+            ("339","369","450",2), ("347","360","372",2),
+            ("378","383","408",2), ("","350","430",2),
+            ("32x","350","430",2), ("-1","350","430",2),
+            ("99999","350","430",2), ("320","350\n350","430",2),
+            ("320","1201","430",2),
+        )
+        for b,l,a,expected in cases:
+            with self.subTest(battery=b,lrp=l,ap=a):
+                p = subprocess.run(["sh","-c",body,"test",b,l,a],capture_output=True,text=True)
+                self.assertEqual(expected,p.returncode,p.stdout+p.stderr)
+        calls = [m.start() for m in re.finditer(r"(?m)^check_aux_cool$",s)]
+        self.assertEqual(2,len(calls))
+        self.assertLess(calls[0],s.index("incoming=$(mktemp"))
+        self.assertLess(calls[1],s.index('stage.sh "$incoming" rearm-data'))
+        self.assertGreater(calls[1],s.index('stage.sh "$incoming" upgrade'))
+
     def test_runner_parse_and_propagate(self):
         s = (HERE / "sm8850-stock-edge-windows.ps1").read_text()
         launch = re.findall(r"(?ms)^\$Launch = @'\n(.*?)\n'@$", s)
