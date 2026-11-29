@@ -1,0 +1,74 @@
+diff --git a/osfmk/arm64/bsd_arm64.c b/osfmk/arm64/bsd_arm64.c
+--- a/osfmk/arm64/bsd_arm64.c
++++ b/osfmk/arm64/bsd_arm64.c
+@@ -188,4 +188,20 @@
+-#if CONFIG_DEBUG_SYSCALL_REJECTION
+-extern int debug_syscall_rejection_mode;
+-extern bool debug_syscall_rejection_handle(int syscall_mach_trap_number);
+-#endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
++#if CONFIG_DEBUG_SYSCALL_REJECTION
++extern int debug_syscall_rejection_mode;
++extern bool debug_syscall_rejection_handle(int syscall_mach_trap_number);
++#endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
++
++#if XNU_HOSTED
++extern void hosted_cpu_diag_event(struct proc *, unsigned, unsigned, uint32_t, uint64_t);
++void hosted_mach_diag_return(int svc, uint32_t result, bool continuation);
++void
++hosted_mach_diag_return(int svc, uint32_t result, bool continuation)
++{
++    int64_t number = -(int64_t)svc;
++    if (number <= 0 || number >= MACH_TRAP_TABLE_COUNT) return;
++    bool port = mach_trap_table[number].mach_trap_returns_port;
++    /* A nonzero Mach port name is SUCCESS, not a kern_return_t. */
++    if (port ? result != MACH_PORT_NULL : result == KERN_SUCCESS) return;
++    hosted_cpu_diag_event(current_proc(), port ? (continuation ? 6 : 5) :
++        (continuation ? 3 : 2), (unsigned)number, result, 0);
++}
++#endif /* XNU_HOSTED */
+@@ -243,2 +259,5 @@
+-		if (retval != KERN_SUCCESS) {
+-			arm_set_mach_syscall_ret(state, retval);
++		if (retval != KERN_SUCCESS) {
++#if XNU_HOSTED
++			hosted_mach_diag_return(-call_number, (uint32_t)retval, false);
++#endif
++			arm_set_mach_syscall_ret(state, retval);
+@@ -300,3 +319,6 @@
+-skip_machcall:
+-
+-	DEBUG_KPRINT_SYSCALL_MACH("mach_syscall: retval=0x%x (pid %d, tid %lld)\n", retval,
++skip_machcall:
++#if XNU_HOSTED
++	hosted_mach_diag_return(-call_number, (uint32_t)retval, false);
++#endif
++
++	DEBUG_KPRINT_SYSCALL_MACH("mach_syscall: retval=0x%x (pid %d, tid %lld)\n", retval,
+@@ -322,2 +344,5 @@
+-bad:
+-	exc_code = call_number;
++bad:
++#if XNU_HOSTED
++	hosted_cpu_diag_event(current_proc(), 4, (unsigned)call_number, 0, 0);
++#endif
++	exc_code = call_number;
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3165,2 +3165,6 @@
+-void
+-mach_syscall_trace_exit(unsigned int retval,
++#if XNU_HOSTED
++extern void hosted_mach_diag_return(int svc, uint32_t result, bool continuation);
++#endif
++
++void
++mach_syscall_trace_exit(unsigned int retval,
+@@ -3184,2 +3188,5 @@
+-	assert(is_saved_state64(state));
+-	saved_state64(state)->x[0] = error;
++	assert(is_saved_state64(state));
++#if XNU_HOSTED && MACH_BSD
++	hosted_mach_diag_return(get_saved_state_svc_number(state), (uint32_t)error, true);
++#endif
++	saved_state64(state)->x[0] = error;

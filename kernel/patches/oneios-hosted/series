@@ -269,3 +269,6 @@
 # G2.2b1: own-pmap conservative presence candidate, opt-in (oneios-own-presence=1).
 # CPU regression follow-up: 0080 bounded sparse protect runs, 0081 sticky collision-offset union.
 0082-own-pmap-presence.patch
+
+# CPU regression: distinguish Mach error returns from valid port names; opt-in diagnostic only.
+0083-mach-result-attribution.patch
