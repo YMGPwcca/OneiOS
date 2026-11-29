@@ -9,6 +9,8 @@ old=$(realpath "$4")
 # graphics code changed. The fourth argument is its native directory.
 reuse_guest=${ONEIOS_HOTPATH_REUSE_GUEST:-0}
 render_scale=${ONEIOS_HOTPATH_RENDER_SCALE:-3}
+build_metal=${ONEIOS_HOTPATH_BUILD_METAL:-0}
+case "$build_metal" in 0|1) ;; *) echo "invalid Metal build flag"; exit 2;; esac
 case "$reuse_guest" in 0|1) ;; *) echo "invalid guest reuse"; exit 2;; esac
 case "$render_scale" in 2|3) ;; *) echo "invalid render scale"; exit 2;; esac
 cache=$(realpath -m "${5:-$repo/out/kernel-inputs/24A446/kernelcache.macho}")
@@ -298,6 +300,69 @@ sha256sum -c host.sha256
 sha256sum -c payload.sha256
 sha256sum -c --ignore-missing native.sha256
 (cd "$out/kernel"; sha256sum -c SHA256SUMS)
+echo "NATIVE_HOTPATH_BUILD=PASS DEVICE_ACCESS=NONE"
+if [ "$build_metal" = 1 ]; then
+    echo "===== BUILD ISOLATED GUEST METAL DRIVER ====="
+    cd "$work"
+    # Preserve the existing owner-supplied SDK and shared-cache stubs.
+    # A missing toolchain stops here; it does not fetch an Apple image.
+    export IOS_LD="${IOS_LD:-$repo/out/ios-toolchain/cctools/bin/ld}"
+    export IOS_TBD="${IOS_TBD:-$repo/out/ios27-tbd}"
+    test -f "$IOS_TBD/usr/lib/libSystem.B.tbd" || {
+        echo "METAL_BUILD_BLOCKED=MISSING_GUEST_TBDS ($IOS_TBD)"
+        exit 2
+    }
+    bash scripts/setup/ios-toolchain.sh
+    test -x "$IOS_LD"
+    # Reuse the canonical pinned source caches, never a floating branch.
+    mkdir -p "$repo/external" "$work/external"
+    (
+        . kernel/pins.sh
+        while read -r name url commit branch; do
+            if [ "$name" = Droid-VM-UniXNU ]; then
+                pin_fetch "$repo/external" "$name" "$url" "$commit" "$branch"
+            fi
+        done < <(pin_rows "$PINS_SOURCES")
+    )
+    REF_DIR="$repo/external" bash scripts/setup/get-references.sh \
+        NativeMetal NativeAdreno NativeMobileDisplay AdrenoPM4 metal2vulkan mesa-droidvm
+    while read -r name pin; do
+        source_dir="$repo/external/$name"
+        test "$(git -C "$source_dir" rev-parse HEAD)" = "$pin"
+        test -z "$(git -C "$source_dir" status --porcelain --untracked-files=normal)"
+        if [ -e "$work/external/$name" ]; then
+            test "$(realpath "$work/external/$name")" = "$(realpath "$source_dir")"
+        else
+            ln -s "$source_dir" "$work/external/$name"
+        fi
+    done <<'PINS'
+Droid-VM-UniXNU 62d0b11773ec17561fb409ed6e4c5adfa29ff45b
+NativeMetal b0d6a07a3da3e23486593aff235904177e94a3ff
+NativeAdreno 627836d507ef08037fff2f9b12e9274ba7b2a4f3
+NativeMobileDisplay ed08bd437b93772d4c41d74633af12446918f18a
+AdrenoPM4 282606b528b2595bc4274ea7490b62b323f35a5f
+metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565
+mesa-droidvm cecc0e96d7193c72356a31abb0cc589e4fc0415e
+PINS
+    export ONEIOS_METAL_PROFILE=sm8850-interactive
+    export METAL_WORK="$work/out/metal-sm8850-interactive"
+    export METAL_OUT="$work/out/userland-metal-sm8850-interactive"
+    JOBS="$JOBS" bash userland/metal/build.sh all
+    bash userland/metal/build.sh verify
+    mkdir "$out/driver"
+    cp -r "$METAL_OUT/NativeAdrenoMetal.bundle" "$out/driver/"
+    cp "$METAL_OUT/NativeAdrenoMetal.gpuaddon" \
+       "$METAL_OUT/NativeAdrenoMetal.build.json" \
+       "$METAL_OUT/NativeAdrenoMetal.check.txt" "$out/driver/"
+    (
+        cd "$out/driver"
+        find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+        sha256sum -c SHA256SUMS
+    )
+    echo "METAL_DRIVER_BUILD=PASS"
+    echo "METAL_DRIVER_ADMISSION=PENDING"
+    echo "GPUADDON_NOT_INSTALLED=YES"
+fi
 echo "HOTPATH_BUILD=PASS DEVICE_ACCESS=NONE LIVE_INSTALLER=NOT_INCLUDED"
 echo "GUEST_KERNEL_SHA256=$K"
 echo "XNUHOST_SHA256=$X"
