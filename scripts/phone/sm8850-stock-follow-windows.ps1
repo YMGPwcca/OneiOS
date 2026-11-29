@@ -72,7 +72,9 @@ if [ "$#" = 2 ] &&
             # One UI 9 --list emits RequestedLayerState{name z=N}, rather
             # than a bare layer name. Extract only the observed exact form.
             # Keep ambiguous matches unavailable. Never query other layers.
-            names=$(printf '%s\n' "$listed" | sed -nE 's/^RequestedLayerState\{(OneiOS display( ?\(BLAST\))?(#[0-9]+)?) z=-?[0-9]+\}$/\1/p; /^OneiOS display( ?\(BLAST\))?(#[0-9]+)?$/p')
+            # Normalize each input line exactly once. Strict grep below
+            # filters nonmatching lines. Do not deduplicate real ambiguity.
+            names=$(printf '%s\n' "$listed" | sed -E 's/^RequestedLayerState\{(OneiOS display( ?\(BLAST\))?(#[0-9]+)?) z=-?[0-9]+\}$/\1/')
             layer=$(printf '%s\n' "$names" | grep -E '^OneiOS display ?\(BLAST\)(#[0-9]+)?$')
             count=$(printf '%s\n' "$layer" | grep -c .)
             if [ "$count" = 0 ]; then

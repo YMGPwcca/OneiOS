@@ -38,6 +38,11 @@ class FollowerTests(unittest.TestCase):
              "RequestedLayerState{OneiOS display#234 z=2}", 2, None),
             ("RequestedLayerState{OneiOS display(BLAST)#233 z=1}\n"
              "RequestedLayerState{OneiOS display(BLAST)#234 z=2}", 2, None),
+            ("RequestedLayerState{OneiOS display#233 z=1}\n"
+             "OneiOS display#233", 2, None),
+            ("RequestedLayerState{OneiOS display(BLAST)#233 z=1}\n"
+             "OneiOS display(BLAST)#233", 2, None),
+            ("", 0, ""),
             ("RequestedLayerState{Other OneiOS display#233 z=1}\n"
              "RequestedLayerState{OneiOS display background#233 z=1}\n"
              "RequestedLayerState{OneiOS display#233 z=1 other=2}\n"
