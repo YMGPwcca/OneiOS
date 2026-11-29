@@ -3,6 +3,7 @@
 #
 #   scripts/bg.sh metal userland/metal/build.sh            everything (about 25 minutes the first time)
 #   userland/metal/build.sh stage|turnip|plugin|finish|addon   one step
+#   ONEIOS_METAL_PROFILE=sm8850-interactive userland/metal/build.sh all   isolated experimental guest driver
 #
 # What is built (docs/gpu.md section 7, docs/userland.md 7.1):
 #   libvulkan_freedreno.dylib   Mesa's Turnip (external/mesa-droidvm cecc0e9 + Droid-VM-UniXNU patches/mesa, the list of
@@ -37,11 +38,22 @@ HERE=$ROOT/userland/metal
 . "$ROOT/scripts/ios/env.sh"
 TARGET_ID=${ONEIOS_METAL_TARGET:-iPhone18,2 24A446}
 HOOKS=$HERE/hooks/${TARGET_ID/ /-}.json
-W=${METAL_WORK:-$ROOT/out/metal}
+PROFILE=${ONEIOS_METAL_PROFILE:-baseline}
+case "$PROFILE" in
+  baseline) default_work=$ROOT/out/metal; default_out=$ROOT/out/userland ;;
+  sm8850-interactive) default_work=$ROOT/out/metal-sm8850-interactive; default_out=$ROOT/out/userland-metal-sm8850-interactive ;;
+  *) echo "metal: unknown driver profile: $PROFILE" >&2; exit 2 ;;
+esac
+W=${METAL_WORK:-$default_work}
 R=$W/root
 EXT=$ROOT/external
 BASE=$EXT/Droid-VM-UniXNU
-OUT=${METAL_OUT:-$ROOT/out/userland}
+OUT=${METAL_OUT:-$default_out}
+PROFILE_ID=$(printf '%s\n%s\n' "$PROFILE" "$TARGET_ID")
+BUILT=$R/build/adreno-metal-plugin27/NativeAdrenoMetal.bundle
+RECEIPT=$W/driver-build.json
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="$HERE:$ROOT/userland${PYTHONPATH:+:$PYTHONPATH}"
 JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
 export PATH="$HERE/shim:$PATH"
 AR=llvm-ar
@@ -58,27 +70,40 @@ export AR_arm64e_apple_ios=$AR CARGO_TARGET_ARM64E_APPLE_IOS_LINKER=$IOS_DIR/ios
 
 say() { echo "metal: $*"; }
 
+require_stage() {
+  [ -f "$W/driver-profile" ] && [ "$(cat "$W/driver-profile")" = "$PROFILE_ID" ] &&
+    [ -f "$W/driver-stage.ok" ] || { echo "metal: run stage for this exact profile and target first" >&2; exit 1; }
+}
+
 stage() {
   [ -f "$HOOKS" ] || { echo "metal: no $HOOKS: the plug-in's shared cache addresses are not known for $TARGET_ID" >&2; exit 1; }
   for d in Droid-VM-UniXNU NativeMetal NativeAdreno NativeMobileDisplay AdrenoPM4 metal2vulkan mesa-droidvm; do
     [ -d "$EXT/$d" ] || { echo "metal: no external/$d (scripts/setup/get-references.sh $d)" >&2; exit 1; }
   done
+  if [ -f "$W/driver-profile" ]; then
+    [ "$(cat "$W/driver-profile")" = "$PROFILE_ID" ] || { echo "metal: work directory belongs to a different driver profile or target" >&2; exit 1; }
+  elif [ "$PROFILE" != baseline ] && [ -e "$R" ]; then
+    echo "metal: experimental profile needs an unused or matching work directory" >&2; exit 1
+  fi
+  mkdir -p "$W"
+  printf '%s\n' "$PROFILE_ID" > "$W/driver-profile"
+  rm -f "$W/driver-stage.ok" "$RECEIPT"
   mkdir -p "$R/drivers" "$R/kits" "$R/.cache/gpu-reference" "$R/.cache/mesa-venv/bin" "$R/.cache/mesa-tools/bin" "$R/build"
   rsync -a --delete "$BASE/scripts/" "$R/scripts/"
   rsync -a --delete "$BASE/patches/" "$R/patches/"
-  # Direct-parent akshaynexus/OneiOS Adreno-generic shader fixes from
-  # hakios-arm64e-dada, rebased by that parent on this exact metal2vulkan pin.
-  # Stage after the base's patches as 9xxx; never modify the external checkout.
-  # A missing patch is a build failure, not a silent Metal compatibility PASS.
-  local count=0
-  for p in "$HERE"/patches/metal2vulkan/*.patch; do
-    [ -f "$p" ] || { echo "metal: missing required parent metal2vulkan patches" >&2; exit 1; }
-    mkdir -p "$R/patches/metal2vulkan"
-    cp "$p" "$R/patches/metal2vulkan/9$(basename "$p")"
-    count=$((count + 1))
-  done
-  [ "$count" -eq 3 ] || { echo "metal: expected three parent shader patches, saw $count" >&2; exit 1; }
-  say "staged $count direct-parent metal2vulkan patches as 9xxx (requires compile validation)"
+  # The upstream bridge uses an explicit PATCHES list. Copy only the
+  # selected source patches and add them to that list below. 0103 would
+  # conflict with the upstream 0019 block-size implementation.
+  python3 - "$HERE" "$R" "$PROFILE" <<'PYPROFILE'
+from pathlib import Path
+from shutil import copyfile
+import sys
+from driver_profile import patch_names
+here, root, profile = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+for name in patch_names(profile):
+    copyfile(here / 'patches/metal2vulkan' / name, root / 'patches/metal2vulkan' / ('9' + name))
+    print('metal: selected source patch', name)
+PYPROFILE
   rsync -a --delete --exclude .git "$EXT/NativeMetal/" "$R/drivers/AdrenoMetal/"
   rsync -a --delete --exclude .git "$EXT/NativeAdreno/" "$R/drivers/Adreno740/"
   rsync -a --delete --exclude .git "$EXT/NativeMobileDisplay/" "$R/drivers/GopFramebuffer/"
@@ -110,10 +135,12 @@ EOF
   # warning option an error), so the plug-in script is told about it only when the compiler knows it
   local knows=0
   echo 'int x;' | "$IOS_DIR/ios-clang" -Werror -Wno-error=unused-but-set-global -x c -c - -o /dev/null 2>/dev/null && knows=1
-  python3 - "$R" "$HOOKS" "$JOBS" "$knows" <<'EOF'
+  python3 - "$R" "$HOOKS" "$JOBS" "$knows" "$PROFILE" <<'EOF'
 import json, re, sys
 from pathlib import Path
+from driver_profile import stage_bridge, stage_frontend
 root, hooks, jobs, knows = Path(sys.argv[1]), json.load(open(sys.argv[2])), sys.argv[3], sys.argv[4] == '1'
+profile = sys.argv[5]
 
 pins = root / 'scripts/data/adreno-compiler-inputs.json'
 source = json.loads(pins.read_text())
@@ -140,10 +167,10 @@ edit('scripts/build-turnip-darwin.py', [
 ])
 edit('scripts/build-adreno-metal-bridge.py', [
     ('timeout=1800)', 'timeout=10800)', 'a longer limit for the fat-LTO Rust build'),
-    ('\n\ndef git_tree(*steps):',
-     "\n\nPATCHES.append(ROOT / 'patches/metal2vulkan/trace-metal-vulkan-init.patch')\n\n\ndef git_tree(*steps):",
-     'record Vulkan initialization diagnostics in the translator patch stack'),
 ])
+bridge = root / 'scripts/build-adreno-metal-bridge.py'
+bridge.write_text(stage_bridge(bridge.read_text(), profile))
+print('metal: explicit bridge patch stack for', profile)
 edit('scripts/build-adreno-metal-plugin.py', [
     ("subprocess.run(['python3', ROOT / 'scripts/gen-turnip-replay.py'], check=True)\n", '',
      "no TurnipReplay.h: it is recorded on a Mac's host simulation, and NativeAdrenoUserTest.h includes it only when it exists"),
@@ -163,7 +190,7 @@ text = frontend.read_text()
 begin, end = 'static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);\n', 'static void installAnswers(Class cls) {\n'
 if text.count(begin) != 1 or text.count(end) != 1 or text.index(begin) > text.index(end):
     sys.exit('metal: NativeBridgeMetalFrontend.mm: the supportsFamily: caller block is not where it was')
-frontend.write_text(text[:text.index(begin)] + text[text.index(end):])
+frontend.write_text(stage_frontend(text[:text.index(begin)] + text[text.index(end):], profile))
 print("metal: staged NativeBridgeMetalFrontend.mm: its supportsFamily: caller block removed; build-adreno-metal-plugin.py inserts the base's (RenderBox, WebGPU, ANGLE)")
 # The plug-in's shared cache addresses: upstream's are the iPad17,3 24A446 cache's.
 plugin = root / 'drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm'
@@ -206,42 +233,69 @@ EOF
   # display-format=rgba16f) backboardd's framebuffer is half floats ('RGhA'), which the display path then keeps whole.
   cat "$HERE/DisplayWide.inc" >> "$R/drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"
   say "staged NativeAdrenoMetalPlugin.mm: userland/metal/DisplayWide.inc appended (backboardd: CA_FORCE_FP16_FRAMEBUFFER with oneios-display-wide=1)"
+  touch "$W/driver-stage.ok"
 }
 
 turnip() {
+  require_stage
+  rm -f "$RECEIPT"
   (cd "$R" && python3 scripts/build-turnip-darwin.py --target ios27)
 }
 
 plugin() {
+  require_stage
+  rm -f "$RECEIPT"
   (cd "$R" && python3 scripts/build-adreno-metal-plugin.py --target ios27)
+  python3 - "$BUILT" "$RECEIPT" "$PROFILE" "$TARGET_ID" "$R" <<'PYPROFILE'
+import json, sys
+from pathlib import Path
+from driver_profile import binary_hashes, patch_names
+bundle, receipt, profile, target, staged = sys.argv[1:]
+turnip = json.loads((Path(staged) / 'build/mesa-tu-ios27/builtin-build-profile.json').read_text())
+Path(receipt).write_text(json.dumps(dict(profile=profile, target=target, files=binary_hashes(bundle),
+    local_shader_patches=list(patch_names(profile)), turnip=turnip), indent=2) + '\n')
+PYPROFILE
 }
 
 finish() {
-  local built=$R/build/adreno-metal-plugin27/NativeAdrenoMetal.bundle bundle=$OUT/NativeAdrenoMetal.bundle
-  [ -f "$built/NativeAdrenoMetal" ] && [ -f "$built/libvulkan_freedreno.dylib" ] || { echo "metal: no built bundle in $built" >&2; exit 1; }
+  require_stage
+  local built=$BUILT bundle=$OUT/NativeAdrenoMetal.bundle
+  [ -f "$RECEIPT" ] || { echo "metal: no fresh plugin build receipt" >&2; exit 1; }
+  python3 - "$built" "$RECEIPT" "$PROFILE" "$TARGET_ID" <<'PYPROFILE'
+import json, sys
+from pathlib import Path
+from driver_profile import binary_hashes, patch_names
+bundle, receipt, profile, target = sys.argv[1:]
+record = json.loads(Path(receipt).read_text())
+if record['profile'] != profile or record['target'] != target or record['files'] != binary_hashes(bundle) or record['local_shader_patches'] != list(patch_names(profile)):
+    raise SystemExit('metal: stale or different driver build receipt')
+PYPROFILE
   mkdir -p "$OUT"
   rm -rf "$bundle"
   cp -r "$built" "$bundle"
   # The file userland/roottweak looks for: this bundle's addresses are this guest's.
   echo "$TARGET_ID" > "$bundle/oneios-target"
   "$IOS_DIR/macho-check.py" --local "$bundle/libvulkan_freedreno.dylib" "$bundle/NativeAdrenoMetal" "$bundle/libvulkan_freedreno.dylib" | tee "$OUT/NativeAdrenoMetal.check.txt"
-  python3 - "$ROOT" "$R" "$bundle" "$OUT/NativeAdrenoMetal.build.json" "$HOOKS" "$TARGET_ID" <<'EOF'
+  python3 - "$ROOT" "$R" "$bundle" "$OUT/NativeAdrenoMetal.build.json" "$HOOKS" "$TARGET_ID" "$PROFILE" "$RECEIPT" <<'EOF'
 import json, os, subprocess, sys
-root, staged, bundle, record, hooks, target = sys.argv[1:7]
+from pathlib import Path
+from driver_profile import describe_binaries, patch_names
+root, staged, bundle, record, hooks, target, profile, receipt = sys.argv[1:9]
 sys.path.insert(0, os.path.join(root, 'userland'))
 from roottweak import macho
 def head(path):
     return subprocess.run(['git', '-C', path, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
-files = {}
-for name in ('NativeAdrenoMetal', 'libvulkan_freedreno.dylib'):
-    data = open(os.path.join(bundle, name), 'rb').read()
-    info = macho.describe(data)[0]
-    files[name] = {'bytes': len(data), 'cdhash': info['cdhash'], 'arch': info['arch'], 'page_size': info['page_size'],
-                   'identifier': info['identifier'], 'minos': info['minos']}
+files = describe_binaries(bundle, macho.describe)
+build = json.loads(Path(receipt).read_text())
+manifest = dict(schema=1, target=target, profile=profile, transport='darwin-virtgpu-drm',
+                files=files, local_shader_patches=list(patch_names(profile)),
+                turnip=build['turnip'])
+Path(bundle, 'oneios-driver.json').write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
 env = os.environ
 tbd = os.path.join(env['IOS_TBD'], 'tbd.json')
 json.dump({
     'bundle': 'NativeAdrenoMetal.bundle', 'target': target, 'files': files,
+    'driver_profile': profile, 'driver_manifest': manifest,
     'cdhashes': sorted(f['cdhash'] for f in files.values()),
     'sdk': {'path': env['IOS_SDK'], 'version': env['IOS_SDK_VERSION']},
     'stubs': json.load(open(tbd)) if os.path.exists(tbd) else None,
@@ -268,14 +322,21 @@ EOF
 addon() {
   local bundle=$OUT/NativeAdrenoMetal.bundle
   [ -f "$bundle/NativeAdrenoMetal" ] || { echo "metal: no bundle in $OUT: run the build first" >&2; exit 1; }
-  python3 -I - "$bundle" "$OUT/NativeAdrenoMetal.gpuaddon" <<'EOF2'
+  python3 - "$bundle" "$OUT/NativeAdrenoMetal.gpuaddon" "$TARGET_ID" "$PROFILE" <<'EOF2'
 import os, struct, sys, zlib
-bundle, output = sys.argv[1:3]
+from driver_profile import verify_manifest
+from roottweak import macho
+bundle, output, target, profile = sys.argv[1:5]
+verify_manifest(bundle, target, profile, macho.describe)
 files = []
 for current, dirs, names in os.walk(bundle):
     dirs.sort()
+    if any(os.path.islink(os.path.join(current, d)) for d in dirs):
+        raise SystemExit('metal: symlink in driver bundle')
     for name in sorted(names):
         path = os.path.join(current, name)
+        if os.path.islink(path) or not os.path.isfile(path):
+            raise SystemExit('metal: nonregular bundle member: ' + path)
         rel = os.path.relpath(path, bundle).replace(os.sep, '/')
         files.append(('addons/NativeAdrenoMetal.bundle/' + rel, 0o755 if os.access(path, os.X_OK) else 0o644, open(path, 'rb').read()))
 files.append(('addons/NativeAdrenoMetal.publish', 0o644, b'1\n'))
@@ -294,7 +355,7 @@ print(f'metal: {output}: {len(files)} files, {len(blob)} bytes')
 EOF2
 }
 
-say "SDK $IOS_SDK_VERSION ($IOS_SDK); stubs $([ -f "$IOS_TBD/usr/lib/libSystem.B.tbd" ] && echo "$IOS_TBD" || echo "none: the SDK's own"); target $IOS_TARGET"
+say "profile $PROFILE; SDK $IOS_SDK_VERSION ($IOS_SDK); stubs $([ -f "$IOS_TBD/usr/lib/libSystem.B.tbd" ] && echo "$IOS_TBD" || echo "none: the SDK's own"); target $IOS_TARGET"
 case "${1:-all}" in
   stage) stage ;;
   turnip) turnip ;;

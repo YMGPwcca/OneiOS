@@ -1,0 +1,69 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from driver_profile import (BINARIES, SHADER_PATCHES, binary_hashes, describe_binaries,
+                            patch_names, stage_bridge, stage_frontend, verify_manifest)
+
+FRONTEND = '''  dispatch_source_t source=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE
+  dispatch_source_t timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER
+  dispatch_source_set_timer(timer,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),2*NSEC_PER_SEC,250*NSEC_PER_MSEC);
+  dispatch_source_set_event_handler(timer,^{if(gDevice)gTrimmedBlocks+=nmb_device_trim_memory(gDevice,2000);});'''
+
+
+class Profiles(unittest.TestCase):
+    def test_patch_list(self):
+        self.assertEqual(patch_names('baseline'), ())
+        self.assertEqual(patch_names('sm8850-interactive'), SHADER_PATCHES)
+        with self.assertRaises(ValueError):
+            patch_names('arbitrary')
+        src = 'PATCHES = []\n\ndef git_tree(*steps):'
+        for profile in ('baseline', 'sm8850-interactive'):
+            staged = stage_bridge(src, profile)
+            for p in SHADER_PATCHES:
+                self.assertEqual(staged.count(p), int(profile != 'baseline'))
+            self.assertEqual(staged.count('trace-metal-vulkan-init.patch'), 1)
+            self.assertNotIn('0103-', staged)
+            compile(staged + '\n    pass\n', '<bridge>', 'exec')
+        with self.assertRaises(ValueError):
+            stage_bridge('missing anchor', 'sm8850-interactive')
+
+    def test_idle_timer(self):
+        self.assertEqual(stage_frontend(FRONTEND, 'baseline'), FRONTEND)
+        staged = stage_frontend(FRONTEND, 'sm8850-interactive')
+        self.assertIn('static dispatch_source_t source;', staged)
+        self.assertIn('static dispatch_source_t timer;', staged)
+        self.assertIn('ui ? 5000 : 2000', staged)
+        self.assertIn('nmb_device_trim_memory(gDevice,idleMs)', staged)
+        with self.assertRaises(ValueError):
+            stage_frontend(FRONTEND.replace('timer=', 'other='), 'sm8850-interactive')
+
+    def test_package(self):
+        def describe(data):
+            return [dict(arch='arm64e', platform='ios', filetype=data[4], page_size=4096)]
+        with tempfile.TemporaryDirectory() as d:
+            bundle = Path(d)
+            for name, kind in BINARIES.items():
+                (bundle / name).write_bytes(b'\xcf\xfa\xed\xfe' + bytes([kind]))
+            files = describe_binaries(bundle, describe)
+            manifest = dict(schema=1, target='iPhone18,2 24A446', profile='sm8850-interactive',
+                            transport='darwin-virtgpu-drm', files=files)
+            (bundle / 'oneios-driver.json').write_text(json.dumps(manifest))
+            self.assertEqual(verify_manifest(bundle, manifest['target'], manifest['profile'], describe), manifest)
+            with self.assertRaises(ValueError):
+                verify_manifest(bundle, manifest['target'], 'baseline', describe)
+            p = bundle / 'libvulkan_freedreno.dylib'
+            p.write_bytes(p.read_bytes() + b'changed')
+            with self.assertRaises(ValueError):
+                verify_manifest(bundle, manifest['target'], manifest['profile'], describe)
+            p.write_bytes(b'\x7fELF' + bytes([6]))
+            with self.assertRaises(ValueError):
+                describe_binaries(bundle, describe)
+            p.unlink()
+            p.symlink_to('NativeAdrenoMetal')
+            with self.assertRaises(ValueError):
+                binary_hashes(bundle)
+
+
+if __name__ == '__main__':
+    unittest.main()
