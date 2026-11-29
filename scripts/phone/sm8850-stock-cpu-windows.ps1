@@ -2,6 +2,12 @@ param([string]$Bundle = $PSScriptRoot,
       [ValidateSet('default','prime-first','legacy')][string]$CpuProfile = 'default',
       [switch]$GuestCpuCandidate)
 $ErrorActionPreference = 'Stop'
+# Parse and keep the exact follower before any staging or detached launch.
+# A host syntax error must never leave a live guest unobserved.
+$Follow = Join-Path $Bundle 'sm8850-stock-follow-windows.ps1'
+if(!(Test-Path -LiteralPath $Follow -PathType Leaf)){throw 'Missing follower; launch refused'}
+$FollowBlock = [scriptblock]::Create([IO.File]::ReadAllText($Follow))
+Write-Host 'FOLLOWER_PARSE=PASS'
 if ($CpuProfile -eq 'prime-first') {$CpuProfile = 'default'}
 if (!(Test-Path -LiteralPath (Join-Path $Bundle 'source-revisions.txt') -PathType Leaf) -or
     !((Get-Content -LiteralPath (Join-Path $Bundle 'source-revisions.txt')) -ccontains 'CPU_PROFILE_ABI=2')){
@@ -67,8 +73,6 @@ if(!$bp.WaitForExit(15000)){$bp.Kill();throw 'BASELINE_BOOT_TIMEOUT'}
 if($bp.ExitCode -ne 0){throw 'BASELINE_BOOT_FAILED'}
 $SessionBoot=([IO.File]::ReadAllText($BootOut)).Trim()
 if($SessionBoot -cnotmatch '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'){throw 'Invalid baseline boot'}
-$Follow=Join-Path $Bundle 'sm8850-stock-follow-windows.ps1'
-if(!(Test-Path -LiteralPath $Follow -PathType Leaf)){throw 'Missing follower; launch refused'}
 $Launch = @'
 set -eu
 umask 077
@@ -112,4 +116,4 @@ try {
     # A transport timeout can happen after launch. Never issue a second launch.
     Write-Warning "Launch acknowledgement uncertain: $_"
 }
-& ([scriptblock]::Create([IO.File]::ReadAllText($Follow))) -Bundle $Bundle -Token $Token -SessionBoot $SessionBoot
+& $FollowBlock -Bundle $Bundle -Token $Token -SessionBoot $SessionBoot

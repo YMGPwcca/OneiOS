@@ -29,6 +29,7 @@ make -C runtime/xnuhost -j"$JOBS" NDK="$NDK" test
 make -C runtime/loader build/host/test_loader
 (cd runtime/loader; build/host/test_loader)
 python3 scripts/phone/test-sm8850-stock-perf-evidence.py
+python3 scripts/phone/test-sm8850-stock-follower.py
 python3 scripts/phone/test-sm8850-perf-phase-a.py \
     PhaseA.test_active_vs_all_and_budget_totals \
     PhaseA.test_legacy_and_empty_do_not_invent_active_metrics \
