@@ -376,12 +376,14 @@ diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
  			/*
  			 * 0075: the fill's own time only. The fill runs with interrupts on, and the interrupt that ended the stay
  			 * (or one that came meanwhile) is often taken right here, with its preemption: the thread then waits while
-@@ -1239,5 +1246,9 @@
+@@ -1239,5 +1246,11 @@
  		hosted_top_report(wall_us);             /* 0080 */
  		hosted_fanout_report();                 /* 0081 */
 +		{
 +			extern void hosted_vm_fast_report(void);
 +			hosted_vm_fast_report();
++			extern void hosted_cpu_diag_report(void);
++			hosted_cpu_diag_report();
 +		}
  		hosted_perf_last = c;
  		user_last = u;

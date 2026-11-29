@@ -1,7 +1,7 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
-@@ -44,6 +44,203 @@
+@@ -44,6 +44,265 @@
  extern void
  unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * proc);
  
@@ -49,10 +49,16 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
 +	}
 +	return state == 3; /* never wait on another vCPU initializing */
 +}
-+static uint64_t hosted_errno_overflow;
++static uint64_t hosted_errno_overflow, hosted_errno_total;
++static uint64_t hosted_diag_hash(uint64_t x)
++{
++    x ^= x >> 33; x *= 0xff51afd7ed558ccdULL;
++    x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL;
++    return x ^ (x >> 33);
++}
 +static struct {
 +	uint64_t key, count;
-+} hosted_errno_table[1024];
++} hosted_errno_table[4096];
 +
 +static void
 +hosted_errno_note(struct proc *p, unsigned short code, int error)
@@ -62,9 +68,10 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
 +	}
 +	const uint64_t key = ((uint64_t)(uint32_t)proc_pid(p) << 32) |
 +	    ((uint64_t)code << 16) | (uint32_t)error;
-+	const uint64_t hash = key ^ (key >> 32) ^ (key >> 16);
-+	for (unsigned i = 0; i < 4; ++i) {
-+		unsigned slot = (unsigned)((hash * 2654435761ULL + i) & 1023);
++	__atomic_add_fetch(&hosted_errno_total, 1, __ATOMIC_RELAXED);
++	const uint64_t hash = hosted_diag_hash(key);
++	for (unsigned i = 0; i < 16; ++i) {
++		unsigned slot = (unsigned)(hash + i) & 4095;
 +		uint64_t old = __atomic_load_n(&hosted_errno_table[slot].key, __ATOMIC_RELAXED);
 +		if (old == 0 && __atomic_compare_exchange_n(&hosted_errno_table[slot].key,
 +		    &old, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
@@ -74,7 +81,7 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
 +			continue;
 +		}
 +		const uint64_t n = __atomic_add_fetch(&hosted_errno_table[slot].count, 1, __ATOMIC_RELAXED);
-+		if (n == 1 || (n >= 64 && (n & (n - 1)) == 0)) {
++		if ((error == ENOSYS && n == 1) || (n >= 64 && (n & (n - 1)) == 0)) {
 +			if (__atomic_fetch_add(&hosted_errno_lines, 1, __ATOMIC_RELAXED) < 512) {
 +				printf("oneios-errno: %s[%d] bsd %u errno %d count %llu\n",
 +				    proc_best_name(p), proc_pid(p), (unsigned)code, error, (unsigned long long)n);
@@ -93,9 +100,14 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
 + * Preserve the full 32-bit return value (Mach message errors are not errno).
 + * Per-kind log budgets and bounded probes; no user pointer dereference.
 + */
-+static struct { uint64_t key, count; } hosted_cpu_diag_table[6][512];
++static struct { uint64_t key, count; } hosted_cpu_diag_table[6][2048];
 +static uint32_t hosted_cpu_diag_lines[6];
-+static uint64_t hosted_cpu_diag_dropped[6];
++static uint64_t hosted_cpu_diag_dropped[6], hosted_cpu_diag_total[6];
++/* Timeout is an IPC outcome, not evidence of an unimplemented trap.
++ * Keep totals but avoid a hash lookup and printk on this common path. */
++static uint64_t hosted_mach_timeout[2][3];
++static uint64_t hosted_madvise_calls[17], hosted_madvise_bytes[17];
++static uint64_t hosted_madvise_errors[17];
 +
 +void hosted_cpu_diag_event(struct proc *, unsigned, unsigned, uint32_t, uint64_t);
 +void
@@ -106,20 +118,32 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
 +    unsigned pid = (unsigned)proc_pid(p);
 +    if (!pid || pid >= (1U << 24)) return;
 +    unsigned k = kind - 1;
++    __atomic_add_fetch(&hosted_cpu_diag_total[k], 1, __ATOMIC_RELAXED);
++    if (kind == 1) {
++        unsigned a = selector < 16 ? selector : 16;
++        __atomic_add_fetch(&hosted_madvise_calls[a], 1, __ATOMIC_RELAXED);
++        __atomic_add_fetch(&hosted_madvise_bytes[a], last_len, __ATOMIC_RELAXED);
++        if (result) __atomic_add_fetch(&hosted_madvise_errors[a], 1, __ATOMIC_RELAXED);
++    }
++    if (kind == 2 || kind == 3) {
++        unsigned bucket = result == 0x10004003U ? 0 : result == 0x10000004U ? 1 : result == 49U ? 2 : 3;
++        if (bucket < 3) {
++            __atomic_add_fetch(&hosted_mach_timeout[kind - 2][bucket], 1, __ATOMIC_RELAXED);
++            return;
++        }
++    }
 +    if (selector > 255) selector = 255; /* unknown/out-of-range bucket */
 +    uint64_t key = ((uint64_t)pid << 40) | ((uint64_t)selector << 32) | result;
-+    uint64_t hash = key ^ (key >> 33);
-+    hash *= 0xff51afd7ed558ccdULL;
-+    hash ^= hash >> 33;
-+    for (unsigned probe = 0; probe < 8; ++probe) {
-+        unsigned slot = (unsigned)(hash + probe) & 511;
++    uint64_t hash = hosted_diag_hash(key);
++    for (unsigned probe = 0; probe < 16; ++probe) {
++        unsigned slot = (unsigned)(hash + probe) & 2047;
 +        uint64_t *word = &hosted_cpu_diag_table[k][slot].key;
 +        uint64_t old = __atomic_load_n(word, __ATOMIC_RELAXED);
 +        if (!old && __atomic_compare_exchange_n(word, &old, key, false,
 +            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) old = key;
 +        if (old != key) continue;
 +        uint64_t n = __atomic_add_fetch(&hosted_cpu_diag_table[k][slot].count, 1, __ATOMIC_RELAXED);
-+        if ((n == 1 || (n >= 64 && !(n & (n - 1)))) &&
++        if (((kind >= 4 && n == 1) || (n >= 64 && !(n & (n - 1)))) &&
 +            __atomic_fetch_add(&hosted_cpu_diag_lines[k], 1, __ATOMIC_RELAXED) < 384) {
 +            printf("oneios-cpu-diag: kind=%u %s[%u] selector=%u result=0x%x count=%llu last_len=%llu\n",
 +                kind, proc_best_name(p), pid, selector, result,
@@ -130,6 +154,44 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
 +    uint64_t n = __atomic_add_fetch(&hosted_cpu_diag_dropped[k], 1, __ATOMIC_RELAXED);
 +    if (!(n & (n - 1)) && __atomic_fetch_add(&hosted_cpu_diag_lines[k], 1, __ATOMIC_RELAXED) < 384)
 +        printf("oneios-cpu-diag: kind=%u overflow=%llu\n", kind, (unsigned long long)n);
++}
++
++
++/* Periodic deltas use monotonic atomic counters. Per-key tables remain
++ * bounded; total/dropped counters still describe saturation explicitly. */
++void hosted_cpu_diag_report(void);
++void
++hosted_cpu_diag_report(void)
++{
++    if (!hosted_diag_enabled()) return;
++    static uint64_t total[6], dropped[6], timeouts[2][3], adv[17][3], errno_total, errno_dropped;
++    uint64_t e = __atomic_load_n(&hosted_errno_total, __ATOMIC_RELAXED);
++    uint64_t ed = __atomic_load_n(&hosted_errno_overflow, __ATOMIC_RELAXED);
++    printf("oneios-errno-window: total=%llu dropped=%llu\n", (unsigned long long)(e-errno_total), (unsigned long long)(ed-errno_dropped));
++    errno_total=e; errno_dropped=ed;
++    for (unsigned i=0;i<6;i++) {
++        uint64_t n=__atomic_load_n(&hosted_cpu_diag_total[i], __ATOMIC_RELAXED);
++        uint64_t d=__atomic_load_n(&hosted_cpu_diag_dropped[i], __ATOMIC_RELAXED);
++        printf("oneios-cpu-diag-window: kind=%u total=%llu dropped=%llu\n", i+1, (unsigned long long)(n-total[i]), (unsigned long long)(d-dropped[i]));
++        total[i]=n; dropped[i]=d;
++    }
++    for (unsigned i=0;i<2;i++) {
++        uint64_t delta[3];
++        for (unsigned j=0;j<3;j++) {
++            uint64_t n=__atomic_load_n(&hosted_mach_timeout[i][j], __ATOMIC_RELAXED);
++            delta[j]=n-timeouts[i][j]; timeouts[i][j]=n;
++        }
++        printf("oneios-mach-timeout-window: kind=%u receive=%llu send=%llu operation=%llu\n",
++            i+2, (unsigned long long)delta[0], (unsigned long long)delta[1], (unsigned long long)delta[2]);
++    }
++    for (unsigned i=0;i<17;i++) {
++        uint64_t n=__atomic_load_n(&hosted_madvise_calls[i], __ATOMIC_RELAXED);
++        uint64_t b=__atomic_load_n(&hosted_madvise_bytes[i], __ATOMIC_RELAXED);
++        uint64_t er=__atomic_load_n(&hosted_madvise_errors[i], __ATOMIC_RELAXED);
++        if (n!=adv[i][0]) printf("oneios-madvise-window: advice=%u calls=%llu bytes=%llu errors=%llu\n",
++            i, (unsigned long long)(n-adv[i][0]), (unsigned long long)(b-adv[i][1]), (unsigned long long)(er-adv[i][2]));
++        adv[i][0]=n; adv[i][1]=b; adv[i][2]=er;
++    }
 +}
 +
 +static void
@@ -205,7 +267,7 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
  static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const struct sysent *);
  static int      arm_get_u32_syscall_args(uthread_t, arm_saved_state32_t *, const struct sysent *);
  static void     arm_prepare_u32_syscall_return(const struct sysent *, arm_saved_state_t *, uthread_t, int);
-@@ -180,6 +377,9 @@
+@@ -180,6 +439,9 @@
  	AUDIT_SYSCALL_ENTER(code, proc, uthread);
  	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
  	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
@@ -215,7 +277,7 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
  
  #if CONFIG_MACF
  skip_syscall:
-@@ -260,6 +460,9 @@
+@@ -260,6 +522,9 @@
  #endif /* DEBUG || DEVELOPMENT */
  
  	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
