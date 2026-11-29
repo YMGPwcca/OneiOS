@@ -4,7 +4,8 @@ umask 077
 token=$1
 expected=$2
 profile=$3
-case "$profile" in default|legacy) ;; *) exit 2 ;; esac
+own=${4:-0}
+case "$profile:$own" in default:0|legacy:0|default:1) ;; *) exit 2 ;; esac
 case "$token" in ''|*[!0-9a-f]*) exit 2 ;; esac
 test "${#token}" = 32
 src="/data/local/tmp/oneios-first-stock-boot.$token"
@@ -52,14 +53,18 @@ echo "===== REFRESH CPU CANDIDATE; STOCK OWNER HASH UNCHANGED ====="
 test "$(pidof system_server)" = "$before"
 test "$(cat /proc/sys/kernel/random/boot_id)" = "$(awk 'NR==1 {print $2}' "$stage/thermal.guard.manifest")"
 echo "===== FIRST BOOT PREFLIGHT BEFORE REARM ====="
-/system/bin/sh "$stage/oneios_switch.sh" --framework-check run 180 stock-ui-v1 perf-frame "cpu-$profile"
+set -- --framework-check run 180 stock-ui-v1 perf-frame "cpu-$profile"
+[ "$own" = 0 ] || set -- "$@" own-presence-1
+/system/bin/sh "$stage/oneios_switch.sh" "$@"
 echo "===== REARM DATA (PRESERVE OLD) ====="
 /system/bin/sh stage.sh "$incoming" rearm-data
 test ! -e "$stage/data.consumed"
 test "$(pidof system_server)" = "$before"
 (cd "$stage/runtime/bin"; sha256sum -c "$incoming/native.sha256")
 echo "===== FIRST BOOT PREFLIGHT AFTER REARM ====="
-/system/bin/sh "$stage/oneios_switch.sh" --framework-check run 180 stock-ui-v1 perf-frame "cpu-$profile"
+set -- --framework-check run 180 stock-ui-v1 perf-frame "cpu-$profile"
+[ "$own" = 0 ] || set -- "$@" own-presence-1
+/system/bin/sh "$stage/oneios_switch.sh" "$@"
 echo "FIRST_STOCK_BOOT_PREPARATION=PASS"
 # Do not launch here. The host explicitly issues the detached launch only
 # after this command returns success. No retry or implicit Data deletion.

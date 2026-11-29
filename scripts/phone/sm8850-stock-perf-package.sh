@@ -18,7 +18,7 @@ JOBS="${JOBS:-8}"
 # Reuse the exact owner from the last observed candidate, not a rebuild.
 (cd "$OLD"; sha256sum -c host.sha256; sha256sum -c payload.sha256;
  sha256sum -c <<'HASH'
-b45e19b2130dd0ec3de34b7a225c950ea1fa7802df899fd7dcd07a11ca0ad535  xnuhost
+c25f5f5438e239951410b4c97734ba959522c789ed232a863558e0e11e6e373b  xnuhost
 018f3a934c6f3dadfab5984a8f3b70c77aecab4ffc7d6e21a3410f371e5ff5be  oneios-stock-session
 HASH
 )
@@ -54,7 +54,7 @@ for f in sm8850-stock-follow-windows.ps1 sm8850-frame-stall-report.py sm8850-ios
 done
 cd "$D"
 cat > previous-native.sha256 <<'HASH'
-b45e19b2130dd0ec3de34b7a225c950ea1fa7802df899fd7dcd07a11ca0ad535  xnuhost
+c25f5f5438e239951410b4c97734ba959522c789ed232a863558e0e11e6e373b  xnuhost
 018f3a934c6f3dadfab5984a8f3b70c77aecab4ffc7d6e21a3410f371e5ff5be  oneios-stock-session
 b670ddbc1d9fbcb02fe40e74553cff4ac73d939ea9cb64bbe9e4528a0f07a24c  oneios-display
 44cc35c41dfeeea389301cd01f54bbdc8813a1515565650af9887ea3f3e98ced  oneios-display.dex
@@ -76,10 +76,18 @@ test "$(grep -Fc "$old_x:xnuhost" oneios_switch.sh)" = 1
 test "$(grep -Fc "$old_o:oneios-stock-session" oneios_switch.sh)" = 1
 sed -i "s/$old_x:xnuhost/$X:xnuhost/; s/$old_o:oneios-stock-session/$O:oneios-stock-session/" oneios_switch.sh
 sed -i "s/CPU0=CONTROLLER_AUTHORIZED_ONLY/PERF_CANDIDATE_ONEIOS=$ONEIOS; PERF_CANDIDATE_ONEOS=$ONEOS; PERF_CANDIDATE_XNUHOST=$X; PERF_CANDIDATE_OWNER=$O; CPU0=CONTROLLER_AUTHORIZED_ONLY/" oneios_switch.sh
+guest_pin=${ONEIOS_GUEST_KERNEL_SHA256:-}
+if [ -n "$guest_pin" ]; then
+    test "${#guest_pin}" = 64
+    case "$guest_pin" in *[!0-9a-f]*) exit 2 ;; esac
+    test "$(grep -Fc 'guest_pin=ONEIOS_CPU_GUEST_KERNEL_SHA256_UNSET' oneios_switch.sh)" = 1
+    sed -i "s/guest_pin=ONEIOS_CPU_GUEST_KERNEL_SHA256_UNSET/guest_pin=$guest_pin/" oneios_switch.sh
+fi
 sha256sum xnuhost oneios-stock-session > native.sha256
 tail -n +3 previous-native.sha256 >> native.sha256
 sha256sum -c --ignore-missing native.sha256
 printf 'ONEIOS=%s\nONEOS=%s\nVIRGLRENDERER=7e17c8e814e963912fc1e4e737137a31b5efa027\nPROFILE=180s-stock-ui-v1-perf-frame\nCPU_PROFILE_ABI=2\nCPU_PROFILE=default\n' "$ONEIOS" "$ONEOS" > source-revisions.txt
+if [ -n "$guest_pin" ]; then printf 'GUEST_KERNEL_SHA256=%s\n' "$guest_pin" >> source-revisions.txt; fi
 sha256sum xnuhost oneios-stock-session image-copy oneios_switch.sh oneios_return.sh \
     oneios_sm8850_thermal_cap.sh oneios_sm8850_thermal_takeover_guard.sh \
     previous-native.sha256 native.sha256 stage.sh > payload.sha256

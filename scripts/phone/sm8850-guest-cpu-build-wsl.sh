@@ -4,7 +4,8 @@ set -Eeuo pipefail
 repo=$(realpath "$1")
 rev=$2
 out=$(realpath "$3")
-cache=$(realpath "${4:-$repo/out/kernel-inputs/24A446/kernelcache.macho}")
+old=$(realpath "$4")
+cache=$(realpath -m "${5:-$repo/out/kernel-inputs/24A446/kernelcache.macho}")
 test "$(git -C "$repo" rev-parse FETCH_HEAD)" = "$rev"
 test -d "$out" && test -z "$(ls -A "$out")"
 test -f "$cache" || { echo "MISSING_PINNED_KERNELCACHE=$cache"; exit 2; }
@@ -45,6 +46,9 @@ print("GUEST_KERNEL_RECORD=PASS")
 PY
 (cd "$out/kernel"; sha256sum kernel.kc kernel.kc.hashes kernel.kc.build.json kernel.kc.prelink.json kernel.kc.binds.json > SHA256SUMS)
 printf 'ONEIOS=%s\nONEOS=%s\nGUEST_KERNEL_SHA256=%s\n' "$rev" "$oneos" "$K" > "$out/revisions.txt"
-echo "GUEST_CPU_KERNEL_BUILD=PASS DEVICE_ACCESS=NONE"
+echo "===== NATIVE CPU LOCAL CI / EXACT PACKAGE ====="
+mkdir "$out/native"
+ONEIOS_GUEST_KERNEL_SHA256="$K" bash scripts/phone/sm8850-stock-perf-build-wsl.sh "$repo" "$rev" "$out/native" "$old"
+echo "GUEST_CPU_BUILD=PASS DEVICE_ACCESS=NONE"
 echo "GUEST_KERNEL_SHA256=$K"
 echo "BUNDLE=$(wslpath -w "$out")"
