@@ -30,8 +30,14 @@ JOBS=${JOBS:-$(host_jobs)}
 T0=$(date +%s)
 if [ "$HOST" = Linux ]; then
   TOOLCHAIN=${XNU_LINUX_PREFIX:-$ROOT/out/toolchain}
+  # The layout consumes UniXNU's pinned Linux shims. A clean worktree has
+  # no external checkout yet; fetch that dependency BEFORE laying it out.
+  "$ROOT/kernel/fetch.sh" Droid-VM-UniXNU
   "$ROOT/kernel/linux/setup-toolchain.sh"
-  [ -x "$TOOLCHAIN/unixnu/CommandLineTools/usr/bin/xnu-host-cc" ] && [ "$TOOLCHAIN/unixnu" -nt "$ROOT/kernel/linux/clang-wrapper" ] || "$ROOT/kernel/linux/unixnu-layout.sh"
+  [ -x "$TOOLCHAIN/unixnu/CommandLineTools/usr/bin/xnu-host-cc" ] &&
+    [ "$TOOLCHAIN/unixnu" -nt "$ROOT/kernel/linux/unixnu-layout.sh" ] &&
+    [ "$TOOLCHAIN/unixnu" -nt "$ROOT/kernel/linux/clang-wrapper" ] ||
+    "$ROOT/kernel/linux/unixnu-layout.sh"
 else
   xcode_setup build-hosted
 fi

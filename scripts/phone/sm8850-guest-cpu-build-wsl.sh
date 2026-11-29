@@ -22,6 +22,24 @@ echo "SOURCE_WORKTREE=$work"
 echo "ONEIOS=$rev ONEOS=$oneos"
 git -C "$repo" worktree add --detach "$work" "$rev"
 cd "$work"
+# Optional explicit reuse of an already built, revision-compatible host
+# tool. Do not reuse source or patched XNU trees from a failed attempt.
+# The toolchain bootstrap separately validates its own pinned stamp.
+if [ -n "${ONEIOS_CPU_REUSE_WORKTREE:-}" ]; then
+    reuse=$(realpath "$ONEIOS_CPU_REUSE_WORKTREE")
+    test "$(git -C "$reuse" rev-parse --show-toplevel)" = "$reuse"
+    test "$(git -C "$reuse" rev-parse HEAD:tools/oneios-tool)" = "$(git rev-parse HEAD:tools/oneios-tool)"
+    git -C "$reuse" diff --quiet HEAD -- tools/oneios-tool
+    if [ -x "$reuse/tools/oneios-tool/target/release/oneios-tool" ]; then
+        export ONEIOS_TOOL="$reuse/tools/oneios-tool/target/release/oneios-tool"
+        echo "REUSE_ONEIOS_TOOL=$ONEIOS_TOOL"
+    fi
+    if [ -f "$reuse/out/toolchain/.oneios-toolchain" ]; then
+        test "$(git -C "$reuse" rev-parse HEAD:kernel/pins.sh)" = "$(git rev-parse HEAD:kernel/pins.sh)"
+        export XNU_LINUX_PREFIX="$reuse/out/toolchain"
+        echo "REUSE_XNU_LINUX_PREFIX=$XNU_LINUX_PREFIX"
+    fi
+fi
 echo "===== VERIFY / PREPARE PINNED KERNELCACHE ====="
 profile="$work/profiles/ios-27.0.1-iPhone18,2.toml"
 kernel_profile="$work/kernel/unixnu/profiles/os/ios-27.0.1-24A446/profile.toml"

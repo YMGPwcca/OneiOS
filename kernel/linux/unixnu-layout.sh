@@ -16,6 +16,12 @@ SRC=${XNU_LINUX_PREFIX:-$ROOT/out/toolchain}
 DST=$SRC/unixnu
 UNIXNU=$ROOT/external/Droid-VM-UniXNU
 [ -x "$SRC/cctools/bin/ld" ] && [ -x "$SRC/bin/migcom" ] || { echo "unixnu-layout: run kernel/linux/setup-toolchain.sh first" >&2; exit 1; }
+# Validate every source shim before deleting/replacing any existing layout.
+# This also gives a direct invocation the same clean-checkout behavior.
+"$ROOT/kernel/fetch.sh" Droid-VM-UniXNU
+for shim in cc codesign gm4 install plutil xcrun setup-toolchain.py; do
+  [ -f "$UNIXNU/scripts/linux/$shim" ] || { echo "unixnu-layout: pinned source lacks scripts/linux/$shim" >&2; exit 1; }
+done
 CLT=$DST/CommandLineTools/usr
 XCT=$DST/XcodeDefault.xctoolchain/usr
 rm -rf "$DST"

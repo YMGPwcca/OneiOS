@@ -12,6 +12,20 @@ for f in kernel/*.sh kernel/lib/*.sh kernel/linux/*.sh kernel/prelink/*.sh kerne
 for f in kernel/*.py kernel/linux/*.py; do [ -e "$f" ] || continue; python3 -I -m py_compile "$f" || fail "syntax: $f"; done
 ok "script syntax"
 
+# Regression: the hosted build used to consume UniXNU's Linux shims
+# before fetching UniXNU, which failed on a clean WSL checkout.
+python3 -I - <<'PY'
+from pathlib import Path
+s = Path("kernel/build-hosted.sh").read_text()
+fetch = s.index('"$ROOT/kernel/fetch.sh" Droid-VM-UniXNU')
+layout = s.index('"$ROOT/kernel/linux/unixnu-layout.sh"', fetch)
+assert fetch < layout
+s = Path("kernel/linux/unixnu-layout.sh").read_text()
+assert s.index('"$ROOT/kernel/fetch.sh" Droid-VM-UniXNU') < s.index('rm -rf "$DST"')
+assert s.index('pinned source lacks scripts/linux/') < s.index('rm -rf "$DST"')
+PY
+ok "clean hosted toolchain dependency order"
+
 # The portable helpers (kernel/lib/host.sh) with this host's tools: GNU on Linux, BSD on macOS.
 . kernel/lib/host.sh
 t=$(mktemp -d)
