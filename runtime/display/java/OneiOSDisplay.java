@@ -61,11 +61,12 @@ public final class OneiOSDisplay {
     private static int run(String[] args) throws Exception {
         String socket = null, lib = null, ready = null;
         int wait = 30, hz = 0, format = BGRA_8888, dataspace = -1;
-        boolean takeover = false, projection = true;
+        boolean takeover = false, projection = true, stockPanelOn = false;
         int[] logical = null;
         for (int i = 0; i < args.length; i++) {
             String a = args[i];
             if (a.equals("--takeover")) { takeover = true; continue; }
+            if (a.equals("--stock-panel-on")) { stockPanelOn = true; continue; }
             if (a.equals("--no-projection")) { projection = false; continue; }
             if (i + 1 >= args.length) return usage();
             String v = args[++i];
@@ -79,7 +80,7 @@ public final class OneiOSDisplay {
             else if (a.equals("--dataspace")) { dataspace = dataspace(v); if (dataspace == -2) return usage(); }
             else return usage();
         }
-        if (socket == null || lib == null) return usage();
+        if (socket == null || lib == null || (stockPanelOn && (takeover || ready != null))) return usage();
         System.load(lib);
         SC = Class.forName("android.view.SurfaceControl");
         TX = Class.forName("android.view.SurfaceControl$Transaction");
@@ -90,7 +91,9 @@ public final class OneiOSDisplay {
 
         // Then the panel, then the frame: in a session xnuhost sizes the guest's frame from this report.
         Object transaction = TX.getConstructor().newInstance();
-        int[] panel = panel(transaction, takeover && projection, takeover, logical);
+        int[] panel;
+        try { panel = panel(transaction, takeover && projection, takeover, logical, stockPanelOn); }
+        catch (Exception failure) { nClose(handle); throw failure; }
         log("reporting the panel to xnuhost: " + panel[0] + "x" + panel[1] + " at " + panel[2] + " Hz");
         if (!nHello(handle, panel[0], panel[1], panel[2])) { nClose(handle); return 3; }
         int[] guest = nInfo(handle);
@@ -194,6 +197,45 @@ public final class OneiOSDisplay {
         try { target.getClass().getMethod(method).invoke(target); } catch (Throwable ignored) { }
     }
 
+    // One-shot logical display power handoff, only for the owner-released
+    // SM8850 stock experiment. Do not alter backlight/thermal sysfs, modes,
+    // projection, brightness or clocks. Never repeatedly force power on.
+    static int stockPowerAction(int physicalCount, String power) {
+        if (physicalCount != 1) return -1;
+        if ("0".equals(power)) return 0;
+        if ("4".equals(power)) return 1;
+        return -1;
+    }
+
+    private static String readPanelPower() throws java.io.IOException {
+        return new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(
+            "/sys/class/backlight/panel0-backlight/bl_power")),
+            java.nio.charset.StandardCharsets.US_ASCII).trim();
+    }
+
+    private static void stockPanelPowerOn(Object token, int physicalCount) throws Exception {
+        String before = readPanelPower();
+        int action = stockPowerAction(physicalCount, before);
+        log("STOCK_PANEL_HANDOFF_BEGIN bl_power=" + before + " physical_count=" + physicalCount);
+        if (action < 0) throw new IllegalStateException("STOCK_PANEL_HANDOFF=REFUSED invalid panel state");
+        if (action == 0) { log("STOCK_PANEL_HANDOFF=ALREADY_ON"); return; }
+        // AOSP SurfaceControl.POWER_MODE_NORMAL == 2. This is the usual
+        // compositor/HWC display power request, not a raw panel register write.
+        // Failure is terminal for the display root; the stock owner/deadline
+        // retains recovery. No second invocation or bypass fallback.
+        SC.getMethod("setDisplayPowerMode", Class.forName("android.os.IBinder"), int.class)
+            .invoke(null, token, 2);
+        log("STOCK_PANEL_HANDOFF=REQUESTED_NORMAL");
+        for (int tries = 0; tries < 20; tries++) {
+            if ("0".equals(readPanelPower())) {
+                log("STOCK_PANEL_HANDOFF=POWER_ON_OBSERVED");
+                return;
+            }
+            Thread.sleep(100);
+        }
+        throw new IllegalStateException("STOCK_PANEL_HANDOFF=FAILED panel did not report on");
+    }
+
     // ---- the panel ----------------------------------------------------------------------------
 
     /**
@@ -204,12 +246,14 @@ public final class OneiOSDisplay {
      * is then the panel's own pixels. Otherwise nothing of the display is changed: the logical size comes
      * from the display manager (One UI running), --logical, or the active mode.
      */
-    private static int[] panel(Object transaction, boolean project, boolean takeover, int[] logical) {
+    private static int[] panel(Object transaction, boolean project, boolean takeover, int[] logical, boolean stockPanelOn) throws Exception {
         Object token = null;
+        int count = 0;
         int[] mode = null;                 // active width, height, hz; native width, height, hz, mode id
         try {
             Object[] display = display();
             token = display[1];
+            count = (Integer) display[2];
             mode = mode((Long) display[0], token);
             log("panel modes: active " + mode[0] + "x" + mode[1] + " (up to " + mode[2] + " Hz), native " + mode[3] + "x" + mode[4]
                 + " at " + mode[5] + " Hz");
@@ -227,6 +271,11 @@ public final class OneiOSDisplay {
             }
         } catch (Throwable unavailable) {
             log("the display's modes are not readable (" + unavailable + ")");
+        }
+        if (stockPanelOn) {
+            if (token == null || mode == null || count != 1)
+                throw new IllegalStateException("STOCK_PANEL_HANDOFF=REFUSED ambiguous or unavailable physical display");
+            stockPanelPowerOn(token, count);
         }
         int hz = mode != null && mode[2] > 0 ? mode[2] : 120;
         if (project && token != null && mode != null) {
@@ -308,10 +357,10 @@ public final class OneiOSDisplay {
             load.setAccessible(true);
             load.invoke(Runtime.getRuntime(), control, "android_servers");
             long[] ids = (long[]) control.getMethod("getPhysicalDisplayIds").invoke(null);
-            return new Object[]{ids[0], control.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0])};
+            return new Object[]{ids[0], control.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0]), ids.length};
         } catch (Throwable older) {
             long[] ids = (long[]) SC.getMethod("getPhysicalDisplayIds").invoke(null);
-            return new Object[]{ids[0], SC.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0])};
+            return new Object[]{ids[0], SC.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0]), ids.length};
         }
     }
 

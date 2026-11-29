@@ -28,6 +28,12 @@ public final class TestModes {
               && OneiOSDisplay.dataspace("scrgb-linear") == 406913024 && OneiOSDisplay.dataspace("rec709") == -2, "dataspace names");
         check(OneiOSDisplay.colourModeName(9).equals("DISPLAY_P3") && OneiOSDisplay.colourModeName(0).equals("NATIVE")
               && OneiOSDisplay.colourModeName(42).equals("42"), "colour mode names");
+        check(OneiOSDisplay.stockPowerAction(1, "0") == 0, "already-on panel");
+        check(OneiOSDisplay.stockPowerAction(1, "4") == 1, "one normal-power request on observed blank panel");
+        for (String state : new String[]{"", "NA", "1", "2", "3", "5", null})
+            check(OneiOSDisplay.stockPowerAction(1, state) == -1, "unsupported panel state");
+        for (int count : new int[]{0, 2, 3})
+            check(OneiOSDisplay.stockPowerAction(count, "4") == -1, "ambiguous physical display");
         System.out.println("display mode tests: " + checks + " checks, " + failures + " failed");
         System.exit(failures == 0 ? 0 : 1);
     }

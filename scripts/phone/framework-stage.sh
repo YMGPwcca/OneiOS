@@ -169,7 +169,7 @@ install_stage() {
 
 case "$operation" in
     install|upgrade) install_stage; exit ;;
-    probe|prepare|rearm-data|upgrade-runtime|upgrade-stock-runtime|refresh-stock-runtime|upgrade-kernel|prune-retired-data) ;;
+    probe|prepare|rearm-data|upgrade-runtime|upgrade-stock-runtime|refresh-stock-runtime|refresh-stock-display|upgrade-kernel|prune-retired-data) ;;
     *) fail "unknown staging operation" ;;
 esac
 
@@ -182,6 +182,11 @@ esac
 upgrade_native_runtime() {
     stock_runtime=0
     stock_refresh=0
+    display_refresh=0
+    if [ "$operation" = refresh-stock-display ]; then
+        display_refresh=1
+        operation=refresh-stock-runtime
+    fi
     if [ "$operation" = refresh-stock-runtime ]; then
         stock_runtime=1
         stock_refresh=1
@@ -254,7 +259,10 @@ upgrade_native_runtime() {
         source="$incoming/native/$name"
         old="$stage/runtime/bin/$name"
         dest="$incoming/runtime-next/bin/$name"
-        if [ "$stock_refresh" = 1 ]; then
+        if [ "$display_refresh" = 1 ]; then
+            # Exact dex-only replacement. Keep all other binaries byte-for-byte.
+            [ "$name" = oneios-display.dex ] || source="$old"
+        elif [ "$stock_refresh" = 1 ]; then
             case "$name" in
                 xnuhost|oneios-stock-session) ;;
                 *) source="$old" ;;
@@ -317,7 +325,7 @@ upgrade_native_runtime() {
 }
 # END SM8850_NATIVE_RUNTIME_UPGRADE
 if [ "$operation" = upgrade-runtime ] || [ "$operation" = upgrade-stock-runtime ] ||
-   [ "$operation" = refresh-stock-runtime ]; then
+   [ "$operation" = refresh-stock-runtime ] || [ "$operation" = refresh-stock-display ]; then
     upgrade_native_runtime
     exit 0
 fi
