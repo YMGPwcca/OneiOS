@@ -8,7 +8,13 @@ old=$(realpath "$4")
 cache=$(realpath -m "${5:-$repo/out/kernel-inputs/24A446/kernelcache.macho}")
 test "$(git -C "$repo" rev-parse FETCH_HEAD)" = "$rev"
 test -d "$out" && test -z "$(ls -A "$out")"
-test -f "$cache" || { echo "MISSING_PINNED_KERNELCACHE=$cache"; exit 2; }
+# Only the canonical cache path may be provisioned automatically; a missing
+# explicit alternative must never silently select a different input.
+default_cache=$(realpath -m "$repo/out/kernel-inputs/24A446/kernelcache.macho")
+if [ ! -f "$cache" ] && [ "$cache" != "$default_cache" ]; then
+    echo "MISSING_EXPLICIT_PINNED_KERNELCACHE=$cache"
+    exit 2
+fi
 oneos=$(git -C "$repo" rev-parse "$rev:app")
 tmp=$(mktemp -d /tmp/oneios-guest-cpu.XXXXXX)
 work=$tmp/source
@@ -16,6 +22,32 @@ echo "SOURCE_WORKTREE=$work"
 echo "ONEIOS=$rev ONEOS=$oneos"
 git -C "$repo" worktree add --detach "$work" "$rev"
 cd "$work"
+echo "===== VERIFY / PREPARE PINNED KERNELCACHE ====="
+profile="$work/profiles/ios-27.0.1-iPhone18,2.toml"
+kernel_profile="$work/kernel/unixnu/profiles/os/ios-27.0.1-24A446/profile.toml"
+want=$(python3 - "$kernel_profile" <<'PY'
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    print(tomllib.load(f)["kernel"]["prelink"]["kernelcache_sha256"])
+PY
+)
+[[ "$want" =~ ^[0-9a-f]{64}$ ]]
+if [ ! -f "$cache" ]; then
+    echo "KERNELCACHE_MISSING: fetching only pinned kernel inputs"
+    # Reuse already downloaded members in the original checkout, if present.
+    # Otherwise kernel-inputs.sh selects OUT/ipsw and fetches just the
+    # kernelcache, device tree and BuildManifest, using HTTP ranges.
+    if [ -f "$repo/inputs/24A446/kernelcache.release.v54" ] &&
+       [ -f "$repo/inputs/24A446/DeviceTree.v54ap.im4p" ]; then
+        INPUTS="$repo/inputs/24A446" OUT="$(dirname "$cache")" \
+            bash scripts/image/kernel-inputs.sh "$profile"
+    else
+        env -u INPUTS OUT="$(dirname "$cache")" \
+            bash scripts/image/kernel-inputs.sh "$profile"
+    fi
+fi
+printf '%s  %s\n' "$want" "$cache" | sha256sum -c -
+echo "PINNED_KERNELCACHE=PASS"
 echo "===== GUEST CPU HOST TESTS ====="
 bash kernel/tests/host.sh
 echo "===== BUILD HOSTED XNU ====="
