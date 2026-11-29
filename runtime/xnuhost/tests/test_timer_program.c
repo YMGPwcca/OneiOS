@@ -16,6 +16,19 @@ static void check_zero(timer_t t)
 }
 int main(void)
 {
+  // Host wake must never be later than the guest deadline; stale and early
+  // signals are checked against the latest deadline, not the previous arm.
+  for (uint64_t now=0; now<32; now++)
+    for (uint64_t host=0; host<32; host++)
+      for (uint64_t deadline=0; deadline<32; deadline++) {
+        CHECK(xh_timer_can_coalesce(XH_TIMER_NONZERO,host,now,deadline) ==
+              (host > now && host <= deadline));
+        CHECK(!xh_timer_can_coalesce(XH_TIMER_UNKNOWN,host,now,deadline));
+        CHECK(!xh_timer_can_coalesce(XH_TIMER_ZERO,host,now,deadline));
+        CHECK(xh_timer_wake_action(false,deadline,now)==XH_TIMER_IGNORE);
+        CHECK(xh_timer_wake_action(true,deadline,now)==(deadline<=now?XH_TIMER_RAISE:XH_TIMER_REARM));
+      }
+  CHECK(!xh_timer_can_coalesce(XH_TIMER_NONZERO,10,0,UINT64_MAX));
   timer_t t;
   sigset_t mask; sigemptyset(&mask); sigaddset(&mask, SIGUSR1);
   CHECK(sigprocmask(SIG_BLOCK, &mask, NULL) == 0);

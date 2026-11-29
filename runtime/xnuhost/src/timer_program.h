@@ -13,6 +13,19 @@ static inline bool xh_timer_future_programmed(unsigned state)
 {
   return state == XH_TIMER_NONZERO;
 }
+// A known earlier wake is sufficient for a later guest deadline, provided
+// the signal handler revalidates the deadline and rearms on an early wake.
+static inline bool xh_timer_can_coalesce(unsigned state, uint64_t host_at,
+                                        uint64_t now, uint64_t deadline)
+{
+  return state == XH_TIMER_NONZERO && host_at > now && host_at <= deadline &&
+         deadline != UINT64_MAX;
+}
+enum xh_timer_wake { XH_TIMER_IGNORE, XH_TIMER_RAISE, XH_TIMER_REARM };
+static inline enum xh_timer_wake xh_timer_wake_action(bool armed, uint64_t deadline, uint64_t now)
+{
+  return !armed ? XH_TIMER_IGNORE : deadline <= now ? XH_TIMER_RAISE : XH_TIMER_REARM;
+}
 static inline int xh_timer_apply(unsigned *state, timer_t timer, const struct itimerspec *spec,
                                  uint64_t *calls, bool *skipped)
 {

@@ -97,63 +97,87 @@ void xh_cpu_line(unsigned index, bool line)
   else syscall(SYS_tgkill, getpid(), v->tid, SIG_KICK);
 }
 
+// The vCPU is the only programmer; its signal can arrive inside a host call.
+// Defer that signal until both guest and host deadline state are published.
+// timer_settime is async-signal-safe; no GIC lock or logging in the handler.
+static int timer_program(xh_vcpu *v, uint64_t deadline, uint64_t now, bool *skipped)
+{
+  struct itimerspec spec = {0};
+  bool future = deadline != UINT64_MAX && deadline > now;
+  if (future) {
+    uint64_t ns = xh_ticks_to_ns(deadline - now, g_info.timebase_hz);
+    spec.it_value.tv_sec = (time_t)(ns / 1000000000ull);
+    spec.it_value.tv_nsec = (long)(ns % 1000000000ull) + 1;
+    if (spec.it_value.tv_nsec >= 1000000000l) { spec.it_value.tv_sec++; spec.it_value.tv_nsec -= 1000000000l; }
+  }
+  int rc = xh_timer_apply(&v->host_timer_program, *(timer_t *)v->timer, &spec,
+                          &v->perf.timer_calls, skipped);
+  v->host_timer_at = !rc && future ? deadline : 0;
+  return rc;
+}
+
+static bool timer_wake(xh_vcpu *v)
+{
+  // A queued signal might belong to a previous arm. Do not infer a
+  // successful disarm; never suppress a future program on that basis.
+  v->host_timer_program = XH_TIMER_UNKNOWN;
+  v->host_timer_at = 0;
+  uint64_t deadline = __atomic_load_n(&v->timer_deadline, __ATOMIC_ACQUIRE);
+  bool armed = __atomic_load_n(&v->timer_armed, __ATOMIC_ACQUIRE);
+  uint64_t now = xh_counter();
+  enum xh_timer_wake action = xh_timer_wake_action(armed, deadline, now);
+  if (action == XH_TIMER_IGNORE) return false;
+  if (action == XH_TIMER_RAISE) return true;
+  bool skipped;
+  v->perf.timer_early_rearm++;
+  int rc = timer_program(v, deadline, now, &skipped);
+  if (xh_perf_detail_enabled) xh_detail_timer_result(&v->detail, XH_DT_ARM, rc);
+  if (rc) {
+    v->perf.timer_rearm_errors++;
+    // Preserve the old wake-on-error behavior; the GIC still evaluates
+    // the real deadline. Report errors rather than claiming a successful arm.
+    return true;
+  }
+  return timer_due(v);
+}
+
 void xh_cpu_timer_set(xh_vcpu *v, uint64_t deadline)
 {
-  struct itimerspec spec = { 0 };
+  __atomic_store_n(&v->timer_programming, true, __ATOMIC_RELEASE);
   v->perf.timer_sets++;
-  // The same future deadline again (XNU sets it at each dispatch and idle exit, often unchanged): the host timer is armed
-  // for it already, so no timer_settime (host-overhead, 2026-11-15: the PC's boot made 2,000 a second, each a host call).
-  if (deadline != UINT64_MAX && xh_timer_future_programmed(v->host_timer_program) &&
-      __atomic_load_n(&v->timer_armed, __ATOMIC_ACQUIRE) &&
-      __atomic_load_n(&v->timer_deadline, __ATOMIC_ACQUIRE) == deadline && deadline > xh_counter()) {
-    if (xh_perf_detail_enabled) xh_detail_timer_result(&v->detail, XH_DT_SAME_FUTURE, 0);
-    xh_cpu_line(v->cpu.index, false);
-    return;
-  }
-  // Same expired deadline, confirmed disarmed host timer: preserve level IRQ
-  // recomputation without republishing the identical guest deadline.
-  if (deadline != UINT64_MAX && v->host_timer_program == XH_TIMER_ZERO &&
-      __atomic_load_n(&v->timer_armed, __ATOMIC_ACQUIRE) &&
-      __atomic_load_n(&v->timer_deadline, __ATOMIC_ACQUIRE) == deadline && deadline <= xh_counter()) {
-    if (xh_perf_detail_enabled) xh_detail_timer_result(&v->detail, XH_DT_DUE_SKIPPED, 0);
-    xh_cpu_line(v->cpu.index, xh_gic_pending(v->cpu.index));
-    return;
-  }
-  bool skipped;
-  if (deadline == UINT64_MAX) {
-    // A successful cached disarm and already-clear guest state need
-    // neither another timer syscall nor a redundant release-store. Always
-    // recompute the GIC line, including any pending non-timer interrupt.
-    if (v->host_timer_program == XH_TIMER_ZERO &&
-        !__atomic_load_n(&v->timer_armed, __ATOMIC_ACQUIRE)) {
-      if (xh_perf_detail_enabled) xh_detail_timer_result(&v->detail, XH_DT_CANCEL_SKIPPED, 0);
-      xh_cpu_line(v->cpu.index, false);
-      return;
-    }
-    bool was_armed = xh_perf_detail_enabled && __atomic_load_n(&v->timer_armed, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&v->timer_armed, false, __ATOMIC_RELEASE);
-    int rc = xh_timer_apply(&v->host_timer_program, *(timer_t *)v->timer, &spec, &v->perf.timer_calls, &skipped);
-    if (xh_perf_detail_enabled) xh_detail_timer_result(&v->detail, skipped ? XH_DT_CANCEL_SKIPPED : was_armed ? XH_DT_CANCEL_ARMED : XH_DT_CANCEL_DISARMED, rc);
-    xh_cpu_line(v->cpu.index, false);
-    return;
-  }
-  __atomic_store_n(&v->timer_deadline, deadline, __ATOMIC_RELEASE);
-  __atomic_store_n(&v->timer_armed, true, __ATOMIC_RELEASE);
   uint64_t now = xh_counter();
-  if (deadline <= now) {
-    int rc = xh_timer_apply(&v->host_timer_program, *(timer_t *)v->timer, &spec, &v->perf.timer_calls, &skipped);
-    if (xh_perf_detail_enabled) xh_detail_timer_result(&v->detail, skipped ? XH_DT_DUE_SKIPPED : XH_DT_DUE, rc);
-    xh_cpu_line(v->cpu.index, xh_gic_pending(v->cpu.index));
-    return;
+  bool was_armed = __atomic_load_n(&v->timer_armed, __ATOMIC_ACQUIRE);
+  uint64_t before = __atomic_load_n(&v->timer_deadline, __ATOMIC_ACQUIRE);
+  if (deadline != UINT64_MAX) {
+    __atomic_store_n(&v->timer_deadline, deadline, __ATOMIC_RELEASE);
+    __atomic_store_n(&v->timer_armed, true, __ATOMIC_RELEASE);
+  } else {
+    __atomic_store_n(&v->timer_armed, false, __ATOMIC_RELEASE);
   }
-  // Counter ticks to nanoseconds without overflow for any realistic deadline.
-  uint64_t hz = g_info.timebase_hz, ticks = deadline - now;
-  uint64_t ns = xh_ticks_to_ns(ticks, hz);
-  spec.it_value.tv_sec = (time_t)(ns / 1000000000ull);
-  spec.it_value.tv_nsec = (long)(ns % 1000000000ull) + 1;
-  if (spec.it_value.tv_nsec >= 1000000000l) { spec.it_value.tv_sec++; spec.it_value.tv_nsec -= 1000000000l; }
-  int rc = xh_timer_apply(&v->host_timer_program, *(timer_t *)v->timer, &spec, &v->perf.timer_calls, &skipped);
-  if (xh_perf_detail_enabled) xh_detail_timer_result(&v->detail, XH_DT_ARM, rc);
+  if (xh_timer_can_coalesce(v->host_timer_program, v->host_timer_at, now, deadline)) {
+    v->perf.timer_coalesced++;
+    if (xh_perf_detail_enabled && was_armed && before == deadline)
+      xh_detail_timer_result(&v->detail, XH_DT_SAME_FUTURE, 0);
+  } else {
+    bool skipped;
+    int rc = timer_program(v, deadline, now, &skipped);
+    if (xh_perf_detail_enabled) {
+      unsigned reason = deadline == UINT64_MAX ?
+        (skipped ? XH_DT_CANCEL_SKIPPED : was_armed ? XH_DT_CANCEL_ARMED : XH_DT_CANCEL_DISARMED) :
+        deadline <= now ? (skipped ? XH_DT_DUE_SKIPPED : XH_DT_DUE) : XH_DT_ARM;
+      xh_detail_timer_result(&v->detail, reason, rc);
+    }
+  }
+  // Only this thread can set pending (its own SIG_TIMER handler). Clearing
+  // programming before the final check closes the last-signal race.
+  for (;;) {
+    if (__atomic_exchange_n(&v->timer_signal_pending, false, __ATOMIC_ACQ_REL))
+      (void)timer_wake(v);
+    __atomic_store_n(&v->timer_programming, false, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&v->timer_signal_pending, __ATOMIC_ACQUIRE)) break;
+    __atomic_store_n(&v->timer_programming, true, __ATOMIC_RELEASE);
+  }
+  // GIC includes timer and non-timer lines; never blindly clear a pending SGI.
   xh_cpu_line(v->cpu.index, false);
 }
 
@@ -318,7 +342,15 @@ void xh_cpu_signal(int signo, siginfo_t *info, void *context, struct xh_cpu *cpu
   }
   if (signo == SIG_KICK || signo == SIG_TIMER) {
     if (!v) return;
-    if (signo == SIG_TIMER) __atomic_store_n(&v->cpu.irq_pending, 1, __ATOMIC_RELEASE);
+    if (signo == SIG_TIMER) {
+      if (__atomic_load_n(&v->timer_programming, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&v->timer_signal_pending, true, __ATOMIC_RELEASE);
+        errno = saved_errno;
+        return;
+      }
+      if (!timer_wake(v)) { errno = saved_errno; return; }
+      __atomic_store_n(&v->cpu.irq_pending, 1, __ATOMIC_RELEASE);
+    }
     maybe_interrupt(v, uc);
     errno = saved_errno;
     return;

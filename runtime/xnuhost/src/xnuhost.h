@@ -472,6 +472,7 @@ typedef struct {
   uint64_t host_sleeps, task_sleeps, host_wakes, task_wakes;   // futex waits and wakes the hand-offs made
   uint64_t maps_deferred, maps_ordered;   // task_map calls carried by a release / sent to the service thread
   uint64_t unmaps_deferred, unmaps_ordered;   // task_unmap calls queued (no thread of the task ran) / sent as an order
+  uint64_t timer_coalesced, timer_early_rearm, timer_rearm_errors;
   uint64_t timer_sets, timer_calls;       // the kernel's timer_set calls; those that reached timer_settime
   uint64_t ticks_user, ticks_idle;        // counter ticks spent inside thread_run (the iOS thread's turn) and cpu_idle
   uint64_t empty_flush_skipped;           // proven empty service flushes, no IPC
@@ -507,7 +508,9 @@ struct xh_vcpu {
   uint8_t  *boot_stack, *host_stack, *sig_stack;
   void     *timer;          // timer_t
   bool      timer_armed;
-  unsigned  host_timer_program; // vCPU owner only: last successful host programming
+  unsigned  host_timer_program; // vCPU owner and its serialized signal handler
+  uint64_t  host_timer_at;      // last successful host deadline; zero when unknown/disarmed
+  bool      timer_programming, timer_signal_pending; // same-thread asynchronous exclusion
   uint64_t  timer_deadline;
   uint32_t  idle;           // 1 while in cpu_idle
   xh_sysreg_state sys;
