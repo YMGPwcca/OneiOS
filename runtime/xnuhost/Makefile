@@ -226,6 +226,10 @@ $(H)/test_imageset: tests/test_imageset.c src/imageset.c $(HDR)
 	@mkdir -p $(H)
 	$(CC) -std=gnu11 -O1 -g $(WARN) $(INC) -fsanitize=address,undefined tests/test_imageset.c src/imageset.c ../loader/src/adt.c ../loader/src/boot.c -lpthread -o $@
 # The GPU's per-process policy (drm2kgsl/oneios_gpu_policy.h): classes, priorities, the deadline level. No KGSL, no udmabuf.
+$(H)/test_gpu_lane: tests/test_gpu_lane.c src/gpu_lane.h
+	@mkdir -p $(H)
+	$(CC) -std=gnu11 -O1 -g $(WARN) -Isrc -fsanitize=address,undefined -pthread $< -o $@
+
 $(H)/test_gpu_policy: tests/test_gpu_policy.c drm2kgsl/oneios_gpu_policy.h
 	@mkdir -p $(H)
 	$(CC) -std=gnu11 -O1 -g $(WARN) -Idrm2kgsl -fsanitize=address,undefined tests/test_gpu_policy.c -o $@
@@ -325,7 +329,7 @@ $(H)/test_stock_perf_fast: tests/test_stock_perf_fast.c $(HDR)
 	mkdir -p $(H)
 	$(CC) -std=gnu11 -O2 -g $(WARN) $(INC) -fsanitize=address,undefined $< -o $@
 
-test: $(H)/test_stock_perf_fast $(H)/test_timer_program $(H)/test_quiesce_input $(H)/test_quiesce_vcpu $(H)/test_quiesce_peer $(H)/test_quiesce_board $(H)/test_quiesce_board_worker $(H)/test_quiesce_supervisor $(H)/test_quiesce $(H)/test_kgsl_drain $(H)/test_stub_event $(H)/test_stub_copy $(H)/test_sm8850_stage_admission $(H)/test_task_order_diag $(H)/test_task_order_fast $(H)/test_task_profile $(H)/test_task_timing_totals $(H)/test_gpu_fence_perf $(H)/test_xnuhost $(H)/test_display_mode $(H)/test_imageset $(H)/test_gpu_policy $(TEST_DRM2KGSL) $(TEST_GPU_LEAKS) check-arm64 check-task-profiler-arm64 check-profiler-benchmark-parser
+test: $(H)/test_gpu_lane $(H)/test_stock_perf_fast $(H)/test_timer_program $(H)/test_quiesce_input $(H)/test_quiesce_vcpu $(H)/test_quiesce_peer $(H)/test_quiesce_board $(H)/test_quiesce_board_worker $(H)/test_quiesce_supervisor $(H)/test_quiesce $(H)/test_kgsl_drain $(H)/test_stub_event $(H)/test_stub_copy $(H)/test_sm8850_stage_admission $(H)/test_task_order_diag $(H)/test_task_order_fast $(H)/test_task_profile $(H)/test_task_timing_totals $(H)/test_gpu_fence_perf $(H)/test_xnuhost $(H)/test_display_mode $(H)/test_imageset $(H)/test_gpu_policy $(TEST_DRM2KGSL) $(TEST_GPU_LEAKS) check-arm64 check-task-profiler-arm64 check-profiler-benchmark-parser
 	ASAN_OPTIONS=detect_leaks=0 $(H)/test_stock_perf_fast
 	ASAN_OPTIONS=detect_leaks=0 $(H)/test_timer_program
 	ASAN_OPTIONS=detect_leaks=0 $(H)/test_quiesce_input
@@ -350,6 +354,7 @@ test: $(H)/test_stock_perf_fast $(H)/test_timer_program $(H)/test_quiesce_input 
 	$(if $(TEST_GPU_LEAKS),ASAN_OPTIONS=detect_leaks=1 $(TEST_GPU_LEAKS))
 	ASAN_OPTIONS=detect_leaks=0 $(H)/test_imageset
 	$(H)/test_gpu_policy
+	timeout 30 $(H)/test_gpu_lane
 
 clean:
 	rm -rf build

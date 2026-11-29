@@ -9,6 +9,7 @@
 #include "xnuhost.h"
 #include "xnuhost/frame_trace.h"
 #include "gpu_fence_perf.h"
+#include "gpu_lane.h"
 #include "gpu3d.h"
 #include <errno.h>
 #include <pthread.h>
@@ -135,8 +136,9 @@ typedef struct {
   // the 2D commands) at once, and hands every other context's commands, in their order, to the slow lane's thread.
   // An app that makes 100 blobs at its launch (1-30 ms each on the phone: udmabufs, KGSL's import and bind) then no
   // longer holds back the render server's next frame and the display's flush behind them. `cmd` makes the two take
-  // turns at the state above and the renderer (a frame waits for one blob at most, not for all of them).
-  pthread_mutex_t cmd;
+  // turns at the state above and the renderer. When both wait, explicit
+  // handoff prevents either from repeatedly reacquiring ahead of the other.
+  struct xh_gpu_lane cmd;
   pthread_cond_t slow_cv;
   struct slow_job *slow_head, **slow_tail;
   uint64_t slow_queued, slow_done;
@@ -1187,9 +1189,9 @@ static void *slow_worker(void *arg)
     g->slow_head = j->next;
     if (!g->slow_head) g->slow_tail = &g->slow_head;
     pthread_mutex_unlock(&g->pl);
-    pthread_mutex_lock(&g->cmd);
+    xh_gpu_lane_enter(&g->cmd, 1);
     work(g, j->head, j->iov, j->n, j->gen, false, j->queued_ns, true);
-    pthread_mutex_unlock(&g->cmd);
+    xh_gpu_lane_leave(&g->cmd);
     free(j);
     pthread_mutex_lock(&g->pl);
     g->slow_done++;
@@ -1222,9 +1224,9 @@ static void *worker(void *arg)
     front_enter_locked(g);
     uint64_t upto = g->kicks, reset_at_start = g->reset_serial;
     pthread_mutex_unlock(&g->pl);
-    pthread_mutex_lock(&g->cmd);
+    xh_gpu_lane_enter(&g->cmd, 0);
     sync_generation(g);
-    pthread_mutex_unlock(&g->cmd);
+    xh_gpu_lane_leave(&g->cmd);
     for (;;) {
       // No additional mutex on the ordinary open hot path. A close racing
       // this read sees front_active=true until this chain finishes and
@@ -1242,15 +1244,15 @@ static void *worker(void *arg)
       if (!n) break;
       uint64_t queued_ns = g->fence_trace ? scanout_now_ns() : 0;
       gpu_hdr h;
-      pthread_mutex_lock(&g->cmd);
+      xh_gpu_lane_enter(&g->cmd, 0);
       bool current = sync_generation(g) == gen;
       bool slow = current && peek_hdr(iov, n, &h) && slow_lane(g, &h);
       if (!current) {
-        pthread_mutex_unlock(&g->cmd);
+        xh_gpu_lane_leave(&g->cmd);
         continue;
       }
       if (slow) {
-        pthread_mutex_unlock(&g->cmd);
+        xh_gpu_lane_leave(&g->cmd);
         slow_job *j = malloc(sizeof *j + n * sizeof *iov);
         if (!j) {
           // Preserve FIFO within the slow lane even on allocation failure.
@@ -1259,9 +1261,9 @@ static void *worker(void *arg)
           uint64_t before = g->slow_queued;
           while (g->slow_done < before) pthread_cond_wait(&g->slow_cv, &g->pl);
           pthread_mutex_unlock(&g->pl);
-          pthread_mutex_lock(&g->cmd);
+          xh_gpu_lane_enter(&g->cmd, 0);
           work(g, head, iov, n, gen, false, queued_ns, true);
-          pthread_mutex_unlock(&g->cmd);
+          xh_gpu_lane_leave(&g->cmd);
           continue;
         }
         *j = (slow_job){ .head = head, .n = n, .gen = gen, .queued_ns = queued_ns };
@@ -1277,7 +1279,7 @@ static void *worker(void *arg)
       // Classify and serve the fast chain under the same cmd hold.
       // work() still rechecks the device generation before execution.
       uint32_t status = work(g, head, iov, n, gen, true, queued_ns, false);
-      pthread_mutex_unlock(&g->cmd);
+      xh_gpu_lane_leave(&g->cmd);
       if (status == RESP_PENDING_RETRY) {
         uint64_t retry_ns = g->fence_trace ? scanout_now_ns() : 0;
         pthread_mutex_lock(&g->pl);
@@ -1288,10 +1290,10 @@ static void *worker(void *arg)
         uint64_t before = g->slow_queued;
         while (g->slow_done < before) pthread_cond_wait(&g->slow_cv, &g->pl);
         pthread_mutex_unlock(&g->pl);
-        pthread_mutex_lock(&g->cmd);
+        xh_gpu_lane_enter(&g->cmd, 0);
         if (g->fence_trace) queue_sample(g, &g->dependency_wait, retry_ns, scanout_now_ns());
         work(g, head, iov, n, gen, false, 0, false);
-        pthread_mutex_unlock(&g->cmd);
+        xh_gpu_lane_leave(&g->cmd);
       }
     }
     pthread_mutex_lock(&g->pl);
@@ -1587,7 +1589,7 @@ xh_virtio *xh_virtio_gpu_create_3d(uint64_t base, unsigned spi, unsigned width, 
   pthread_mutex_init(&g->pl, NULL);
   pthread_mutex_init(&g->quiesce_lock, NULL);
   pthread_cond_init(&g->idle, NULL);
-  pthread_mutex_init(&g->cmd, NULL);
+  if (xh_gpu_lane_init(&g->cmd)) return NULL;
   pthread_cond_init(&g->slow_cv, NULL);
   pthread_cond_init(&g->gate_cv, NULL);
   g->slow_tail = &g->slow_head;

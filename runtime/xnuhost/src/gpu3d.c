@@ -67,7 +67,14 @@ int xh_gpu3d_udmabufs(int ram_fd, uint64_t ram_phys, uint64_t ram_size, const xh
   // another run within that chunk. Avoid allocating the full kernel list
   // limit for the common one/few-entry blob, without changing chunk limits.
   if (max_runs > n) max_runs = n;
-  struct udmabuf_create_list *list = calloc(1, sizeof *list + max_runs * sizeof(struct udmabuf_create_item));
+  // Common small imports need no heap allocation for the ioctl list.
+  // Keep the large list bounded and zero-initialized as before.
+  enum { INLINE_RUNS = 8 };
+  _Alignas(struct udmabuf_create_list) unsigned char storage[
+      sizeof(struct udmabuf_create_list) + INLINE_RUNS * sizeof(struct udmabuf_create_item)] = {0};
+  const bool heap_list = max_runs > INLINE_RUNS;
+  struct udmabuf_create_list *list = heap_list ?
+      calloc(1, sizeof *list + max_runs * sizeof(struct udmabuf_create_item)) : (void *)storage;
   xh_gpu_chunk *chunks = NULL;
   unsigned nchunks = 0, room = 0, count = 0;
   uint64_t bytes = 0;
@@ -102,12 +109,12 @@ int xh_gpu3d_udmabufs(int ram_fd, uint64_t ram_phys, uint64_t ram_size, const xh
     } while (left || i == n);
   }
   close(dev);
-  free(list);
+  if (heap_list) free(list);
   *out = chunks;
   return (int)nchunks;
 fail:
   if (dev >= 0) close(dev);
-  free(list);
+  if (heap_list) free(list);
   xh_gpu3d_chunks_free(chunks, nchunks);
   errno = error;
   return -1;
