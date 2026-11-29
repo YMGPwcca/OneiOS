@@ -46,7 +46,7 @@ test ! -L "$stage/oneios-watchdog"
 cp -p "$stage/oneios-watchdog" .
 mkdir -m 700 native
 mv xnuhost oneios-stock-session native/
-echo "===== REFRESH CPU CANDIDATE; STOCK OWNER HASH UNCHANGED ====="
+echo "===== REFRESH EXACT CPU CANDIDATE; SEE NATIVE HASH MANIFEST ====="
 /system/bin/sh stage.sh "$incoming" refresh-stock-runtime
 (cd "$stage/runtime/bin"; sha256sum -c "$incoming/native.sha256")
 (cd "$stage/runtime"; sha256sum -c "$stage/runtime.sha256")

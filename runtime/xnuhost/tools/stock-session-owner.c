@@ -8,6 +8,7 @@
 #include "stock_hal.h"
 #include "stock_setup_reconcile.h"
 #include "stock_cpu_stat.h"
+#include "stock_owner_profile.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -274,7 +275,6 @@ static int admitted_deadline(struct owner *o)
     if(!ctl_is(o,"framework.stock-admission",want))return -EAGAIN;
     if(!ctl_is(o,"framework.mode","run")||!ctl_is(o,"framework.return","reboot")||
        !ctl_is(o,"framework.interaction-profile","off")||
-       !ctl_is(o,"framework.own-presence","0")||
        faccessat(o->ctl,"stopped",F_OK,0)||
        !faccessat(o->ctl,"thermal.guard.required",F_OK,0)||
        !faccessat(o->ctl,"thermal.cap.required",F_OK,0)||
@@ -284,6 +284,17 @@ static int admitted_deadline(struct owner *o)
        xhqs_now(&now)||seconds*NS_PER_S<=now||
        seconds*NS_PER_S-now>600u*NS_PER_S||!recovery_current(o))return -EPERM;
     if(o->startup_only&&seconds*NS_PER_S-now>180u*NS_PER_S)return -EPERM;
+    // All fields come from trusted root-owned control records.
+    if(!xh_stock_own_presence_allowed(o->startup_only,
+        ctl_is(o,"framework.own-presence","0"),
+        ctl_is(o,"framework.own-presence","1"),
+        ctl_is(o,"framework.duration","180"),
+        ctl_is(o,"framework.cpu-profile","default"),
+        ctl_is(o,"framework.perf-profile","frame"),
+        seconds*NS_PER_S-now)) {
+        fprintf(stderr,"STOCK_OWNER_FAULT_STAGE=OWN_PRESENCE_PROFILE rc=%d\n",-EPERM);
+        return -EPERM;
+    }
     if(o->deadline&&o->deadline!=seconds*NS_PER_S)return -ESTALE;
     o->deadline=seconds*NS_PER_S;return 0;
 }
@@ -417,7 +428,10 @@ static int drive(struct owner *o,unsigned pct)
         if(o->deadline&&now>=o->deadline)return 0;
         if(!current(o))return -ECANCELED;
         int r=admitted_deadline(o);
-        if(r&&r!=-EAGAIN)return r;
+        if(r&&r!=-EAGAIN){
+            fprintf(stderr,"STOCK_OWNER_FAULT_STAGE=ADMISSION rc=%d\n",r);
+            return r;
+        }
         uint64_t end=r?o->prearm_end:o->deadline;
         if((r=sample_setup(o,end,true)))return r;
         r=setup_reduce(o);
@@ -570,7 +584,7 @@ static void cleanup(struct owner *o)
 int main(int argc,char **argv)
 {
     if(argc==2&&!strcmp(argv[1],"--build-info")){
-        puts("SM8850_STOCK_OWNER_ABI=1; SETUP_PROTECTION=GUARDED_WORK_CANDIDATE; STOCK_STARTUP_QUALIFICATION_ONLY=1; DEVICE_ACCESS=NONE");
+        puts("SM8850_STOCK_OWNER_ABI=1; STOCK_OWNER_GUEST_CPU_PROFILE=1; SETUP_PROTECTION=GUARDED_WORK_CANDIDATE; STOCK_STARTUP_QUALIFICATION_ONLY=1; DEVICE_ACCESS=NONE");
         return 0;
     }
     if(argc!=7||strcmp(argv[1],"--prearm")||geteuid()!=0||getegid()!=0||
