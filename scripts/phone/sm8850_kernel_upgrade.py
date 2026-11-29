@@ -172,11 +172,11 @@ def upload_kernel_payload(phone, payload):
         packet_remote = remote + "/packet.tar"
         print(f"KERNEL_UPLOAD_TAR_SHA256={sha} BYTES={size}", flush=True)
         phone.root(f"""set -eu
-[ "$(id -u)" = 0 ] && [ ! -L /data/adb ] && [ "$(stat -c '%u:%a' /data/adb)" = 0:700 ]
+[ "$(id -u)" = 0 ] && [ ! -L /data/adb ] && [ "$(stat -c '%u:%a' /data/adb)" = 0:700 ] || {{ echo 'STAGING REFUSED: untrusted root staging parent' >&2; exit 2; }}
 [ "$(cat {STAGE}/image.ready)" = sm8850-ios27-3d-8cpu-600s ]
 [ -f {STAGE}/data.consumed ]
 for pending in {STAGE}/image.ready.*-pending; do
-    [ ! -e "$pending" ] && [ ! -L "$pending" ]
+    [ ! -e "$pending" ] && [ ! -L "$pending" ] || {{ echo "STAGING REFUSED: pending transaction $pending" >&2; exit 2; }}
 done
 free=$(df -Pk /data/adb | awk 'NR==2 {{print $4}}')
 [ "$free" -ge {reserve + 3 * kib} ] || {{ echo 'STAGING REFUSED: insufficient kernel upload reserve' >&2; exit 2; }}
@@ -191,10 +191,10 @@ free=$(df -Pk /data/adb | awk 'NR==2 {{print $4}}')
             # No retry after invoking the transaction, even on a transport error.
             return phone.root(f"""set -eu
 umask 077
-[ "$(id -u)" = 0 ] && [ ! -L /data/adb ] && [ "$(stat -c '%u:%a' /data/adb)" = 0:700 ]
+[ "$(id -u)" = 0 ] && [ ! -L /data/adb ] && [ "$(stat -c '%u:%a' /data/adb)" = 0:700 ] || {{ echo 'STAGING REFUSED: untrusted root staging parent' >&2; exit 2; }}
 free=$(df -Pk /data/adb | awk 'NR==2 {{print $4}}')
 [ "$free" -ge {reserve + 2 * kib} ] || {{ echo 'STAGING REFUSED: insufficient kernel copy/extract reserve' >&2; exit 2; }}
-[ -f {packet_remote} ] && [ ! -L {packet_remote} ]
+[ -f {packet_remote} ] && [ ! -L {packet_remote} ] || {{ echo 'STAGING REFUSED: untrusted upload file' >&2; exit 2; }}
 [ "$(stat -c %s {packet_remote})" = {size} ]
 incoming=$(mktemp -d /data/adb/.oneios-m3q-upload.XXXXXX)
 trap 'rm -rf "$incoming"' EXIT

@@ -106,8 +106,8 @@ class KernelUpgrade(unittest.TestCase):
     def test_upload_pushes_closed_regular_tar_and_verifies_before_extract(self):
         phone = Mock()
         calls = []
-        payload = {"new/kernel.kc": b"\\x00\\x1a\\xff" * 100000,
-                   "stage.sh": b"#!/system/bin/sh\\n"}
+        payload = {"new/kernel.kc": b"\x00\x1a\xff" * 100000,
+                   "stage.sh": b"#!/system/bin/sh\n"}
         def root(script, **kw):
             self.assertEqual(kw["stdin"], subprocess.DEVNULL)
             calls.append(("root", script))
