@@ -106,6 +106,23 @@ static enum og_action frame(struct og_policy *p, enum og_class c, uint64_t at, u
   return a;
 }
 
+static void refresh_budget(void)
+{
+  struct og_policy p;
+  struct og_frame f;
+  og_policy_init(&p, OG_MODE_DEADLINE);
+  CHECK(p.budget_us == 8333 && p.slow_budget_us == 16667);
+  CHECK(!og_policy_refresh(&p, 0) && p.budget_us == 8333);
+  CHECK(!og_policy_refresh(&p, 241) && p.budget_us == 8333);
+  CHECK(og_policy_refresh(&p, 60) && p.budget_us == 16667 && p.slow_budget_us == 16667);
+  CHECK(og_frame_start(&p, OG_CLASS_RENDER, 1000 * MS, 0, &f) == OG_ACTION_TOP);
+  CHECK(f.budget_us == 16667);
+  og_frame_start(&p, OG_CLASS_RENDER, 1017 * MS, 5000, &f);
+  CHECK(f.budget_us == 5000); // guest work-interval deadline still wins
+  CHECK(og_policy_refresh(&p, 120) && p.budget_us == 8333);
+  CHECK(og_policy_refresh(&p, 30) && p.budget_us == 33333 && p.slow_budget_us == 33333);
+}
+
 static void retirement_step_down(void)
 {
   struct og_policy p;
@@ -482,6 +499,7 @@ int main(void)
   pages();
   levels();
   retirement_step_down();
+  refresh_budget();
   lowest();
   before_after();
   starvation();

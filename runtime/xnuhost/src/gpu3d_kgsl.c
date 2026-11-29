@@ -731,6 +731,13 @@ static void level_start(void)
   }
   pthread_mutex_lock(&st.lock);
   og_policy_init(&st.pol, m);
+  const char *refresh = getenv("ONEIOS_GPU_REFRESH_HZ");
+  if (refresh && *refresh) {
+    char *end;
+    unsigned long hz = strtoul(refresh, &end, 10);
+    if (!*end && hz >= 24 && hz <= 240)
+      og_policy_refresh(&st.pol, (unsigned)hz);
+  }
   if (top && bottom && top > bottom) st.pol.ratio_x16 = (uint32_t)(top * 16 / bottom);
   st.background = getenv("ONEIOS_GPU_BACKGROUND");
   st.front = getenv("ONEIOS_GPU_FRONT");
@@ -741,10 +748,11 @@ static void level_start(void)
   say(1, "gpu: level: %s; KGSL's clocks %llu-%llu MHz (top/lowest x%u.%02u); priority by the owner's class %s; background by name (never on screen): %s",
       m == OG_MODE_HOLD ? "hold (every render-server frame at the top, to 150 ms after it: gpu-level=hold)"
       : m == OG_MODE_GOVERNOR ? "the governor's alone (gpu-level=governor)"
-      : "by deadline (the top only for a frame that would miss 8.3 ms at 120 Hz, or its work interval's deadline, at the governor's clock)",
+      : "by deadline (the top only for a frame that would miss its display or work-interval deadline at the governor's clock)",
       bottom / 1000000, top / 1000000, st.pol.ratio_x16 / 16, st.pol.ratio_x16 % 16 * 100 / 16,
       priority && !strcmp(priority, "off") ? "off (gpu-priority=0)" : "on (render server and front 4, default and background 8; background at the lowest level at a still screen)",
       st.background ? st.background : og_default_background);
+  say(1, "gpu: deadline budgets: default %u us, slow cadence %u us", st.pol.budget_us, st.pol.slow_budget_us);
 }
 
 xh_gpu3d *xh_gpu3d_kgsl_open(int ram_fd, uint64_t ram_phys, uint64_t ram_size, void *pool_host, uint64_t pool_pa,

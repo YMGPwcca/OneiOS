@@ -1158,6 +1158,11 @@ static int boot(void)
     const char *why = "";
     // The GPU's level and priorities (gpu3d_kgsl.c, drm2kgsl patch 0008; docs/gpu.md 2.2b) read these.
     setenv("ONEIOS_GPU_LEVEL", *config.gpu_level ? config.gpu_level : "deadline", 1);
+    // The display has already negotiated the actual guest frame rate.
+    // Do not infer its deadline from the physical panel's maximum mode.
+    char gpu_hz[16];
+    snprintf(gpu_hz, sizeof gpu_hz, "%u", fb_hz);
+    setenv("ONEIOS_GPU_REFRESH_HZ", gpu_hz, 1);
     if (!config.gpu_priority) setenv("ONEIOS_GPU_PRIORITY", "off", 1);
     uint64_t gpu_setup_begin=0,gpu_setup_end=0;
     if(stock_boot.enabled) {

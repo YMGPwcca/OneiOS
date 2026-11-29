@@ -5,13 +5,19 @@ repo=$(realpath "$1")
 rev=$2
 out=$(realpath "$3")
 old=$(realpath "$4")
+# Explicitly reuse the physically observed Hot Path guest when only host
+# graphics code changed. The fourth argument is its native directory.
+reuse_guest=${ONEIOS_HOTPATH_REUSE_GUEST:-0}
+render_scale=${ONEIOS_HOTPATH_RENDER_SCALE:-3}
+case "$reuse_guest" in 0|1) ;; *) echo "invalid guest reuse"; exit 2;; esac
+case "$render_scale" in 2|3) ;; *) echo "invalid render scale"; exit 2;; esac
 cache=$(realpath -m "${5:-$repo/out/kernel-inputs/24A446/kernelcache.macho}")
 test "$(git -C "$repo" rev-parse FETCH_HEAD)" = "$rev"
 test -d "$out" && test -z "$(ls -A "$out")"
 # Only the canonical cache path may be provisioned automatically; a missing
 # explicit alternative must never silently select a different input.
 default_cache=$(realpath -m "$repo/out/kernel-inputs/24A446/kernelcache.macho")
-if [ ! -f "$cache" ] && [ "$cache" != "$default_cache" ]; then
+if [ "$reuse_guest" = 0 ] && [ ! -f "$cache" ] && [ "$cache" != "$default_cache" ]; then
     echo "MISSING_EXPLICIT_PINNED_KERNELCACHE=$cache"
     exit 2
 fi
@@ -25,6 +31,17 @@ old_o=08c3e5fe97467e6ddee22c8a11bcbaedf02b959e034dbb601105c820d4fc03f3
 old_k=6473ff53fe5dc7aeed6ce86ebdb015af9c086e24f5edc0cd6e597184a628e319
 dex=8d47d63bb436df0f59dbaff1913ee26e05486c45d97cbc6268e44a7ca45d7585
 virgl=7e17c8e814e963912fc1e4e737137a31b5efa027
+if [ "$reuse_guest" = 1 ]; then
+    # Last booted candidate, session 5ad8b8ed29a145c2b5fda658517ce618.
+    base=e1bc5e0397138f2169129de7bdb5e9b83d83ba37
+    base_os=$oneos
+    prior=$base
+    old_x=a5be07cce255197be5066586fc97cb51aa44941b420fb4c7c74887ffaa71f56f
+    old_o=34c2ad4c915cbacd5a8dc2e0bcc9119734c961cc9fe096294ca983b8c815726f
+    old_k=4cd9133d90fa77ef0eecdc4950fc05767d010628147f9cd698a3f6ba33ef558b
+    git -C "$repo" merge-base --is-ancestor "$base" "$rev"
+    git -C "$repo" diff --quiet "$base" "$rev" -- kernel profiles tools/oneios-tool app
+fi
 echo "===== VERIFY PHYSICALLY OBSERVED PREDECESSOR ====="
 (
     cd "$old"
@@ -33,8 +50,14 @@ echo "===== VERIFY PHYSICALLY OBSERVED PREDECESSOR ====="
     printf '%s  xnuhost\n%s  oneios-stock-session\n%s  oneios-display.dex\n' "$old_x" "$old_o" "$dex" | sha256sum -c -
     grep -Fx "ONEIOS=$base" source-revisions.txt
     grep -Fx "ONEOS=$base_os" source-revisions.txt
-    grep -Fx "EDGE_TOOLS_ONEIOS=$prior" source-revisions.txt
-    grep -Fx "EDGE_SWITCHER_ONEOS=$oneos" source-revisions.txt
+    if [ "$reuse_guest" = 1 ]; then
+        grep -Fx "VIRGLRENDERER=$virgl" source-revisions.txt
+        grep -Fx "EDGE_PROFILE=0" source-revisions.txt
+        grep -Fx "COLD_RUN=4" source-revisions.txt
+    else
+        grep -Fx "EDGE_TOOLS_ONEIOS=$prior" source-revisions.txt
+        grep -Fx "EDGE_SWITCHER_ONEOS=$oneos" source-revisions.txt
+    fi
     grep -Fx "GUEST_KERNEL_SHA256=$old_k" source-revisions.txt
     grep -Fx 'CPU_PROFILE=default' source-revisions.txt
     grep -Fx "STOCK_PANEL_DISPLAY_DEX_SHA256=$dex" source-revisions.txt
@@ -66,6 +89,16 @@ if [ -n "${ONEIOS_CPU_REUSE_WORKTREE:-}" ]; then
         echo "REUSE_XNU_LINUX_PREFIX=$XNU_LINUX_PREFIX"
     fi
 fi
+if [ "$reuse_guest" = 1 ]; then
+    echo "===== REUSE EXACT BOOTED GUEST KERNEL ====="
+    old_kernel=$(realpath "$old/../kernel")
+    (cd "$old_kernel"; sha256sum -c SHA256SUMS)
+    printf '%s  %s\n' "$old_k" "$old_kernel/kernel.kc" | sha256sum -c -
+    mkdir "$out/kernel"
+    for f in kernel.kc kernel.kc.hashes kernel.kc.build.json kernel.kc.prelink.json kernel.kc.binds.json; do
+        cp "$old_kernel/$f" "$out/kernel/"
+    done
+else
 echo "===== VERIFY / PREPARE PINNED KERNELCACHE ====="
 profile="$work/profiles/ios-27.0.1-iPhone18,2.toml"
 kernel_profile="$work/kernel/unixnu/profiles/os/ios-27.0.1-24A446/profile.toml"
@@ -109,7 +142,12 @@ mkdir "$out/kernel"
 for f in kernel.kc kernel.kc.hashes kernel.kc.build.json kernel.kc.prelink.json kernel.kc.binds.json; do
     cp "$tmp/prelink/$f" "$out/kernel/"
 done
+fi
 K=$(sha256sum "$out/kernel/kernel.kc" | cut -d' ' -f1)
+if [ "$reuse_guest" = 1 ]; then
+    test "$K" = "$old_k"
+    echo "HOTPATH_GUEST_REUSED=1"
+fi
 for marker in oneios-protect-runs oneios-own-presence oneios-cpu-diag oneios-fill-fast-fault oneios-upgrade-flush oneios-smp-complete oneios-vm-fast: oneios-madvise-window: oneios-cold-run oneios-cold-run:; do
     grep -aFq "$marker" "$out/kernel/kernel.kc"
 done
@@ -161,8 +199,12 @@ grep -aFq 'perf-timer-coalesce:' "$D/xnuhost"
 X=$(sha256sum "$D/xnuhost" | cut -d' ' -f1)
 O=$(sha256sum "$D/oneios-stock-session" | cut -d' ' -f1)
 test "$X" != "$old_x"
-test "$O" != "$old_o"
-test "$K" != "$old_k"
+if [ "$reuse_guest" = 0 ]; then
+    test "$O" != "$old_o"
+    test "$K" != "$old_k"
+else
+    test "$K" = "$old_k"
+fi
 # The switcher source is identical to the one already on the phone.
 # Reconstruct and compare its exact previous pins before generating new ones.
 pin_switch() {
@@ -176,28 +218,41 @@ pin_switch() {
     sed -i "s/$ox:xnuhost/$x:xnuhost/; s/$oo:oneios-stock-session/$o:oneios-stock-session/; s/guest_pin=ONEIOS_CPU_GUEST_KERNEL_SHA256_UNSET/guest_pin=$k/; s/pin=ONEIOS_STOCK_DISPLAY_DEX_SHA256_UNSET/pin=$dex/" "$f"
     sed -i "s/CPU0=CONTROLLER_AUTHORIZED_ONLY/PERF_CANDIDATE_ONEIOS=$src; PERF_CANDIDATE_ONEOS=$os; PERF_CANDIDATE_XNUHOST=$x; PERF_CANDIDATE_OWNER=$o; CPU0=CONTROLLER_AUTHORIZED_ONLY/" "$f"
 }
-cp app/switcher/assets/oneios_switch.sh "$tmp/previous-switch.sh"
-pin_switch "$tmp/previous-switch.sh" "$old_x" "$old_o" "$old_k" "$base" "$base_os"
-cmp "$tmp/previous-switch.sh" "$old/oneios_switch.sh"
-cp app/switcher/assets/oneios_switch.sh "$D/oneios_switch.sh"
-pin_switch "$D/oneios_switch.sh" "$X" "$O" "$K" "$rev" "$oneos"
-# Explicit experimental cold-fill only with the existing stock Edge 0
-# profile. Keep old kernels and all unselected profiles at default 0.
-python3 - "$D/oneios_switch.sh" <<'PY'
+# Reconstruct the exact previous switcher; the latest observed guest
+# included the cold-run patch. Keep the default @3x prior unchanged.
+patch_edge() {
+    python3 - "$1" "$2" <<'PY'
 from pathlib import Path
 import sys
 p = Path(sys.argv[1])
+scale = sys.argv[2]
 s = p.read_text()
 old = 'own_boot_arg="$own_boot_arg oneios-edge-spill=$edge_spill" ;;'
 new = '''own_boot_arg="$own_boot_arg oneios-edge-spill=$edge_spill"
                     if [ "$edge_spill" = 0 ]; then
                         own_boot_arg="$own_boot_arg oneios-cold-run=4"
-                        echo "ONEIOS_COLD_RUN_REQUESTED=4"
+                        echo "ONEIOS_COLD_RUN_REQUESTED=4"'''
+if scale == "2":
+    # Later CLI overrides apply only to explicit stock Edge 0. 360x780
+    # logical points are unchanged; SurfaceControl scales the buffer.
+    new += '''
+                        set -- "$@" --width 720 --height 1560 --scale 2
+                        echo "ONEIOS_RENDER_PROFILE=720x1560@2x"'''
+new += '''
                     fi ;;'''
 assert s.count(old) == 1
 assert "oneios-cold-run=" not in s
+assert s.count('--width 1080 --height 2340 --hz 60 "$@"') == 1
 p.write_text(s.replace(old, new))
 PY
+}
+cp app/switcher/assets/oneios_switch.sh "$tmp/previous-switch.sh"
+pin_switch "$tmp/previous-switch.sh" "$old_x" "$old_o" "$old_k" "$base" "$base_os"
+if [ "$reuse_guest" = 1 ]; then patch_edge "$tmp/previous-switch.sh" 3; fi
+cmp "$tmp/previous-switch.sh" "$old/oneios_switch.sh"
+cp app/switcher/assets/oneios_switch.sh "$D/oneios_switch.sh"
+pin_switch "$D/oneios_switch.sh" "$X" "$O" "$K" "$rev" "$oneos"
+patch_edge "$D/oneios_switch.sh" "$render_scale"
 bash -n "$D/oneios_switch.sh"
 for f in oneios_return.sh oneios_sm8850_thermal_cap.sh oneios_sm8850_thermal_takeover_guard.sh; do
     cmp "$old/$f" "app/switcher/assets/$f"
@@ -230,7 +285,7 @@ old.update(xnuhost=x, **{"oneios-stock-session": o})
 Path("native.sha256").write_text("".join(f"{h}  {name}\n" for name,h in old.items()))
 PY
 printf '%s  oneios_switch.sh\n' "$(sha256sum "$tmp/previous-switch.sh" | cut -d' ' -f1)" > previous-switch.sha256
-printf 'ONEIOS=%s\nONEOS=%s\nVIRGLRENDERER=%s\nGUEST_KERNEL_SHA256=%s\nPREVIOUS_KERNEL_SHA256=%s\nCPU_PROFILE_ABI=2\nCPU_PROFILE=default\nEDGE_PROFILE=0\nCOLD_RUN=4\nSTOCK_PANEL_DISPLAY_DEX_SHA256=%s\nPREVIOUS_PACKAGE_ONEIOS=%s\nLIVE_INSTALLER=NOT_INCLUDED\n' "$rev" "$oneos" "$virgl" "$K" "$old_k" "$dex" "$prior" > source-revisions.txt
+printf 'ONEIOS=%s\nONEOS=%s\nVIRGLRENDERER=%s\nGUEST_KERNEL_SHA256=%s\nPREVIOUS_KERNEL_SHA256=%s\nCPU_PROFILE_ABI=2\nCPU_PROFILE=default\nEDGE_PROFILE=0\nCOLD_RUN=4\nSTOCK_PANEL_DISPLAY_DEX_SHA256=%s\nPREVIOUS_PACKAGE_ONEIOS=%s\nRENDER_SCALE=%s\nREUSE_GUEST=%s\nLIVE_INSTALLER=NOT_INCLUDED\n' "$rev" "$oneos" "$virgl" "$K" "$old_k" "$dex" "$prior" "$render_scale" "$reuse_guest" > source-revisions.txt
 sha256sum xnuhost oneios-stock-session oneios_switch.sh oneios_return.sh \
     oneios_sm8850_thermal_cap.sh oneios_sm8850_thermal_takeover_guard.sh \
     stage.sh image-copy oneios-display.dex native.sha256 previous-native.sha256 \

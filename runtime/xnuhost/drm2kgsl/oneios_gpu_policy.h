@@ -205,6 +205,16 @@ static inline void og_policy_init(struct og_policy *p, enum og_mode mode)
   p->bg_bound_us = 50000;
 }
 
+// Use the negotiated guest display rate for frames without a deadline.
+// Retain the old 60 Hz upper cadence budget on high-refresh displays.
+static inline bool og_policy_refresh(struct og_policy *p, unsigned hz)
+{
+  if (hz < 24 || hz > 240) return false;
+  p->budget_us = (1000000u + hz / 2) / hz;
+  p->slow_budget_us = p->budget_us > 16667u ? p->budget_us : 16667u;
+  return true;
+}
+
 static inline uint32_t og_avg(uint32_t avg, uint32_t sample) { return avg ? (uint32_t)(((uint64_t)avg * 3 + sample + 2) / 4) : sample ? sample : 1; }
 static inline uint32_t og_fit(const struct og_policy *p, uint32_t budget_us) { return (uint32_t)((uint64_t)budget_us * p->fit_pct / 100); }
 static inline uint32_t og_at_bottom(const struct og_policy *p, uint32_t top_us) { return (uint32_t)((uint64_t)top_us * p->ratio_x16 / 16); }
