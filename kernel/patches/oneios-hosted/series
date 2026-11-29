@@ -267,4 +267,5 @@
 # Collision/large-range fallback stays conservative; oneios-fanout-presence=0 restores 0045 fanout.
 0081-fanout-presence.patch
 # G2.2b1: own-pmap conservative presence candidate, opt-in (oneios-own-presence=1).
+# CPU regression follow-up: 0080 bounded sparse protect runs, 0081 sticky collision-offset union.
 0082-own-pmap-presence.patch

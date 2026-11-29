@@ -1,42 +1,43 @@
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
-@@ -368,6 +368,11 @@
+@@ -368,6 +368,13 @@
   * Turn TTBR0 walks on at the user range. The caller has pointed TTBR0 at the empty table
   * (or a user root), so no walk sees a table of the boot format.
   */
 +#if XNU_HOSTED
 +/* 0080: in hosted_pmap.h, which is included at the end of this file */
++#include <arm64/hosted/hosted_protect_ranges.h>
 +static bool hosted_protect_changes(pmap_t pmap, pt_entry_t before, pt_entry_t after);
++static bool hosted_protect_sparse(pmap_t pmap);
 +#endif /* XNU_HOSTED */
 +
  MARK_AS_PMAP_TEXT void
  pmap_apply_user_tcr(void)
  {
-@@ -5612,6 +5617,9 @@
+@@ -5612,6 +5619,9 @@
  	const uint64_t pmap_page_size = PAGE_RATIO * pt_attr_page_size(pt_attr);
  	vm_map_address_t va = start;
  	unsigned int npages = 0;
 +#if XNU_HOSTED
-+	vm_map_address_t hosted_changed_lo = end, hosted_changed_hi = start;   /* 0080 */
++	struct hosted_protect_ranges hosted_changed = { 0 };   /* 0080, bounded sparse ranges */
 +#endif /* XNU_HOSTED */
  
  	pmap_lock(pmap, PMAP_LOCK_EXCLUSIVE);
  
-@@ -5769,6 +5777,12 @@
+@@ -5769,6 +5779,11 @@
  				need_strong_sync = true;
  			}
  #endif /* HAS_FEAT_XS */
 +#if XNU_HOSTED
 +			if (hosted_protect_changes(pmap, spte, tmplate)) {
-+				hosted_changed_lo = va < hosted_changed_lo ? va : hosted_changed_lo;
-+				hosted_changed_hi = va + pmap_page_size;
++				hosted_protect_add(&hosted_changed, va, va + pmap_page_size);
 +			}
 +#endif /* XNU_HOSTED */
  
  			write_pte_fast(pte_p, tmplate);
  
-@@ -5778,7 +5792,20 @@
+@@ -5778,7 +5793,28 @@
  			}
  		}
  		FLUSH_PTE_STRONG();
@@ -48,8 +49,16 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 +		 * new protection minus write when it adds write (dyld's protected memory each time it is made writable): no
 +		 * entry changes then, and the whole range was unmapped and faulted in again for nothing.
 +		 */
-+		if (hosted_changed_hi > hosted_changed_lo) {
-+			PMAP_UPDATE_TLBS(pmap, hosted_changed_lo, hosted_changed_hi, need_strong_sync, true);
++		if (hosted_changed.n != 0) {
++			if (hosted_changed.wide || !hosted_protect_sparse(pmap)) {
++				PMAP_UPDATE_TLBS(pmap, hosted_changed.lo, hosted_changed.hi, need_strong_sync, true);
++			} else {
++				/* Only user pmaps: avoid multiplying shared-region fanout. */
++				for (unsigned i = 0; i < hosted_changed.n; i++) {
++					PMAP_UPDATE_TLBS(pmap, hosted_changed.run[i].lo,
++					    hosted_changed.run[i].hi, need_strong_sync, true);
++				}
++			}
 +		}
 +#else
  		PMAP_UPDATE_TLBS(pmap, start, va, need_strong_sync, true);
@@ -69,7 +78,7 @@ diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
  /* 0045: where the user unmaps come from: a flush of the task's own pmap, a flush of the shared region or commpage
   * sent to it, and the tasks such a flush skipped because they never filled in that range. */
  static struct {
-@@ -245,6 +247,35 @@
+@@ -245,6 +247,42 @@
  	return prot;
  }
  
@@ -79,7 +88,14 @@ diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
 + * before 0080 (for a comparison). hosted_protect_kept counts the entries left mapped.
 + */
 +static TUNABLE(uint32_t, hosted_protect_flush_all, "oneios-protect-flush-all", 0);
++static TUNABLE(uint32_t, hosted_protect_runs, "oneios-protect-runs", 1);
 +static uint64_t hosted_protect_kept, hosted_protect_flushed;
++
++static bool
++hosted_protect_sparse(pmap_t pmap)
++{
++	return pmap->type == PMAP_TYPE_USER && hosted_protect_runs != 0 && hosted_protect_flush_all == 0;
++}
 +
 +static bool
 +hosted_protect_changes(pmap_t pmap, pt_entry_t before, pt_entry_t after)
@@ -105,7 +121,7 @@ diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
  static inline bool
  hosted_pa_in_window(pmap_paddr_t pa)
  {
-@@ -901,6 +932,7 @@
+@@ -901,6 +939,7 @@
  	if (pmap->hosted_task != 0) {
  		(void)HPC(task_unmap, pmap->hosted_task, va, size, 0, 0);
  		os_atomic_inc(&hosted_pmap_stats.user_unmaps, relaxed);
@@ -300,7 +316,7 @@ diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
  
  static inline uint64_t
  hosted_perf_now(void)
-@@ -158,6 +320,9 @@
+@@ -158,6 +322,9 @@
  		hosted_perf_open[cpu].at = hosted_perf_now();
  		hosted_perf_open[cpu].kind = kind;
  		hosted_perf_open[cpu].number = number;
@@ -310,7 +326,7 @@ diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
  	}
  }
  
-@@ -181,6 +346,19 @@
+@@ -181,6 +348,19 @@
  		os_atomic_inc(&hosted_perf.mach_n[number], relaxed);
  		os_atomic_add(&hosted_perf.mach_t[number], ticks, relaxed);
  	}
@@ -330,7 +346,7 @@ diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
  }
  
  /* cpu_idle (hosted_machine.c): the vCPU idles, so the open trap's time ends here, not at the next user entry. */
-@@ -763,6 +941,10 @@
+@@ -763,6 +943,10 @@
  			}
  			if (filled) {
  				hosted_user_stats.fills++;
@@ -341,7 +357,7 @@ diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
  				continue;
  			}
  			thread->machine.hosted_refill = (far & ~(uint64_t)ARM_PGMASK) | access;
-@@ -900,6 +1082,110 @@
+@@ -900,6 +1084,110 @@
  	printf("oneios-perf:   %s us\n", line);
  }
  
@@ -452,7 +468,7 @@ diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
  static void
  hosted_perf_report_thread(__unused void *arg, __unused wait_result_t result)
  {
-@@ -949,6 +1235,7 @@
+@@ -949,6 +1237,7 @@
  		hosted_perf_top("bsd (number calls x mean)", c.bsd_n, c.bsd_t, c0->bsd_n, c0->bsd_t, HOSTED_PERF_BSD, 12, false);
  		hosted_perf_top("mach traps", c.mach_n, c.mach_t, c0->mach_n, c0->mach_t, HOSTED_PERF_MACH, 8, true);
  		hosted_perf_kernel_threads(wall_us);    /* 0051 */
@@ -460,7 +476,7 @@ diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
  		hosted_perf_last = c;
  		user_last = u;
  		for (unsigned i = 0; i < 18; i++) {
-@@ -966,6 +1253,10 @@
+@@ -966,6 +1255,10 @@
  {
  	thread_t thread = THREAD_NULL;
  	(void)PE_parse_boot_argn("oneios-perf", &hosted_perf_every, sizeof(hosted_perf_every));
@@ -520,7 +536,7 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
  /*
   *	vm_map_protect:
   *
-@@ -5828,6 +5866,25 @@
+@@ -5828,6 +5867,25 @@
  		return kr;
  	}
  
@@ -582,3 +598,46 @@ diff --git a/osfmk/vm/vm_map_lock.c b/osfmk/vm/vm_map_lock.c
  
  	pmap_unnest(map->pmap, unnest_start, unnest_end - unnest_start);
  }
+
+diff --git a/osfmk/arm64/hosted/hosted_protect_ranges.h b/osfmk/arm64/hosted/hosted_protect_ranges.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/hosted/hosted_protect_ranges.h
+@@ -0,0 +1,37 @@
++/* Bounded, conservative set of changed PTE ranges.  No allocation.
++ * Record ranges in nondecreasing VA order under the exclusive pmap lock.
++ * When the vector fills, use the original enclosing span. Never omit a
++ * changed page, and never flush before the original PTE barrier.
++ */
++#ifndef ONEIOS_HOSTED_PROTECT_RANGES_H
++#define ONEIOS_HOSTED_PROTECT_RANGES_H
++#define HOSTED_PROTECT_MAX_RUNS 8u
++struct hosted_protect_ranges {
++    uint64_t lo, hi;
++    unsigned n;
++    bool wide;
++    struct { uint64_t lo, hi; } run[HOSTED_PROTECT_MAX_RUNS];
++};
++static inline void
++hosted_protect_add(struct hosted_protect_ranges *r, uint64_t lo, uint64_t hi)
++{
++    if (lo >= hi) return;
++    if (!r->n) {
++        r->lo = lo; r->hi = hi;
++        r->run[0].lo = lo; r->run[0].hi = hi; r->n = 1;
++        return;
++    }
++    if (lo < r->lo) r->lo = lo;
++    if (hi > r->hi) r->hi = hi;
++    if (r->wide) return;
++    unsigned last = r->n - 1;
++    /* A nonmonotone caller uses the old enclosing span. */
++    if (lo < r->run[last].lo) { r->wide = true; return; }
++    if (lo <= r->run[last].hi) {
++        if (hi > r->run[last].hi) r->run[last].hi = hi;
++        return;
++    }
++    if (r->n == HOSTED_PROTECT_MAX_RUNS) { r->wide = true; return; }
++    r->run[r->n].lo = lo; r->run[r->n++].hi = hi;
++}
++#endif

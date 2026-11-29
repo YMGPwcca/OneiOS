@@ -157,10 +157,10 @@ diff --git a/osfmk/arm64/hosted/hosted_presence.h b/osfmk/arm64/hosted/hosted_pr
 new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/hosted/hosted_presence.h
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,78 @@
 +/* 0081: conservative user mapping presence, protected by the pmap's TLB word.
 + * Page numbers, not physical addresses. A slot is empty, exact (tag+bitmap),
-+ * or unknown after a collision. History is sticky until pmap creation.
++ * or a sticky union of page offsets after a collision. History is sticky until pmap creation.
 + * False positives cost work; false negatives are forbidden. This header is
 + * also compiled by the host tests. No allocation in the fault/flush path.
 + * The caller marks BEFORE publishing any task_map. Never clear on an unmap:
@@ -186,15 +186,14 @@ new file mode 100644
 +{
 +	uint64_t block = page >> 6, tag = block + 1;
 +	unsigned i = hosted_presence_index(block);
-+	if (tags[i] == HOSTED_PRESENCE_UNKNOWN) {
-+		return;
-+	}
-+	if (tags[i] != 0 && tags[i] != tag) {
++	/* A collision loses the block identity, not the union of offsets.
++	 * All previously attempted pages remain possible; an unset offset
++	 * proves absence in EVERY block hashing to this slot. Never clear. */
++	if (tags[i] == 0) {
++		tags[i] = tag;
++	} else if (tags[i] != tag) {
 +		tags[i] = HOSTED_PRESENCE_UNKNOWN;
-+		bits[i] = 0;
-+		return;
 +	}
-+	tags[i] = tag;
 +	bits[i] |= 1ULL << (page & 63);
 +}
 +
@@ -214,7 +213,7 @@ new file mode 100644
 +	    ((end - 1) >> 6) - (first >> 6) < HOSTED_PRESENCE_MAX_BLOCKS;
 +}
 +
-+/* A false result proves no possible map in the range; unknown/large => true. */
++/* A false result proves no possible map; collisions use a sticky union, wide ranges remain true. */
 +static inline bool
 +hosted_presence_maybe(const uint64_t *tags, const uint64_t *bits,
 +    uint64_t first, uint64_t end)
@@ -227,9 +226,8 @@ new file mode 100644
 +		uint64_t n = 64 - (first & 63);
 +		uint64_t next = end - first < n ? end : first + n;
 +		unsigned i = hosted_presence_index(block);
-+		if (tags[i] == HOSTED_PRESENCE_UNKNOWN ||
-+		    (tags[i] == block + 1 &&
-+		    (bits[i] & hosted_presence_mask(first, next)) != 0)) {
++		if ((tags[i] == HOSTED_PRESENCE_UNKNOWN || tags[i] == block + 1) &&
++		    (bits[i] & hosted_presence_mask(first, next)) != 0) {
 +			return true;
 +		}
 +		first = next;

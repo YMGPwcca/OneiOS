@@ -37,7 +37,11 @@ int main(void) {
     unsigned coll = 1;
     while (hosted_presence_index(coll) != hosted_presence_index(0)) ++coll;
     hosted_presence_mark(tags, bits, (uint64_t)coll * 64);
-    assert(!skip(0, 1)); /* collision is unknown, not empty */
+    assert(!skip(0, 1)); /* same offset in a colliding block remains possible */
+    assert(skip(1, 2)); /* no map ever attempted this offset in the slot */
+    hosted_presence_mark(tags, bits, (uint64_t)coll * 64 + 1);
+    assert(!skip(1, 2));
+    assert(!skip(63, 64)); /* collision retains the original bit */
     unsigned skipped = 0;
     for (unsigned i = 0; i < 200000; ++i) {
         if (i % 1024 == 0) { memset(tags, 0, sizeof tags); memset(bits, 0, sizeof bits); memset(attempted, 0, sizeof attempted); }

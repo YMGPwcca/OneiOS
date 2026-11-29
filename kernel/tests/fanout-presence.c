@@ -47,6 +47,11 @@ int main(void) {
     assert(tags[hosted_presence_index(0)]==HOSTED_PRESENCE_UNKNOWN);
     forget(0,1); forget((uint64_t)coll*64,(uint64_t)coll*64+1);
     assert(hosted_presence_maybe(tags,bits,0,1)); /* collision stays conservative */
+    assert(!hosted_presence_maybe(tags,bits,1,2)); /* unset offset absent in all collided blocks */
+    mark((uint64_t)coll*64+37);
+    assert(hosted_presence_maybe(tags,bits,37,38));
+    assert(hosted_presence_maybe(tags,bits,(uint64_t)coll*64+37,(uint64_t)coll*64+38));
+    assert(!hosted_presence_maybe(tags,bits,38,39));
     assert(hosted_presence_maybe(tags,bits,0,8192)); /* broad range fallback */
     reset();
     for (unsigned i=0;i<200000;i++) {
