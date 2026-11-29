@@ -110,6 +110,15 @@ void xh_cpu_timer_set(xh_vcpu *v, uint64_t deadline)
     xh_cpu_line(v->cpu.index, false);
     return;
   }
+  // Same expired deadline, confirmed disarmed host timer: preserve level IRQ
+  // recomputation without republishing the identical guest deadline.
+  if (deadline != UINT64_MAX && v->host_timer_program == XH_TIMER_ZERO &&
+      __atomic_load_n(&v->timer_armed, __ATOMIC_ACQUIRE) &&
+      __atomic_load_n(&v->timer_deadline, __ATOMIC_ACQUIRE) == deadline && deadline <= xh_counter()) {
+    if (xh_perf_detail_enabled) xh_detail_timer_result(&v->detail, XH_DT_DUE_SKIPPED, 0);
+    xh_cpu_line(v->cpu.index, xh_gic_pending(v->cpu.index));
+    return;
+  }
   bool skipped;
   if (deadline == UINT64_MAX) {
     // A successful cached disarm and already-clear guest state need
