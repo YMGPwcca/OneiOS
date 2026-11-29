@@ -28,6 +28,12 @@ class Tests(unittest.TestCase):
         r=present(sf(a)+sf(a),META,{"start_ms":900,"end_ms":1100})
         self.assertEqual(r["all_observed"]["gaps"],2)
         self.assertEqual(r["snapshots"],2)
+    def test_present_exact_blast_layer(self):
+        rows="1 1000000000 2\n1 1016666667 2"
+        for name in ("OneiOS display(BLAST)#2", "OneiOS display (BLAST)#2"):
+            self.assertEqual(present(sf(rows,name),META,{})["all_observed"]["gaps"],1)
+        for name in ("OneiOS display background#2", "Other OneiOS display#2"):
+            self.assertEqual(present(sf(rows,name),META,{})["all_observed"]["gaps"],0)
     def test_present_invalid(self):
         a="1 9223372036854775807 2\n0 0 0\n1 1000000000 2"
         r=present(sf(a)+sf("1 1020000000 2\n1 1040000000 2",rc=1),META,{"start_ms":0,"end_ms":5000})

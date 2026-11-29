@@ -73,6 +73,7 @@ JOBS="${JOBS:-8}" HOSTED_OUT=guestcpu XNU_FILESET_REFERENCE=1 bash kernel/build-
 mapfile -t pmaps < <(find "$work/out/kernel-hosted-guestcpu" -type f -path '*/osfmk/arm64/hosted/hosted_pmap.h')
 test "${#pmaps[@]}" = 1
 python3 kernel/tests/test-fanout-presence.py --xnu-dir "${pmaps[0]%/osfmk/arm64/hosted/hosted_pmap.h}"
+python3 kernel/tests/test-vm-hotpath-audit.py "${pmaps[0]%/osfmk/arm64/hosted/hosted_pmap.h}"
 bash kernel/tests/host.sh
 echo "===== FILESET PRELINK AND IMPORT AUDIT ====="
 KERNEL="$work/out/kernel/current-hosted-guestcpu/xnu.macho" \
@@ -83,7 +84,7 @@ for f in kernel.kc kernel.kc.hashes kernel.kc.build.json kernel.kc.prelink.json 
     cp "$tmp/prelink/$f" "$out/kernel/"
 done
 K=$(sha256sum "$out/kernel/kernel.kc" | cut -d' ' -f1)
-for marker in oneios-protect-runs oneios-own-presence oneios-cpu-diag; do
+for marker in oneios-protect-runs oneios-own-presence oneios-cpu-diag oneios-fill-fast-fault oneios-upgrade-flush oneios-smp-complete oneios-vm-fast: oneios-madvise-window:; do
     grep -aFq "$marker" "$out/kernel/kernel.kc"
 done
 PYTHONPATH="$work/scripts/phone" python3 - "$out/kernel" "$K" <<'PY'

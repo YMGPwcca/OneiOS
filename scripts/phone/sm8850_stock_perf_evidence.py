@@ -4,7 +4,7 @@ from statistics import median
 from sm8850_perf_metrics import active_post_summary
 
 INT = re.compile(r"(?<!\w)([a-z][a-z0-9_]*)=(\d+)(?![\w.])")
-LAYER = re.compile(r"OneiOS display(?:#[0-9]+)?")
+LAYER = re.compile(r"OneiOS display(?: ?\(BLAST\))?(?:#[0-9]+)?")
 MAX_TS = 9223372036854775807
 
 def ints(line):

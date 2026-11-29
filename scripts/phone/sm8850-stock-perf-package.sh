@@ -18,8 +18,8 @@ JOBS="${JOBS:-8}"
 # Reuse the exact owner from the last observed candidate, not a rebuild.
 (cd "$OLD"; sha256sum -c host.sha256; sha256sum -c payload.sha256;
  sha256sum -c <<'HASH'
-c25f5f5438e239951410b4c97734ba959522c789ed232a863558e0e11e6e373b  xnuhost
-018f3a934c6f3dadfab5984a8f3b70c77aecab4ffc7d6e21a3410f371e5ff5be  oneios-stock-session
+10bf658e4e9e14e0d156c1b7090ab4953c352c4a1c6d20e465e038aeba8eb0c0  xnuhost
+08c3e5fe97467e6ddee22c8a11bcbaedf02b959e034dbb601105c820d4fc03f3  oneios-stock-session
 HASH
 )
 echo "===== LOCAL CPU REGRESSION / ARM64 ====="
@@ -41,6 +41,8 @@ test "$(cat runtime/xnuhost/build/android/gpu3d.mode)" = drm2kgsl
 cp runtime/xnuhost/build/android/xnuhost "$D/"
 cp "$OLD/oneios-stock-session" "$D/"
 grep -aFq 'SM8850_CPU_PROFILE_ABI=2' "$D/xnuhost"
+grep -aFq 'STOCK_OWNER_GUEST_CPU_PROFILE=1' "$D/oneios-stock-session"
+grep -aFq 'perf-timer-coalesce:' "$D/xnuhost"
 "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" \
   -std=c11 -Wall -Wextra -Werror -O2 scripts/phone/framework-image-copy.c -o "$D/image-copy"
 for f in oneios_switch.sh oneios_return.sh oneios_sm8850_thermal_cap.sh oneios_sm8850_thermal_takeover_guard.sh; do
@@ -54,8 +56,8 @@ for f in sm8850-stock-follow-windows.ps1 sm8850-frame-stall-report.py sm8850-ios
 done
 cd "$D"
 cat > previous-native.sha256 <<'HASH'
-c25f5f5438e239951410b4c97734ba959522c789ed232a863558e0e11e6e373b  xnuhost
-018f3a934c6f3dadfab5984a8f3b70c77aecab4ffc7d6e21a3410f371e5ff5be  oneios-stock-session
+10bf658e4e9e14e0d156c1b7090ab4953c352c4a1c6d20e465e038aeba8eb0c0  xnuhost
+08c3e5fe97467e6ddee22c8a11bcbaedf02b959e034dbb601105c820d4fc03f3  oneios-stock-session
 b670ddbc1d9fbcb02fe40e74553cff4ac73d939ea9cb64bbe9e4528a0f07a24c  oneios-display
 44cc35c41dfeeea389301cd01f54bbdc8813a1515565650af9887ea3f3e98ced  oneios-display.dex
 62728b9cbcbb1b16c7154abea4d90df3febb454bc4263c71afb10b523ba790c6  liboneios-display.so
@@ -63,7 +65,7 @@ b670ddbc1d9fbcb02fe40e74553cff4ac73d939ea9cb64bbe9e4528a0f07a24c  oneios-display
 HASH
 X=$(sha256sum xnuhost | cut -d' ' -f1)
 O=$(sha256sum oneios-stock-session | cut -d' ' -f1)
-test "$O" = 018f3a934c6f3dadfab5984a8f3b70c77aecab4ffc7d6e21a3410f371e5ff5be
+test "$O" = 08c3e5fe97467e6ddee22c8a11bcbaedf02b959e034dbb601105c820d4fc03f3
 for sha in "$X" "$O"; do
     test "${#sha}" = 64
     case "$sha" in *[!0-9a-f]*) exit 2 ;; esac
