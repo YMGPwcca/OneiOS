@@ -54,7 +54,7 @@ check_aux_cool
 incoming=$(mktemp -d /data/adb/oneios-first-stock-boot.XXXXXXXX)
 echo "ROOT_INCOMING=$incoming"
 for f in image-copy oneios_switch.sh oneios_return.sh \
-    oneios_sm8850_thermal_cap.sh oneios_sm8850_thermal_takeover_guard.sh previous-switch.sha256 native.sha256 stage.sh payload.sha256; do
+    oneios_sm8850_thermal_cap.sh oneios_sm8850_thermal_takeover_guard.sh previous-switch.sha256 previous-native.sha256 native.sha256 stage.sh oneios-display.dex payload.sha256; do
     test -f "$src/$f" && test ! -L "$src/$f"
     cp "$src/$f" "$incoming/$f"
 done
@@ -70,7 +70,14 @@ done
 test "$(cat "$stage/image.ready")" = sm8850-ios27-3d-8cpu-600s
 free=$(df -Pk "$stage" | awk 'NR==2 {print $4}')
 test "$free" -ge 37748736 || { echo 'STORAGE_REFUSED: at least 36 GiB free required before rearm'; exit 2; }
-(cd "$stage/runtime/bin"; sha256sum -c "$incoming/native.sha256")
+# Exact known old runtime or already completed dex replacement only.
+if (cd "$stage/runtime/bin"; sha256sum -c "$incoming/previous-native.sha256"); then
+    dex_upgrade=1
+elif (cd "$stage/runtime/bin"; sha256sum -c "$incoming/native.sha256"); then
+    dex_upgrade=0
+else
+    echo "REFUSE_UNEXPECTED_NATIVE_BASELINE"; exit 2
+fi
 (cd "$stage/runtime"; sha256sum -c "$stage/runtime.sha256")
 sha256sum -c <<'HASH'
 6473ff53fe5dc7aeed6ce86ebdb015af9c086e24f5edc0cd6e597184a628e319  /data/adb/oneios-m3q-framework/image/kernel.kc
@@ -91,10 +98,16 @@ if ! cmp -s "$incoming/oneios_switch.sh" "$stage/oneios_switch.sh"; then
     (cd "$stage"; sha256sum -c "$incoming/previous-switch.sha256")
 fi
 cp -p "$stage/oneios-watchdog" .
-echo "===== INSTALL SWITCHER ONLY (PRESERVE ROLLBACK) ====="
-/system/bin/sh stage.sh "$incoming" upgrade
+echo "===== INSTALL DISPLAY POWER HANDOFF (PRESERVE ROLLBACK) ====="
+if [ "$dex_upgrade" = 1 ]; then
+    mkdir -m 700 "$incoming/native"
+    cp "$incoming/oneios-display.dex" "$incoming/native/oneios-display.dex"
+    /system/bin/sh stage.sh "$incoming" refresh-stock-display
+else
+    /system/bin/sh stage.sh "$incoming" upgrade
+fi
 cmp -s "$incoming/oneios_switch.sh" "$stage/oneios_switch.sh"
-echo "EDGE_SWITCHER_UPGRADE=PASS KERNEL_REINSTALL=NONE NATIVE_REINSTALL=NONE"
+echo "EDGE_SWITCHER_UPGRADE=PASS KERNEL_REINSTALL=NONE XNUHOST_REINSTALL=NONE DISPLAY_DEX=UPDATED_OR_EXACT"
 (cd "$stage/runtime/bin"; sha256sum -c "$incoming/native.sha256")
 (cd "$stage/runtime"; sha256sum -c "$stage/runtime.sha256")
 test "$(pidof system_server)" = "$before"

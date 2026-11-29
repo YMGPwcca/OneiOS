@@ -6,10 +6,15 @@ import unittest
 HERE = Path(__file__).resolve().parent
 
 class EdgeHost(unittest.TestCase):
-    def test_installer_only_updates_switcher_and_rearms(self):
+    def test_installer_only_updates_switcher_and_display_dex_then_rearms(self):
         s = (HERE / "sm8850-stock-edge-install.sh").read_text()
         subprocess.run(["bash", "-n"], input=s, text=True, check=True)
         self.assertNotIn("refresh-stock-runtime", s)
+        self.assertIn('stage.sh "$incoming" refresh-stock-display', s)
+        self.assertIn("previous-native.sha256",s)
+        stage = (HERE / "framework-stage.sh").read_text()
+        self.assertIn('[ "$name" = oneios-display.dex ] || source="$old"',stage)
+        self.assertLess(s.index('stage.sh "$incoming" refresh-stock-display'),s.index('stage.sh "$incoming" rearm-data'))
         self.assertNotIn("upgrade-kernel", s)
         self.assertIn("previous-switch.sha256", s)
         self.assertEqual(s.count('set -- "$@" own-presence-1 "edge-spill-$edge"'), 2)

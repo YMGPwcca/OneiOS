@@ -52,7 +52,7 @@ function Run-Adb {
 }
 $Files = @('image-copy','oneios_switch.sh','oneios_return.sh',
     'oneios_sm8850_thermal_cap.sh','oneios_sm8850_thermal_takeover_guard.sh',
-    'native.sha256','previous-switch.sha256','stage.sh','payload.sha256')
+    'native.sha256','previous-native.sha256','previous-switch.sha256','stage.sh','oneios-display.dex','payload.sha256')
 foreach($File in ($Files + 'install.sh' + 'sm8850-stock-follow-windows.ps1')){
     if(-not (Test-Path (Join-Path $Bundle $File) -PathType Leaf)){throw "Missing $File"}
 }
