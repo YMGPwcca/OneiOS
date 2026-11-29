@@ -11,6 +11,7 @@ test "$(git -C "$repo" rev-parse FETCH_HEAD)" = "$rev"
 oneos=$(git -C "$repo" rev-parse "$rev:app")
 base=7066675a0685508b1eeaa7e9e856a53bca3e29e5
 oldos=88e44943f3406bc86a2e8c8e69ca7e3fc304c96e
+previous_edge=351d05ac68e1562cf9242ec6c76911dfd785a2dd
 x=3ff98790cf07f7f761a3865b951fa7d19c660125dd6a4dd0ab60b6e9172ddb7a
 o=08c3e5fe97467e6ddee22c8a11bcbaedf02b959e034dbb601105c820d4fc03f3
 k=6473ff53fe5dc7aeed6ce86ebdb015af9c086e24f5edc0cd6e597184a628e319
@@ -50,6 +51,11 @@ pin_switch() {
 }
 pin_switch old-switch.sh
 cmp old-switch.sh "$old/oneios_switch.sh"
+# The physical device has already installed the previous Edge switcher.
+# Reconstruct its exact packaged digest using the same pins, rather than
+# accepting the old pre-Edge baseline or an arbitrary live script hash.
+git -C "$repo/app" show "$previous_edge:switcher/assets/oneios_switch.sh" > previous-edge-switch.sh
+pin_switch previous-edge-switch.sh
 pin_switch app/switcher/assets/oneios_switch.sh
 mkdir "$out"
 for f in xnuhost oneios-stock-session image-copy oneios_return.sh oneios_sm8850_thermal_cap.sh \
@@ -62,7 +68,7 @@ cp scripts/phone/sm8850-stock-edge-install.sh "$out/install.sh"
 cp scripts/phone/sm8850-stock-edge-windows.ps1 "$out/run.ps1"
 cp scripts/phone/sm8850-stock-follow-windows.ps1 "$out/"
 cp "$old/source-revisions.txt" "$out/source-revisions.txt"
-(cd "$old"; sha256sum oneios_switch.sh) > "$out/previous-switch.sha256"
+printf '%s  oneios_switch.sh\n' "$(sha256sum previous-edge-switch.sh | cut -d' ' -f1)" > "$out/previous-switch.sha256"
 cd "$out"
 printf 'EDGE_TOOLS_ONEIOS=%s\nEDGE_SWITCHER_ONEOS=%s\nEDGE_PROFILE_ALLOWED=0,1,2\n' "$rev" "$oneos" >> source-revisions.txt
 sha256sum image-copy oneios_switch.sh oneios_return.sh oneios_sm8850_thermal_cap.sh \
