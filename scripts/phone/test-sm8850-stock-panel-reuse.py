@@ -18,6 +18,8 @@ class PanelReuseTests(unittest.TestCase):
         self.assertIn("inplace 1795958926 One UI was never stopped", s)
         self.assertIn('test "$(cat "$stage/launches/$previous/exit")" = 4',s)
         self.assertIn("control/stopped data.consumed session/ready",s)
+        # A failed left side of && under set -e can silently continue.
+        self.assertIn('test ! -e "$stage/$f"\n        test ! -L "$stage/$f"',s)
         self.assertIn('flock -n 0 0<&8', s)
         self.assertIn('sha256sum -c "$archive/rearm-source.sha256"', s)
         self.assertIn('private_file "$current"', s)

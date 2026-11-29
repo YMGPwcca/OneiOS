@@ -22,7 +22,8 @@ before=$(pidof system_server)
 test -n "$before"
 test -z "$(pidof xnuhost 2>/dev/null || true)"
 test -z "$(pidof oneios-stock-session 2>/dev/null || true)"
-test ! -e "$stage/data.consumed" && test ! -L "$stage/data.consumed"
+test ! -e "$stage/data.consumed"
+test ! -L "$stage/data.consumed"
 test "$(readlink /proc/$$/ns/mnt)" = "$(readlink /proc/1/ns/mnt)"
 for base in /dev/cpuctl /sys/fs/cgroup; do
     for leaf in "$base"/oneios_guest.*; do
@@ -53,13 +54,15 @@ verify_prestop() {
     test "$(cat "$stage/launches/$previous/exit")" = 4
     grep -Fqx 'EDGE_PANEL_STOP_GATE=REFUSED; KEEP_ONEUI_SCREEN_ON' "$stage/launches/$previous/switch.log"
     for f in control/stopped data.consumed session/ready; do
-        test ! -e "$stage/$f" && test ! -L "$stage/$f"
+        test ! -e "$stage/$f"
+        test ! -L "$stage/$f"
     done
     test -z "$(pidof xnuhost oneios-stock-session oneios-display OneiOSDisplay 2>/dev/null || true)"
 }
 verify_unclaimed_data() (
     # Same lock contract as stage.sh and switcher; no new lock file.
-    test -f "$stage/start.lock" && test ! -L "$stage/start.lock"
+    test -f "$stage/start.lock"
+    test ! -L "$stage/start.lock"
     exec 8<"$stage/start.lock"
     flock -n 0 0<&8
     verify_prestop
@@ -82,7 +85,8 @@ verify_unclaimed_data() (
         private_file "$current"
         test "$(realpath "$current")" = "$current"
         test "$(stat -c %s "$current")" = "$size"
-        test -f "$seed" && test ! -L "$seed"
+        test -f "$seed"
+        test ! -L "$seed"
         test "$(realpath "$seed")" = "$seed"
         test "$(stat -c '%d:%i' "$seed")" != "$(stat -c '%d:%i' "$current")"
     done
