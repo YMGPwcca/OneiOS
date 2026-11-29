@@ -50,7 +50,8 @@ bash -n app/switcher/assets/oneios_switch.sh
 cmp "$old/stage.sh" scripts/phone/framework-stage.sh
 cmp "$old/install.sh" scripts/phone/sm8850-stock-edge-install.sh
 cmp "$old/run.ps1" scripts/phone/sm8850-stock-edge-windows.ps1
-cmp "$old/sm8850-stock-follow-windows.ps1" scripts/phone/sm8850-stock-follow-windows.ps1
+git -C "$repo" show "$prior:scripts/phone/sm8850-stock-follow-windows.ps1" > previous-follower.ps1
+cmp "$old/sm8850-stock-follow-windows.ps1" previous-follower.ps1
 pin_switch() {
     local f=$1
     local ox=edc22242ab58f625e78c651afa6a2390bc2eefcbbfbfa6097a1c9a64a0222c41
@@ -76,6 +77,7 @@ for f in xnuhost oneios-stock-session oneios-display.dex image-copy \
     cp "$old/$f" "$out/"
 done
 cp app/switcher/assets/oneios_switch.sh "$out/"
+cp scripts/phone/sm8850-stock-follow-windows.ps1 "$out/"
 printf '%s  oneios_switch.sh\n' "$(sha256sum previous-switch.sh | cut -d' ' -f1)" > "$out/previous-switch.sha256"
 cd "$out"
 sed -i "s/^EDGE_TOOLS_ONEIOS=$prior$/EDGE_TOOLS_ONEIOS=$rev/; s/^EDGE_SWITCHER_ONEOS=$prior_os$/EDGE_SWITCHER_ONEOS=$oneos/" source-revisions.txt

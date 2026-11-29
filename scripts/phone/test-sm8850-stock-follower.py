@@ -5,6 +5,7 @@ Windows runner also parses the real PowerShell before any device access.
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -56,6 +57,62 @@ class FollowerTests(unittest.TestCase):
                 if layer is not None:
                     self.assertEqual("LAYER="+layer, p.stdout.splitlines()[1])
         self.assertIn('if [ "$list_rc" = 0 ] && [ "$count" = 1 ]; then', s)
+
+    def test_exact_same_boot_prestop_receipt(self):
+        s = (HERE / "sm8850-stock-follow-windows.ps1").read_text()
+        helpers = re.findall(r"(?ms)^# BEGIN EXACT_PRESTOP_RETURN\n(.*?)^# END EXACT_PRESTOP_RETURN$", s)
+        self.assertEqual(2, len(helpers))
+        self.assertEqual(helpers[0], helpers[1])
+        # Mock only Android-specific probes; all file and receipt checks are real.
+        helper = helpers[0].replace("cat /proc/sys/kernel/random/boot_id", "printf '%s' \"$CURRENT\"")
+        tok = "a"*32
+        boot = "231926c1-3244-43e0-af11-c91d2f1f1ba0"
+        with tempfile.TemporaryDirectory() as td:
+            st = Path(td)
+            ctl = st / "control"
+            ctl.mkdir()
+            launches = st / "launches" / tok
+            launches.mkdir(parents=True)
+            defaults = {
+                ctl/"boot": boot+"\n", ctl/"framework.launch": tok+"\n",
+                ctl/"state": "returned\n", st/"return.outcome": "inplace 1795950000 One UI was never stopped\n",
+                launches/"exit": "4\n",
+            }
+            mock = '''
+getprop() { case "$1" in sys.boot_completed) printf '%s' "$COMPLETE";; init.svc.zygote) printf '%s' "$ZYGOTE";; esac; }
+pidof() { if [ "$1" = system_server ]; then printf '%s' "$SS"; else [ "$ACTIVE" = 0 ] || printf '1234'; fi; }
+CURRENT=$4; COMPLETE=$5; ZYGOTE=$6; SS=$7; ACTIVE=$8
+'''
+            cases = (
+                ({}, boot,"1","running","9278","0",0),
+                ({ctl/"state":"running\n"},boot,"1","running","9278","0",1),
+                ({ctl/"stopped":"1\n"},boot,"1","running","9278","0",1),
+                ({st/"return.outcome":"inplace 1795950000 other\n"},boot,"1","running","9278","0",1),
+                ({st/"return.outcome":None},boot,"1","running","9278","0",1),
+                ({st/"return.outcome":"inplace 1795950000 One UI was never stopped\nextra\n"},boot,"1","running","9278","0",1),
+                ({ctl/"framework.launch":"b"*32+"\n"},boot,"1","running","9278","0",1),
+                ({ctl/"boot":"other\n"},boot,"1","running","9278","0",1),
+                ({launches/"exit":None},boot,"1","running","9278","0",1),
+                ({launches/"exit":"no\n"},boot,"1","running","9278","0",1),
+                ({launches/"exit":"999\n"},boot,"1","running","9278","0",1),
+                ({},"other","1","running","9278","0",1),
+                ({},boot,"0","running","9278","0",1),
+                ({},boot,"1","stopped","9278","0",1),
+                ({},boot,"1","running","","0",1),
+                ({},boot,"1","running","9278","1",1),
+            )
+            for changes,cur,complete,zygote,ss,active,expected in cases:
+                for f in set(defaults) | {ctl/"stopped"}:
+                    f.unlink(missing_ok=True)
+                for f,value in (defaults | changes).items():
+                    if value is not None: f.write_text(value)
+                p = subprocess.run(["sh","-c",helper+mock+'\nexact_prestop_return "$1" "$2" "$3"',
+                                    "test",td,tok,boot,cur,complete,zygote,ss,active],capture_output=True,text=True)
+                self.assertEqual(expected,p.returncode,(changes,cur,complete,zygote,ss,active,p.stderr))
+        self.assertIn('$kv.early_return -eq \'1\'',s)
+        self.assertIn('return_kind=PRE_STOP_SAME_BOOT',s)
+        self.assertIn('flock -n 0 0<&8',s)
+        self.assertIn("SESSION_RESULT=PRE_STOP_RETURN",s)
 
     def test_parse_precedes_device_access_and_launch(self):
         s = (HERE / "sm8850-stock-cpu-windows.ps1").read_text()

@@ -30,6 +30,34 @@ $Status=@'
 test "$(id -u)" = 0 || exit 2
 S=/data/adb/oneios-m3q-framework
 C="$S/control"
+# BEGIN EXACT_PRESTOP_RETURN
+# Same-boot collection is not a completed guest run. Require the return
+# script's exact early-return receipt and terminal launcher exit, not
+# state=returned alone. Never use this path if Framework was stopped.
+exact_prestop_return() (
+    st=$1; tok=$2; original=$3
+    case "$tok" in ''|*[!0-9a-f]*) return 1 ;; esac
+    [ "${#tok}" = 32 ] || return 1
+    [ "$(cat /proc/sys/kernel/random/boot_id)" = "$original" ] &&
+        [ "$(cat "$st/control/boot" 2>/dev/null)" = "$original" ] &&
+        [ "$(cat "$st/control/framework.launch" 2>/dev/null)" = "$tok" ] &&
+        [ "$(cat "$st/control/state" 2>/dev/null)" = returned ] &&
+        [ ! -e "$st/control/stopped" ] && [ ! -L "$st/control/stopped" ] &&
+        [ -f "$st/return.outcome" ] && [ ! -L "$st/return.outcome" ] &&
+        grep -Eq '^inplace [0-9]+ One UI was never stopped$' "$st/return.outcome" &&
+        [ "$(wc -l < "$st/return.outcome")" -eq 1 ] &&
+        [ "$(getprop sys.boot_completed)" = 1 ] &&
+        [ "$(getprop init.svc.zygote)" = running ] || return 1
+    ss=$(pidof system_server 2>/dev/null) || return 1
+    case "$ss" in ''|*[!0-9]*) return 1 ;; esac
+    [ -z "$(pidof xnuhost oneios-stock-session oneios-display OneiOSDisplay 2>/dev/null || true)" ] || return 1
+    receipt="$st/launches/$tok/exit"
+    [ -f "$receipt" ] && [ ! -L "$receipt" ] || return 1
+    rc=$(cat "$receipt") || return 1
+    case "$rc" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#rc}" -le 3 ] && [ "$rc" -le 255 ]
+)
+# END EXACT_PRESTOP_RETURN
 echo "boot=$(cat /proc/sys/kernel/random/boot_id)"
 echo "uptime=$(cut -d. -f1 /proc/uptime)"
 echo "complete=$(getprop sys.boot_completed)"
@@ -42,9 +70,12 @@ echo "fault=$(cat "$C/stock.owner.fault" 2>/dev/null)"
 echo "heartbeat=$(cat "$C/stock.owner.heartbeat" 2>/dev/null)"
 if [ -f "$S/session/ready" ]; then echo ready=1; else echo ready=0; fi
 if [ -f "$S/session/stock.setup-ready" ]; then echo board_hint=1; else echo board_hint=0; fi
+if [ "$#" = 3 ] && exact_prestop_return "$S" "$1" "$2"; then echo early_return=1; else echo early_return=0; fi
+if [ -f "$S/data.consumed" ]; then echo data_consumed=1; else echo data_consumed=0; fi
+echo "return_outcome=$(cat "$S/return.outcome" 2>/dev/null)"
 # Optional, read-only panel/compositor observations, in the existing poll.
 # Keep evidence even if the vendor service or exact layer is unavailable.
-if [ "$#" = 2 ] &&
+if [ "$#" = 3 ] && [ "$3" = observe ] &&
    [ "$(cat "$C/framework.launch" 2>/dev/null)" = "$1" ] &&
    [ "$(cat /proc/sys/kernel/random/boot_id)" = "$2" ]; then
     now=$(cut -d. -f1 /proc/uptime)
@@ -109,9 +140,11 @@ $Max=if($CollectOnly){150}else{540}
 $RootGraceSeconds=120
 $RootWaitSince=$null
 $Recovered=$false
+$EarlyReturn=$false
 $NewBootObserved=$false
 while($Clock.Elapsed.TotalSeconds -lt $Max){
-    $ObserveArgs=if($CollectOnly){''}else{" $Token $SessionBoot"}
+    $ObserveMode=if($CollectOnly){'collect'}else{'observe'}
+    $ObserveArgs=" $Token $SessionBoot $ObserveMode"
     $r=Capture 12 "shell -T `"su -c 'timeout -k 2 8 /system/bin/sh -s$ObserveArgs'`"" $Status 'status'
     $kv=@{}
     if($r.rc -eq 0){foreach($line in ($r.out -split '\r?\n')){if($line -match '^([a-z_]+)=(.*)$'){$kv[$Matches[1]]=$Matches[2]}}}
@@ -136,6 +169,11 @@ while($Clock.Elapsed.TotalSeconds -lt $Max){
         if($kv.boot -eq $SessionBoot -and $kv.deadline -match '^\d+$' -and $kv.uptime -match '^\d+$'){$left=[Math]::Max(0,[long]$kv.deadline-[long]$kv.uptime)}
         $line="state=$($kv.state) board_hint=$($kv.board_hint) guest_ready=$($kv.ready) remaining=$($left)s fault=$($kv.fault) boot=$($kv.boot)"
         if($kv.boot -ne $SessionBoot -and $kv.complete -eq '1' -and $kv.zygote -eq 'running' -and $kv.system_server -match '^\d+$'){$Recovered=$true}
+        elseif($kv.boot -eq $SessionBoot -and $kv.early_return -eq '1'){
+            $EarlyReturn=$true
+            $Recovered=$true
+            $line += "; PRESTOP_RETURN=OBSERVED data_consumed=$($kv.data_consumed)"
+        }
     }else{
         $line="Waiting for exact launch $Token (current=$($kv.launch))"
         if($kv.boot -ne $SessionBoot -and $kv.complete -eq '1'){
@@ -156,7 +194,8 @@ if(!$Recovered){
     if($NewBootObserved){throw "ONEUI_BOOT_OBSERVED_ROOT_OR_STAGE_UNAVAILABLE; restore existing root access then collect-only; original logs retained; no relaunch. Timeline=$Timeline"}
     throw "FOLLOW_TIMEOUT; original logs retained; no relaunch. Timeline=$Timeline"
 }
-Write-Host 'ONEUI_RECOVERED=OBSERVED'
+if($EarlyReturn){Write-Host 'ONEUI_NEVER_STOPPED=OBSERVED; SAME_BOOT_PRESTOP_RETURN'}
+else{Write-Host 'ONEUI_RECOVERED=OBSERVED'}
 $Nonce=[guid]::NewGuid().ToString('N')
 $Remote="/data/local/tmp/oneios-evidence.$Token.$Nonce"
 $Collect=@'
@@ -169,15 +208,53 @@ case "$token$nonce" in ''|*[!0-9a-f]*) exit 2 ;; esac
 test "${#token}" = 32 && test "${#nonce}" = 32
 test "$(id -u)" = 0
 cd /data/adb/oneios-m3q-framework
+# BEGIN EXACT_PRESTOP_RETURN
+# Same-boot collection is not a completed guest run. Require the return
+# script's exact early-return receipt and terminal launcher exit, not
+# state=returned alone. Never use this path if Framework was stopped.
+exact_prestop_return() (
+    st=$1; tok=$2; original=$3
+    case "$tok" in ''|*[!0-9a-f]*) return 1 ;; esac
+    [ "${#tok}" = 32 ] || return 1
+    [ "$(cat /proc/sys/kernel/random/boot_id)" = "$original" ] &&
+        [ "$(cat "$st/control/boot" 2>/dev/null)" = "$original" ] &&
+        [ "$(cat "$st/control/framework.launch" 2>/dev/null)" = "$tok" ] &&
+        [ "$(cat "$st/control/state" 2>/dev/null)" = returned ] &&
+        [ ! -e "$st/control/stopped" ] && [ ! -L "$st/control/stopped" ] &&
+        [ -f "$st/return.outcome" ] && [ ! -L "$st/return.outcome" ] &&
+        grep -Eq '^inplace [0-9]+ One UI was never stopped$' "$st/return.outcome" &&
+        [ "$(wc -l < "$st/return.outcome")" -eq 1 ] &&
+        [ "$(getprop sys.boot_completed)" = 1 ] &&
+        [ "$(getprop init.svc.zygote)" = running ] || return 1
+    ss=$(pidof system_server 2>/dev/null) || return 1
+    case "$ss" in ''|*[!0-9]*) return 1 ;; esac
+    [ -z "$(pidof xnuhost oneios-stock-session oneios-display OneiOSDisplay 2>/dev/null || true)" ] || return 1
+    receipt="$st/launches/$tok/exit"
+    [ -f "$receipt" ] && [ ! -L "$receipt" ] || return 1
+    rc=$(cat "$receipt") || return 1
+    case "$rc" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#rc}" -le 3 ] && [ "$rc" -le 255 ]
+)
+# END EXACT_PRESTOP_RETURN
+# Serialize export with all switch/stage operations. Do not create a lock
+# or change the stage. Fail if a new launch could race the collection.
+test -f start.lock && test ! -L start.lock
+exec 8<start.lock
+flock -n 0 0<&8
 test "$(cat control/framework.launch)" = "$token"
 test "$(cat control/boot)" = "$old"
 boot=$(cat /proc/sys/kernel/random/boot_id)
-test "$boot" != "$old"
+if [ "$boot" = "$old" ]; then
+    exact_prestop_return "$PWD" "$token" "$old"
+    return_kind=PRE_STOP_SAME_BOOT
+else
+    return_kind=REBOOT
+fi
 test "$(getprop sys.boot_completed)" = 1
 test "$(getprop init.svc.zygote)" = running
 test -n "$(pidof system_server)"
 test -z "$(pidof xnuhost 2>/dev/null || true)"
-test -z "$(pidof oneios-stock-session 2>/dev/null || true)"
+test -z "$(pidof oneios-stock-session oneios-display OneiOSDisplay 2>/dev/null || true)"
 dir="/data/local/tmp/oneios-evidence.$token.$nonce"
 mkdir -m 700 "$dir"
 archive="$dir/device-logs.tar"
@@ -188,6 +265,7 @@ for f in \
  control/display.log control/boot control/state control/framework.launch \
  control/framework.mode control/framework.return control/framework.duration \
  control/framework.deadline control/framework.elapsed control/framework.takeover-confirmed \
+ control/framework.cutoff control/framework.result control/stopped data.consumed \
  control/framework.stock-profile control/framework.stock-budget control/framework.perf-profile \
  control/framework.cpu-profile control/framework.interaction-profile control/framework.own-presence control/framework.edge-spill \
  control/stock.owner.heartbeat control/stock.owner.fault control/stock.roots \
@@ -209,6 +287,8 @@ chown 2000:2000 "$archive" "$dir"
 printf 'ARCHIVE_SHA256=%s\nARCHIVE_BYTES=%s\n' "$hash" "$size"
 echo "CURRENT_BOOT=$boot"
 echo "SESSION_BOOT=$old"
+echo "RETURN_KIND=$return_kind"
+if [ -e data.consumed ] || [ -L data.consumed ]; then echo DATA_CONSUMED=YES; else echo DATA_CONSUMED=NO; fi
 echo "RETURN_OUTCOME=$(cat return.outcome 2>/dev/null || true)"
 echo "OWNER_FAULT=$(cat control/stock.owner.fault 2>/dev/null || true)"
 # The legacy owner log is append-only across sessions. Do not report a
@@ -286,5 +366,6 @@ try {
 $faultReceipt=[regex]::Match($r.out,'(?m)^OWNER_FAULT=([^\r\n]*)\r?$')
 if(!$faultReceipt.Success){Write-Warning 'SESSION_RESULT=OWNER_FAULT_RECEIPT_MISSING'}
 elseif($faultReceipt.Groups[1].Value.Trim().Length -gt 0){Write-Warning 'SESSION_RESULT=OWNER_FAULT; guest boot NOT certified'}
+elseif($r.out -match '(?m)^RETURN_KIND=PRE_STOP_SAME_BOOT\r?$'){Write-Warning 'SESSION_RESULT=PRE_STOP_RETURN; no guest boot; inspect switch.log and return.outcome'}
 elseif($r.out -match '(?m)^GUEST_READY=YES\r?$'){Write-Host 'SESSION_RESULT=GUEST_READY_OBSERVED; inspect return and FPS evidence'}
 else{Write-Warning 'SESSION_RESULT=GUEST_READY_NOT_OBSERVED'}
