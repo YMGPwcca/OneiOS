@@ -68,13 +68,18 @@ if [ "$#" = 2 ] &&
           if [ "$ready" = 1 ]; then
             listed=$(timeout -k 1 2 dumpsys -t 1 SurfaceFlinger --list 2>/dev/null)
             list_rc=$?
-            # Prefer an unambiguous BLAST tracker, then exact parent name.
-            layer=$(printf '%s\n' "$listed" | grep -E '^OneiOS display ?\(BLAST\)(#[0-9]+)?$')
+            # BEGIN SF_EXACT_LAYER_SELECTION
+            # One UI 9 --list emits RequestedLayerState{name z=N}, rather
+            # than a bare layer name. Extract only the observed exact form.
+            # Keep ambiguous matches unavailable. Never query other layers.
+            names=$(printf '%s\n' "$listed" | sed -nE 's/^RequestedLayerState\{(OneiOS display( ?\(BLAST\))?(#[0-9]+)?) z=-?[0-9]+\}$/\1/p; /^OneiOS display( ?\(BLAST\))?(#[0-9]+)?$/p')
+            layer=$(printf '%s\n' "$names" | grep -E '^OneiOS display ?\(BLAST\)(#[0-9]+)?$')
             count=$(printf '%s\n' "$layer" | grep -c .)
             if [ "$count" = 0 ]; then
-              layer=$(printf '%s\n' "$listed" | grep -E '^OneiOS display(#[0-9]+)?$')
+              layer=$(printf '%s\n' "$names" | grep -E '^OneiOS display(#[0-9]+)?$')
               count=$(printf '%s\n' "$layer" | grep -c .)
             fi
+            # END SF_EXACT_LAYER_SELECTION
             printf 'SF_PROBE token=%s boot=%s uptime_s=%s list_rc=%s exact_matches=%s\n' \
               "$1" "$2" "$now" "$list_rc" "$count" >> "$file"
             if [ "$list_rc" = 0 ] && [ "$count" = 1 ]; then

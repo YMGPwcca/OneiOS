@@ -24,6 +24,34 @@ class FollowerTests(unittest.TestCase):
         self.assertIn(r"^OneiOS display(#[0-9]+)?$", status)
         self.assertEqual(status.count("SF_PROBE token="), 1)
 
+    def test_observed_one_ui_9_layer_listing_and_ambiguity(self):
+        s = (HERE / "sm8850-stock-follow-windows.ps1").read_text()
+        body = s.split("# BEGIN SF_EXACT_LAYER_SELECTION", 1)[1].split("# END SF_EXACT_LAYER_SELECTION", 1)[0]
+        body = 'listed=$(cat)\n' + body + '\nprintf "COUNT=%s\\nLAYER=%s\\n" "$count" "$layer"'
+        cases = (
+            ("RequestedLayerState{OneiOS display#233 z=2147483646}", 1, "OneiOS display#233"),
+            ("OneiOS display#233", 1, "OneiOS display#233"),
+            ("RequestedLayerState{OneiOS display#233 z=2147483646}\n"
+             "RequestedLayerState{OneiOS display (BLAST)#234 z=0}", 1, "OneiOS display (BLAST)#234"),
+            ("RequestedLayerState{OneiOS display(BLAST)#234 z=-1}", 1, "OneiOS display(BLAST)#234"),
+            ("RequestedLayerState{OneiOS display#233 z=1}\n"
+             "RequestedLayerState{OneiOS display#234 z=2}", 2, None),
+            ("RequestedLayerState{OneiOS display(BLAST)#233 z=1}\n"
+             "RequestedLayerState{OneiOS display(BLAST)#234 z=2}", 2, None),
+            ("RequestedLayerState{Other OneiOS display#233 z=1}\n"
+             "RequestedLayerState{OneiOS display background#233 z=1}\n"
+             "RequestedLayerState{OneiOS display#233 z=1 other=2}\n"
+             "OneiOS display#233 suffix", 0, ""),
+        )
+        for listing, count, layer in cases:
+            with self.subTest(listing=listing):
+                p = subprocess.run(["sh", "-c", body], input=listing+"\n",
+                                   text=True, capture_output=True, check=True)
+                self.assertEqual("COUNT="+str(count), p.stdout.splitlines()[0])
+                if layer is not None:
+                    self.assertEqual("LAYER="+layer, p.stdout.splitlines()[1])
+        self.assertIn('if [ "$list_rc" = 0 ] && [ "$count" = 1 ]; then', s)
+
     def test_parse_precedes_device_access_and_launch(self):
         s = (HERE / "sm8850-stock-cpu-windows.ps1").read_text()
         parse = "$FollowBlock = [scriptblock]::Create("
