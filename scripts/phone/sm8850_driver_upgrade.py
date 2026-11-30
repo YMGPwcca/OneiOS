@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "userland"))
 sys.path.insert(0, str(ROOT / "userland/metal"))
 from roottweak import macho
-from driver_profile import BINARIES, verify_manifest
+from driver_profile import BINARIES, bundle_member_mode, verify_manifest
 
 TARGET = "iPhone18,2 24A446"
 PREFIX = "addons/NativeAdrenoMetal.bundle/"
@@ -85,12 +85,13 @@ def pack_addon(entries):
     return bytes(result)
 
 
-def driver_hashes(entries):
+def driver_hashes(entries, *, installed_legacy=False):
     hashes = {}
     for name, kind in BINARIES.items():
         require(PREFIX + name in entries, "Missing driver binary " + name)
         mode, data = entries[PREFIX + name]
-        require(mode == 0o755 and data[:4] == b"\xcf\xfa\xed\xfe", "Invalid driver binary " + name)
+        allowed_modes = (0o644, 0o755) if installed_legacy else (0o755,)
+        require(mode in allowed_modes and data[:4] == b"\xcf\xfa\xed\xfe", "Invalid driver binary " + name)
         infos = macho.describe(data)
         require(len(infos) == 1, "Not a thin driver binary")
         info = infos[0]
@@ -121,19 +122,39 @@ def validate_driver(directory, profile, plugin_sha, turnip_sha):
     entries = unpack_addon(raw)
     require(set(entries) == {PREFIX + name for name in BUNDLE_FILES} | {PUBLISH},
             "Unexpected candidate addon members")
-    for name in BUNDLE_FILES:
-        mode = 0o755 if name in BINARIES else 0o644
-        require(entries[PREFIX + name] == (mode, (bundle / name).read_bytes()),
-                "Addon differs from verified bundle: " + name)
+    normalized = dict(entries)
+    mode_changes = []
+    for name in sorted(BUNDLE_FILES):
+        mode, data = entries[PREFIX + name]
+        expected = (bundle / name).read_bytes()
+        require(data == expected,
+                "Addon differs from verified bundle bytes: " + name +
+                " addon_sha256=" + digest(data) + " bundle_sha256=" + digest(expected))
+        wanted = bundle_member_mode(name)
+        if mode != wanted:
+            mode_changes.append((name, mode, wanted))
+            normalized[PREFIX + name] = (wanted, data)
     require(entries[PUBLISH] == (0o644, b"1\n")
-            and entries[PREFIX + "oneios-target"] == (0o644, (TARGET + "\n").encode()),
+            and normalized[PREFIX + "oneios-target"] == (0o644, (TARGET + "\n").encode()),
             "Wrong GPU target or publish marker")
     require(all(digest(entries[PREFIX + name][1]) == pin for name, pin in
                 zip(BINARIES, (plugin_sha, turnip_sha))), "Addon binary SHA-256 differs from observed pins")
     require(obj(entries[PREFIX + "oneios-driver.json"][1], "addon driver manifest") == record,
             "Addon manifest changed during inspection")
-    require(driver_hashes(entries) == {n: record["files"][n]["cdhash"] for n in BINARIES},
+    require(driver_hashes(normalized) == {n: record["files"][n]["cdhash"] for n in BINARIES},
             "Addon CDHashes differ from manifest")
+    if mode_changes:
+        # Older builders used host X_OK. Only mode fields may change, and
+        # only after the complete bundle, manifest and independent pins agree.
+        repaired = pack_addon(normalized)
+        require({n: data for n, (_, data) in unpack_addon(repaired).items()} ==
+                {n: data for n, (_, data) in entries.items()},
+                "Repack changed addon contents")
+        for name, before, after in mode_changes:
+            print(f"GPU_ADDON_MODE_NORMALIZED={name} {before:04o}->{after:04o}", flush=True)
+        print("GPU_ADDON_ORIGINAL_SHA256=" + digest(raw), flush=True)
+        print("GPU_ADDON_NORMALIZED_SHA256=" + digest(repaired), flush=True)
+        return repaired
     return raw
 
 
@@ -219,7 +240,10 @@ def make_driver_payload(candidate, old_addon, old_trust, old_manifest, old_sha, 
             "Installed driver contains unknown bundle members; no silent discard")
     if PREFIX + "oneios-target" in old:
         require(old[PREFIX + "oneios-target"][1] == (TARGET + "\n").encode(), "Installed driver target mismatch")
-    old_hashes, new_hashes = driver_hashes(old), driver_hashes(new)
+    # The installed predecessor is independently SHA-256 pinned and has
+    # already booted. Its legacy permission metadata is not reused for the
+    # new binaries; accept either historically emitted mode for inspection.
+    old_hashes, new_hashes = driver_hashes(old, installed_legacy=True), driver_hashes(new)
     merged = {n: item for n, item in old.items() if not n.startswith(PREFIX) and n != PUBLISH}
     merged.update(new)
     next_addon = pack_addon(merged)
@@ -255,39 +279,40 @@ DRIVER_READ_NAMES = frozenset({
 })
 DRIVER_READ_PREFLIGHT = r"""set -eu
 stage=/data/adb/oneios-m3q-framework
-[ "$(id -u)" = 0 ]
+fail() { echo "DRIVER_READ_PREFLIGHT=REFUSED: $*" >&2; exit 2; }
+[ "$(id -u)" = 0 ] || fail "root unavailable"
 for dir in /data/adb "$stage" "$stage/image"; do
-    [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -c '%u:%a' "$dir")" = 0:700 ] || exit 2
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -c '%u:%a' "$dir")" = 0:700 ] || fail "untrusted directory $dir"
 done
-[ "$(getprop sys.boot_completed)" = 1 ]
-[ "$(getenforce)" = Enforcing ]
-[ "$(getprop init.svc.zygote)" = running ]
-pidof system_server >/dev/null
+[ "$(getprop sys.boot_completed)" = 1 ] || fail "Android boot not complete"
+[ "$(getenforce)" = Enforcing ] || fail "SELinux not enforcing"
+[ "$(getprop init.svc.zygote)" = running ] || fail "zygote not running"
+pidof system_server >/dev/null || fail "system_server unavailable"
 if pidof xnuhost xnuhost-gui-bench xnuhost-tasks OneiOSDisplay oneios-display >/dev/null 2>&1; then
-    echo "Read-only driver preparation refused: guest/helper is active" >&2
-    exit 2
+    fail "guest/helper is active"
 fi
 for marker in "$stage/data.consumed" "$stage/image.ready"; do
-    [ -f "$marker" ] && [ ! -L "$marker" ] && [ "$(stat -c '%u:%a:%h' "$marker")" = 0:600:1 ] || exit 2
+    [ -f "$marker" ] && [ ! -L "$marker" ] && [ "$(stat -c '%u:%a:%h' "$marker")" = 0:600:1 ] || fail "missing or untrusted marker $marker"
 done
-[ "$(cat "$stage/image.ready")" = sm8850-ios27-3d-8cpu-600s ]
+[ "$(cat "$stage/image.ready")" = sm8850-ios27-3d-8cpu-600s ] || fail "unexpected image ready marker"
 state=$(cat "$stage/control/state" 2>/dev/null || :)
 case "$state" in
     starting|running|returning)
-        [ -s "$stage/control/boot" ] && [ "$(cat "$stage/control/boot")" != "$(cat /proc/sys/kernel/random/boot_id)" ] || exit 2 ;;
+        [ -s "$stage/control/boot" ] && [ "$(cat "$stage/control/boot")" != "$(cat /proc/sys/kernel/random/boot_id)" ] || fail "session still active on current boot" ;;
 esac
 for pending in "$stage"/image.ready.*-pending; do
-    [ ! -e "$pending" ] && [ ! -L "$pending" ] || exit 2
+    [ ! -e "$pending" ] && [ ! -L "$pending" ] || fail "incomplete publication $pending"
 done
 for path in "$stage/image.sha256" "$stage/image.ids" "$stage/image/manifest.json" "$stage/image/kernel.kc.gpuaddon" "$stage/image/kernel.kc.trustcache"; do
-    [ -f "$path" ] && [ ! -L "$path" ] && [ "$(stat -c '%u:%a:%h' "$path")" = 0:600:1 ] || exit 2
+    [ -f "$path" ] && [ ! -L "$path" ] && [ "$(stat -c '%u:%a:%h' "$path")" = 0:600:1 ] || fail "missing or untrusted file $path"
     case "$path" in
         */kernel.kc.gpuaddon) limit=67108864 ;;
         */kernel.kc.trustcache) limit=16777216 ;;
         *) limit=4194304 ;;
     esac
-    [ "$(stat -c %s "$path")" -le "$limit" ]
+    [ "$(stat -c %s "$path")" -le "$limit" ] || fail "oversize file $path"
 done
+echo "DRIVER_READ_PREFLIGHT=PASS"
 """
 
 
@@ -338,6 +363,7 @@ def prepare_driver(phone, directory, profile, plugin_sha, turnip_sha, pins, outp
         return phone.root(f"cat {STAGE}/{name}", binary=True, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, check=True, timeout=90).stdout
 
+    print("GPU_ADDON_CONTENT_VERIFIED=YES; READING_PREDECESSOR=YES", flush=True)
     sums, ids = read("image.sha256"), read("image.ids")
     old_addon, old_trust = (read("image/" + n) for n in SIDECARS)
     old_manifest = read("image/manifest.json")

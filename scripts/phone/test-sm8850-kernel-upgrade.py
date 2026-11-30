@@ -266,7 +266,10 @@ class DriverUpgrade(unittest.TestCase):
                     PUBLISH: (0o644, b"1\n")}
         before, after = addon(b"old"), addon(b"new")
         before["wallpaper/image"] = (0o644, b"keep me")
-        hashes = driver_hashes(before)
+        # The predecessor may have been packed with its host dylib mode.
+        before[PREFIX + "libvulkan_freedreno.dylib"] = (
+            0o644, before[PREFIX + "libvulkan_freedreno.dylib"][1])
+        hashes = driver_hashes(before, installed_legacy=True)
         def module(hashes, uid):
             rows = sorted(bytes.fromhex(h) + b"\x02\0\0\0" for h in hashes)
             return struct.pack("<I16sI", 2, uid, len(rows)) + b"".join(rows)
@@ -340,7 +343,7 @@ class DriverUpgrade(unittest.TestCase):
             self.assertEqual((stage / "image/kernel.kc").read_bytes(), old["kernel.kc"])
 
     def test_candidate_bundle_exact_hash_and_addon_match(self):
-        from sm8850_driver_upgrade import (PREFIX, TARGET, pack_addon, validate_driver, BINARIES)
+        from sm8850_driver_upgrade import (PREFIX, TARGET, pack_addon, unpack_addon, validate_driver, BINARIES)
         from driver_profile import describe_binaries, patch_names, mesa_patch_names
         from roottweak import macho
         with tempfile.TemporaryDirectory() as folder:
@@ -365,6 +368,23 @@ class DriverUpgrade(unittest.TestCase):
             addon.write_bytes(candidate)
             pins = [manifest["files"][n]["sha256"] for n in BINARIES]
             self.assertEqual(candidate, validate_driver(directory, profile, *pins))
+            # Reproduce the host X_OK-dependent packaging on a 0644 dylib
+            # and an executable metadata file. Never mutate the source addon.
+            legacy = dict(entries)
+            legacy[PREFIX + "libvulkan_freedreno.dylib"] = (
+                0o644, entries[PREFIX + "libvulkan_freedreno.dylib"][1])
+            legacy[PREFIX + "Info.plist"] = (0o755, entries[PREFIX + "Info.plist"][1])
+            original = pack_addon(legacy)
+            addon.write_bytes(original)
+            self.assertEqual(entries, unpack_addon(validate_driver(directory, profile, *pins)))
+            self.assertEqual(original, addon.read_bytes())
+            # A mismatching binary is still refused even with legacy modes.
+            legacy[PREFIX + "libvulkan_freedreno.dylib"] = (
+                0o644, entries[PREFIX + "libvulkan_freedreno.dylib"][1] + b"changed")
+            addon.write_bytes(pack_addon(legacy))
+            with self.assertRaisesRegex(ValueError, "Addon differs from verified bundle bytes"):
+                validate_driver(directory, profile, *pins)
+            addon.write_bytes(candidate)
             with self.assertRaisesRegex(ValueError, "observed binary pins"):
                 validate_driver(directory, profile, "0"*64, pins[1])
             entries[PREFIX + "Info.plist"] = (0o644, b"different")
@@ -392,7 +412,7 @@ class DriverUpgrade(unittest.TestCase):
                     unpack_addon(invalid)
             with self.assertRaisesRegex(ValueError, "owner module"):
                 add_driver_trust(struct.pack("<II", 1, 8) + apple,
-                                 driver_hashes(before), driver_hashes(after))
+                                 driver_hashes(before, installed_legacy=True), driver_hashes(after))
 
 
 if __name__ == "__main__":

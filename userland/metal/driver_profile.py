@@ -14,6 +14,11 @@ MESA_PATCHES = ('a8xx-lrz-end-pass-reset.patch',)
 BINARIES = {'NativeAdrenoMetal': 8, 'libvulkan_freedreno.dylib': 6}
 
 
+def bundle_member_mode(relative_path):
+    """Guest modes are a packaging contract, not the host filesystem's mode."""
+    return 0o755 if relative_path in BINARIES else 0o644
+
+
 def patch_names(profile):
     if profile not in PROFILES:
         raise ValueError('unknown Metal profile: ' + profile)

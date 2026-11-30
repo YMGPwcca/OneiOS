@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from driver_profile import (BINARIES, SHADER_PATCHES, binary_hashes, describe_binaries,
                             patch_names, mesa_patch_names, stage_bridge, stage_frontend, verify_manifest,
-                            RT_UPSTREAM, RT_PIN)
+                            RT_UPSTREAM, RT_PIN, bundle_member_mode)
 
 FRONTEND = '''  dispatch_source_t source=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE
   dispatch_source_t timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER
@@ -46,6 +46,13 @@ class Profiles(unittest.TestCase):
         self.assertIn('nmb_device_trim_memory(gDevice,idleMs)', staged)
         with self.assertRaises(ValueError):
             stage_frontend(FRONTEND.replace('timer=', 'other='), 'sm8850-interactive')
+
+    def test_guest_package_modes_are_independent_of_host_permissions(self):
+        for name in BINARIES:
+            self.assertEqual(0o755, bundle_member_mode(name))
+        for name in ("Info.plist", "oneios-target", "oneios-driver.json"):
+            self.assertEqual(0o644, bundle_member_mode(name))
+        self.assertEqual(0o644, bundle_member_mode("nested/NativeAdrenoMetal"))
 
     def test_package(self):
         def describe(data):

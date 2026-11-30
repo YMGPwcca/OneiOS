@@ -339,7 +339,7 @@ addon() {
   [ -f "$bundle/NativeAdrenoMetal" ] || { echo "metal: no bundle in $OUT: run the build first" >&2; exit 1; }
   python3 - "$bundle" "$OUT/NativeAdrenoMetal.gpuaddon" "$TARGET_ID" "$PROFILE" <<'EOF2'
 import os, struct, sys, zlib
-from driver_profile import verify_manifest
+from driver_profile import bundle_member_mode, verify_manifest
 from roottweak import macho
 bundle, output, target, profile = sys.argv[1:5]
 verify_manifest(bundle, target, profile, macho.describe)
@@ -353,7 +353,7 @@ for current, dirs, names in os.walk(bundle):
         if os.path.islink(path) or not os.path.isfile(path):
             raise SystemExit('metal: nonregular bundle member: ' + path)
         rel = os.path.relpath(path, bundle).replace(os.sep, '/')
-        files.append(('addons/NativeAdrenoMetal.bundle/' + rel, 0o755 if os.access(path, os.X_OK) else 0o644, open(path, 'rb').read()))
+        files.append(('addons/NativeAdrenoMetal.bundle/' + rel, bundle_member_mode(rel), open(path, 'rb').read()))
 files.append(('addons/NativeAdrenoMetal.publish', 0o644, b'1\n'))
 def pad(data):
     return data + bytes(-len(data) % 8)

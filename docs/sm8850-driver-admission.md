@@ -20,6 +20,15 @@ new driver CDHashes may be added. The new owner UUID is derived from
 the sorted entries, as in xnuhost's image-set owner trust generator.
 The old sidecars and preparation record are retained locally.
 
+Guest bundle modes are deterministic: the two Mach-O members are 0755;
+metadata is 0644. Older addons used the host executable bit. Admission
+can normalize those two permitted modes only after verifying every
+member's exact bytes, manifest, independent binary SHA-256 pins and
+CDHashes; original artifacts are never rewritten. Byte mismatches fail
+with both hashes. The already-booted predecessor is read using its
+independently pinned sidecar hash and legacy modes, not used to choose
+new member modes.
+
 For preparation only, an explicitly selected authorized paired TLS ADB
 service serial can be used with --wireless-driver-inspection --serial
 adb-..._adb-tls-connect._tcp. The wireless transport exposes only the
