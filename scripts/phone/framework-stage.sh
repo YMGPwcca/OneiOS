@@ -169,7 +169,7 @@ install_stage() {
 
 case "$operation" in
     install|upgrade) install_stage; exit ;;
-    probe|prepare|rearm-data|upgrade-runtime|upgrade-stock-runtime|refresh-stock-runtime|refresh-stock-display|upgrade-kernel|prune-retired-data) ;;
+    probe|prepare|rearm-data|upgrade-runtime|upgrade-stock-runtime|refresh-stock-runtime|refresh-stock-display|upgrade-kernel|upgrade-driver|prune-retired-data) ;;
     *) fail "unknown staging operation" ;;
 esac
 
@@ -333,6 +333,11 @@ fi
 # Do not call install_stage: this transaction never refreshes recovery scripts,
 # thermal manifests, native runtime or the consumed APFS Data.
 upgrade_guest_kernel() {
+    case "${1:-upgrade-kernel}" in
+        upgrade-kernel) replace_names='kernel.kc kernel.kc.hashes manifest.json'; tag=kernel; record=new-kernel-record.json ;;
+        upgrade-driver) replace_names='kernel.kc.gpuaddon kernel.kc.trustcache manifest.json'; tag=driver; record=new-driver-record.json ;;
+        *) fail 'invalid image upgrade operation' ;;
+    esac
     private_kernel_file() {
         [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a:%h' "$1")" = 0:600:1 ]
     }
@@ -370,7 +375,7 @@ upgrade_guest_kernel() {
     cmp -s "$stage/image/manifest.json" "$incoming/old.manifest.json" ||
         fail "manifest changed during host preparation"
     # Recheck EVERY stored inode/size/mtime without rereading the giant APFS
-    # volumes. For the three replaced files and both sidecars, hash the bytes.
+    # volumes. Hash the kernel, its chunks, manifest and both sidecars.
     while read -r identity name; do
         case "$name" in ''|/*|*..*|*[!a-zA-Z0-9._/+-]*) fail "unsafe image identity path" ;; esac
         old="$stage/image/$name"
@@ -385,7 +390,7 @@ upgrade_guest_kernel() {
     done
     [ "$(wc -l < "$incoming/next.sha256")" -eq 3 ] || fail "expected exactly three replacement hashes"
     : > "$incoming/next.ids"
-    for name in kernel.kc kernel.kc.hashes manifest.json; do
+    for name in $replace_names; do
         new="$incoming/new/$name"
         expected=$(awk -v n="$name" '$2==n && length($1)==64 {print $1}' "$incoming/next.sha256")
         case "$expected" in ''|*[!0-9a-f]*) fail "invalid replacement digest: $name" ;; esac
@@ -408,29 +413,34 @@ upgrade_guest_kernel() {
     [ ! -L "$stage/.rollback" ] || fail "untrusted rollback folder"
     [ -d "$stage/.rollback" ] || mkdir -m 700 "$stage/.rollback"
     root_dir "$stage/.rollback" || fail "untrusted rollback folder"
-    archive=$(mktemp -d "$stage/.rollback/kernel.XXXXXXXX") || fail "cannot allocate kernel rollback"
+    private_kernel_file "$incoming/$record" || fail "missing private upgrade record"
+    archive=$(mktemp -d "$stage/.rollback/$tag.XXXXXXXX") || fail "cannot allocate image rollback"
     mkdir -m 700 "$archive/image"
     cp -p "$stage/image.ready" "$archive/image.ready"
-    cp -p "$incoming/new-kernel-record.json" "$archive/new-kernel-record.json"
+    cp -p "$incoming/$record" "$archive/$record"
     cp -p "$incoming/next.sha256" "$archive/next.sha256"
-    echo "KERNEL_ROLLBACK_ARCHIVE=$archive"
+    if [ "$tag" = kernel ]; then
+        echo "KERNEL_ROLLBACK_ARCHIVE=$archive"
+    else
+        echo "GPU_DRIVER_ROLLBACK_ARCHIVE=$archive"
+    fi
     # Revoke admission before the first rename. Every interrupted publication
     # remains disarmed; the old inodes are preserved in the archive or stage.
-    mv "$stage/image.ready" "$stage/image.ready.kernel-pending"
+    mv "$stage/image.ready" "$stage/image.ready.$tag-pending"
     sync
-    for name in kernel.kc kernel.kc.hashes manifest.json; do
+    for name in $replace_names; do
         mv "$stage/image/$name" "$archive/image/$name"
     done
     for name in image.sha256 image.ids; do
         mv "$stage/$name" "$archive/$name"
     done
-    for name in kernel.kc kernel.kc.hashes manifest.json; do
+    for name in $replace_names; do
         mv "$incoming/new/$name" "$stage/image/$name"
     done
     for name in image.sha256 image.ids; do
         mv "$incoming/$name" "$stage/$name"
     done
-    for name in kernel.kc kernel.kc.hashes manifest.json; do
+    for name in $replace_names; do
         expected=$(awk -v n="$name" '$2==n {print $1}' "$stage/image.sha256")
         identity=$(awk -v n="$name" '$2==n {print $1}' "$stage/image.ids")
         [ "$expected" = "$(hash_of "$stage/image/$name")" ] &&
@@ -438,17 +448,24 @@ upgrade_guest_kernel() {
             fail "published kernel inventory mismatch: $name"
     done
     sync
-    mv "$stage/image.ready.kernel-pending" "$stage/image.ready"
+    mv "$stage/image.ready.$tag-pending" "$stage/image.ready"
     sync
-    echo "KERNEL_UPGRADE=PASS_BACKUP_PRESERVED:$archive"
+    if [ "$tag" = kernel ]; then
+        echo "KERNEL_UPGRADE=PASS_BACKUP_PRESERVED:$archive"
+        echo "GPU_ADDON_AND_TRUSTCACHE=UNCHANGED_RUNTIME_COMPATIBILITY_UNTESTED"
+    else
+        echo "GPU_DRIVER_UPGRADE=PASS_BACKUP_PRESERVED:$archive"
+        echo "GPU_ADDON_SHA256=$(hash_of "$stage/image/kernel.kc.gpuaddon")"
+        echo "GPU_TRUSTCACHE_SHA256=$(hash_of "$stage/image/kernel.kc.trustcache")"
+        echo "GPU_DRIVER_RUNTIME_COMPATIBILITY=UNTESTED"
+    fi
     echo "KERNEL_SHA256=$(hash_of "$stage/image/kernel.kc")"
-    echo "GPU_ADDON_AND_TRUSTCACHE=UNCHANGED_RUNTIME_COMPATIBILITY_UNTESTED"
     echo "APFS_DATA=CONSUMED_STILL_REQUIRES_SEPARATE_REARM"
     echo "LIVE_FRAMEWORK_STOP=NO"
 }
 # END SM8850_KERNEL_UPGRADE
-if [ "$operation" = upgrade-kernel ]; then
-    upgrade_guest_kernel
+if [ "$operation" = upgrade-kernel ] || [ "$operation" = upgrade-driver ]; then
+    upgrade_guest_kernel "$operation"
     exit 0
 fi
 if [ "$operation" = prune-retired-data ] || [ "$discard_retired" = 1 ]; then

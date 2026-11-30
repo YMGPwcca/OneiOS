@@ -73,7 +73,7 @@ def prepare(root):
     return stage, incoming, local, old, old_sha, old_ids, candidate, pins
 
 
-def run_stage(root, shell="sh", fault=False):
+def run_stage(root, shell="sh", fault=False, operation="upgrade-kernel"):
     source = (HERE / "framework-stage.sh").read_text()
     actual = source.split("# BEGIN SM8850_KERNEL_UPGRADE\n", 1)[1].split("# END SM8850_KERNEL_UPGRADE", 1)[0]
     actual = actual.replace("= 0:600:1 ]", '= "$TEST_UID:600:1" ]')
@@ -92,12 +92,12 @@ df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfixtur
 """
     if fault:
         harness += r"""mv() {
-    case "$1" in "$incoming/new/kernel.kc") return 1 ;; esac
+    case "$1" in "$incoming/new/kernel.kc"|"$incoming/new/kernel.kc.gpuaddon") return 1 ;; esac
     command mv "$@"
 }
 """
     script = root / "harness.sh"
-    script.write_text(harness + actual + "\nupgrade_guest_kernel\n")
+    script.write_text(harness + actual + "\nupgrade_guest_kernel " + operation + "\n")
     return subprocess.run([shell, str(script)], env={**os.environ, "TEST_ROOT": str(root)},
                           capture_output=True, text=True, timeout=30)
 
@@ -236,6 +236,163 @@ class KernelUpgrade(unittest.TestCase):
             self.assertTrue((stage / "image.ready.kernel-pending").exists())
             archive, = (stage / ".rollback").glob("kernel.*")
             self.assertEqual((archive / "image/kernel.kc").read_bytes(), old["kernel.kc"])
+
+
+class DriverUpgrade(unittest.TestCase):
+    @staticmethod
+    def binary(kind, ident):
+        # Synthetic code-directory fixture: exercise metadata and hash binding,
+        # not cryptographic signature generation or execution.
+        directory = bytearray(44)
+        struct.pack_into(">IIIIII", directory, 0, 0xFADE0C02, 44 + len(ident) + 1,
+                         0x20400, 2, 0, 44)
+        directory[37], directory[39] = 2, 12
+        directory += ident + b"\0"
+        sig = struct.pack(">IIIII", 0xFADE0CC0, 20 + len(directory), 1, 0, 20) + directory
+        cmds = struct.pack("<IIIIII", 0x32, 24, 2, 27 << 16, (27 << 16) | 256, 0)
+        cmds += struct.pack("<IIII", 0x1d, 16, 32 + 40, len(sig))
+        return struct.pack("<IIIIIIII", 0xfeedfacf, 0x0100000c, 2, kind, 2, len(cmds), 0, 0) + cmds + sig
+
+    def make_fixture(self, root):
+        from sm8850_driver_upgrade import (PREFIX, PUBLISH, TARGET, pack_addon, driver_hashes,
+                                          make_driver_payload, BUNDLE_FILES)
+        stage, incoming, local, old, _, _, _, pins = fixture(root)
+        def addon(suffix):
+            return {PREFIX + "NativeAdrenoMetal": (0o755, self.binary(8, b"plugin" + suffix)),
+                    PREFIX + "libvulkan_freedreno.dylib": (0o755, self.binary(6, b"turnip" + suffix)),
+                    PREFIX + "oneios-target": (0o644, (TARGET + "\n").encode()),
+                    PREFIX + "Info.plist": (0o644, b"plist"),
+                    PREFIX + "oneios-driver.json": (0o644, b"{}"),
+                    PUBLISH: (0o644, b"1\n")}
+        before, after = addon(b"old"), addon(b"new")
+        before["wallpaper/image"] = (0o644, b"keep me")
+        hashes = driver_hashes(before)
+        def module(hashes, uid):
+            rows = sorted(bytes.fromhex(h) + b"\x02\0\0\0" for h in hashes)
+            return struct.pack("<I16sI", 2, uid, len(rows)) + b"".join(rows)
+        apple = module(["01"*20], b"A"*16)
+        owner = module([*hashes.values(), "02"*20], b"O"*16)
+        trust = struct.pack("<III", 2, 12, 12 + len(apple)) + apple + owner
+        old[SIDECARS[0]], old[SIDECARS[1]] = pack_addon(before), trust
+        for name in SIDECARS:
+            (stage / "image" / name).write_bytes(old[name])
+            pins[name] = digest(old[name])
+        sha = "".join(f"{digest(old[n])}  {n}\n" for n in sorted(old)).encode()
+        ids = "".join(subprocess.check_output(["stat", "-c", "%d:%i:%s:%Y", str(stage / "image" / n)],
+                      text=True).strip() + "  " + n + "\n" for n in sorted(old)).encode()
+        (stage / "image.sha256").write_bytes(sha)
+        (stage / "image.ids").write_bytes(ids)
+        candidate = pack_addon(after)
+        payload = make_driver_payload(candidate, old[SIDECARS[0]], trust,
+                                      old["manifest.json"], sha, ids, pins, "sm8850-rt")
+        for name, data in payload.items():
+            path = incoming / name
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            path.write_bytes(data)
+            path.chmod(0o600)
+        return stage, incoming, old, payload, apple, owner, before, after, candidate, pins
+
+    def test_pair_and_owner_preservation(self):
+        from sm8850_driver_upgrade import unpack_addon, trust_modules, driver_hashes
+        with tempfile.TemporaryDirectory() as folder:
+            stage, _, old, payload, apple, owner, before, after, _, _ = self.make_fixture(Path(folder))
+            new = unpack_addon(payload["new/" + SIDECARS[0]])
+            self.assertEqual(new["wallpaper/image"], before["wallpaper/image"])
+            for name in after:
+                self.assertEqual(new[name], after[name])
+            modules = trust_modules(payload["new/" + SIDECARS[1]])
+            self.assertEqual(apple, modules[0][0])
+            self.assertTrue(set(trust_modules(struct.pack("<II", 1, 8) + owner)[0][1]) <= set(modules[1][1]))
+            self.assertTrue(set(bytes.fromhex(v) for v in driver_hashes(after).values())
+                            <= {row[:20] for row in modules[1][1]})
+            self.assertEqual(old["manifest.json"], payload["new/manifest.json"])
+
+    def test_driver_stage_preserves_kernel_data_and_backup(self):
+        for shell in filter(None, (shutil.which("sh"), shutil.which("bash"), shutil.which("mksh"))):
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                stage, _, old, payload, *_ = self.make_fixture(root)
+                result = run_stage(root, shell, operation="upgrade-driver")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("GPU_DRIVER_UPGRADE=PASS_BACKUP_PRESERVED:", result.stdout)
+                archive, = (stage / ".rollback").glob("driver.*")
+                for name in (*SIDECARS, "manifest.json"):
+                    self.assertEqual((archive / "image" / name).read_bytes(), old[name])
+                    self.assertEqual((stage / "image" / name).read_bytes(), payload["new/" + name])
+                for name in ("kernel.kc", "kernel.kc.hashes", "os.img"):
+                    self.assertEqual((stage / "image" / name).read_bytes(), old[name])
+                self.assertEqual((stage / "data/data.img").read_bytes(), b"private guest state")
+                self.assertTrue((stage / "data.consumed").is_file())
+                self.assertTrue((stage / "image.ready").is_file())
+                self.assertFalse((stage / "image.ready.driver-pending").exists())
+
+    def test_interrupted_driver_publish_stays_disarmed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            stage, _, old, *_ = self.make_fixture(root)
+            result = run_stage(root, fault=True, operation="upgrade-driver")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((stage / "image.ready").exists())
+            self.assertTrue((stage / "image.ready.driver-pending").exists())
+            archive, = (stage / ".rollback").glob("driver.*")
+            for name in SIDECARS:
+                self.assertEqual((archive / "image" / name).read_bytes(), old[name])
+            self.assertEqual((stage / "image/kernel.kc").read_bytes(), old["kernel.kc"])
+
+    def test_candidate_bundle_exact_hash_and_addon_match(self):
+        from sm8850_driver_upgrade import (PREFIX, TARGET, pack_addon, validate_driver, BINARIES)
+        from driver_profile import describe_binaries, patch_names, mesa_patch_names
+        from roottweak import macho
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            _, _, _, _, _, _, _, entries, _, _ = self.make_fixture(root)
+            directory = root / "candidate"
+            bundle = directory / "NativeAdrenoMetal.bundle"
+            bundle.mkdir(parents=True)
+            for name, (_, data) in entries.items():
+                if name.startswith(PREFIX):
+                    (bundle / name[len(PREFIX):]).write_bytes(data)
+            profile = "sm8850-interactive"
+            manifest = dict(schema=1, target=TARGET, profile=profile, transport="darwin-virtgpu-drm",
+                            files=describe_binaries(bundle, macho.describe),
+                            local_shader_patches=list(patch_names(profile)),
+                            local_mesa_patches=list(mesa_patch_names(profile)))
+            manifest_bytes = json.dumps(manifest).encode()
+            (bundle / "oneios-driver.json").write_bytes(manifest_bytes)
+            entries[PREFIX + "oneios-driver.json"] = (0o644, manifest_bytes)
+            addon = directory / "NativeAdrenoMetal.gpuaddon"
+            candidate = pack_addon(entries)
+            addon.write_bytes(candidate)
+            pins = [manifest["files"][n]["sha256"] for n in BINARIES]
+            self.assertEqual(candidate, validate_driver(directory, profile, *pins))
+            with self.assertRaisesRegex(ValueError, "observed binary pins"):
+                validate_driver(directory, profile, "0"*64, pins[1])
+            entries[PREFIX + "Info.plist"] = (0o644, b"different")
+            addon.write_bytes(pack_addon(entries))
+            with self.assertRaisesRegex(ValueError, "Addon differs"):
+                validate_driver(directory, profile, *pins)
+
+    def test_tampered_replacement_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            stage, incoming, old, *_ = self.make_fixture(root)
+            (incoming / "new" / SIDECARS[1]).write_bytes(b"tampered")
+            result = run_stage(root, operation="upgrade-driver")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue((stage / "image.ready").is_file())
+            self.assertFalse((stage / ".rollback").exists())
+            self.assertEqual((stage / "image" / SIDECARS[0]).read_bytes(), old[SIDECARS[0]])
+
+    def test_invalid_addon_and_missing_owner_refused(self):
+        from sm8850_driver_upgrade import unpack_addon, add_driver_trust, driver_hashes
+        with tempfile.TemporaryDirectory() as folder:
+            _, _, old, _, apple, _, before, after, candidate, _ = self.make_fixture(Path(folder))
+            for invalid in (candidate[:-1], candidate + b"\0", b"bad"):
+                with self.assertRaises(ValueError):
+                    unpack_addon(invalid)
+            with self.assertRaisesRegex(ValueError, "owner module"):
+                add_driver_trust(struct.pack("<II", 1, 8) + apple,
+                                 driver_hashes(before), driver_hashes(after))
 
 
 if __name__ == "__main__":

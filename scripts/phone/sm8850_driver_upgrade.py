@@ -1,0 +1,316 @@
+"""Host-side GPU addon admission for the pinned SM8850 guest.
+
+Only owner-built, SHA-256-pinned drivers are considered. Keep Apple's trust
+modules, all pre-existing owner grants and non-driver addon files unchanged.
+This module does not boot a guest, change SELinux or modify Android.
+"""
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import struct
+import subprocess
+import sys
+import zlib
+
+from sm8850_kernel_upgrade import (CHUNK, HEX, NAMES, SIDECARS, STAGE, digest,
+                                   obj, require, table, valid_path, upload_kernel_payload)
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "userland"))
+sys.path.insert(0, str(ROOT / "userland/metal"))
+from roottweak import macho
+from driver_profile import BINARIES, verify_manifest
+
+TARGET = "iPhone18,2 24A446"
+PREFIX = "addons/NativeAdrenoMetal.bundle/"
+PUBLISH = "addons/NativeAdrenoMetal.publish"
+BUNDLE_FILES = {"NativeAdrenoMetal", "libvulkan_freedreno.dylib",
+                "Info.plist", "oneios-target", "oneios-driver.json"}
+MAX_ADDON, MAX_EXPANDED, MAX_TRUST = 64 << 20, 256 << 20, 16 << 20
+
+
+def unpack_addon(raw):
+    require(24 <= len(raw) <= MAX_ADDON and raw[:8] == b"NGPUADD2", "Invalid GPU addon")
+    count, reserved, total = struct.unpack_from("<IIQ", raw, 8)
+    require(0 < count <= 1024 and reserved == 0 and total == len(raw), "Invalid addon header")
+    entries, at, expanded = {}, 24, 0
+
+    def field(length):
+        nonlocal at
+        end = at + length
+        padded = end + (-length % 8)
+        require(padded <= len(raw) and not any(raw[end:padded]), "Invalid addon field or padding")
+        result, at = raw[at:end], padded
+        return result
+
+    for _ in range(count):
+        require(at + 24 <= len(raw), "Truncated addon entry")
+        path_bytes, mode, size, packed = struct.unpack_from("<IIQQ", raw, at)
+        at += 24
+        expanded += size
+        require(2 <= path_bytes <= 160 and mode in (0o644, 0o755)
+                and expanded <= MAX_EXPANDED and 0 < packed <= MAX_ADDON,
+                "Invalid addon entry bounds")
+        path = field(path_bytes)
+        require(path[-1:] == b"\0" and b"\0" not in path[:-1], "Invalid addon path terminator")
+        name = path[:-1].decode("ascii")
+        require(valid_path(name) and name not in entries, "Unsafe or duplicate addon member")
+        compressed = field(packed)
+        decoder = zlib.decompressobj()
+        data = decoder.decompress(compressed, size + 1)
+        require(len(data) == size and decoder.eof and not decoder.unused_data
+                and not decoder.unconsumed_tail, "Invalid addon zlib stream")
+        entries[name] = (mode, data)
+    require(at == len(raw), "Trailing GPU addon bytes")
+    for name in entries:
+        require(not any(str(p) in entries for p in PurePosixPath(name).parents if str(p) != "."),
+                "Addon file used as parent directory")
+    return entries
+
+
+def pack_addon(entries):
+    def padded(data):
+        return data + bytes(-len(data) % 8)
+    body = bytearray()
+    for name, (mode, data) in sorted(entries.items()):
+        path = name.encode("ascii") + b"\0"
+        packed = zlib.compress(data, 9)
+        body.extend(struct.pack("<IIQQ", len(path), mode, len(data), len(packed)))
+        body.extend(padded(path))
+        body.extend(padded(packed))
+    result = b"NGPUADD2" + struct.pack("<IIQ", len(entries), 0, 24 + len(body)) + body
+    require(unpack_addon(result) == entries, "Addon round-trip mismatch")
+    return bytes(result)
+
+
+def driver_hashes(entries):
+    hashes = {}
+    for name, kind in BINARIES.items():
+        require(PREFIX + name in entries, "Missing driver binary " + name)
+        mode, data = entries[PREFIX + name]
+        require(mode == 0o755 and data[:4] == b"\xcf\xfa\xed\xfe", "Invalid driver binary " + name)
+        infos = macho.describe(data)
+        require(len(infos) == 1, "Not a thin driver binary")
+        info = infos[0]
+        require((info["arch"], info["platform"], info["filetype"], info["page_size"], info["hash"])
+                == ("arm64e", "ios", kind, 4096, "sha256"), "Incompatible driver code directory")
+        hashes[name] = info["cdhash"]
+    require(len(set(hashes.values())) == 2, "Duplicate driver CDHash")
+    return hashes
+
+
+def validate_driver(directory, profile, plugin_sha, turnip_sha):
+    require(profile in ("sm8850-interactive", "sm8850-rt"), "Unknown candidate profile")
+    require(all(HEX.fullmatch(h) for h in (plugin_sha, turnip_sha)), "Invalid candidate binary pin")
+    directory = Path(directory)
+    bundle = directory / "NativeAdrenoMetal.bundle"
+    addon = directory / "NativeAdrenoMetal.gpuaddon"
+    require(not directory.is_symlink() and bundle.is_dir() and not bundle.is_symlink()
+            and addon.is_file() and not addon.is_symlink() and addon.stat().st_size <= MAX_ADDON,
+            "Invalid candidate path or size")
+    require({p.name for p in bundle.iterdir()} == BUNDLE_FILES, "Unexpected candidate bundle files")
+    require(all(p.is_file() and not p.is_symlink() and p.stat().st_size <= MAX_ADDON
+                for p in bundle.iterdir()), "Nonregular candidate bundle member")
+    record = verify_manifest(bundle, TARGET, profile, macho.describe)
+    require(record["files"]["NativeAdrenoMetal"]["sha256"] == plugin_sha
+            and record["files"]["libvulkan_freedreno.dylib"]["sha256"] == turnip_sha,
+            "Candidate differs from independently observed binary pins")
+    raw = addon.read_bytes()
+    entries = unpack_addon(raw)
+    require(set(entries) == {PREFIX + name for name in BUNDLE_FILES} | {PUBLISH},
+            "Unexpected candidate addon members")
+    for name in BUNDLE_FILES:
+        mode = 0o755 if name in BINARIES else 0o644
+        require(entries[PREFIX + name] == (mode, (bundle / name).read_bytes()),
+                "Addon differs from verified bundle: " + name)
+    require(entries[PUBLISH] == (0o644, b"1\n")
+            and entries[PREFIX + "oneios-target"] == (0o644, (TARGET + "\n").encode()),
+            "Wrong GPU target or publish marker")
+    require(all(digest(entries[PREFIX + name][1]) == pin for name, pin in
+                zip(BINARIES, (plugin_sha, turnip_sha))), "Addon binary SHA-256 differs from observed pins")
+    require(obj(entries[PREFIX + "oneios-driver.json"][1], "addon driver manifest") == record,
+            "Addon manifest changed during inspection")
+    require(driver_hashes(entries) == {n: record["files"][n]["cdhash"] for n in BINARIES},
+            "Addon CDHashes differ from manifest")
+    return raw
+
+
+def trust_modules(raw):
+    require(8 <= len(raw) <= MAX_TRUST, "Invalid trust bundle size")
+    count, = struct.unpack_from("<I", raw)
+    require(1 <= count <= 128 and 4 + count * 4 <= len(raw), "Invalid trust module count")
+    starts = (*struct.unpack_from("<" + "I" * count, raw, 4), len(raw))
+    require(starts[0] == 4 + count * 4, "Invalid first trust module offset")
+    modules = []
+    for start, end in zip(starts, starts[1:]):
+        require(start % 4 == 0 and 24 <= end - start and end <= len(raw),
+                "Invalid trust module offsets")
+        module = raw[start:end]
+        version, _, entries = struct.unpack_from("<I16sI", module)
+        require(version == 2 and len(module) == 24 + 24 * entries, "Invalid trust v2 module")
+        rows = [module[i:i + 24] for i in range(24, len(module), 24)]
+        require(all(1 <= row[20] <= 4 for row in rows)
+                and all(a[:20] < b[:20] for a, b in zip(rows, rows[1:])),
+                "Invalid trust module entries")
+        modules.append((module, rows))
+    return modules
+
+
+def add_driver_trust(raw, old_hashes, new_hashes):
+    modules = trust_modules(raw)
+    old = {bytes.fromhex(v) for v in old_hashes.values()}
+    new = {bytes.fromhex(v) for v in new_hashes.values()}
+    require(len(old) == len(new) == 2 and old != new, "Invalid or unchanged driver CDHashes")
+    owner = [i for i, (_, rows) in enumerate(modules)
+             if old <= {row[:20] for row in rows if row[20:] == b"\x02\0\0\0"}]
+    require(len(owner) == 1, "Cannot uniquely identify existing owner module by both old driver CDHashes")
+    index = owner[0]
+    require(not any(row[:20] in new for i, (_, rows) in enumerate(modules) if i != index for row in rows),
+            "New driver CDHash unexpectedly appears in another trust module")
+    rows = {row[:20]: row for row in modules[index][1]}
+    for h in new:
+        require(h not in rows or rows[h][20:] == b"\x02\0\0\0", "Conflicting owner trust entry")
+        rows[h] = h + b"\x02\0\0\0"
+    body = b"".join(rows[h] for h in sorted(rows))
+    replacement = struct.pack("<I16sI", 2, hashlib.sha256(body).digest()[:16], len(rows)) + body
+    data = [m for m, _ in modules]
+    data[index] = replacement
+    starts, at = [], 4 + 4 * len(data)
+    for module in data:
+        starts.append(at)
+        at += len(module)
+    updated = struct.pack("<" + "I" * (1 + len(data)), len(data), *starts) + b"".join(data)
+    require([m for m, _ in trust_modules(updated)] == data, "Trust bundle round-trip mismatch")
+    return updated, index
+
+
+def make_driver_payload(candidate, old_addon, old_trust, old_manifest, old_sha, old_ids, pins, profile):
+    sums, ids = table(old_sha), table(old_ids, identity=True)
+    require(sums.keys() == ids.keys() and set(NAMES + SIDECARS) <= sums.keys(),
+            "Incomplete stage inventory")
+    for name in ("kernel.kc", *SIDECARS):
+        require(HEX.fullmatch(pins.get(name, "")) and sums[name] == pins[name],
+                "Unexpected installed pin: " + name)
+    for name, data in zip(SIDECARS, (old_addon, old_trust)):
+        require(digest(data) == sums[name] and len(data) == int(ids[name].split(":")[2]),
+                "Installed sidecar bytes differ from inventory: " + name)
+    require(digest(old_manifest) == sums["manifest.json"]
+            and len(old_manifest) == int(ids["manifest.json"].split(":")[2]), "Installed manifest digest mismatch")
+    manifest = obj(old_manifest, "image manifest")
+    require(all(manifest.get(k) == v for k, v in {
+        "format": 1, "name": "oneios-image", "version": "27.0.1", "build": "24A446",
+        "device": "iPhone18,2", "arch": "arm64e", "kernel": "kernel.kc", "chunk": CHUNK,
+    }.items()), "Unexpected image format, device or build")
+    entries = {}
+    require(isinstance(manifest.get("files"), list), "Missing manifest inventory")
+    for entry in manifest["files"]:
+        require(isinstance(entry, dict), "Invalid manifest entry")
+        name = entry.get("path")
+        require(valid_path(name) and name not in entries and name != "manifest.json" and name in sums
+                and entry.get("sha256") == sums[name] and type(entry.get("size")) is int
+                and entry["size"] == int(ids[name].split(":")[2]), "Manifest differs from stage inventory")
+        entries[name] = entry
+    require({"kernel.kc", "kernel.kc.hashes"} <= entries.keys(), "Missing manifest kernel entries")
+    old, new = unpack_addon(old_addon), unpack_addon(candidate)
+    require(set(new) == {PREFIX + n for n in BUNDLE_FILES} | {PUBLISH}, "Unexpected candidate addon members")
+    require(not any(n.startswith(PREFIX) and n[len(PREFIX):] not in BUNDLE_FILES for n in old),
+            "Installed driver contains unknown bundle members; no silent discard")
+    if PREFIX + "oneios-target" in old:
+        require(old[PREFIX + "oneios-target"][1] == (TARGET + "\n").encode(), "Installed driver target mismatch")
+    old_hashes, new_hashes = driver_hashes(old), driver_hashes(new)
+    merged = {n: item for n, item in old.items() if not n.startswith(PREFIX) and n != PUBLISH}
+    merged.update(new)
+    next_addon = pack_addon(merged)
+    next_trust, owner = add_driver_trust(old_trust, old_hashes, new_hashes)
+    changes = dict(zip(SIDECARS, (next_addon, next_trust)))
+    modified = False
+    for name, data in changes.items():
+        if name in entries:
+            entries[name].update(size=len(data), sha256=digest(data))
+            modified = True
+    changes["manifest.json"] = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode() if modified else old_manifest
+    record = {
+        "profile": profile, "target": TARGET, "kernel_sha256": sums["kernel.kc"],
+        "old": {n: sums[n] for n in SIDECARS}, "new": {n: digest(changes[n]) for n in SIDECARS},
+        "old_driver_cdhashes": old_hashes, "new_driver_cdhashes": new_hashes,
+        "owner_module_index": owner, "apple_modules_unchanged": True,
+        "existing_owner_entries_preserved": True, "runtime_qualified": False,
+        "non_driver_addon_members_preserved": sorted(set(old) - {n for n in old if n.startswith(PREFIX) or n == PUBLISH}),
+    }
+    result = {"new/" + name: data for name, data in changes.items()}
+    result.update({
+        "old.manifest.json": old_manifest, "old.image.sha256": old_sha, "old.image.ids": old_ids,
+        "next.sha256": "".join(f"{digest(data)}  {name}\n" for name, data in changes.items()).encode(),
+        "new-driver-record.json": (json.dumps(record, indent=2, sort_keys=True) + "\n").encode(),
+    })
+    return result
+
+
+def prepare_driver(phone, directory, profile, plugin_sha, turnip_sha, pins, output, stager, *, apply=False):
+    candidate = validate_driver(directory, profile, plugin_sha, turnip_sha)
+    require(not Path(output).exists(), "Choose an unused evidence directory")
+    # Read-only preflight. The device transaction repeats admission under its
+    # existing start lock before changing a single staged file.
+    phone.root(r"""set -eu
+stage=/data/adb/oneios-m3q-framework
+[ "$(id -u)" = 0 ]
+for dir in /data/adb "$stage" "$stage/image"; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -c '%u:%a' "$dir")" = 0:700 ] || exit 2
+done
+[ "$(getprop sys.boot_completed)" = 1 ]
+[ "$(getenforce)" = Enforcing ]
+[ "$(getprop init.svc.zygote)" = running ]
+pidof system_server >/dev/null
+if pidof xnuhost xnuhost-gui-bench xnuhost-tasks OneiOSDisplay oneios-display >/dev/null 2>&1; then
+    echo "Read-only driver preparation refused: guest/helper is active" >&2
+    exit 2
+fi
+for marker in "$stage/data.consumed" "$stage/image.ready"; do
+    [ -f "$marker" ] && [ ! -L "$marker" ] && [ "$(stat -c '%u:%a:%h' "$marker")" = 0:600:1 ] || exit 2
+done
+[ "$(cat "$stage/image.ready")" = sm8850-ios27-3d-8cpu-600s ]
+state=$(cat "$stage/control/state" 2>/dev/null || :)
+case "$state" in
+    starting|running|returning)
+        [ -s "$stage/control/boot" ] && [ "$(cat "$stage/control/boot")" != "$(cat /proc/sys/kernel/random/boot_id)" ] || exit 2 ;;
+esac
+for pending in "$stage"/image.ready.*-pending; do
+    [ ! -e "$pending" ] && [ ! -L "$pending" ] || exit 2
+done
+for path in "$stage/image.sha256" "$stage/image.ids" "$stage/image/manifest.json" "$stage/image/kernel.kc.gpuaddon" "$stage/image/kernel.kc.trustcache"; do
+    [ -f "$path" ] && [ ! -L "$path" ] && [ "$(stat -c '%u:%a:%h' "$path")" = 0:600:1 ] || exit 2
+    case "$path" in
+        */kernel.kc.gpuaddon) limit=67108864 ;;
+        */kernel.kc.trustcache) limit=16777216 ;;
+        *) limit=4194304 ;;
+    esac
+    [ "$(stat -c %s "$path")" -le "$limit" ]
+done
+""", stdin=subprocess.DEVNULL, check=True, timeout=30)
+
+    def read(name):
+        return phone.root(f"cat {STAGE}/{name}", binary=True, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, check=True, timeout=90).stdout
+
+    sums, ids = read("image.sha256"), read("image.ids")
+    old_addon, old_trust = (read("image/" + n) for n in SIDECARS)
+    old_manifest = read("image/manifest.json")
+    require(sums == read("image.sha256") and ids == read("image.ids"), "Stage inventory changed during inspection")
+    payload = make_driver_payload(candidate, old_addon, old_trust, old_manifest, sums, ids, pins, profile)
+    payload["stage.sh"] = stager.read_bytes()
+    output = Path(output)
+    output.mkdir(parents=True, mode=0o700)
+    for name, data in {**payload, "previous/" + SIDECARS[0]: old_addon,
+                       "previous/" + SIDECARS[1]: old_trust}.items():
+        target = output / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as f:
+            f.write(data)
+        target.chmod(0o600)
+    print(payload["new-driver-record.json"].decode(), end="", flush=True)
+    print("GPU_DRIVER_ADMISSION=PASS_OFFLINE PROFILE=" + profile, flush=True)
+    print("GPU_DRIVER_EVIDENCE=" + str(output), flush=True)
+    if not apply:
+        print("GPU_DRIVER_STAGE=NOT_INSTALLED DEVICE_WRITES=NONE", flush=True)
+        return 0
+    return upload_kernel_payload(phone, payload, operation="upgrade-driver")

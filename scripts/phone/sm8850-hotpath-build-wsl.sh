@@ -261,7 +261,14 @@ for f in oneios_return.sh oneios_sm8850_thermal_cap.sh oneios_sm8850_thermal_tak
     cmp "$old/$f" "app/switcher/assets/$f"
     cp "$old/$f" "$D/"
 done
-cmp "$old/stage.sh" scripts/phone/framework-stage.sh
+# This native bundle deliberately retains the physically observed stager.
+# Driver admission is a separate host transaction, not a runtime update.
+if [ "$reuse_guest" = 1 ]; then
+    git show "$base:scripts/phone/framework-stage.sh" > "$tmp/previous-stage.sh"
+    cmp "$old/stage.sh" "$tmp/previous-stage.sh"
+else
+    cmp "$old/stage.sh" scripts/phone/framework-stage.sh
+fi
 cp "$old/stage.sh" "$old/image-copy" "$old/oneios-display.dex" "$D/"
 for f in sm8850-stock-follow-windows.ps1 sm8850-frame-stall-report.py sm8850-ios-interactive-perf.py sm8850_perf_metrics.py sm8850_stock_perf_evidence.py; do
     cp "scripts/phone/$f" "$D/"

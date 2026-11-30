@@ -143,8 +143,9 @@ def upgrade_kernel(phone, candidate, pins, stager):
     return upload_kernel_payload(phone, payload)
 
 
-def upload_kernel_payload(phone, payload):
+def upload_kernel_payload(phone, payload, operation="upgrade-kernel"):
     """Transfer a regular, hash-verified tar; never stream binary into adb shell."""
+    require(operation in ("upgrade-kernel", "upgrade-driver"), "Invalid image upgrade operation")
     with tempfile.TemporaryDirectory(prefix="oneios-kernel-upload-") as directory:
         packet = Path(directory) / "packet.tar"
         # Closed regular file before invoking adb.exe (Windows sharing semantics).
@@ -206,7 +207,7 @@ echo 'KERNEL_UPLOAD=VERIFIED_REGULAR_FILE'
 tar -xf "$incoming/packet.tar" -C "$incoming"
 rm -f "$incoming/packet.tar"
 echo 'KERNEL_UPLOAD_EXTRACT=PASS'
-/system/bin/sh "$incoming/stage.sh" "$incoming" upgrade-kernel
+/system/bin/sh "$incoming/stage.sh" "$incoming" {operation}
 """, stdin=subprocess.DEVNULL, timeout=1200).returncode
         finally:
             # Only clean the unique shell upload, never the stage or rollback.

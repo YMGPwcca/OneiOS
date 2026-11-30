@@ -866,7 +866,7 @@ LIVE_THERMAL_POLICY_READY = False
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
-    for mode in ("dry-run", "reboot-audit", "readiness", "recovery-smoke", "reboot-stage-check", "reboot-smoke", "run", "return", "status", "storage-probe", "prepare", "rearm-data", "upgrade-runtime", "upgrade-kernel", "prune-retired-data", "collect"):
+    for mode in ("dry-run", "reboot-audit", "readiness", "recovery-smoke", "reboot-stage-check", "reboot-smoke", "run", "return", "status", "storage-probe", "prepare", "rearm-data", "upgrade-runtime", "upgrade-kernel", "prepare-driver", "upgrade-driver", "prune-retired-data", "collect"):
         modes.add_argument(f"--{mode}", dest="mode", action="store_const", const=mode)
     parser.add_argument("--confirm", action="store_true", help="Explicitly opt in to the requested device changes")
     parser.add_argument("--discard-retired-data", action="store_true",
@@ -895,9 +895,13 @@ def main():
     parser.add_argument("--expected-new-kernel")
     parser.add_argument("--expected-addon")
     parser.add_argument("--expected-trustcache")
+    parser.add_argument("--driver-directory", type=Path)
+    parser.add_argument("--driver-profile", choices=("sm8850-interactive", "sm8850-rt"))
+    parser.add_argument("--expected-driver-plugin")
+    parser.add_argument("--expected-driver-turnip")
     parser.add_argument("--output", type=Path, help="New local evidence directory")
     args = parser.parse_args()
-    if args.mode in {"recovery-smoke", "reboot-stage-check", "reboot-smoke", "run", "storage-probe", "prepare", "rearm-data", "upgrade-runtime", "upgrade-kernel", "prune-retired-data"} and not args.confirm:
+    if args.mode in {"recovery-smoke", "reboot-stage-check", "reboot-smoke", "run", "storage-probe", "prepare", "rearm-data", "upgrade-runtime", "upgrade-kernel", "upgrade-driver", "prune-retired-data"} and not args.confirm:
         parser.error(f"--{args.mode} requires --confirm")
     if args.discard_retired_data and args.mode != "rearm-data":
         parser.error("--discard-retired-data applies only to --rearm-data --confirm")
@@ -924,6 +928,22 @@ def main():
     manifest = manifest_bytes(args.bench_manifest) if args.bench_manifest else None
     kernel_args = (args.kernel_collection, args.kernel_record, args.expected_old_kernel,
                    args.expected_new_kernel, args.expected_addon, args.expected_trustcache)
+    driver_args = (args.driver_directory, args.driver_profile,
+                   args.expected_driver_plugin, args.expected_driver_turnip)
+    if args.mode in ("prepare-driver", "upgrade-driver"):
+        if (not all(driver_args) or not args.output or not all(
+                (args.expected_old_kernel, args.expected_addon, args.expected_trustcache))
+                or any((args.kernel_collection, args.kernel_record, args.expected_new_kernel))):
+            parser.error("driver operation requires directory, profile, both binary SHA-256 pins, installed kernel/addon/trustcache pins and new --output")
+        from sm8850_driver_upgrade import prepare_driver
+        pins = {"kernel.kc": args.expected_old_kernel, "kernel.kc.gpuaddon": args.expected_addon,
+                "kernel.kc.trustcache": args.expected_trustcache}
+        return prepare_driver(Phone(args.adb, args.serial), args.driver_directory,
+                              args.driver_profile, args.expected_driver_plugin,
+                              args.expected_driver_turnip, pins, args.output,
+                              HERE / "framework-stage.sh", apply=args.mode == "upgrade-driver")
+    if any(value is not None for value in driver_args):
+        parser.error("driver options require --prepare-driver or --upgrade-driver")
     if args.mode == "upgrade-kernel":
         if not all(kernel_args):
             parser.error("--upgrade-kernel requires collection, record and all four SHA-256 pins")
