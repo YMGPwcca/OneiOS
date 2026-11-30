@@ -10,7 +10,7 @@ old=$(realpath "$4")
 reuse_guest=${ONEIOS_HOTPATH_REUSE_GUEST:-0}
 render_scale=${ONEIOS_HOTPATH_RENDER_SCALE:-3}
 build_metal=${ONEIOS_HOTPATH_BUILD_METAL:-0}
-case "$build_metal" in 0|1) ;; *) echo "invalid Metal build flag"; exit 2;; esac
+case "$build_metal" in 0|1|rt|both) ;; *) echo "invalid Metal build flag"; exit 2;; esac
 case "$reuse_guest" in 0|1) ;; *) echo "invalid guest reuse"; exit 2;; esac
 case "$render_scale" in 2|3) ;; *) echo "invalid render scale"; exit 2;; esac
 cache=$(realpath -m "${5:-$repo/out/kernel-inputs/24A446/kernelcache.macho}")
@@ -301,7 +301,7 @@ sha256sum -c payload.sha256
 sha256sum -c --ignore-missing native.sha256
 (cd "$out/kernel"; sha256sum -c SHA256SUMS)
 echo "NATIVE_HOTPATH_BUILD=PASS DEVICE_ACCESS=NONE"
-if [ "$build_metal" = 1 ]; then
+if [ "$build_metal" != 0 ]; then
     echo "===== BUILD ISOLATED GUEST METAL DRIVER ====="
     cd "$work"
     # Preserve the existing owner-supplied SDK and shared-cache stubs.
@@ -344,22 +344,35 @@ AdrenoPM4 282606b528b2595bc4274ea7490b62b323f35a5f
 metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565
 mesa-droidvm cecc0e96d7193c72356a31abb0cc589e4fc0415e
 PINS
-    export ONEIOS_METAL_PROFILE=sm8850-interactive
-    export METAL_WORK="$work/out/metal-sm8850-interactive"
-    export METAL_OUT="$work/out/userland-metal-sm8850-interactive"
-    JOBS="$JOBS" bash userland/metal/build.sh all
-    bash userland/metal/build.sh verify
-    mkdir "$out/driver"
-    cp -r "$METAL_OUT/NativeAdrenoMetal.bundle" "$out/driver/"
-    cp "$METAL_OUT/NativeAdrenoMetal.gpuaddon" \
-       "$METAL_OUT/NativeAdrenoMetal.build.json" \
-       "$METAL_OUT/NativeAdrenoMetal.check.txt" "$out/driver/"
-    (
-        cd "$out/driver"
-        find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
-        sha256sum -c SHA256SUMS
-    )
-    echo "METAL_DRIVER_BUILD=PASS"
+    profiles=()
+    case "$build_metal" in
+        1) profiles=(sm8850-interactive) ;;
+        rt) profiles=(sm8850-rt) ;;
+        both) profiles=(sm8850-interactive sm8850-rt) ;;
+    esac
+    for profile in "${profiles[@]}"; do
+        export ONEIOS_METAL_PROFILE="$profile"
+        export METAL_WORK="$work/out/metal-$profile"
+        export METAL_OUT="$work/out/userland-metal-$profile"
+        JOBS="$JOBS" bash userland/metal/build.sh all
+        bash userland/metal/build.sh verify
+        dir="$out/driver"
+        [ "$profile" != sm8850-rt ] || dir="$out/driver-rt"
+        mkdir "$dir"
+        cp -r "$METAL_OUT/NativeAdrenoMetal.bundle" "$dir/"
+        cp "$METAL_OUT/NativeAdrenoMetal.gpuaddon" \
+           "$METAL_OUT/NativeAdrenoMetal.build.json" \
+           "$METAL_OUT/NativeAdrenoMetal.check.txt" "$dir/"
+        if [ "$profile" = sm8850-rt ]; then
+            cp "$METAL_OUT/NativeAdrenoMetal.runtime" "$dir/"
+        fi
+        (
+            cd "$dir"
+            find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+            sha256sum -c SHA256SUMS
+        )
+        echo "METAL_DRIVER_BUILD=PASS PROFILE=$profile"
+    done
     echo "METAL_DRIVER_ADMISSION=PENDING"
     echo "GPUADDON_NOT_INSTALLED=YES"
 fi

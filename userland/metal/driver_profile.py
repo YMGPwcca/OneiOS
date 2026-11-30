@@ -3,7 +3,9 @@ from pathlib import Path
 import hashlib
 import json
 
-PROFILES = ('baseline', 'sm8850-interactive')
+PROFILES = ('baseline', 'sm8850-interactive', 'sm8850-rt')
+RT_UPSTREAM = 'd96f6b998face6e57f346bf869727047c15716ca'
+RT_PIN = '89fb4207967f7a354d3ae96b9d5f09d3ba852ad4'
 # 0103 is deliberately excluded: the pinned Droid-VM 0019 already supplies
 # METAL2VULKAN_BLOCK_MIB and its block_bytes implementation.
 SHADER_PATCHES = ('0101-large-indexed-constants-to-blob.patch',
@@ -32,6 +34,8 @@ def replace_once(text, old, new):
 def stage_bridge(text, profile):
     """The upstream Python builder uses an explicit PATCHES list, not globbing."""
     names = patch_names(profile)
+    if profile == 'sm8850-rt':
+        raise ValueError('RT requires its own frontend and bridge builder')
     anchor = '\n\ndef git_tree(*steps):'
     rows = ''.join("PATCHES.append(ROOT / 'patches/metal2vulkan/9" + name + "')\n"
                    for name in names)
@@ -103,6 +107,9 @@ def verify_manifest(bundle, target, profile, describe):
         raise ValueError('driver manifest target/profile mismatch')
     if record.get('local_shader_patches') != list(patch_names(profile)) or record.get('local_mesa_patches') != list(mesa_patch_names(profile)):
         raise ValueError('driver manifest patch profile mismatch')
+    if profile == 'sm8850-rt':
+        if (record.get('runtime'), record.get('upstream'), record.get('runtime_pin')) != ('rt', RT_UPSTREAM, RT_PIN):
+            raise ValueError('RT source identity mismatch')
     if record.get('files') != describe_binaries(bundle, describe):
         raise ValueError('driver manifest binary mismatch')
     return record

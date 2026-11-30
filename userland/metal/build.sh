@@ -4,6 +4,7 @@
 #   scripts/bg.sh metal userland/metal/build.sh            everything (about 25 minutes the first time)
 #   userland/metal/build.sh stage|turnip|plugin|finish|addon   one step
 #   ONEIOS_METAL_PROFILE=sm8850-interactive userland/metal/build.sh all   isolated experimental guest driver
+#   ONEIOS_METAL_PROFILE=sm8850-rt userland/metal/build.sh all   pinned upstream RT bridge, offline candidate only
 #
 # What is built (docs/gpu.md section 7, docs/userland.md 7.1):
 #   libvulkan_freedreno.dylib   Mesa's Turnip (external/mesa-droidvm cecc0e9 + Droid-VM-UniXNU patches/mesa, the list of
@@ -42,6 +43,7 @@ PROFILE=${ONEIOS_METAL_PROFILE:-baseline}
 case "$PROFILE" in
   baseline) default_work=$ROOT/out/metal; default_out=$ROOT/out/userland ;;
   sm8850-interactive) default_work=$ROOT/out/metal-sm8850-interactive; default_out=$ROOT/out/userland-metal-sm8850-interactive ;;
+  sm8850-rt) default_work=$ROOT/out/metal-sm8850-rt; default_out=$ROOT/out/userland-metal-sm8850-rt ;;
   *) echo "metal: unknown driver profile: $PROFILE" >&2; exit 2 ;;
 esac
 W=${METAL_WORK:-$default_work}
@@ -55,6 +57,7 @@ RECEIPT=$W/driver-build.json
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH="$HERE:$ROOT/userland${PYTHONPATH:+:$PYTHONPATH}"
 JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
+RT_HOST_PATH=$PATH
 export PATH="$HERE/shim:$PATH"
 AR=llvm-ar
 if [ "$IOS_HOST" = Darwin ]; then
@@ -367,7 +370,98 @@ print(f'metal: {output}: {len(files)} files, {len(blob)} bytes')
 EOF2
 }
 
+# Build the RT port in an isolated source checkout. The upstream frontend
+# edits and ABI bridge are paired; do not link RT to our legacy frontend.
+# The pinned upstream checkout supplies the whole RT patch stack, including
+# its newer Turnip fixes. It never supplies the live switcher or kernel.
+rt_build() {
+  local upstream=d96f6b998face6e57f346bf869727047c15716ca
+  local runtime=89fb4207967f7a354d3ae96b9d5f09d3ba852ad4
+  [ "$TARGET_ID" = "iPhone18,2 24A446" ] || { echo "metal: RT candidate not qualified for this target" >&2; return 1; }
+  [ -s "$IOS_TBD/usr/lib/libSystem.B.tbd" ] || { echo "metal: RT requires exact guest TBDs" >&2; return 1; }
+  [ ! -e "$OUT/NativeAdrenoMetal.bundle" ] && [ ! -e "$OUT/NativeAdrenoMetal.gpuaddon" ] || {
+    echo "metal: use an unused RT output directory" >&2; return 1;
+  }
+  mkdir -p "$W" "$OUT"
+  local tmp src refs name pin source_dir
+  tmp=$(mktemp -d "$W/rt-source.XXXXXXXX")
+  src=$tmp/upstream
+  git init -q "$src"
+  git -C "$src" remote add origin https://github.com/akshaynexus/OneiOS.git
+  git -C "$src" fetch -q --no-tags --depth 1 origin "$upstream"
+  test "$(git -C "$src" rev-parse FETCH_HEAD)" = "$upstream"
+  git -C "$src" checkout -q --detach FETCH_HEAD
+  test "$(git -C "$src" rev-parse HEAD)" = "$upstream"
+  grep -Fx "PIN=$runtime" "$src/userland/metal/rt/build.sh"
+  refs=$src/external
+  mkdir "$refs"
+  # The RT script creates a worktree and fetches into the translator repo.
+  # Give it a private clone, never write into the legacy source cache.
+  while read -r name pin; do
+    source_dir="$EXT/$name"
+    test "$(git -C "$source_dir" rev-parse HEAD)" = "$pin"
+    test -z "$(git -C "$source_dir" status --porcelain --untracked-files=normal)"
+    if [ "$name" = metal2vulkan ]; then
+      git clone -q --no-hardlinks --no-checkout "$source_dir" "$refs/$name"
+      git -C "$refs/$name" checkout -q --detach "$pin"
+      git -C "$refs/$name" remote set-url origin https://github.com/steelbrain/metal2vulkan.git
+      git -C "$refs/$name" fetch -q --no-tags --depth 1 origin "$runtime"
+      test "$(git -C "$refs/$name" rev-parse FETCH_HEAD)" = "$runtime"
+    else
+      ln -s "$(realpath "$source_dir")" "$refs/$name"
+    fi
+  done <<'PINS'
+Droid-VM-UniXNU 62d0b11773ec17561fb409ed6e4c5adfa29ff45b
+NativeMetal b0d6a07a3da3e23486593aff235904177e94a3ff
+NativeAdreno 627836d507ef08037fff2f9b12e9274ba7b2a4f3
+NativeMobileDisplay ed08bd437b93772d4c41d74633af12446918f18a
+AdrenoPM4 282606b528b2595bc4274ea7490b62b323f35a5f
+metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565
+mesa-droidvm cecc0e96d7193c72356a31abb0cc589e4fc0415e
+PINS
+  # Drop the legacy shim and tool selection, not the owner's SDK/ld/stubs.
+  (
+    unset ONEIOS_TOOL IOS_DIR IOS_REPO
+    export PATH="$RT_HOST_PATH"
+    export METAL_RUNTIME=rt ONEIOS_METAL_EXT="$refs"
+    export METAL_WORK="$tmp/build" METAL_OUT="$tmp/output" M2V_RT_WORK="$tmp/m2v-rt"
+    export ONEIOS_METAL_TARGET="$TARGET_ID"
+    cd "$src"
+    bash userland/metal/rt/build.sh test
+    bash userland/metal/build.sh all
+  )
+  test "$(cat "$tmp/output/NativeAdrenoMetal.runtime")" = rt
+  test "$(cat "$tmp/output/NativeAdrenoMetal.bundle/oneios-target")" = "$TARGET_ID"
+  python3 - "$tmp" "$OUT" "$TARGET_ID" "$upstream" "$runtime" <<'PYRT'
+import json, shutil, sys
+from pathlib import Path
+from driver_profile import describe_binaries, verify_manifest
+from roottweak import macho
+tmp, out = map(Path, sys.argv[1:3])
+target, upstream, runtime = sys.argv[3:]
+built = tmp / 'output' / 'NativeAdrenoMetal.bundle'
+record = dict(schema=1, target=target, profile='sm8850-rt',
+              transport='darwin-virtgpu-drm', runtime='rt', upstream=upstream,
+              runtime_pin=runtime, local_shader_patches=[], local_mesa_patches=[],
+              files=describe_binaries(built, macho.describe))
+(built / 'oneios-driver.json').write_text(json.dumps(record, sort_keys=True, indent=2) + '\n')
+verify_manifest(built, target, 'sm8850-rt', macho.describe)
+shutil.copytree(built, out / built.name)
+for name in ('NativeAdrenoMetal.build.json', 'NativeAdrenoMetal.check.txt', 'NativeAdrenoMetal.runtime'):
+    shutil.copy2(tmp / 'output' / name, out / name)
+PYRT
+  say "RT source and build logs: $tmp"
+  say "RT bundle ready for local packaging, admission still pending"
+}
+
 say "profile $PROFILE; SDK $IOS_SDK_VERSION ($IOS_SDK); stubs $([ -f "$IOS_TBD/usr/lib/libSystem.B.tbd" ] && echo "$IOS_TBD" || echo "none: the SDK's own"); target $IOS_TARGET"
+if [ "$PROFILE" = sm8850-rt ]; then
+  case "${1:-all}" in
+    all) rt_build; addon; exit 0 ;;
+    verify|addon) ;;
+    *) echo "metal: RT supports all, verify and addon; split legacy build steps are not RT" >&2; exit 2 ;;
+  esac
+fi
 case "${1:-all}" in
   verify)
     python3 - "$OUT/NativeAdrenoMetal.bundle" "$TARGET_ID" "$PROFILE" <<'PYPROFILE'

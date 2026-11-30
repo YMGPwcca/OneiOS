@@ -3,7 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from driver_profile import (BINARIES, SHADER_PATCHES, binary_hashes, describe_binaries,
-                            patch_names, mesa_patch_names, stage_bridge, stage_frontend, verify_manifest)
+                            patch_names, mesa_patch_names, stage_bridge, stage_frontend, verify_manifest,
+                            RT_UPSTREAM, RT_PIN)
 
 FRONTEND = '''  dispatch_source_t source=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE
   dispatch_source_t timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER
@@ -29,6 +30,12 @@ class Profiles(unittest.TestCase):
             compile(staged + '\n    pass\n', '<bridge>', 'exec')
         with self.assertRaises(ValueError):
             stage_bridge('missing anchor', 'sm8850-interactive')
+
+    def test_rt_requires_its_own_builder(self):
+        self.assertEqual(patch_names('sm8850-rt'), ())
+        self.assertEqual(mesa_patch_names('sm8850-rt'), ())
+        with self.assertRaises(ValueError):
+            stage_bridge('PATCHES = []\n\ndef git_tree(*steps):', 'sm8850-rt')
 
     def test_idle_timer(self):
         self.assertEqual(stage_frontend(FRONTEND, 'baseline'), FRONTEND)
@@ -56,6 +63,15 @@ class Profiles(unittest.TestCase):
             self.assertEqual(verify_manifest(bundle, manifest['target'], manifest['profile'], describe), manifest)
             with self.assertRaises(ValueError):
                 verify_manifest(bundle, manifest['target'], 'baseline', describe)
+            rt = dict(manifest, profile='sm8850-rt', runtime='rt', upstream=RT_UPSTREAM,
+                      runtime_pin=RT_PIN, local_shader_patches=[], local_mesa_patches=[])
+            (bundle / 'oneios-driver.json').write_text(json.dumps(rt))
+            self.assertEqual(verify_manifest(bundle, rt['target'], 'sm8850-rt', describe), rt)
+            rt['runtime_pin'] = 'wrong'
+            (bundle / 'oneios-driver.json').write_text(json.dumps(rt))
+            with self.assertRaises(ValueError):
+                verify_manifest(bundle, rt['target'], 'sm8850-rt', describe)
+            (bundle / 'oneios-driver.json').write_text(json.dumps(manifest))
             p = bundle / 'libvulkan_freedreno.dylib'
             p.write_bytes(p.read_bytes() + b'changed')
             with self.assertRaises(ValueError):
