@@ -873,7 +873,9 @@ def main():
                         help="rearm only: permanently discard old retired guest payloads before/after cloning; retain receipts, seed, current Data and rollback")
     parser.add_argument("--accept-legacy-watchdog-risk", action="store_true",
                         help="Separate risk consent for SM8850 legacy a:82 mandatory-reboot smoke OR 600-second full iOS takeover")
-    parser.add_argument("--serial", help="ADB USB serial. Defaults to the sole authorized USB device.")
+    parser.add_argument("--serial", help="ADB USB serial (default: sole authorized USB device); explicit paired TLS serial for wireless driver inspection.")
+    parser.add_argument("--wireless-driver-inspection", action="store_true",
+                        help="Only with --prepare-driver and explicit --serial: read pinned sidecars over paired TLS ADB; never install or boot")
     parser.add_argument("--adb", type=Path, default=ADB_DEFAULT)
     parser.add_argument("--duration", type=int, help="Full run only: 60..600 seconds; default 600")
     parser.add_argument("--no-userspace-thermal-180", "--passive-soft-thermal-180",
@@ -901,6 +903,8 @@ def main():
     parser.add_argument("--expected-driver-turnip")
     parser.add_argument("--output", type=Path, help="New local evidence directory")
     args = parser.parse_args()
+    if args.wireless_driver_inspection and (args.mode != "prepare-driver" or not args.serial or args.confirm):
+        parser.error("--wireless-driver-inspection requires --prepare-driver and explicit --serial, without --confirm")
     if args.mode in {"recovery-smoke", "reboot-stage-check", "reboot-smoke", "run", "storage-probe", "prepare", "rearm-data", "upgrade-runtime", "upgrade-kernel", "upgrade-driver", "prune-retired-data"} and not args.confirm:
         parser.error(f"--{args.mode} requires --confirm")
     if args.discard_retired_data and args.mode != "rearm-data":
@@ -935,10 +939,12 @@ def main():
                 (args.expected_old_kernel, args.expected_addon, args.expected_trustcache))
                 or any((args.kernel_collection, args.kernel_record, args.expected_new_kernel))):
             parser.error("driver operation requires directory, profile, both binary SHA-256 pins, installed kernel/addon/trustcache pins and new --output")
-        from sm8850_driver_upgrade import prepare_driver
+        from sm8850_driver_upgrade import prepare_driver, WirelessDriverInspection
         pins = {"kernel.kc": args.expected_old_kernel, "kernel.kc.gpuaddon": args.expected_addon,
                 "kernel.kc.trustcache": args.expected_trustcache}
-        return prepare_driver(Phone(args.adb, args.serial), args.driver_directory,
+        phone = (WirelessDriverInspection(args.adb, args.serial) if args.wireless_driver_inspection
+                 else Phone(args.adb, args.serial))
+        return prepare_driver(phone, args.driver_directory,
                               args.driver_profile, args.expected_driver_plugin,
                               args.expected_driver_turnip, pins, args.output,
                               HERE / "framework-stage.sh", apply=args.mode == "upgrade-driver")

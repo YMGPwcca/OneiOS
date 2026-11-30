@@ -18,6 +18,88 @@ SPEC.loader.exec_module(TAKEOVER)
 
 
 class TakeoverTest(unittest.TestCase):
+    def test_wireless_driver_inspection_is_read_only(self):
+        from sm8850_driver_upgrade import (WirelessDriverInspection, DRIVER_READ_PREFLIGHT,
+                                           DRIVER_READ_NAMES, STAGE, prepare_driver)
+        serial = "adb-R5TEST-PAIR._adb-tls-connect._tcp"
+        listing = f"List of devices attached\n{serial} device transport_id:1\n"
+        with patch.object(TAKEOVER.subprocess, "check_output", return_value=listing) as probe, \
+                patch.object(TAKEOVER.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, b"SM-S948B:m3q:SM8850\n")) as call:
+            phone = WirelessDriverInspection("adb.exe", serial)
+            self.assertEqual(["adb.exe", "-s", serial], phone.command)
+            self.assertEqual(1, probe.call_count)
+            self.assertFalse(hasattr(phone, "call"))
+            phone.root(DRIVER_READ_PREFLIGHT)
+            for name in DRIVER_READ_NAMES:
+                phone.root(f"cat {STAGE}/{name}", binary=True)
+            count = call.call_count
+            for script, binary in (("reboot", False), ("cat /data/adb/other", True),
+                                   (DRIVER_READ_PREFLIGHT, True),
+                                   (f"cat {STAGE}/image.sha256", False)):
+                with self.assertRaisesRegex(ValueError, "non-allowlisted"):
+                    phone.root(script, binary=binary)
+            with self.assertRaisesRegex(ValueError, "cannot stage"):
+                prepare_driver(phone, None, None, None, None, None, None, None, apply=True)
+            self.assertEqual(count, call.call_count)
+
+    def test_wireless_driver_inspection_rejects_wrong_transport_and_identity(self):
+        from sm8850_driver_upgrade import WirelessDriverInspection
+        serial = "adb-R5TEST-PAIR._adb-tls-connect._tcp"
+        with patch.object(TAKEOVER.subprocess, "check_output") as probe:
+            for invalid in (None, "", "192.168.0.1:5555", "R5TEST"):
+                with self.assertRaisesRegex(ValueError, "paired TLS"):
+                    WirelessDriverInspection("adb", invalid)
+            probe.assert_not_called()
+        for listing in (f"{serial} unauthorized transport_id:1\n",
+                        f"{serial} device transport_id:1\n{serial} offline transport_id:2\n",
+                        "OTHER device transport_id:1\n"):
+            with patch.object(TAKEOVER.subprocess, "check_output", return_value=listing), \
+                    patch.object(TAKEOVER.subprocess, "run") as call:
+                with self.assertRaisesRegex(ValueError, "absent, unauthorized or ambiguous"):
+                    WirelessDriverInspection("adb", serial)
+                call.assert_not_called()
+        with patch.object(TAKEOVER.subprocess, "check_output", return_value=f"{serial} device\n"), \
+                patch.object(TAKEOVER.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, b"OTHER:other:other\n")):
+            with self.assertRaisesRegex(ValueError, "Unexpected wireless inspection device"):
+                WirelessDriverInspection("adb", serial)
+
+    def test_wireless_driver_inspection_cli_routes_only_preparation(self):
+        serial = "adb-R5TEST-PAIR._adb-tls-connect._tcp"
+        flags = ["--prepare-driver", "--wireless-driver-inspection", "--serial", serial,
+                 "--driver-directory", "candidate", "--driver-profile", "sm8850-rt",
+                 "--expected-driver-plugin", "1"*64, "--expected-driver-turnip", "2"*64,
+                 "--expected-old-kernel", "3"*64, "--expected-addon", "4"*64,
+                 "--expected-trustcache", "5"*64, "--output", "evidence"]
+        with patch.object(TAKEOVER, "Phone") as usb, \
+                patch("sm8850_driver_upgrade.WirelessDriverInspection") as wireless, \
+                patch("sm8850_driver_upgrade.prepare_driver", return_value=0) as prepare, \
+                patch("sys.argv", ["takeover", *flags]):
+            self.assertEqual(0, TAKEOVER.main())
+            usb.assert_not_called()
+            wireless.assert_called_once_with(TAKEOVER.ADB_DEFAULT, serial)
+            self.assertIs(prepare.call_args.args[0], wireless.return_value)
+            self.assertFalse(prepare.call_args.kwargs["apply"])
+
+    def test_wireless_driver_inspection_cli_cannot_enable_mutating_modes(self):
+        serial = "adb-R5TEST-PAIR._adb-tls-connect._tcp"
+        actions = [["--upgrade-driver", "--confirm"], ["--run", "--confirm"],
+                   ["--rearm-data", "--confirm"], ["--return"], ["--upgrade-kernel", "--confirm"],
+                   ["--prepare-driver", "--confirm"]]
+        for action in actions:
+            with self.subTest(action=action), patch.object(TAKEOVER, "Phone") as phone, \
+                    patch("subprocess.check_output") as probe, \
+                    patch("sys.argv", ["takeover", *action, "--wireless-driver-inspection", "--serial", serial]), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                TAKEOVER.main()
+            self.assertEqual(2, error.exception.code)
+            phone.assert_not_called()
+            probe.assert_not_called()
+        with patch("sys.argv", ["takeover", "--prepare-driver", "--wireless-driver-inspection"]), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            TAKEOVER.main()
+
     def test_windows_usb_metadata_missing_uses_adb_usb_selector(self):
         for requested in ("R5TEST", None):
             with self.subTest(requested=requested), patch.object(

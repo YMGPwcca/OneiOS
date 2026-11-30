@@ -7,6 +7,8 @@ This module does not boot a guest, change SELinux or modify Android.
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import re
+import shlex
 import struct
 import subprocess
 import sys
@@ -246,12 +248,12 @@ def make_driver_payload(candidate, old_addon, old_trust, old_manifest, old_sha, 
     return result
 
 
-def prepare_driver(phone, directory, profile, plugin_sha, turnip_sha, pins, output, stager, *, apply=False):
-    candidate = validate_driver(directory, profile, plugin_sha, turnip_sha)
-    require(not Path(output).exists(), "Choose an unused evidence directory")
-    # Read-only preflight. The device transaction repeats admission under its
-    # existing start lock before changing a single staged file.
-    phone.root(r"""set -eu
+
+DRIVER_READ_NAMES = frozenset({
+    "image.sha256", "image.ids", "image/manifest.json",
+    *("image/" + n for n in SIDECARS),
+})
+DRIVER_READ_PREFLIGHT = r"""set -eu
 stage=/data/adb/oneios-m3q-framework
 [ "$(id -u)" = 0 ]
 for dir in /data/adb "$stage" "$stage/image"; do
@@ -286,7 +288,51 @@ for path in "$stage/image.sha256" "$stage/image.ids" "$stage/image/manifest.json
     esac
     [ "$(stat -c %s "$path")" -le "$limit" ]
 done
-""", stdin=subprocess.DEVNULL, check=True, timeout=30)
+"""
+
+
+class WirelessDriverInspection:
+    """Opt-in paired TLS ADB, restricted to the fixed driver inspection reads.
+
+    No general shell/call/push interface; never a transport for staging or
+    takeover. The USB Phone class and its admission rules stay unchanged.
+    """
+
+    def __init__(self, adb, serial):
+        require(isinstance(serial, str) and re.fullmatch(
+            r"adb-[A-Za-z0-9_-]+\._adb-tls-connect\._tcp", serial),
+            "Wireless inspection requires an explicit paired TLS ADB serial")
+        adb = str(adb)
+        listing = subprocess.check_output([adb, "devices", "-l"], text=True, timeout=15)
+        rows = [row.split() for row in listing.splitlines()]
+        matches = [row for row in rows if len(row) >= 2 and row[0] == serial]
+        require(len(matches) == 1 and matches[0][1] == "device",
+                "Wireless ADB serial absent, unauthorized or ambiguous")
+        self.command = [adb, "-s", serial]
+        identity = subprocess.run(
+            self.command + ["shell", "-T",
+                            "echo $(getprop ro.product.model):$(getprop ro.product.device):$(getprop ro.soc.model)"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            check=True, timeout=15).stdout.decode().strip()
+        require(identity == "SM-S948B:m3q:SM8850", "Unexpected wireless inspection device: " + identity)
+        print("DRIVER_INSPECTION_TRANSPORT=WIRELESS_TLS_READ_ONLY", flush=True)
+
+    def root(self, script, *, binary=False, **options):
+        require((not binary and script == DRIVER_READ_PREFLIGHT) or
+                (binary and script in {"cat " + STAGE + "/" + name for name in DRIVER_READ_NAMES}),
+                "Wireless inspection refuses non-allowlisted root operation")
+        args = ["exec-out"] if binary else ["shell", "-T"]
+        return subprocess.run(self.command + args + ["su -c " + shlex.quote(script)], **options)
+
+
+def prepare_driver(phone, directory, profile, plugin_sha, turnip_sha, pins, output, stager, *, apply=False):
+    require(not (apply and isinstance(phone, WirelessDriverInspection)),
+            "Wireless inspection cannot stage a driver")
+    candidate = validate_driver(directory, profile, plugin_sha, turnip_sha)
+    require(not Path(output).exists(), "Choose an unused evidence directory")
+    # Read-only preflight. The device transaction repeats admission under its
+    # existing start lock before changing a single staged file.
+    phone.root(DRIVER_READ_PREFLIGHT, stdin=subprocess.DEVNULL, check=True, timeout=30)
 
     def read(name):
         return phone.root(f"cat {STAGE}/{name}", binary=True, stdin=subprocess.DEVNULL,

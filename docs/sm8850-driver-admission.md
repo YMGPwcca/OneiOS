@@ -20,6 +20,13 @@ new driver CDHashes may be added. The new owner UUID is derived from
 the sorted entries, as in xnuhost's image-set owner trust generator.
 The old sidecars and preparation record are retained locally.
 
+For preparation only, an explicitly selected authorized paired TLS ADB
+service serial can be used with --wireless-driver-inspection --serial
+adb-..._adb-tls-connect._tcp. The wireless transport exposes only the
+fixed read-only preflight and five allowlisted file reads. It does not
+expose general shell execution, upload or staging. All other operations
+retain the existing USB-only Phone transport; no wireless fallback.
+
 --upgrade-driver --confirm repeats preparation and uses the existing
 root-only image transaction under the start lock. It replaces only the
 addon, trustcache and manifest (and the two associated stage inventory
