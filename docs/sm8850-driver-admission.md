@@ -51,3 +51,19 @@ Run scripts/phone/test-sm8850-kernel-upgrade.py locally before contacting
 the device. The old hotpath bundle's runtime installer must retain its
 existing predecessor checks. Do not regenerate the already-tested
 native bundle merely because this host-side transaction changed.
+
+## Reuse an admitted pair
+
+`--verify-prepared-driver` checks existing admission evidence offline, using
+explicit original and prepared sidecar SHA-256 pins, the kernel pin and
+profile. `--install-prepared-driver --confirm` and
+`--rollback-prepared-driver --confirm` replay the verified forward or
+reverse pair via the existing USB-only transaction. The reverse restores
+exact predecessor bytes, including its owner trust module and manifest;
+it does not regenerate a baseline trustcache. Every unrelated image
+identity must remain unchanged. Current stage metadata is rechecked
+under lock. No boot, Data rearm or native runtime change is implied.
+This rollback is only for a finalized image with consumed Data; it does
+not repair an interrupted/pending transaction or a running guest.
+WSL Windows ADB upload paths are translated with wslpath before push.
+Host regression and physical USB transfer remain separate qualifications.

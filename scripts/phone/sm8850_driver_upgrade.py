@@ -386,3 +386,116 @@ def prepare_driver(phone, directory, profile, plugin_sha, turnip_sha, pins, outp
         print("GPU_DRIVER_STAGE=NOT_INSTALLED DEVICE_WRITES=NONE", flush=True)
         return 0
     return upload_kernel_payload(phone, payload, operation="upgrade-driver")
+
+
+# Reuse an already prepared, independently pinned pair without another build
+# or downloading the original sidecars. Both directions use the same
+# root-side disarm/backup/publication transaction.
+DRIVER_REPLACE = (*SIDECARS, "manifest.json")
+
+
+def load_prepared_driver(directory, old_pins, new_pins, profile):
+    directory = Path(directory)
+    require(directory.is_dir() and not directory.is_symlink(), "Invalid prepared driver directory")
+    for sub in ("new", "previous"):
+        path = directory / sub
+        require(path.is_dir() and not path.is_symlink(), "Invalid prepared driver " + sub)
+    for name in ("kernel.kc", *SIDECARS):
+        require(isinstance(old_pins.get(name), str) and HEX.fullmatch(old_pins[name]),
+                "Invalid original pin: " + name)
+    for name in SIDECARS:
+        require(isinstance(new_pins.get(name), str) and HEX.fullmatch(new_pins[name]),
+                "Invalid prepared pin: " + name)
+
+    def read(name, limit=4 << 20):
+        p = directory / name
+        require(p.is_file() and not p.is_symlink() and 0 < p.stat().st_size <= limit,
+                "Missing or invalid prepared file: " + name)
+        data = p.read_bytes()
+        require(0 < len(data) <= limit, "Prepared file exceeds bound: " + name)
+        return data
+
+    old = {
+        SIDECARS[0]: read("previous/" + SIDECARS[0], MAX_ADDON),
+        SIDECARS[1]: read("previous/" + SIDECARS[1], MAX_TRUST),
+        "manifest.json": read("old.manifest.json"),
+    }
+    new = {
+        SIDECARS[0]: read("new/" + SIDECARS[0], MAX_ADDON),
+        SIDECARS[1]: read("new/" + SIDECARS[1], MAX_TRUST),
+        "manifest.json": read("new/manifest.json"),
+    }
+    for name in SIDECARS:
+        require(digest(old[name]) == old_pins[name], "Original sidecar pin mismatch: " + name)
+        require(digest(new[name]) == new_pins[name], "Prepared sidecar pin mismatch: " + name)
+    sha, ids = read("old.image.sha256"), read("old.image.ids")
+    # Independently reconstruct the prepared pair from the saved predecessor
+    # and exactly the six candidate members. Reject any additional changes.
+    entries = unpack_addon(new[SIDECARS[0]])
+    wanted = {PREFIX + name for name in BUNDLE_FILES} | {PUBLISH}
+    require(wanted <= entries.keys(), "Incomplete prepared driver addon")
+    candidate = pack_addon({name: entries[name] for name in wanted})
+    expected = make_driver_payload(candidate, old[SIDECARS[0]], old[SIDECARS[1]],
+                                   old["manifest.json"], sha, ids, old_pins, profile)
+    for name in DRIVER_REPLACE:
+        require(new[name] == expected["new/" + name],
+                "Prepared sidecar or manifest differs from reconstruction: " + name)
+    require(read("new-driver-record.json") == expected["new-driver-record.json"]
+            and read("next.sha256") == expected["next.sha256"],
+            "Prepared admission record or inventory differs from reconstruction")
+    print("PREPARED_DRIVER_VERIFIED=YES PROFILE=" + profile, flush=True)
+    return old, new, sha, ids, expected["new-driver-record.json"]
+
+
+def prepared_transaction_payload(prepared, live_manifest, live_sha, live_ids, *, rollback=False):
+    old, new, original_sha, original_ids, record = prepared
+    source, target = (new, old) if rollback else (old, new)
+    expected = table(original_sha)
+    original_identity = table(original_ids, identity=True)
+    for name in DRIVER_REPLACE:
+        expected[name] = digest(source[name])
+    sums, ids = table(live_sha), table(live_ids, identity=True)
+    require(sums == expected and ids.keys() == expected.keys(),
+            "Live image inventory differs from pinned prepared predecessor")
+    require(live_manifest == source["manifest.json"], "Live manifest differs from prepared predecessor")
+    for name in expected:
+        if name in DRIVER_REPLACE:
+            require(int(ids[name].split(":")[2]) == len(source[name]),
+                    "Live sidecar size differs: " + name)
+        else:
+            require(ids[name] == original_identity[name],
+                    "Unrelated staged image identity changed: " + name)
+    action = "rollback" if rollback else "install"
+    receipt = {"action": action, "prepared": obj(record, "prepared driver record"),
+               "from": {name: digest(source[name]) for name in DRIVER_REPLACE},
+               "to": {name: digest(target[name]) for name in DRIVER_REPLACE}}
+    result = {"new/" + name: target[name] for name in DRIVER_REPLACE}
+    result.update({
+        "old.manifest.json": live_manifest, "old.image.sha256": live_sha, "old.image.ids": live_ids,
+        "next.sha256": "".join(f"{digest(target[name])}  {name}\n" for name in DRIVER_REPLACE).encode(),
+        "new-driver-record.json": (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode(),
+    })
+    return result
+
+
+def publish_prepared_driver(phone, prepared, stager, *, rollback=False):
+    require(not isinstance(phone, WirelessDriverInspection), "Prepared publication requires USB")
+    phone.root(DRIVER_READ_PREFLIGHT, stdin=subprocess.DEVNULL, check=True, timeout=30)
+
+    def read(name):
+        return phone.root(f"cat {STAGE}/{name}", binary=True, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, check=True, timeout=30).stdout
+
+    sums, ids = read("image.sha256"), read("image.ids")
+    manifest = read("image/manifest.json")
+    require(sums == read("image.sha256") and ids == read("image.ids"),
+            "Stage inventory changed during prepared publication preflight")
+    payload = prepared_transaction_payload(prepared, manifest, sums, ids, rollback=rollback)
+    # Never execute the stage.sh stored in the evidence directory.
+    payload["stage.sh"] = stager.read_bytes()
+    action = "ROLLBACK" if rollback else "INSTALL"
+    print("PREPARED_DRIVER_TRANSACTION=" + action, flush=True)
+    rc = upload_kernel_payload(phone, payload, operation="upgrade-driver")
+    if rc == 0:
+        print("PREPARED_DRIVER_" + action + "=PASS_STAGE_ONLY", flush=True)
+    return rc

@@ -866,7 +866,7 @@ LIVE_THERMAL_POLICY_READY = False
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
-    for mode in ("dry-run", "reboot-audit", "readiness", "recovery-smoke", "reboot-stage-check", "reboot-smoke", "run", "return", "status", "storage-probe", "prepare", "rearm-data", "upgrade-runtime", "upgrade-kernel", "prepare-driver", "upgrade-driver", "prune-retired-data", "collect"):
+    for mode in ("dry-run", "reboot-audit", "readiness", "recovery-smoke", "reboot-stage-check", "reboot-smoke", "run", "return", "status", "storage-probe", "prepare", "rearm-data", "upgrade-runtime", "upgrade-kernel", "prepare-driver", "upgrade-driver", "verify-prepared-driver", "install-prepared-driver", "rollback-prepared-driver", "prune-retired-data", "collect"):
         modes.add_argument(f"--{mode}", dest="mode", action="store_const", const=mode)
     parser.add_argument("--confirm", action="store_true", help="Explicitly opt in to the requested device changes")
     parser.add_argument("--discard-retired-data", action="store_true",
@@ -897,6 +897,9 @@ def main():
     parser.add_argument("--expected-new-kernel")
     parser.add_argument("--expected-addon")
     parser.add_argument("--expected-trustcache")
+    parser.add_argument("--prepared-driver", type=Path, help="Existing admission evidence directory")
+    parser.add_argument("--expected-prepared-addon")
+    parser.add_argument("--expected-prepared-trustcache")
     parser.add_argument("--driver-directory", type=Path)
     parser.add_argument("--driver-profile", choices=("sm8850-interactive", "sm8850-rt"))
     parser.add_argument("--expected-driver-plugin")
@@ -905,7 +908,7 @@ def main():
     args = parser.parse_args()
     if args.wireless_driver_inspection and (args.mode != "prepare-driver" or not args.serial or args.confirm):
         parser.error("--wireless-driver-inspection requires --prepare-driver and explicit --serial, without --confirm")
-    if args.mode in {"recovery-smoke", "reboot-stage-check", "reboot-smoke", "run", "storage-probe", "prepare", "rearm-data", "upgrade-runtime", "upgrade-kernel", "upgrade-driver", "prune-retired-data"} and not args.confirm:
+    if args.mode in {"recovery-smoke", "reboot-stage-check", "reboot-smoke", "run", "storage-probe", "prepare", "rearm-data", "upgrade-runtime", "upgrade-kernel", "upgrade-driver", "install-prepared-driver", "rollback-prepared-driver", "prune-retired-data"} and not args.confirm:
         parser.error(f"--{args.mode} requires --confirm")
     if args.discard_retired_data and args.mode != "rearm-data":
         parser.error("--discard-retired-data applies only to --rearm-data --confirm")
@@ -934,6 +937,28 @@ def main():
                    args.expected_new_kernel, args.expected_addon, args.expected_trustcache)
     driver_args = (args.driver_directory, args.driver_profile,
                    args.expected_driver_plugin, args.expected_driver_turnip)
+    prepared_args = (args.prepared_driver, args.expected_prepared_addon, args.expected_prepared_trustcache)
+    if args.mode in ("verify-prepared-driver", "install-prepared-driver", "rollback-prepared-driver"):
+        if (not all((*prepared_args, args.driver_profile, args.expected_old_kernel,
+                     args.expected_addon, args.expected_trustcache))
+                or any((args.kernel_collection, args.kernel_record, args.expected_new_kernel,
+                        args.driver_directory, args.expected_driver_plugin, args.expected_driver_turnip,
+                        args.output))):
+            parser.error("prepared driver operation requires evidence, profile, kernel and original/prepared sidecar SHA-256 pins")
+        from sm8850_driver_upgrade import load_prepared_driver, publish_prepared_driver
+        old_pins = {"kernel.kc": args.expected_old_kernel, "kernel.kc.gpuaddon": args.expected_addon,
+                    "kernel.kc.trustcache": args.expected_trustcache}
+        new_pins = {"kernel.kc.gpuaddon": args.expected_prepared_addon,
+                    "kernel.kc.trustcache": args.expected_prepared_trustcache}
+        prepared = load_prepared_driver(args.prepared_driver, old_pins, new_pins, args.driver_profile)
+        if args.mode == "verify-prepared-driver":
+            print("DEVICE_ACCESS=NONE")
+            return 0
+        return publish_prepared_driver(Phone(args.adb, args.serial), prepared,
+                                       HERE / "framework-stage.sh",
+                                       rollback=args.mode == "rollback-prepared-driver")
+    if any(value is not None for value in prepared_args):
+        parser.error("prepared driver options require a prepared driver operation")
     if args.mode in ("prepare-driver", "upgrade-driver"):
         if (not all(driver_args) or not args.output or not all(
                 (args.expected_old_kernel, args.expected_addon, args.expected_trustcache))

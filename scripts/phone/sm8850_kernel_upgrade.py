@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -143,6 +144,16 @@ def upgrade_kernel(phone, candidate, pins, stager):
     return upload_kernel_payload(phone, payload)
 
 
+def adb_upload_path(phone, packet):
+    # Windows adb.exe needs a Windows path when called by WSL Python.
+    adb = getattr(phone, "adb", None)
+    if os.name == "posix" and isinstance(adb, str) and adb.lower().endswith(".exe"):
+        path = subprocess.check_output(["wslpath", "-w", str(packet)], text=True, timeout=15).strip()
+        require(bool(path), "Could not translate local upload path for Windows ADB")
+        return path
+    return str(packet)
+
+
 def upload_kernel_payload(phone, payload, operation="upgrade-kernel"):
     """Transfer a regular, hash-verified tar; never stream binary into adb shell."""
     require(operation in ("upgrade-kernel", "upgrade-driver"), "Invalid image upgrade operation")
@@ -159,6 +170,7 @@ def upload_kernel_payload(phone, payload, operation="upgrade-kernel"):
                 entry = tarfile.TarInfo(name)
                 entry.size, entry.mode = len(data), 0o600
                 tar.addfile(entry, io.BytesIO(data))
+        local_path = adb_upload_path(phone, packet)
         size = packet.stat().st_size
         h = hashlib.sha256()
         with packet.open("rb") as stream:
@@ -185,7 +197,7 @@ free=$(df -Pk /data/adb | awk 'NR==2 {{print $4}}')
         phone.call(["shell", "-T", f"umask 077; mkdir -m 700 {remote}"],
                    stdin=subprocess.DEVNULL, check=True, timeout=30)
         try:
-            phone.call(["push", "-Z", str(packet), packet_remote],
+            phone.call(["push", "-Z", local_path, packet_remote],
                        stdin=subprocess.DEVNULL, check=True, timeout=300)
             # Copy to a root-only regular file and verify that copy, not a
             # shell-controlled pathname, before tar can interpret any bytes.

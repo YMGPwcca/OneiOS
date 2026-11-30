@@ -82,6 +82,37 @@ class TakeoverTest(unittest.TestCase):
             self.assertIs(prepare.call_args.args[0], wireless.return_value)
             self.assertFalse(prepare.call_args.kwargs["apply"])
 
+    def test_prepared_driver_cli_verifies_offline_and_guards_mutations(self):
+        flags = ["--prepared-driver", "evidence", "--driver-profile", "sm8850-rt",
+                 "--expected-old-kernel", "1"*64, "--expected-addon", "2"*64,
+                 "--expected-trustcache", "3"*64, "--expected-prepared-addon", "4"*64,
+                 "--expected-prepared-trustcache", "5"*64]
+        with patch.object(TAKEOVER, "Phone") as phone, \
+                patch("sm8850_driver_upgrade.load_prepared_driver") as load, \
+                patch("sm8850_driver_upgrade.publish_prepared_driver", return_value=0) as publish:
+            with patch("sys.argv", ["takeover", "--verify-prepared-driver", *flags]):
+                self.assertEqual(0, TAKEOVER.main())
+            load.assert_called_once()
+            phone.assert_not_called()
+            publish.assert_not_called()
+            for mode in ("--install-prepared-driver", "--rollback-prepared-driver"):
+                with patch("sys.argv", ["takeover", mode, *flags]), \
+                        contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    TAKEOVER.main()
+                with patch("sys.argv", ["takeover", mode, "--confirm",
+                                       "--wireless-driver-inspection", "--serial",
+                                       "adb-R5TEST-PAIR._adb-tls-connect._tcp", *flags]), \
+                        contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    TAKEOVER.main()
+            phone.assert_not_called()
+            publish.assert_not_called()
+            for mode, reverse in (("--install-prepared-driver", False),
+                                  ("--rollback-prepared-driver", True)):
+                with patch("sys.argv", ["takeover", mode, "--confirm", *flags]):
+                    self.assertEqual(0, TAKEOVER.main())
+                self.assertEqual(reverse, publish.call_args.kwargs["rollback"])
+                self.assertIs(phone.return_value, publish.call_args.args[0])
+
     def test_wireless_driver_inspection_cli_cannot_enable_mutating_modes(self):
         serial = "adb-R5TEST-PAIR._adb-tls-connect._tcp"
         actions = [["--upgrade-driver", "--confirm"], ["--run", "--confirm"],

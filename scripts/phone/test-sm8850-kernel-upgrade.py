@@ -140,6 +140,20 @@ class KernelUpgrade(unittest.TestCase):
         self.assertIn("image.ready.*-pending", calls[0][1])
         self.assertIn("rmdir /data/local/tmp/oneios-kernel-upload.", calls[-1][1][-1])
 
+    def test_wsl_windows_adb_upload_path(self):
+        from sm8850_kernel_upgrade import adb_upload_path
+        from unittest.mock import patch
+        phone = Mock()
+        phone.adb = "/mnt/c/Android/adb.exe"
+        packet = Path("/tmp/oneios/packet.tar")
+        windows_path = r"\\wsl.localhost\archlinux\tmp\oneios\packet.tar"
+        with patch("sm8850_kernel_upgrade.os.name", "posix"), \
+                patch("sm8850_kernel_upgrade.subprocess.check_output", return_value=windows_path + "\n") as convert:
+            self.assertEqual(windows_path, adb_upload_path(phone, packet))
+            convert.assert_called_once_with(["wslpath", "-w", str(packet)], text=True, timeout=15)
+        phone.adb = "/usr/bin/adb"
+        self.assertEqual(str(packet), adb_upload_path(phone, packet))
+
     def test_failed_push_never_invokes_root_extraction_or_stage(self):
         phone = Mock()
         phone.root.return_value = subprocess.CompletedProcess([], 0)
@@ -391,6 +405,50 @@ class DriverUpgrade(unittest.TestCase):
             addon.write_bytes(pack_addon(entries))
             with self.assertRaisesRegex(ValueError, "Addon differs"):
                 validate_driver(directory, profile, *pins)
+
+    def test_prepared_install_and_exact_rollback(self):
+        from sm8850_driver_upgrade import (load_prepared_driver, prepared_transaction_payload,
+                                          DRIVER_REPLACE)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            stage, incoming, old, payload, *_, pins = self.make_fixture(root)
+            evidence = root / "evidence"
+            for name, data in {**payload, **{"previous/" + n: old[n] for n in SIDECARS}}.items():
+                path = evidence / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            new_pins = {n: digest(payload["new/" + n]) for n in SIDECARS}
+            prepared = load_prepared_driver(evidence, pins, new_pins, "sm8850-rt")
+
+            def install(rollback=False):
+                next_payload = prepared_transaction_payload(
+                    prepared, (stage / "image/manifest.json").read_bytes(),
+                    (stage / "image.sha256").read_bytes(), (stage / "image.ids").read_bytes(),
+                    rollback=rollback)
+                for name, data in next_payload.items():
+                    path = incoming / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+                    path.chmod(0o600)
+                result = run_stage(root, operation="upgrade-driver")
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+            install()
+            for name in DRIVER_REPLACE:
+                self.assertEqual(payload["new/" + name], (stage / "image" / name).read_bytes())
+            with self.assertRaisesRegex(ValueError, "Live image inventory"):
+                prepared_transaction_payload(prepared, (stage / "image/manifest.json").read_bytes(),
+                                             (stage / "image.sha256").read_bytes(),
+                                             (stage / "image.ids").read_bytes())
+            install(rollback=True)
+            for name, data in old.items():
+                self.assertEqual(data, (stage / "image" / name).read_bytes())
+            self.assertEqual(b"private guest state", (stage / "data/data.img").read_bytes())
+            self.assertEqual(2, len(list((stage / ".rollback").glob("driver.*"))))
+            self.assertTrue((stage / "image.ready").is_file())
+            (evidence / "new" / SIDECARS[0]).write_bytes(b"wrong")
+            with self.assertRaisesRegex(ValueError, "Prepared sidecar pin mismatch"):
+                load_prepared_driver(evidence, pins, new_pins, "sm8850-rt")
 
     def test_tampered_replacement_refused(self):
         with tempfile.TemporaryDirectory() as folder:
