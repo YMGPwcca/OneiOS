@@ -569,7 +569,8 @@ static int drive(struct owner *o,unsigned pct)
             if(rc&&rc!=-EAGAIN)return rc;
             if(!rc)fprintf(stderr,"STOCK_OWNER_GUEST_START=ACK\n");
         }
-        nap();
+        /* Observe raw thermal changes sooner; no change to recovery deadline. */
+        nanosleep(&(struct timespec){.tv_nsec=100000000L},NULL);
     }
 }
 /* The owner never signals an arbitrary numeric PID. These are its

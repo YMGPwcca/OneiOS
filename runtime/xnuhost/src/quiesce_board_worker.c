@@ -7,6 +7,7 @@
 #include "bridges/devices.h"
 #include <errno.h>
 #include <poll.h>
+#include <stdio.h>
 #include <time.h>
 
 enum gate { INPUT, CPU, CONSOLE, BRIDGE, SOUND, GATES };
@@ -106,7 +107,10 @@ static int worker_guard(void *ctx,uint64_t owner,uint64_t cycle,enum xhq_phase p
     // Actual board classification was checked before accepting the channel.
     for (enum gate g=INPUT; g<GATES; g++) {
       if ((r=retry(w,g,CLOSE,owner,cycle,phase)) ||
-          (r=retry(w,g,VERIFY,owner,cycle,phase))) return r;
+          (r=retry(w,g,VERIFY,owner,cycle,phase))) {
+        fprintf(stderr,"STOCK_QUIESCE_OUTER_FAULT gate=%u rc=%d\n",(unsigned)g,r);
+        return r;
+      }
     }
     w->prepared_cycle=cycle;
   }
