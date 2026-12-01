@@ -2,3 +2,7 @@
 	path = app
 	url = https://github.com/YMGPwcca/OneOS
 	branch = main
+
+[submodule "experimental/upstream-runtime"]
+	path = experimental/upstream-runtime
+	url = https://github.com/akshaynexus/OneiOS.git
