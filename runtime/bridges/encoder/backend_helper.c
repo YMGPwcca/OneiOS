@@ -39,6 +39,8 @@ static struct {
   pthread_mutex_t lock;
   pthread_cond_t cond;                     // open replies and new coded buffers
   bool started, gone, lock_init;
+  void (*wake)(void *);
+  void *wake_context;
   struct br_enc_session sessions[HELPER_MAX_SESSIONS];
   char path[512];
 } H;
@@ -81,12 +83,14 @@ static void *receive(void *arg) {
       s->got_eos = false;
     } else if (m.type == ENC_MSG_EOS && s && !s->error) s->got_eos = true;
     pthread_cond_broadcast(&H.cond);
+    if (s && H.wake) H.wake(H.wake_context);
     pthread_mutex_unlock(&H.lock);
     free(payload);
   }
   pthread_mutex_lock(&H.lock);
   H.gone = true;
   pthread_cond_broadcast(&H.cond);
+  if (H.wake) H.wake(H.wake_context);
   pthread_mutex_unlock(&H.lock);
   return NULL;
 }
@@ -185,9 +189,16 @@ static void helper_close(br_enc_session *s) {
   pthread_mutex_unlock(&H.lock);
 }
 
+static void helper_set_wake(void (*wake)(void *), void *context) {
+  pthread_mutex_lock(&H.lock);
+  H.wake = wake;
+  H.wake_context = context;
+  pthread_mutex_unlock(&H.lock);
+}
+
 static br_encoder_backend helper_backend = {
   .name = "mediacodec-helper", .open = helper_open, .feed = helper_feed, .drain = helper_drain,
-  .poll = helper_poll, .close = helper_close,
+  .poll = helper_poll, .close = helper_close, .set_wake = helper_set_wake,
 };
 
 const br_encoder_backend *br_encoder_backend_helper(const char *path) {

@@ -36,6 +36,8 @@ typedef struct {
   // for an IDR/keyframe, *pts_us the frame's pts, *eos once the last buffer has come out after a drain.
   int (*poll)(br_enc_session *s, uint8_t *buf, uint32_t cap, int *key, int64_t *pts_us, int *eos);
   void (*close)(br_enc_session *s);
+  // Optional asynchronous result notification. Callback must not acquire the virtio device lock.
+  void (*set_wake)(void (*wake)(void *), void *context);
 } br_encoder_backend;
 
 const br_encoder_backend *br_encoder_backend_ndk(void);
@@ -54,6 +56,7 @@ xh_virtio *br_encoder_create(uint64_t base, unsigned spi, const br_encoder_backe
 // Counters for the host rig and `encctl` (read under the device lock is not needed; monotonic).
 typedef struct {
   uint64_t sessions, frames_in, frames_out, errors;
+  uint64_t worker_passes;
 } br_encoder_stats;
 void br_encoder_get_stats(xh_virtio *dev, br_encoder_stats *out);
 

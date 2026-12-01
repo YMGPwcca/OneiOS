@@ -290,6 +290,13 @@ int main(int argc, char **argv) {
   uint8_t close_resp[8];
   command(&g, close_cmd, sizeof close_cmd, NULL, 0, close_resp, sizeof close_resp, NULL, 0);
 
+  // An idle helper-backed device must not continue the old 20ms poll loop.
+  nap(100);
+  br_encoder_stats idle1, idle2;
+  br_encoder_get_stats(dev, &idle1);
+  nap(250);
+  br_encoder_get_stats(dev, &idle2);
+  CHECK(idle2.worker_passes - idle1.worker_passes <= 2);
   printf("test_encoder: %d/%d checks passed\n", checks - failures, checks);
   return failures ? 1 : 0;
 }

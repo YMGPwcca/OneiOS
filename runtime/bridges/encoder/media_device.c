@@ -68,9 +68,22 @@ typedef struct {
   struct event fifo[MEDIA_EVENT_FIFO];
   unsigned fifo_head, fifo_tail;           // producer: handle()/worker; consumer: flush
   pthread_t worker;
+  pthread_mutex_t wake_lock;
+  pthread_cond_t wake_cond;
+  bool wake_pending;
   bool stop;
   br_encoder_stats stats;
 } media_state;
+
+// The helper may notify from its receive thread while holding its own lock.
+ // Never acquire dev's lock while holding wake_lock: commands already hold dev.
+static void wake_worker(void *arg) {
+  media_state *m = arg;
+  pthread_mutex_lock(&m->wake_lock);
+  m->wake_pending = true;
+  pthread_cond_signal(&m->wake_cond);
+  pthread_mutex_unlock(&m->wake_lock);
+}
 
 // ---- helpers --------------------------------------------------------------------------------------------------
 
@@ -355,6 +368,7 @@ static int64_t media_handle(xh_virtio *dev, unsigned queue, uint16_t head, xh_vi
     break;
   }
   }
+  wake_worker(m);
   return written;
 }
 
@@ -423,15 +437,37 @@ static void pump(media_state *m) {
 static void *worker_main(void *arg) {
   media_state *m = arg;
   for (;;) {
+    pthread_mutex_lock(&m->wake_lock);
+    m->wake_pending = false;
+    pthread_mutex_unlock(&m->wake_lock);
     xh_virtio_lock(m->dev);
     if (m->stop) { xh_virtio_unlock(m->dev); break; }
+    m->stats.worker_passes++;
     pump(m);
     flush_events(m);
     bool active = false;
-    for (unsigned i = 0; i < MEDIA_SLOTS; i++) active |= m->sessions[i].used && m->sessions[i].enc;
+    for (unsigned i = 0; i < MEDIA_SLOTS; i++)
+      active |= m->sessions[i].used && m->sessions[i].enc && !m->sessions[i].failed;
+    bool pending = m->fifo_tail != m->fifo_head;
     xh_virtio_unlock(m->dev);
-    struct timespec ts = { 0, (active ? 1 : 20) * 1000000L };
-    nanosleep(&ts, NULL);
+    // Upstream cbcd04a3: helper results and guest kicks wake us. Retain
+    // a 50ms progress guard for active sessions or an unconsumed event,
+    // and 1ms only for a backend without a notification mechanism.
+    unsigned ms = active && !m->backend->set_wake ? 1 : active || pending ? 50 : 0;
+    pthread_mutex_lock(&m->wake_lock);
+    if (ms) {
+      struct timespec deadline;
+      clock_gettime(CLOCK_REALTIME, &deadline);
+      deadline.tv_nsec += (long)ms * 1000000L;
+      if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec++; deadline.tv_nsec -= 1000000000L;
+      }
+      while (!m->wake_pending &&
+             pthread_cond_timedwait(&m->wake_cond, &m->wake_lock, &deadline) == 0) {}
+    } else {
+      while (!m->wake_pending) pthread_cond_wait(&m->wake_cond, &m->wake_lock);
+    }
+    pthread_mutex_unlock(&m->wake_lock);
   }
   return NULL;
 }
@@ -451,13 +487,16 @@ static uint32_t media_config_read(xh_virtio *dev, uint32_t offset, unsigned size
   return 0;
 }
 
-static void media_kick(xh_virtio *dev, unsigned queue) { (void)dev; (void)queue; }   // eventq: the worker polls
+static void media_kick(xh_virtio *dev, unsigned queue) {
+  if (queue == MEDIA_QUEUE_EVENT) wake_worker(xh_virtio_opaque(dev));
+}
 
 static void media_reset(xh_virtio *dev) {
   media_state *m = xh_virtio_opaque(dev);
   for (unsigned i = 0; i < MEDIA_SLOTS; i++)
     if (m->sessions[i].used) { if (m->sessions[i].enc) m->backend->close(m->sessions[i].enc); m->sessions[i].used = false; }
   m->fifo_head = m->fifo_tail = 0;
+  wake_worker(m);
 }
 
 static const xh_virtio_ops media_ops = {
@@ -473,13 +512,20 @@ xh_virtio *br_encoder_create(uint64_t base, unsigned spi, const br_encoder_backe
   }
   media_state *m = calloc(1, sizeof *m);
   if (!m) return NULL;
+  if (pthread_mutex_init(&m->wake_lock, NULL)) { free(m); return NULL; }
+  if (pthread_cond_init(&m->wake_cond, NULL)) {
+    pthread_mutex_destroy(&m->wake_lock); free(m); return NULL;
+  }
   m->backend = backend;
   m->pool_host = pool_host;
   m->pool_gpa = pool_gpa;
   m->pool_size = pool_size;
   m->slot_size = pool_size / MEDIA_SLOTS;
   m->dev = xh_virtio_create(base, spi, &media_ops, m, "virtio-media");
-  if (!m->dev) { free(m); return NULL; }
+  if (!m->dev) {
+    pthread_cond_destroy(&m->wake_cond); pthread_mutex_destroy(&m->wake_lock); free(m); return NULL;
+  }
+  if (backend->set_wake) backend->set_wake(wake_worker, m);
   if (pthread_create(&m->worker, NULL, worker_main, m)) { br_log(0, "encoder: no worker thread"); }
   br_log(1, "encoder: on: %s backend, media pool %llu MiB at %#llx (%u session slots)",
          backend->name, (unsigned long long)(pool_size >> 20), (unsigned long long)pool_gpa, MEDIA_SLOTS);
