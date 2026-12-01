@@ -182,6 +182,9 @@ struct og_policy {
   uint32_t interval_us;     // the render server's frame interval in a burst (average)
   uint32_t top_us, gov_us, cold_us;   // GPU time of a frame (average) at the top, at the governor's, at a burst's start
   uint32_t easy, down_need;
+  // A warm governor may run faster than its idle clock. Re-probe only
+  // after sustained easy TOP work; never change the physical clock ratio.
+  uint32_t burst_ratio_x16, fast_at_top;
   // counters (since the start)
   uint64_t frames, frames_top, ups, downs, misses, late;
   uint64_t lowest_refused;  // background submissions kept off the lowest level by og_lowest_for's rules
@@ -217,7 +220,14 @@ static inline bool og_policy_refresh(struct og_policy *p, unsigned hz)
 
 static inline uint32_t og_avg(uint32_t avg, uint32_t sample) { return avg ? (uint32_t)(((uint64_t)avg * 3 + sample + 2) / 4) : sample ? sample : 1; }
 static inline uint32_t og_fit(const struct og_policy *p, uint32_t budget_us) { return (uint32_t)((uint64_t)budget_us * p->fit_pct / 100); }
-static inline uint32_t og_at_bottom(const struct og_policy *p, uint32_t top_us) { return (uint32_t)((uint64_t)top_us * p->ratio_x16 / 16); }
+static inline uint32_t og_scaled(uint32_t us, uint32_t ratio_x16)
+{
+  uint64_t scaled = (uint64_t)us * ratio_x16 / 16;
+  return scaled > UINT32_MAX ? UINT32_MAX : (uint32_t)scaled;
+}
+static inline uint32_t og_at_bottom(const struct og_policy *p, uint32_t top_us) { return og_scaled(top_us, p->ratio_x16); }
+
+enum { OG_DOWN_GUESS_X16 = 32, OG_POST_MISS_DECAY_DELAY = 256, OG_POST_MISS_DECAY_STEP = 8 };
 
 // A fenced submission of a context of class `cls` is about to reach KGSL at `now_ns`; `deadline_us` is the time to its
 // frame's deadline from the guest (0: none). Returns what to do with the level, and fills *f for og_frame_done (f->budget_us
@@ -262,6 +272,8 @@ static inline enum og_action og_frame_start(struct og_policy *p, enum og_class c
     if (p->last_bg_min_ns && now_ns - p->last_bg_min_ns < 200000000ull) want = OG_LEVEL_TOP;
     p->easy = 0;
     p->down_need = p->down_frames;
+    p->fast_at_top = 0;
+    p->burst_ratio_x16 = 0;
   } else if (p->level == OG_LEVEL_GOVERNOR && p->gov_us > fit) want = OG_LEVEL_TOP;
   if (want != p->level) { if (want == OG_LEVEL_TOP) p->ups++; else p->downs++; p->easy = 0; }
   p->level = want;
@@ -283,8 +295,26 @@ static inline void og_frame_done(struct og_policy *p, const struct og_frame *f, 
   if (f->level == OG_LEVEL_TOP) {
     p->top_us = og_avg(p->top_us, gpu_us);
     if (p->mode != OG_MODE_DEADLINE) return;
-    p->easy = og_at_bottom(p, gpu_us) <= fit ? p->easy + 1 : 0;
-    if (p->level == OG_LEVEL_TOP && p->easy >= p->down_need) { p->level = OG_LEVEL_GOVERNOR; p->downs++; p->easy = 0; }
+    // Adapt upstream 6921c44d's warm-governor retry to the C policy.
+    // A single boot miss must not permanently hold the highest KGSL level.
+    // A cold frame still uses the physical ratio (og_at_bottom).
+    if (!p->burst_ratio_x16) p->burst_ratio_x16 = p->ratio_x16;
+    const uint32_t guess = p->ratio_x16 < OG_DOWN_GUESS_X16 ? p->ratio_x16 : OG_DOWN_GUESS_X16;
+    if (og_scaled(gpu_us, guess) <= fit) {
+      if (p->fast_at_top < UINT32_MAX) p->fast_at_top++;
+      if (p->fast_at_top >= OG_POST_MISS_DECAY_DELAY &&
+          (p->fast_at_top - OG_POST_MISS_DECAY_DELAY) % OG_POST_MISS_DECAY_STEP == 0 &&
+          p->burst_ratio_x16 > guess)
+        p->burst_ratio_x16--;
+    } else {
+      p->fast_at_top = 0;
+    }
+    p->easy = og_scaled(gpu_us, p->burst_ratio_x16) <= fit ? p->easy + 1 : 0;
+    if (p->level == OG_LEVEL_TOP && p->easy >= p->down_need) {
+      p->level = OG_LEVEL_GOVERNOR; p->downs++; p->easy = 0;
+      // Permit a real new governor sample rather than bouncing on an old miss.
+      if (p->gov_us > fit) p->gov_us = 0;
+    }
     return;
   }
   p->gov_us = og_avg(p->gov_us, gpu_us);
@@ -295,6 +325,8 @@ static inline void og_frame_done(struct og_policy *p, const struct og_frame *f, 
     if (p->level != OG_LEVEL_TOP) { p->level = OG_LEVEL_TOP; p->ups++; }
     p->easy = 0;
     p->down_need = p->down_need < 64 ? p->down_need * 4 : 64;
+    p->fast_at_top = 0;
+    p->burst_ratio_x16 = p->ratio_x16;
   }
 }
 

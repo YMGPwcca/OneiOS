@@ -149,6 +149,40 @@ static void retirement_step_down(void)
   CHECK(!og_take_step_down(&p, OG_LEVEL_TOP));
 }
 
+// Upstream #100: a boot-time miss on a wide clock range cannot pin TOP
+// for the entire session. Use actual governor samples after retry.
+static void warm_governor_retry(void)
+{
+  struct og_policy p;
+  og_policy_init(&p, OG_MODE_DEADLINE);
+  p.ratio_x16 = 120;
+  uint64_t t = 1000 * MS;
+  for (unsigned i = 0; i < 8; i++, t += 8333 * US)
+    frame(&p, OG_CLASS_RENDER, t, 0, 300);
+  CHECK(p.level == OG_LEVEL_GOVERNOR);
+  frame(&p, OG_CLASS_RENDER, t, 0, 37324);
+  CHECK(p.level == OG_LEVEL_TOP && p.misses == 1);
+  for (unsigned i = 0; i < 200; i++) {
+    t += 8333 * US;
+    CHECK(frame(&p, OG_CLASS_RENDER, t, 0, 1800) == OG_ACTION_TOP);
+  }
+  CHECK(p.burst_ratio_x16 == 120);
+  bool released = false;
+  for (unsigned i = 0; i < 800; i++) {
+    t += 8333 * US;
+    enum og_action a = frame(&p, OG_CLASS_RENDER, t, 0,
+                             p.level == OG_LEVEL_TOP ? 1800 : 3600);
+    if (a == OG_ACTION_GOVERNOR) released = true;
+  }
+  CHECK(released && p.level == OG_LEVEL_GOVERNOR && p.misses == 1);
+  CHECK(p.ratio_x16 == 120 && og_at_bottom(&p, 1800) == 13500);
+  t += 8333 * US;
+  frame(&p, OG_CLASS_RENDER, t, 0, 37324);
+  CHECK(p.level == OG_LEVEL_TOP && p.misses == 2);
+  CHECK(p.fast_at_top == 0 && p.burst_ratio_x16 == 120);
+  CHECK(og_at_bottom(&p, UINT32_MAX) == UINT32_MAX);
+}
+
 static void levels(void)
 {
   struct og_policy p;
@@ -499,6 +533,7 @@ int main(void)
   pages();
   levels();
   retirement_step_down();
+  warm_governor_retry();
   refresh_budget();
   lowest();
   before_after();
