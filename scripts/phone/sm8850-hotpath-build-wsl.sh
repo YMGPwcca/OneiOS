@@ -30,7 +30,7 @@ if [ "$reuse_guest" = 0 ] && [ ! -f "$cache" ] && [ "$cache" != "$default_cache"
 fi
 oneos=$(git -C "$repo" rev-parse "$rev:app")
 if [ "$ui_latency" = 1 ]; then
-    test "$oneos" = 8f05c82f7e1d8f7ef5e894cbc12ec8f8e57ba641
+    test "$oneos" = aedf87e52b3c5bd9cb27356acdf16a272d2c711c
 else
     test "$oneos" = 7a6c96417fcdb2bfce3a389ec0954cb17ecfb5ca
 fi
@@ -87,11 +87,40 @@ echo "===== VERIFY PHYSICALLY OBSERVED PREDECESSOR ====="
 )
 git -C "$repo/app" fetch --no-tags origin "$oneos" </dev/null
 test "$(git -C "$repo/app" rev-parse FETCH_HEAD)" = "$oneos"
-tmp=$(mktemp -d /tmp/oneios-hotpath.XXXXXX)
-work=$tmp/source
+resume=0
+if [ -n "${ONEIOS_HOTPATH_RESUME_WORKTREE:-}" ]; then
+    test "$ui_latency:$reuse_guest:$render_scale:$build_metal" = 1:1:2:0
+    previous=76b191a643b67714c2adf63bb8e85851db3fdb70
+    previous_os=8f05c82f7e1d8f7ef5e894cbc12ec8f8e57ba641
+    work=$(realpath "$ONEIOS_HOTPATH_RESUME_WORKTREE")
+    tmp=$(dirname "$work")
+    test "$work" = /tmp/oneios-hotpath.ybSLXM/source
+    test "$(git -C "$work" rev-parse HEAD)" = "$previous"
+    test "$(git -C "$work" rev-parse --path-format=absolute --git-common-dir)" = "$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)"
+    git -C "$work" diff --quiet --ignore-submodules=all HEAD --
+    test "$(git -C "$repo" rev-parse "$previous:app")" = "$previous_os"
+    git -C "$repo" diff --quiet "$previous" "$rev" -- . ':!app' ':!scripts/phone/sm8850-hotpath-build-wsl.sh'
+    git -C "$repo/app" diff --quiet "$previous_os" "$oneos" -- . ':!tests/test_sm8850_owned_groups.c'
+    evidence=$(realpath "${ONEIOS_HOTPATH_RESUME_LOG:?previous CI log required}")
+    grep -Fxq "SOURCE_WORKTREE=$work" "$evidence"
+    grep -Fxq "ONEIOS=$previous ONEOS=$previous_os" "$evidence"
+    grep -Fxq 'xnuhost tests: 26719 checks, 0 failed' "$evidence"
+    grep -Fxq 'GPU_LANE_HANDOFF=PASS commands=100000 DEVICE_ACCESS=NONE' "$evidence"
+    grep -Fxq 'loader tests: 180 checks, 0 failed' "$evidence"
+    grep -Fxq 'FAIL line 204: !oneios_owned_groups_prepare_ui_latency(&x.g) (errno=1)' "$evidence"
+    test -x "$work/runtime/xnuhost/build/host/test_xnuhost"
+    test -x "$work/runtime/loader/build/host/test_loader"
+    git -C "$work" -c submodule.recurse=false switch --detach "$rev"
+    resume=1
+    echo "RESUME_FROM_CFS_FIXTURE_FAILURE=YES"
+    echo "PRIOR_CI_EVIDENCE=$evidence"
+else
+    tmp=$(mktemp -d /tmp/oneios-hotpath.XXXXXX)
+    work=$tmp/source
+    git -C "$repo" worktree add --detach "$work" "$rev"
+fi
 echo "SOURCE_WORKTREE=$work"
 echo "ONEIOS=$rev ONEOS=$oneos"
-git -C "$repo" worktree add --detach "$work" "$rev"
 cd "$work"
 # Optional explicit reuse of an already built, revision-compatible host
 # tool. Do not reuse source or patched XNU trees from a failed attempt.
@@ -186,7 +215,10 @@ printf 'ONEIOS=%s\nONEOS=%s\nGUEST_KERNEL_SHA256=%s\n' "$rev" "$oneos" "$K" > "$
 echo "===== EXACT NATIVE SOURCE INPUTS ====="
 mkdir -p "$work/app" "$work/external"
 git -C "$repo/app" archive "$oneos" | tar -xf - -C "$work/app"
-if git -C "$repo/external/virglrenderer" cat-file -e "$virgl^{commit}" 2>/dev/null; then
+if [ "$resume" = 1 ]; then
+    test -f "$work/external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c"
+    echo "VIRGL_SOURCE_REUSED_FOR_OWNER_ONLY=YES"
+elif git -C "$repo/external/virglrenderer" cat-file -e "$virgl^{commit}" 2>/dev/null; then
     mkdir -p "$work/external/virglrenderer"
     git -C "$repo/external/virglrenderer" archive "$virgl" | tar -xf - -C "$work/external/virglrenderer"
 else
@@ -206,9 +238,13 @@ python3 scripts/phone/test-sm8850-stock-follower.py
 python3 scripts/phone/test-sm8850-stock-perf-evidence.py
 python3 scripts/phone/test-sm8850-kernel-upgrade.py
 python3 scripts/phone/test-sm8850-perf-phase-a.py
-make -C runtime/xnuhost -j"$JOBS" NDK="$NDK" test
-make -C runtime/loader build/host/test_loader
-(cd runtime/loader; build/host/test_loader)
+if [ "$resume" = 1 ]; then
+    echo "XNUHOST_AND_LOADER_CI=REUSED_EXACT_UNCHANGED_SOURCE_PRIOR_PASS"
+else
+    make -C runtime/xnuhost -j"$JOBS" NDK="$NDK" test
+    make -C runtime/loader build/host/test_loader
+    (cd runtime/loader; build/host/test_loader)
+fi
 if [ "$ui_latency" = 1 ]; then
     python3 scripts/phone/test-sm8850-stock-ab.py
     python3 scripts/phone/test-sm8850-native-runtime-upgrade.py
