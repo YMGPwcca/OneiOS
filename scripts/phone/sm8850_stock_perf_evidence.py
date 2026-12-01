@@ -1,5 +1,6 @@
 """Session-scoped read-only evidence; no claims of optical FPS or causality."""
 import re
+from collections import Counter
 from statistics import median
 from sm8850_perf_metrics import active_post_summary
 
@@ -26,7 +27,8 @@ def cfs(owner, meta, display_rows):
         if not token or not boot or not line.startswith(prefix):
             continue
         r = ints(line[len(prefix):])
-        valid = (r.get("valid") == 1 and {"mono_ms", "quota_pct", *keys} <= r.keys()
+        valid = (r.get("valid") == 1 and r.get("period_us", 20000) in (10000, 20000)
+                 and {"mono_ms", "quota_pct", *keys} <= r.keys()
                  and 10 <= r["quota_pct"] <= 100 and r["nr_throttled"] <= r["nr_periods"])
         if not valid:
             prev = None
@@ -34,11 +36,13 @@ def cfs(owner, meta, display_rows):
             continue
         rows.append(r)
         if prev is not None:
-            if r["mono_ms"] > prev["mono_ms"] and all(r[k] >= prev[k] for k in keys):
+            if (r["mono_ms"] > prev["mono_ms"] and r.get("period_us") == prev.get("period_us")
+                    and all(r[k] >= prev[k] for k in keys)):
                 delta = {k: r[k] - prev[k] for k in keys}
                 if delta["nr_throttled"] <= delta["nr_periods"]:
                     intervals.append({"start_ms": prev["mono_ms"], "end_ms": r["mono_ms"],
-                                      "quota_start_pct": prev["quota_pct"], "quota_end_pct": r["quota_pct"], **delta})
+                                      "quota_start_pct": prev["quota_pct"], "quota_end_pct": r["quota_pct"],
+                                      "period_us": r.get("period_us"), **delta})
                 else:
                     rejected += 1
             else:
@@ -83,7 +87,8 @@ def present(log, meta, touch):
     token, boot = meta.get("launch_id"), meta.get("boot_id")
     prefix = f"SF_BEGIN token={token} boot={boot} layer="
     snapshots, invalid, layer, current, period = 0, 0, None, None, None
-    intervals = {}
+    intervals, ready_delays = {}, {}
+    periods = Counter()
     for line in (log or "").splitlines():
         if line.startswith("SF_BEGIN "):
             if current is not None:
@@ -103,7 +108,11 @@ def present(log, meta, touch):
                 # FrameTracker: desiredPresentTime, actualPresentTime,
                 # frameReadyTime. Do not bridge missing/pending rows.
                 seq = [row[1] for row in current if row is not None]
-                if seq == sorted(seq):
+                if seq and seq == sorted(seq):
+                    periods[period] += 1
+                    for row in current:
+                        if row is not None and row[2] <= row[1]:
+                            ready_delays[(row[1], row[2])] = row[1] - row[2]
                     for a,b in zip(current, current[1:]):
                         if a is not None and b is not None and a[1]<b[1]:
                             intervals[(a[1],b[1])] = b[1]-a[1]
@@ -137,7 +146,12 @@ def present(log, meta, touch):
                 "p99_ms":percentile(gaps,99)/1e6 if gaps else None,
                 "over_60_budget":sum(d*60>1_000_000_000 for d in gaps),
                 "cadence_hz":len(gaps)*1e9/sum(gaps) if gaps else None}
+    low = sum(count for period, count in periods.items() if period > 16_850_000)
+    refresh = ("UNAVAILABLE" if not periods else "LOW_OR_MIXED" if low else "OBSERVED_AT_LEAST_60_CLASS")
     return {"layer":layer,"snapshots":snapshots,"invalid_snapshots":invalid,
+            "refresh_periods_ns":dict(sorted(periods.items())), "refresh_gate":refresh,
+            "low_refresh_snapshots":low,
+            "frame_ready_to_present":stats(list(ready_delays.values())),
             "all_observed":stats(list(intervals.values())),"manual_span_active_gap_proxy":stats(short),
             "status":"COMPOSITOR_PRESENT_TIMESTAMPS_PARTIAL" if intervals else "UNAVAILABLE",
             "scope":"exact-layer SF FrameTracker history; incomplete coverage, no optical measurement or unique rendered-frame proof"}
@@ -180,6 +194,53 @@ def panel_observations(log, meta):
     return {"samples": rows, "sf_probes": probes,
             "scope": "read-only sysfs/SurfaceFlinger samples; uptime is boottime, not frame CLOCK_MONOTONIC; no optical proof"}
 
+# The existing kernel serial trace already carries exit/exception/backtrace
+# evidence. Attribute by process+PID and exact timestamp, never by a nearby
+# GPU line, and do not treat repeated diagnostics as repeated crashes.
+EXIT = re.compile(r"^\[\s*(\d+\.\d+)\]\s+guest\s+sheng-exit: (\S+)\[(\d+)\] status (0x[0-9a-f]+) reason ns (\d+) code (0x[0-9a-f]+): (.*)$")
+EXC = re.compile(r"^\[\s*(\d+\.\d+)\]\s+guest\s+sheng-exc: (\S+)\[(\d+)\] exception type=(0x[0-9a-f]+) code=(0x[0-9a-f]+) subcode=(0x[0-9a-f]+)")
+STACK = re.compile(r"^\[\s*(\d+\.\d+)\]\s+guest\s+sheng-ubt sheng-exc: #(\d+) fp=0x[0-9a-f]+ ret=(0x[0-9a-f]+)")
+SEEN = re.compile(r"^\[\s*(\d+\.\d+)\]\s+guest\s+oneios-(?:errno:|cpu-diag: kind=\d+|gpu-plugin:)\s+(\S+)\[(\d+)\]")
+PLUGIN = re.compile(r"^\[\s*(\d+\.\d+)\]\s+guest\s+oneios-gpu-plugin: (\S+)\[(\d+)\] (?:code signature|library validation) of (\S+): error (\d+)")
+
+def guest_faults(host):
+    exits, exceptions, stacks, plugins, seen = [], {}, {}, {}, {}
+    for line in host.splitlines():
+        if m := EXIT.match(line):
+            at, name, pid, status, namespace, code, detail = m.groups()
+            exits.append({"mono_ms":round(float(at)*1000), "name":name, "pid":int(pid),
+                          "status":status, "reason_namespace":int(namespace),
+                          "reason_code":code, "detail":detail[:256], "_stamp":at})
+        elif m := EXC.match(line):
+            at, name, pid, kind, code, subcode = m.groups()
+            exceptions[(at, name, int(pid))] = {"type":kind,"code":code,"subcode":subcode}
+        elif m := STACK.match(line):
+            at, index, addr = m.groups()
+            rows = stacks.setdefault(at, [])
+            if len(rows) < 64:
+                rows.append((int(index), addr))
+        if m := SEEN.match(line):
+            at, name, pid = m.groups()
+            seen.setdefault(name, {}).setdefault(int(pid), round(float(at)*1000))
+        if m := PLUGIN.match(line):
+            at, name, pid, binary, error = m.groups()
+            if error == "0":
+                plugins.setdefault((name,int(pid)), round(float(at)*1000))
+    by_stamp = Counter(row["_stamp"] for row in exits)
+    for row in exits:
+        stamp = row.pop("_stamp")
+        key = (row["name"],row["pid"])
+        row["exception"] = exceptions.get((stamp,*key))
+        row["backtrace_return_addresses"] = ([address for _,address in stacks.get(stamp, [])]
+                                               if by_stamp[stamp] == 1 else [])
+        first_plugin = plugins.get(key)
+        row["plugin_validation_before_exit"] = first_plugin is not None and first_plugin <= row["mono_ms"]
+        row["other_pids_seen_after_exit"] = sorted(
+            ({"pid":pid,"first_seen_ms":at} for pid,at in seen.get(row["name"],{}).items()
+             if pid != row["pid"] and at > row["mono_ms"]), key=lambda x:x["first_seen_ms"])
+    return {"exits":exits, "counts_by_process":dict(Counter(r["name"] for r in exits)),
+            "scope":"serial exit evidence only; unobserved validation is not proof of no GPU use; raw addresses need exact image slides and symbols"}
+
 def analyze(host, display, owner, sf, meta):
     rows = []
     for line in display.splitlines():
@@ -197,4 +258,5 @@ def analyze(host, display, owner, sf, meta):
             "surfaceflinger_present":present(sf,meta,touch),
             "panel_observations":panel_observations(sf,meta),
             "blob_damage_windows":damage, "memory_lifecycle":lifecycle(host),
+            "guest_faults":guest_faults(host),
             "acceptance":"NOT_QUALIFIED_60FPS"}

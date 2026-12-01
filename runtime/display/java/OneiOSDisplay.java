@@ -94,7 +94,7 @@ public final class OneiOSDisplay {
         int[] panel;
         try { panel = panel(transaction, takeover && projection, takeover, logical, stockPanelOn); }
         catch (Exception failure) { nClose(handle); throw failure; }
-        log("reporting the panel to xnuhost: " + panel[0] + "x" + panel[1] + " at " + panel[2] + " Hz");
+        log("reporting panel capability to xnuhost: " + panel[0] + "x" + panel[1] + ", supported maximum " + panel[2] + " Hz (not measured cadence)");
         if (!nHello(handle, panel[0], panel[1], panel[2])) { nClose(handle); return 3; }
         int[] guest = nInfo(handle);
         int[] own = nBuffer(guest[3]);
@@ -103,9 +103,9 @@ public final class OneiOSDisplay {
         log("guest frame " + guest[0] + "x" + guest[1] + ", stride " + guest[2] + ", format " + guest[3]
             + (guest[3] == FRAME_RGBA16F ? " (R,G,B,A half float, linear extended sRGB)" : " (B,G,R,X 8-bit sRGB)")
             + "; layer buffers in format " + format + ", dataspace " + Integer.toHexString(dataspace));
-        if (hz <= 0) hz = panel[2];
+        if (hz <= 0) hz = stockPanelOn ? stockLayerVote(panel[2]) : panel[2];
         int[] fit = nFit(guest[0], guest[1], panel[0], panel[1]);
-        log("panel " + panel[0] + "x" + panel[1] + " at " + hz + " Hz; the frame at " + fit[0] + "," + fit[1] + " " + fit[2] + "x" + fit[3]);
+        log("panel " + panel[0] + "x" + panel[1] + "; layer frame-rate vote " + hz + " Hz (not measured cadence); the frame at " + fit[0] + "," + fit[1] + " " + fit[2] + "x" + fit[3]);
 
         Object back = null, backQueue = null, backSurface = null, layer = null, queue = null, surface = null;
         int result;
@@ -139,8 +139,10 @@ public final class OneiOSDisplay {
             if (!tx(transaction, "setPosition", new Class<?>[]{SC, float.class, float.class}, layer, (float) fit[0], (float) fit[1]))
                 log("the layer could not be placed");
             tx(transaction, "setOpaque", new Class<?>[]{SC, boolean.class}, layer, true);   // the guest's X byte is not alpha
-            if (!tx(transaction, "setFrameRate", new Class<?>[]{SC, float.class, int.class}, layer, (float) hz, 0))
-                log("no frame rate vote: surfaceflinger keeps its own refresh rate");
+            boolean voted = tx(transaction, "setFrameRate", new Class<?>[]{SC, float.class, int.class}, layer, (float) hz, 0);
+            log("DISPLAY_RATE_VOTE=" + (voted ? "SUBMITTED" : "UNAVAILABLE") + " requested_hz=" + hz
+                + " meaning=layer_vote_not_physical_refresh");
+
             place(transaction, layer, TOP);
             tx(transaction, "apply", new Class<?>[]{});
             log("layer up");
@@ -200,6 +202,13 @@ public final class OneiOSDisplay {
     // One-shot logical display power handoff, only for the owner-released
     // SM8850 stock experiment. Do not alter backlight/thermal sysfs, modes,
     // projection, brightness or clocks. Never repeatedly force power on.
+    // Stock guest is explicitly configured at 60 Hz. Vote for that
+    // cadence instead of confusing the panel's supported peak with it.
+    // SurfaceFlinger retains policy and thermal ownership.
+    static int stockLayerVote(int supportedMaximum) {
+        return supportedMaximum > 0 ? Math.min(supportedMaximum, 60) : 60;
+    }
+
     static int stockPowerAction(int physicalCount, String power) {
         if (physicalCount != 1) return -1;
         if ("0".equals(power)) return 0;
@@ -249,10 +258,12 @@ public final class OneiOSDisplay {
     private static int[] panel(Object transaction, boolean project, boolean takeover, int[] logical, boolean stockPanelOn) throws Exception {
         Object token = null;
         int count = 0;
+        Long physicalId = null;
         int[] mode = null;                 // active width, height, hz; native width, height, hz, mode id
         try {
             Object[] display = display();
             token = display[1];
+            physicalId = (Long) display[0];
             count = (Integer) display[2];
             mode = mode((Long) display[0], token);
             log("panel modes: active " + mode[0] + "x" + mode[1] + " (up to " + mode[2] + " Hz), native " + mode[3] + "x" + mode[4]
@@ -276,6 +287,12 @@ public final class OneiOSDisplay {
             if (token == null || mode == null || count != 1)
                 throw new IllegalStateException("STOCK_PANEL_HANDOFF=REFUSED ambiguous or unavailable physical display");
             stockPanelPowerOn(token, count);
+            Object[] after = display();
+            if ((Integer) after[2] != 1 || !after[0].equals(physicalId))
+                throw new IllegalStateException("STOCK_PANEL_HANDOFF=REFUSED changed physical display");
+            mode = mode((Long) after[0], after[1]);
+            log("STOCK_PANEL_ACTIVE_MODE_PEAK_HZ=" + mode[7] + " SUPPORTED_MAX_HZ=" + mode[2]
+                + " meaning=mode_metadata_not_measured_refresh");
         }
         int hz = mode != null && mode[2] > 0 ? mode[2] : 120;
         if (project && token != null && mode != null) {
@@ -442,8 +459,8 @@ public final class OneiOSDisplay {
 
     /** The choice among the modes, apart from the framework (see mode()); null without the active mode. */
     static int[] pick(int[] ids, int[] widths, int[] heights, int[] rates, int active) {
-        int width = 0, height = 0;
-        for (int i = 0; i < ids.length; i++) if (ids[i] == active) { width = widths[i]; height = heights[i]; }
+        int width = 0, height = 0, activePeak = 0;
+        for (int i = 0; i < ids.length; i++) if (ids[i] == active) { width = widths[i]; height = heights[i]; activePeak = rates[i]; }
         if (width <= 0 || height <= 0) return null;
         int best = 0, nativeAt = -1;
         for (int i = 0; i < ids.length; i++) {
@@ -452,6 +469,6 @@ public final class OneiOSDisplay {
             long area = (long) widths[i] * heights[i], most = nativeAt < 0 ? 0 : (long) widths[nativeAt] * heights[nativeAt];
             if (nativeAt < 0 || area > most || (area == most && widths[i] == widths[nativeAt] && rates[i] > rates[nativeAt])) nativeAt = i;
         }
-        return new int[]{width, height, best, widths[nativeAt], heights[nativeAt], rates[nativeAt], ids[nativeAt]};
+        return new int[]{width, height, best, widths[nativeAt], heights[nativeAt], rates[nativeAt], ids[nativeAt], activePeak};
     }
 }

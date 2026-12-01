@@ -34,6 +34,27 @@ class Tests(unittest.TestCase):
             self.assertEqual(present(sf(rows,name),META,{})["all_observed"]["gaps"],1)
         for name in ("OneiOS display background#2", "Other OneiOS display#2"):
             self.assertEqual(present(sf(rows,name),META,{})["all_observed"]["gaps"],0)
+    def test_refresh_and_crash_evidence(self):
+        rows="1 1000000000 990000000\n1 1033333328 1000000000"
+        low=sf(rows).replace("\n16666667\n","\n33333328\n")
+        r=present(low+low,META,{})
+        self.assertEqual(r["refresh_gate"],"LOW_OR_MIXED")
+        self.assertEqual(r["refresh_periods_ns"],{33333328:2})
+        self.assertEqual(r["frame_ready_to_present"]["gaps"],2)
+        self.assertEqual(present(sf(rows,rc=1),META,{})["refresh_gate"],"UNAVAILABLE")
+        self.assertEqual(present(sf(rows),META,{})["refresh_gate"],"OBSERVED_AT_LEAST_60_CLASS")
+        host=("[ 12.000] guest     sheng-exit: chronod[85] status 0x6 reason ns 2 code 0x6: (no description)\n"
+              "[ 12.000] guest     sheng-exc: chronod[85] exception type=0xa code=0x6000000 subcode=0x0\n"
+              "[ 12.000] guest     sheng-ubt sheng-exc: #0 fp=0x12 ret=0x3456\n"
+              "[ 12.100] guest     oneios-errno: chronod[142] bsd 381 errno 78 count 1\n"
+              "[ 13.000] guest     oneios-gpu-plugin: chronod[142] library validation of NativeAdrenoMetal: error 0")
+        report=analyze(host,"","","",META)["guest_faults"]
+        self.assertEqual(report["counts_by_process"],{"chronod":1})
+        crash=report["exits"][0]
+        self.assertEqual(crash["backtrace_return_addresses"],["0x3456"])
+        self.assertFalse(crash["plugin_validation_before_exit"])
+        self.assertEqual(crash["other_pids_seen_after_exit"],[{"pid":142,"first_seen_ms":12100}])
+
     def test_present_invalid(self):
         a="1 9223372036854775807 2\n0 0 0\n1 1000000000 2"
         r=present(sf(a)+sf("1 1020000000 2\n1 1040000000 2",rc=1),META,{"start_ms":0,"end_ms":5000})

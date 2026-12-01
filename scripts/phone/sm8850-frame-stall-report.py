@@ -341,6 +341,10 @@ def main() -> int:
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(result, encoding='utf-8')
+    stock = data["stock_perf"]
+    print("SF_REFRESH_GATE=" + stock["surfaceflinger_present"]["refresh_gate"]
+          + " periods_ns=" + json.dumps(stock["surfaceflinger_present"]["refresh_periods_ns"], sort_keys=True))
+    print("GUEST_EXIT_COUNTS=" + json.dumps(stock["guest_faults"]["counts_by_process"], sort_keys=True))
     copy_max = data['max_display_copy_ms']
     receipt = data['interaction']
     print(f"INTERACTION_RECEIPT={receipt['status']} profile={receipt['profile']} begins={receipt['gesture_begins']} ends={receipt['gesture_ends']}")

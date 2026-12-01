@@ -223,12 +223,12 @@ static void cpu_stat_sample(struct owner *o)
     if (clock_gettime(CLOCK_MONOTONIC, &ts)) return;
     unsigned long long ms = (unsigned long long)ts.tv_sec*1000u + (unsigned long long)ts.tv_nsec/1000000u;
     if (!ok) {
-        fprintf(stderr,"STOCK_CFS_SAMPLE token=%s boot=%s mono_ms=%llu valid=0 quota_pct=%u\n",
-                o->id.token,o->id.boot,ms,o->session.groups.cpu_pct);
+        fprintf(stderr,"STOCK_CFS_SAMPLE token=%s boot=%s mono_ms=%llu valid=0 quota_pct=%u period_us=%ld\n",
+                o->id.token,o->id.boot,ms,o->session.groups.cpu_pct,o->session.groups.cpu_period_us);
         return;
     }
-    fprintf(stderr,"STOCK_CFS_SAMPLE token=%s boot=%s mono_ms=%llu valid=1 quota_pct=%u nr_periods=%llu nr_throttled=%llu throttled_time_ns=%llu\n",
-            o->id.token,o->id.boot,ms,o->session.groups.cpu_pct,(unsigned long long)stat.nr_periods,
+    fprintf(stderr,"STOCK_CFS_SAMPLE token=%s boot=%s mono_ms=%llu valid=1 quota_pct=%u period_us=%ld nr_periods=%llu nr_throttled=%llu throttled_time_ns=%llu\n",
+            o->id.token,o->id.boot,ms,o->session.groups.cpu_pct,o->session.groups.cpu_period_us,(unsigned long long)stat.nr_periods,
             (unsigned long long)stat.nr_throttled,(unsigned long long)stat.throttled_time);
 }
 static void qualification_sample(struct owner *o,const struct oneios_thermal_sample *s,int severity)
@@ -419,6 +419,13 @@ static void nap(void)
 static int drive(struct owner *o,unsigned pct)
 {
     if(oneios_stock_session_prepare(&o->session,&o->id,pct))return -EPERM;
+    /* Stock UI only: no change to startup-v1 or thermal policy. The owned
+     * groups are still empty, before any worker can join. */
+    if(!o->startup_only){
+        if(pct!=10||oneios_owned_groups_prepare_ui_latency(&o->session.groups))return -EPERM;
+        fprintf(stderr,"STOCK_UI_CPU_PERIOD_US=%ld QUOTA_PCT=%u TOKEN=%s BOOT=%s\n",
+            o->session.groups.cpu_period_us,pct,o->id.token,o->id.boot);
+    }
     o->setup=(struct oneios_thermal_policy){.freq_pct=100,.floor_pct=100,.cpu_pct=pct};
     if(xh_stock_reader_raw(&o->raw,&o->session.raw)||
        xh_stock_reader_native(&o->native,&o->id,oneios_stock_hal_read))return -EIO;

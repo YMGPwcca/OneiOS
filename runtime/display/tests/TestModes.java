@@ -17,6 +17,8 @@ public final class TestModes {
         check(p != null && p[3] == 1440 && p[4] == 3120 && p[5] == 120 && p[6] == 2, "the native mode at 120 Hz, by id");
         p = OneiOSDisplay.pick(ids, w, h, hz, 3);
         check(p != null && p[0] == 1440 && p[1] == 3120 && p[2] == 120 && p[6] == 2, "active at 24 Hz: same size, the 120 Hz mode");
+        check(p[7] == 24, "active peak distinct from supported maximum");
+        check(OneiOSDisplay.stockLayerVote(120) == 60 && OneiOSDisplay.stockLayerVote(30) == 30, "stock votes configured guest cadence, never forces panel rate");
         check(OneiOSDisplay.pick(ids, w, h, hz, 9) == null, "no active mode");
         p = OneiOSDisplay.pick(new int[]{4}, new int[]{1080}, new int[]{2340}, new int[]{60}, 4);
         check(p != null && p[3] == 1080 && p[4] == 2340 && p[5] == 60 && p[6] == 4, "one mode is its own native");
