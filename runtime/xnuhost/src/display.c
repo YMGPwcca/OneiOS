@@ -181,10 +181,104 @@ static int shm_frame(void)
 #if defined(__linux__) && __has_include(<drm/drm.h>)
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
+#include "drm_mailbox.h"
 static int drm_fd = -1;
-static uint32_t drm_fb;
-static uint8_t *drm_map;
-static unsigned drm_w, drm_h, drm_stride;
+static uint32_t drm_crtc;
+static unsigned drm_w, drm_h, drm_hz;
+static struct { uint32_t fb, handle, stride; size_t size; uint8_t *map; } drm_slot[XHD_DRM_SLOTS];
+static struct xh_drm_mailbox drm_box = {.front=0,.flip=-1,.ready=-1};
+static pthread_mutex_t drm_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t drm_changed = PTHREAD_COND_INITIALIZER;
+static pthread_t drm_thread;
+static bool drm_started, drm_stop;
+
+static void drm_destroy(void) {
+  if (drm_fd < 0) return;
+  pthread_mutex_lock(&drm_lock);
+  drm_stop = true;
+  pthread_cond_broadcast(&drm_changed);
+  pthread_mutex_unlock(&drm_lock);
+  if (drm_started) { pthread_join(drm_thread, NULL); drm_started = false; }
+  // No worker or producer can access mappings after drm_stop is published.
+  // Closing the DRM file releases its FBs and GEM handles; no scanout reuse.
+  for (unsigned i=0; i<XHD_DRM_SLOTS; ++i) {
+    if (drm_slot[i].map) munmap(drm_slot[i].map, drm_slot[i].size);
+    drm_slot[i].map = NULL;
+  }
+  ioctl(drm_fd, DRM_IOCTL_DROP_MASTER, 0);
+  close(drm_fd); drm_fd=-1;
+}
+
+static bool drm_flip_event(uint64_t seq) {
+  // The page-flip ioctl only queues a swap; its event is the release of the
+  // previous front buffer. No guess from wall time. A bad/stale event faults.
+  uint64_t start = display_mono_ns();
+  if (!start) return false;
+  while (display_mono_ns() - start < UINT64_C(500000000)) {
+    struct pollfd p = {.fd=drm_fd,.events=POLLIN};
+    int n=poll(&p,1,50);
+    if (n<0 && errno==EINTR) continue;
+    if (n<0 || (p.revents & (POLLERR|POLLHUP|POLLNVAL))) return false;
+    if (!(p.revents & POLLIN)) continue;
+    uint8_t bytes[4096];
+    ssize_t got=read(drm_fd,bytes,sizeof bytes);
+    if (got<0 && (errno==EINTR || errno==EAGAIN)) continue;
+    if (got<=0) return false;
+    size_t at=0;
+    while (at+(size_t)sizeof(struct drm_event)<=(size_t)got) {
+      struct drm_event event;
+      memcpy(&event,bytes+at,sizeof event);
+      if (event.length<sizeof event || event.length>(size_t)got-at) return false;
+      if (event.type==DRM_EVENT_FLIP_COMPLETE) {
+        struct drm_event_vblank flip;
+        if (event.length<sizeof flip) return false;
+        memcpy(&flip,bytes+at,sizeof flip);
+        return flip.user_data==seq;
+      }
+      at+=event.length;
+    }
+    if (at!=(size_t)got) return false;
+  }
+  return false;
+}
+static void *drm_present_main(void *unused) {
+  (void)unused;
+  pthread_mutex_lock(&drm_lock);
+  while (!drm_stop && !drm_box.fault) {
+    while (!drm_stop && !drm_box.fault && drm_box.ready<0)
+      pthread_cond_wait(&drm_changed,&drm_lock);
+    if (drm_stop || drm_box.fault) break;
+    uint64_t seq=xh_drm_submit(&drm_box);
+    if (!seq) { drm_box.fault=true; break; }
+    uint32_t fb=drm_slot[drm_box.flip].fb;
+    pthread_mutex_unlock(&drm_lock);
+    struct drm_mode_crtc_page_flip request = {.crtc_id=drm_crtc,.fb_id=fb,
+        .flags=DRM_MODE_PAGE_FLIP_EVENT,.user_data=seq};
+    bool ok=!ioctl(drm_fd,DRM_IOCTL_MODE_PAGE_FLIP,&request) && drm_flip_event(seq);
+    pthread_mutex_lock(&drm_lock);
+    if (!ok || !xh_drm_complete(&drm_box,seq)) {
+      drm_box.fault=true;
+      LOGE("display: DRM flip failed or timed out; mailbox stopped (no front buffer reuse)");
+    }
+  }
+  pthread_mutex_unlock(&drm_lock);
+  return NULL;
+}
+static int drm_allocate_slot(unsigned i, unsigned width, unsigned height) {
+  struct drm_mode_create_dumb dumb={.width=width,.height=height,.bpp=32};
+  if (ioctl(drm_fd,DRM_IOCTL_MODE_CREATE_DUMB,&dumb)) return -1;
+  if (!dumb.size || dumb.size>SIZE_MAX || dumb.pitch<(uint64_t)width*4 ||
+      (uint64_t)dumb.pitch*height>dumb.size) return -1;
+  struct drm_mode_fb_cmd fb={.width=width,.height=height,.pitch=dumb.pitch,.bpp=32,.depth=24,.handle=dumb.handle};
+  struct drm_mode_map_dumb map={.handle=dumb.handle};
+  if (ioctl(drm_fd,DRM_IOCTL_MODE_ADDFB,&fb) || ioctl(drm_fd,DRM_IOCTL_MODE_MAP_DUMB,&map)) return -1;
+  void *pixels=mmap(NULL,(size_t)dumb.size,PROT_READ|PROT_WRITE,MAP_SHARED,drm_fd,(off_t)map.offset);
+  if (pixels==MAP_FAILED) return -1;
+  drm_slot[i].fb=fb.fb_id; drm_slot[i].handle=dumb.handle;
+  drm_slot[i].stride=dumb.pitch; drm_slot[i].size=(size_t)dumb.size; drm_slot[i].map=pixels;
+  memset(pixels,0,(size_t)dumb.size);
+  return 0;
+}
 
 // The panel's largest mode, without taking the display: the modes of the connected built-in panel's connector are
 // read (no DRM master is needed for that, and nothing is set). Only a fallback in a session: this list need not
@@ -216,7 +310,7 @@ static bool panel_native(xh_panel_mode *native)
 
 static int drm_init(void)
 {
-  drm_fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+  drm_fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC | O_NONBLOCK);
   if (drm_fd < 0) { LOGE("display: /dev/dri/card0: %s", strerror(errno)); return -1; }
   if (ioctl(drm_fd, DRM_IOCTL_SET_MASTER, 0)) { LOGE("display: not the DRM master (is surfaceflinger's composer still running?): %s", strerror(errno)); return -1; }
   uint32_t crtcs[16], connectors[16], encoders[16];
@@ -228,7 +322,7 @@ static int drm_init(void)
     uint32_t conn_encoders[8];
     struct drm_mode_get_connector conn = { .connector_id = connectors[i], .modes_ptr = (uintptr_t)modes, .count_modes = 32,
                                            .encoders_ptr = (uintptr_t)conn_encoders, .count_encoders = 8 };
-    if (ioctl(drm_fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) || conn.connection != 1 || conn.count_modes == 0) continue;
+    if (ioctl(drm_fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) || conn.connection != 1 || !xh_panel_connector(conn.connector_type) || !conn.count_modes || conn.count_modes > 32 || !conn.count_encoders || conn.count_encoders > 8) continue;
     struct drm_mode_modeinfo mode = modes[0];
     for (uint32_t m = 0; m < conn.count_modes && m < 32; m++) if (modes[m].type & DRM_MODE_TYPE_PREFERRED) { mode = modes[m]; break; }
     struct drm_mode_get_encoder enc = { .encoder_id = conn.encoder_id ? conn.encoder_id : conn_encoders[0] };
@@ -236,41 +330,44 @@ static int drm_init(void)
     uint32_t crtc = enc.crtc_id;
     for (uint32_t k = 0; !crtc && k < res.count_crtcs && k < 16; k++) if (enc.possible_crtcs & (1u << k)) crtc = crtcs[k];
     if (!crtc) continue;
-    struct drm_mode_create_dumb dumb = { .width = mode.hdisplay, .height = mode.vdisplay, .bpp = 32 };
-    if (ioctl(drm_fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb)) { LOGE("display: dumb buffer: %s", strerror(errno)); return -1; }
-    struct drm_mode_fb_cmd fb = { .width = dumb.width, .height = dumb.height, .pitch = dumb.pitch, .bpp = 32, .depth = 24, .handle = dumb.handle };
-    struct drm_mode_map_dumb map = { .handle = dumb.handle };
-    if (ioctl(drm_fd, DRM_IOCTL_MODE_ADDFB, &fb) || ioctl(drm_fd, DRM_IOCTL_MODE_MAP_DUMB, &map)) { LOGE("display: framebuffer: %s", strerror(errno)); return -1; }
-    drm_map = mmap(NULL, dumb.size, PROT_READ | PROT_WRITE, MAP_SHARED, drm_fd, (off_t)map.offset);
-    if (drm_map == MAP_FAILED) return -1;
-    memset(drm_map, 0, dumb.size);
-    struct drm_mode_crtc set = { .crtc_id = crtc, .fb_id = fb.fb_id, .set_connectors_ptr = (uintptr_t)&connectors[i], .count_connectors = 1,
-                                 .mode = mode, .mode_valid = 1 };
-    if (ioctl(drm_fd, DRM_IOCTL_MODE_SETCRTC, &set)) { LOGE("display: mode set %ux%u: %s", mode.hdisplay, mode.vdisplay, strerror(errno)); return -1; }
-    drm_fb = fb.fb_id; drm_w = dumb.width; drm_h = dumb.height; drm_stride = dumb.pitch;
-    LOGI("display: KMS %ux%u on connector %u, crtc %u", drm_w, drm_h, connectors[i], crtc);
+    for (unsigned slot=0;slot<XHD_DRM_SLOTS;++slot)
+      if (drm_allocate_slot(slot,mode.hdisplay,mode.vdisplay)) return -1;
+    struct drm_mode_crtc set = { .crtc_id=crtc,.fb_id=drm_slot[0].fb,.set_connectors_ptr=(uintptr_t)&connectors[i],
+                                 .count_connectors=1,.mode=mode,.mode_valid=1 };
+    if (ioctl(drm_fd,DRM_IOCTL_MODE_SETCRTC,&set)) return -1;
+    drm_crtc=crtc; drm_w=mode.hdisplay; drm_h=mode.vdisplay; drm_hz=mode.vrefresh;
+    if (pthread_create(&drm_thread,NULL,drm_present_main,NULL)) return -1;
+    drm_started=true;
+    LOGI("display: asynchronous KMS mailbox %ux%u on connector %u, crtc %u",drm_w,drm_h,connectors[i],crtc);
     return 0;
   }
   LOGE("display: no connected KMS connector");
   return -1;
 }
 
-static void drm_flush(unsigned x, unsigned y, unsigned w, unsigned h)
-{
-  // The guest frame is copied to the panel's buffer, centred if their sizes differ.
-  unsigned ox = drm_w > display.width ? (drm_w - display.width) / 2 : 0, oy = drm_h > display.height ? (drm_h - display.height) / 2 : 0;
-  for (unsigned row = y; row < y + h && row + oy < drm_h; row++) {
-    unsigned width = x + w + ox <= drm_w ? w : (x + ox < drm_w ? drm_w - x - ox : 0);
-    memcpy(drm_map + (size_t)(row + oy) * drm_stride + (size_t)(x + ox) * 4, display.pixels + (size_t)row * display.stride + (size_t)x * 4, (size_t)width * 4);
+static void drm_flush(unsigned x, unsigned y, unsigned w, unsigned h) {
+  (void)x; (void)y; (void)w; (void)h;
+  pthread_mutex_lock(&drm_lock);
+  int slot=drm_stop ? -1 : xh_drm_writable(&drm_box);
+  if (slot>=0) {
+    // One copy into a non-front, non-inflight KMS buffer. The mailbox may
+    // replace an unpublished READY image; the worker never reads the shadow.
+    unsigned width=display.width<drm_w?display.width:drm_w;
+    unsigned height=display.height<drm_h?display.height:drm_h;
+    unsigned dx=(drm_w-width)/2,dy=(drm_h-height)/2;
+    unsigned sx=(display.width-width)/2,sy=(display.height-height)/2;
+    for (unsigned row=0;row<height;++row)
+      memcpy(drm_slot[slot].map+(size_t)(dy+row)*drm_slot[slot].stride+(size_t)dx*4,
+             display.pixels+(size_t)(sy+row)*display.stride+(size_t)sx*4,(size_t)width*4);
+    if (xh_drm_publish(&drm_box,slot)) pthread_cond_signal(&drm_changed);
   }
-  struct drm_clip_rect clip = { (unsigned short)(x + ox), (unsigned short)(y + oy), (unsigned short)(x + ox + w), (unsigned short)(y + oy + h) };
-  struct drm_mode_fb_dirty_cmd dirty = { .fb_id = drm_fb, .clips_ptr = (uintptr_t)&clip, .num_clips = 1 };
-  ioctl(drm_fd, DRM_IOCTL_MODE_DIRTYFB, &dirty);    // command-mode panels need it; others ignore it
+  pthread_mutex_unlock(&drm_lock);
 }
 #else
 static int drm_init(void) { LOGE("display: built without KMS support"); return -1; }
 static void drm_flush(unsigned x, unsigned y, unsigned w, unsigned h) { (void)x; (void)y; (void)w; (void)h; }
-static unsigned drm_w, drm_h;
+static unsigned drm_w, drm_h, drm_hz;
+static void drm_destroy(void) {}
 static bool panel_native(xh_panel_mode *native) { (void)native; return false; }
 #endif
 
@@ -281,7 +378,10 @@ int xh_display_init(const xh_config *c, unsigned *width, unsigned *height, unsig
   frame_seq = 0;
   if (frame_trace_enabled)
     LOGI("display: frame-trace=1: XHDF v1/v2/v3 flush sequence and CLOCK_MONOTONIC timestamps; legacy damage prefix preserved; not panel-present timestamps");
-  if (backend == BACK_DRM && drm_init()) return -1;
+  if (backend == BACK_DRM) {
+    if (c->display_format == XH_PIXELS_RGBA16F) { LOGE("display: DRM requires 8-bit BGRX"); return -1; }
+    if (drm_init()) { LOGE("display: KMS init failed: %s",strerror(errno)); drm_destroy(); return -1; }
+  }
   if (backend == BACK_SHM && shm_listen(c)) return -1;
   // The guest's frame: what is configured, else the mode the display helper reports (surfaceflinger's, after its
   // --takeover has asked for the native one), else the largest of the built-in panel's DRM modes, else 1440x3120
@@ -290,7 +390,7 @@ int xh_display_init(const xh_config *c, unsigned *width, unsigned *height, unsig
   // Only a session reads the host's panel: a bench run's host display is somebody's monitor.
   bool session = !strcmp(c->mode, "takeover"), pinned = c->width && c->height && c->hz;
   bool reported = false, known = false;
-  if (backend == BACK_DRM) { panel = (xh_panel_mode){ drm_w, drm_h, 0 }; known = true; }
+  if (backend == BACK_DRM) { panel = (xh_panel_mode){ drm_w, drm_h, drm_hz }; known = true; }
   else if (session && !pinned) {
     reported = backend == BACK_SHM && helper_report(&panel);
     known = reported || panel_native(&panel);
@@ -555,6 +655,6 @@ void xh_display_close(void)
 {
   if (listen_fd >= 0) { close(listen_fd); unlink(socket_path); }
 #if defined(__linux__) && __has_include(<drm/drm.h>)
-  if (drm_fd >= 0) { ioctl(drm_fd, DRM_IOCTL_DROP_MASTER, 0); close(drm_fd); }
+  drm_destroy();
 #endif
 }
