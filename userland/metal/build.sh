@@ -374,6 +374,36 @@ EOF2
 # edits and ABI bridge are paired; do not link RT to our legacy frontend.
 # The pinned upstream checkout supplies the whole RT patch stack, including
 # its newer Turnip fixes. It never supplies the live switcher or kernel.
+# Host correctness audit of the exact already-built RT source. No iOS
+# plugin rebuild, phone access, cache seeding or no-op shim success claim.
+rt_audit() {
+  local saved driver
+  saved=$(realpath "${ONEIOS_RT_AUDIT_ROOT:?Set the existing isolated rt-source directory}")
+  driver=$(realpath "${ONEIOS_RT_AUDIT_DRIVER:?Set an explicit real host Vulkan driver, e.g. lavapipe}")
+  test -f "$driver"
+  test "$(git -C "$saved/upstream" rev-parse HEAD)" = d96f6b998face6e57f346bf869727047c15716ca
+  test "$(git -C "$saved/m2v-rt/src" rev-parse HEAD)" = 89fb4207967f7a354d3ae96b9d5f09d3ba852ad4
+  test "$(cat "$saved/m2v-rt/src/.oneios-rt-id")" = 8cc5824257f20e41a7aee2c28ba67668
+  test -z "${LD_PRELOAD:-}" || { echo 'RT_AUDIT=REFUSED_PRELOAD'; return 2; }
+  (
+    cd "$saved/upstream"
+    export M2V_RT_WORK="$saved/m2v-rt"
+    bash userland/metal/rt/build.sh check
+    "$M2V_RT_WORK/target/release/m2v-rt-check" "$driver" --selftest
+    "$M2V_RT_WORK/target/release/abi_smoke" "$driver"
+    if [ -n "${ONEIOS_RT_AUDIT_METALLIBS:-}" ]; then
+      local libdir
+      libdir=$(realpath "$ONEIOS_RT_AUDIT_METALLIBS")
+      mapfile -d '' -t libs < <(find "$libdir" -type f -name '*.metallib' -print0 | sort -z)
+      test "${#libs[@]}" -gt 0 && test "${#libs[@]}" -le 512
+      "$M2V_RT_WORK/target/release/m2v-rt-check" "$driver" --census "${libs[@]}"
+    else
+      echo 'RT_METALLIB_CENSUS=NOT_RUN_NO_EXACT_LOCAL_LIBRARIES'
+    fi
+  )
+  echo 'RT_HOST_CORRECTNESS_AUDIT=COMPLETED; ADRENO_AND_UI_CORRECTNESS=UNQUALIFIED'
+}
+
 rt_build() {
   local upstream=d96f6b998face6e57f346bf869727047c15716ca
   local runtime=89fb4207967f7a354d3ae96b9d5f09d3ba852ad4
@@ -458,6 +488,7 @@ say "profile $PROFILE; SDK $IOS_SDK_VERSION ($IOS_SDK); stubs $([ -f "$IOS_TBD/u
 if [ "$PROFILE" = sm8850-rt ]; then
   case "${1:-all}" in
     all) rt_build; addon; exit 0 ;;
+    audit) rt_audit; exit 0 ;;
     verify|addon) ;;
     *) echo "metal: RT supports all, verify and addon; split legacy build steps are not RT" >&2; exit 2 ;;
   esac

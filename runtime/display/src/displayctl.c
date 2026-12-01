@@ -6,6 +6,7 @@
 // The layer goes away when the socket closes; the helper is ended if it does not leave by itself.
 #define _GNU_SOURCE
 #include "xhd.h"
+#include "buffer_probe.h"
 #include <errno.h>
 #include <libgen.h>
 #include <limits.h>
@@ -86,11 +87,13 @@ static void box(uint32_t x, uint32_t y, uint32_t side)
 static int usage(void)
 {
   fprintf(stderr, "usage: displayctl test [--seconds N] [--size WxH] [--format bgrx|rgba16f] [--helper PATH] [-- helper options]\n");
+  fprintf(stderr, "       displayctl buffer-probe (no layer, no takeover)\n");
   return 2;
 }
 
 int main(int argc, char **argv)
 {
+  if (argc == 2 && !strcmp(argv[1], "buffer-probe")) return xhd_buffer_probe();
   if (argc < 2 || strcmp(argv[1], "test")) return usage();
   double seconds = 5;
   char helper[PATH_MAX] = "";

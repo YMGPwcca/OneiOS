@@ -30,9 +30,9 @@ DISPLAY_LIBS := -landroid -lnativewindow -lm
 $(A)/liboneios-display.so: src/jni.c src/xhd.c src/frame_perf.c src/frame_perf.h $(XHD_H)
 	@mkdir -p $(A)
 	$(ANDROID_CC) -std=gnu11 $(CFLAGS) $(WARN) -fPIC -shared -Wl,-soname,liboneios-display.so $(ANDROID_SO_LDFLAGS) src/jni.c src/xhd.c src/frame_perf.c $(DISPLAY_LIBS) -o $@
-$(A)/displayctl: src/displayctl.c src/xhd.c $(XHD_H)
+$(A)/displayctl: src/displayctl.c src/buffer_probe.c src/buffer_probe.h src/xhd.c $(XHD_H)
 	@mkdir -p $(A)
-	$(ANDROID_CC) -std=gnu11 $(CFLAGS) $(WARN) -static src/displayctl.c src/xhd.c -lm -o $@
+	$(ANDROID_CC) -std=gnu11 $(CFLAGS) $(WARN) src/displayctl.c src/buffer_probe.c src/xhd.c -landroid -lvulkan -lm -o $@
 # No android.jar: the source reaches the framework by reflection only.
 $(A)/oneios-display.dex: java/OneiOSDisplay.java
 	@[ -n "$(D8)" ] || { echo "display: no d8 (Android SDK build-tools) under $(SDK)" >&2; exit 1; }
@@ -48,18 +48,23 @@ $(H)/test_frame_perf: tests/test_frame_perf.c src/frame_perf.c src/frame_perf.h 
 	@mkdir -p $(H)
 	$(CC) -std=gnu11 -O1 -g $(WARN) -Isrc -fsanitize=address,undefined tests/test_frame_perf.c src/frame_perf.c -lm -o $@
 
-$(H)/displayctl: src/displayctl.c src/xhd.c $(XHD_H)
+$(H)/displayctl: src/displayctl.c src/buffer_probe.c src/buffer_probe.h src/xhd.c $(XHD_H)
 	@mkdir -p $(H)
-	$(CC) -std=gnu11 -O1 -g $(WARN) src/displayctl.c src/xhd.c -lm -o $@
+	$(CC) -std=gnu11 -O1 -g $(WARN) src/displayctl.c src/buffer_probe.c src/xhd.c -lm -o $@
 
 # The choice among the panel's modes is plain Java: it runs on the host's JVM.
 $(H)/modes/TestModes.class: tests/TestModes.java java/OneiOSDisplay.java
 	@mkdir -p $(H)/modes
 	$(JAVAC) --release 11 -Xlint:all -Werror -d $(H)/modes java/OneiOSDisplay.java tests/TestModes.java
 
-test: $(H)/test_display $(H)/test_frame_perf $(H)/displayctl $(H)/modes/TestModes.class
+$(H)/test_buffer_lease: tests/test_buffer_lease.c src/buffer_lease.h
+	@mkdir -p $(H)
+	$(CC) -std=c11 -O1 -g $(WARN) -Isrc -fsanitize=address,undefined tests/test_buffer_lease.c -o $@
+
+test: $(H)/test_display $(H)/test_frame_perf $(H)/displayctl $(H)/modes/TestModes.class $(H)/test_buffer_lease
 	$(H)/test_display $(H)/displayctl
 	$(H)/test_frame_perf
+	$(H)/test_buffer_lease
 	$(JAVA) -cp $(H)/modes TestModes
 
 clean:
