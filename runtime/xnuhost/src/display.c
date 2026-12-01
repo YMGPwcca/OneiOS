@@ -267,7 +267,7 @@ static void *drm_present_main(void *unused) {
 static int drm_allocate_slot(unsigned i, unsigned width, unsigned height) {
   struct drm_mode_create_dumb dumb={.width=width,.height=height,.bpp=32};
   if (ioctl(drm_fd,DRM_IOCTL_MODE_CREATE_DUMB,&dumb)) return -1;
-  if (!dumb.size || dumb.size>SIZE_MAX || dumb.pitch<(uint64_t)width*4 ||
+  if (!dumb.size || (uint64_t)(size_t)dumb.size != dumb.size || dumb.pitch<(uint64_t)width*4 ||
       (uint64_t)dumb.pitch*height>dumb.size) return -1;
   struct drm_mode_fb_cmd fb={.width=width,.height=height,.pitch=dumb.pitch,.bpp=32,.depth=24,.handle=dumb.handle};
   struct drm_mode_map_dumb map={.handle=dumb.handle};

@@ -20,6 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/statvfs.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -1834,8 +1836,44 @@ static void usb_tick(bool now, const char *when)
   if (xh_usb_poll(&usb_watch, xh_usb_bionic()) || now) LOGI("%s%s", usb_watch.line, when);
 }
 
+// Compatibility fallback for the staged root bind only. Never remount
+// Android's real /data or a caller-selected path. The switcher still runs
+// negative write probes and checks the two writable islands afterwards.
+static int stage_ro_bind(int argc, char **argv)
+{
+  if (argc != 3 || strcmp(argv[2], "/data") || geteuid() != 0) return EXIT_SETUP;
+  struct stat self_ns, init_ns, target, stage;
+  struct statvfs v;
+  if (stat("/proc/self/ns/mnt", &self_ns) || stat("/proc/1/ns/mnt", &init_ns) ||
+      (self_ns.st_dev == init_ns.st_dev && self_ns.st_ino == init_ns.st_ino) ||
+      stat("/data", &target) || stat("/proc/1/root/data/local/tmp/oneios", &stage) ||
+      target.st_dev != stage.st_dev || target.st_ino != stage.st_ino ||
+      target.st_uid != 0 || (target.st_mode & 0022) || statvfs("/data", &v)) {
+    fprintf(stderr,"ro-bind: not the private staged root\n"); return EXIT_SETUP;
+  }
+  unsigned long flags=MS_REMOUNT | MS_BIND | MS_RDONLY;
+  if (v.f_flag & ST_NOSUID) flags |= MS_NOSUID;
+#ifdef ST_NODEV
+  if (v.f_flag & ST_NODEV) flags |= MS_NODEV;
+#endif
+#ifdef ST_NOEXEC
+  if (v.f_flag & ST_NOEXEC) flags |= MS_NOEXEC;
+#endif
+  if (mount(NULL,"/data",NULL,flags,NULL) || statvfs("/data",&v) || !(v.f_flag & ST_RDONLY)) {
+    fprintf(stderr,"ro-bind: remount failed: %s\n",strerror(errno)); return EXIT_SETUP;
+  }
+  return 0;
+}
+
+static int setup_failed(void)
+{
+  LOGI("exit %d", EXIT_SETUP);
+  return EXIT_SETUP;
+}
+
 int main(int argc, char **argv)
 {
+  if (argc > 1 && !strcmp(argv[1],"--ro-bind")) return stage_ro_bind(argc,argv);
   start_argv = argv;
 #if defined(__ANDROID__) && defined(__aarch64__)
   // Before any thread exists: bionic gives each new thread of a program with target SDK >= 31 its own
@@ -1845,7 +1883,7 @@ int main(int argc, char **argv)
   xh_config_defaults(&config);
   if (xh_config_args(&config, argc, argv) || xh_config_finish(&config)) return EXIT_SETUP;
   xh_log_open(NULL, config.log_level);
-  if (stock_boot_parse()) { LOGE("stock controller: inherited startup contract refused"); return EXIT_SETUP; }
+  if (stock_boot_parse()) { LOGE("stock controller: inherited startup contract refused"); return setup_failed(); }
   LOGI("xnuhost: session ABI %d, mode %s, pid %d", config.session_abi, config.mode, getpid());
   host_facts();
   if (!config.selftest) ram_choice_log();
@@ -1875,10 +1913,10 @@ int main(int argc, char **argv)
     char pid[32];snprintf(pid,sizeof pid,"%d\n",getpid());
     session_file("xnuhost.pid",pid);
   }
-  if(stock_setup_checkpoint(XHQS_SETUP_RAM))return EXIT_SETUP;
+  if(stock_setup_checkpoint(XHQS_SETUP_RAM))return setup_failed();
   xh_mem_map_limit();
-  if (xh_mem_create(config.ram_bytes)) return EXIT_SETUP;
-  if (config.tasks && xh_tasks_init(&config)) return EXIT_SETUP;
+  if (xh_mem_create(config.ram_bytes)) return setup_failed();
+  if (config.tasks && xh_tasks_init(&config)) return setup_failed();
 
   // Signals: the main thread waits for the stop signals; every thread started from here on
   // inherits them blocked. vCPU threads open the ones they take themselves.
@@ -1894,10 +1932,10 @@ int main(int argc, char **argv)
     snprintf(pid, sizeof pid, "%d\n", getpid());
     session_file("xnuhost.pid", pid);
   }
-  if(stock_setup_checkpoint(XHQS_SETUP_DISPLAY))return EXIT_SETUP;
-  if (xh_display_init(&config, &fb_width, &fb_height, &fb_hz)) return EXIT_SETUP;
+  if(stock_setup_checkpoint(XHQS_SETUP_DISPLAY))return setup_failed();
+  if (xh_display_init(&config, &fb_width, &fb_height, &fb_hz)) return setup_failed();
   // The display driver's scale and refresh rate go on the kernel's command line (a value given there stays).
-  if (xh_display_boot_args(config.boot_args, sizeof config.boot_args, config.scale, fb_hz, config.display_format)) { LOGE("no room in the boot arguments for the display's switches"); return EXIT_SETUP; }
+  if (xh_display_boot_args(config.boot_args, sizeof config.boot_args, config.scale, fb_hz, config.display_format)) { LOGE("no room in the boot arguments for the display's switches"); return setup_failed(); }
   // 24A446's bluetoothd with the virtual machine hidden takes its chip path and dies (SIGSEGV at 0x350) in a loop that
   // launchd then throttles for 1200 s (phone and PC, 2026-11-14; docs/hardware.md 4): said, not changed. [I] Its chip
   // factory finds no chip for transport-encoding 1 outside a VM (only transport 9 or a product of its table gives one),
@@ -1911,7 +1949,7 @@ int main(int argc, char **argv)
     LOGE("boot arguments: bt-transport-override=10 gives bluetoothd its own simulated controller, in its own process: "
          "nothing reaches the phone's controller (docs/hardware.md 4); take it out");
   xh_perf_init(&config);
-  if (boot()) { stock_boot_shutdown(); xh_tasks_shutdown(); return EXIT_SETUP; }
+  if (boot()) { stock_boot_shutdown(); xh_tasks_shutdown(); return setup_failed(); }
 
   sigset_t waited;
   sigemptyset(&waited);
