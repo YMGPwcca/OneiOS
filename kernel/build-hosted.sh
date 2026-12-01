@@ -64,6 +64,9 @@ export ONEIOS_REPO=$ROOT
 rm -rf "$DEVICE"; mkdir -p "$DEVICE"
 git -C "$ROOT" archive HEAD kernel/device | tar -x -C "$DEVICE" --strip-components=2
 cp "$ROOT/kernel/device/configs/oneios_hosted_defconfig" "$DEVICE/configs/"
+# Never bind the original classes of a different build.
+sed_i "s#^os_profile = \".*\"#os_profile = \"$OS_PROFILE\"#" "$DEVICE/board.toml"
+grep -Fqx "os_profile = \"$OS_PROFILE\"" "$DEVICE/board.toml" || { echo "build-hosted: profile mismatch" >&2; exit 1; }
 sed_i "s#^\.\./\.\./\.\./\.\./external/#$ROOT/external/#" "$DEVICE/patches/xnu-12377/series"
 python3 -I - "$DEVICE/board.toml" "${HOSTED_SERIES:-$ROOT/kernel/patches/oneios-hosted/series}" <<'PY'
 import re, sys

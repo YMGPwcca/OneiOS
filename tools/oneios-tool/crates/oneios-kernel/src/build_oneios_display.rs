@@ -302,7 +302,7 @@ pub fn main() -> Result<()> {
     let display = ctx.repo.join("external/NativeMobileDisplay");
     let package = ctx.repo.join("external/UniXNU-droidvm/package");
     let adreno = ctx.repo.join("external/NativeAdreno");
-    let abi_path = here.join("legacy-display-24A446-v54.json");
+    let abi_path = ctx.layout(&here, "legacy-display")?;
     let out = ctx.tree.join("build/native-legacy-display");
     let sources = [display.join("NativeLegacyDisplay.cpp"), display.join("NativeLegacyRequest.h"), display.join("NativeGOPPresenter.cpp"),
                    display.join("NativeGOPWire.h"), display.join("NativeHalfCodes.h"), package.join("LegacyDisplayProbe.cpp"),

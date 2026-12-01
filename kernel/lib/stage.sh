@@ -4,7 +4,12 @@
 . "$ROOT/kernel/pins.sh"
 UNIXNU=$ROOT/external/Droid-VM-UniXNU
 DEVICE=$ROOT/kernel/device
-OS_PROFILE=ios-27.0.1-24A446
+OS_PROFILE=${ONEIOS_OS_PROFILE:-ios-27.0.1-24A446}
+case "$OS_PROFILE" in
+  ios-27.0.1-24A446|ios-27.2.1-24B156) ;;
+  *) echo "stage: unsupported OS profile $OS_PROFILE" >&2; exit 1 ;;
+esac
+[ -f "$ROOT/kernel/unixnu/profiles/os/$OS_PROFILE/profile.toml" ] || { echo "stage: profile missing" >&2; exit 1; }
 UNIXNU_OUT_DIR=${KERNEL_OUT:-$ROOT/out/kernel}/unixnu
 CONFIG_NAME=${KERNEL_DEFCONFIG:-oneios_defconfig}
 TREE=$UNIXNU_OUT_DIR/oneios/$OS_PROFILE/${CONFIG_NAME%_defconfig}/tree

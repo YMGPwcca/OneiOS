@@ -12,10 +12,16 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 HERE=$ROOT/kernel/prelink
-BUILD=24A446
+BUILD=${BUILD:-24A446}
+case "$BUILD" in
+  24A446) OS_PROFILE=ios-27.0.1-24A446 ;;
+  24B156) OS_PROFILE=ios-27.2.1-24B156
+    [ -n "${KERNEL:-}" ] || { echo "prelink: KERNEL must explicitly name the 24B156 hosted build" >&2; exit 1; } ;;
+  *) echo "prelink: unsupported build $BUILD" >&2; exit 1 ;;
+esac
 KERNEL=${KERNEL:-$ROOT/out/kernel/current-hosted/xnu.macho}
 CACHE=${KERNELCACHE:-$ROOT/out/kernel-inputs/$BUILD/kernelcache.macho}
-PROFILE=$ROOT/kernel/unixnu/profiles/os/ios-27.0.1-$BUILD/profile.toml
+PROFILE=$ROOT/kernel/unixnu/profiles/os/$OS_PROFILE/profile.toml
 REVIEWED=$HERE/reviewed-$BUILD-v54.json
 # The known-good pairs and the stub list (the audit step checks the collection against both; README "Known-good pairs").
 PAIRS=$HERE/pairs-$BUILD.json

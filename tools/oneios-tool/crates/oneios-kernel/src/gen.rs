@@ -52,6 +52,16 @@ impl Ctx {
         Ok(Ctx { name, tree, repo, repo_from_env: from_env.is_some(), records })
     }
 
+    /// Select the ABI record using the board's actual build, not a global default.
+    pub fn layout(&self, dir: &Path, stem: &str) -> Result<PathBuf> {
+        let device = env("UNIXNU_DEVICE").ok_or_else(|| anyhow!("{}: UNIXNU_DEVICE not set", self.name))?;
+        let board = std::fs::read_to_string(Path::new(&device).join("board.toml"))?;
+        let build = os_build(&board)?;
+        let path = dir.join(format!("{stem}-{build}-v54.json"));
+        if !path.is_file() { bail!("{}: missing ABI record {}", self.name, path.display()); }
+        Ok(path)
+    }
+
     /// `drivers.record(RECORDS, drivers.RECORDS[universe])`.
     pub fn record(&self, universe: &str) -> Result<Record> {
         drivers_build::record(&self.records, drivers_build::record_name(universe))
@@ -68,6 +78,33 @@ impl Ctx {
             Ok(rel) => Ok(s(rel)),
             Err(_) => bail!("{}: {} is not under {}", self.name, path.display(), self.repo.display()),
         }
+    }
+}
+
+/// Resolve only the two reviewed iPhone18,2 profile names; no implicit fallback.
+pub fn os_build(board: &str) -> Result<&'static str> {
+    let mut profiles = board.lines().filter_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "os_profile").then_some(value.trim())
+    });
+    let profile = profiles.next().ok_or_else(|| anyhow!("board has no os_profile"))?;
+    if profiles.next().is_some() { bail!("board has duplicate os_profile"); }
+    match profile {
+        "\"ios-27.0.1-24A446\"" => Ok("24A446"),
+        "\"ios-27.2.1-24B156\"" => Ok("24B156"),
+        _ => bail!("unsupported os_profile {profile}"),
+    }
+}
+
+#[cfg(test)]
+mod os_profile_tests {
+    use super::os_build;
+    #[test]
+    fn exact_board_build() {
+        assert_eq!(os_build("os_profile = \"ios-27.0.1-24A446\"").unwrap(), "24A446");
+        assert_eq!(os_build("os_profile = \"ios-27.2.1-24B156\"").unwrap(), "24B156");
+        assert!(os_build("os_profile = \"other-24B156\"").is_err());
+        assert!(os_build("").is_err());
     }
 }
 
