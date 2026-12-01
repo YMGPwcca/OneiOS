@@ -4,56 +4,54 @@ Branch in both repositories: `port/sm8850-upstream-20261202`.
 
 Base OneiOS: `07c9b94932908d254e680149a3fb7f9d85b5e76c` (feat/sm8850-cpu-hotpath).
 Base OneOS: `8f94b9ad893a6ee9953130f30f118f56daa8bc29` (feat/sm8850-cpu-hotpath).
-Port OneOS gitlink: `2633432d5e57abcc40205f12f95c1c201fb87cd5`.
+Port OneOS gitlink: `7ab551c0734b016692a59e60ff4d57102da2c9bb`.
+Isolated Rust upstream gitlink: `293a8faf573b379afbdd5b186c56d3b56600b3d6`.
 
-This is source work only. No build, host test, GitHub Actions run, deployment, live experiment or 60 FPS qualification was performed. The operator runs CI locally in WSL. Keep the stock-session admission rules, Prime-first configuration, adaptive thermal targets and quiesce/recovery gates; do not use the branch as proof of a safe live candidate. The new Metal source pin invalidates any qualification based on the old exact bundle hashes.
+Source-only work. No build, tests, Actions, deployment or physical performance qualification was run by the author.
+C XNUHost and the SM8850 stock admission/quiescence/thermal policy remain the default. The Rust
+candidate is independently pinned and built, not a replacement for the C runtime, and its native
+VM, HAL and codec paths must not be described as C-native ports. New Metal bundles and the 24B156
+image require fresh qualification; no existing live admission digest has been changed.
 
 ## Scope ledger
 
-"Source" means implementation committed, not validated. "Partial" means the named implementation is committed but the rest is still open. "Inherited" means code already exists or is in the pinned dependency, not an independently qualified port.
-
-| ID | Status | Source and disposition |
+| ID | Status | Implementation |
 |---|---|---|
-| GPU-01 | Source | 86a935b: A8xx bindless invalidation, interactive and RT candidate sources. Baseline unchanged. |
-| GPU-02 | Partial | 0535291: coherent imports, batch unbind and ordered KGSL teardown. Remaining parent Rust-specific fence/DRM shutdown paths need C lifecycle review. |
-| GPU-03 | Source | c2ce78a: warm governor retry without changing physical ratio, fake-policy test. |
-| OS-01 | Partial | OneOS 1a471f2, 61960d8: returning state and tests; 2633432: fork APK release checks, exact URL and checksum. Runtime/kernel atomic update/config compatibility still open. |
-| OS-02 | Partial | OneOS b34e40c USB debounce and 27ad6a1 exit/fatal parser. Parent mount layout fallback and producer exit records not ported. |
-| DISP-01 | Source | c64d733, 3755eca: opt-in triple AHB with per-slot damage, 8-bit path only. |
-| DISP-02 | Source | c64d733, 3755eca: completion IDs, release fences, fail-closed ambiguity, wait for in-flight completion before park. |
-| DISP-03 | Partial | AHB asynchronous transactions; raw DRM asynchronous mailbox not ported. Do not change stock display ownership. |
-| DISP-04 | Source | a199e3f, 0989979: guest display alignment and in-flight completion sleep guard. |
-| CPU-01 | Inherited / partial | Existing 0045, 0080, 0081, 0082, 0084, 0087 cover pmap lock, shared-region protection/fanout, refmod and contiguous fill. Not a claim of exact Rust host shared-region optimization equivalence. |
-| CPU-02 | Open | Parent Rust task-trim pressure mechanism does not map directly to C task lifetime. Do not add an unqualified reclaim loop. |
-| CPU-03 | Partial | 0813c25 media event wakeups; existing timer_program.h coalesces earlier wake and rearms. Other parent monitoring work needs owner-aware review. |
-| METAL-01 | Inherited / partial | RT snapshot dd438690 contains prewarm/cache work from cc997bd and prior RT sources; no independent acceptance or default enablement here. |
-| METAL-02 | Source | 86a935b: texture prefetch patch for interactive profile, updated RT snapshot. |
-| DISP-05 | Open | AHB still copies XHD shadow; existing buffer_probe/buffer_lease do not implement production zero-copy. |
-| MEDIA-01 | Open | 0813c25 improves encoder worker; hardware decoder is not implemented by this change. |
-| HAL-01 | Open | Additional motion and HAL work not ported. |
-| NET-01 | Partial | 45ddbe4: UDP_L4 GRO segmentation IPv4/IPv6 and tests; AirDrop/AWDL remains open. |
-| TOOL-01 | Partial | Fork APK updater in OneOS; Studio not integrated. |
-| VM-01 | Open | Native EL1/KVM/Gunyah upstream uses different VMM/bridge ABI; no production port. |
-| OS-03 | Open | iOS 27.2.1 (24B156) needs exact hosted ABI/prelink profiles and fresh admission. No kernel/image version switch; other upstream Android changes not bulk merged. |
+| GPU-01 | C/direct source | 86a935b: A8xx bindless invalidation and updated RT snapshot. |
+| GPU-02 | C/direct source | 0535291 KGSL coherence/teardown; 172509d context-first reset and slow resource ordering; c7b2540 regression. Existing fence refusal accounting retained. |
+| GPU-03 | C/direct source | c2ce78a adaptive warm governor. |
+| OS-01 | Partial | OneOS 1a471f2,61960d8 returning-state fixes; 2633432,70ea650 fork APK/runtime release validation; 880b83e,70ea650 rollback journal for runtime/image activation. Parent standalone atomic kernel update and mutable config UI remain unported; use full verified restaging. |
+| OS-02 | C/direct source, limited | OneOS b34e40c USB debounce and 27ad6a1 exit/fatal parser; b6cb33b,7ab551c exact staged-root remount fallback and setup exit logging. No supervising PID added, so a SIGKILL cannot be reported by the killed process. |
+| DISP-01 | C/direct source | c64d733,3755eca opt-in AHB triple buffers, per-slot damage, 8-bit. |
+| DISP-02 | C/direct source | c64d733,3755eca transaction/release fence and quiescence. |
+| DISP-03 | C/direct source | f072c9d raw DRM mailbox, page-flip worker and shutdown. |
+| DISP-04 | Direct source | a199e3f,0989979 display alignment/completion fix. |
+| CPU-01 | Local equivalent | Existing 0045,0080,0081,0082,0084,0087; 0084 already ports selected upstream 0101 permission/refmod fast paths. Do not overlay upstream presence bit clearing onto deferred C ACK ordering. |
+| CPU-02 | C/bench source | e0e53b5 idle task trim, bounded batches, pressure hysteresis, lifetime pin and unmap barrier; opt-in bench only. |
+| CPU-03 | Partial | 0813c25 media event wakeups and existing timer_program.h. Upstream property waiter available in isolated Rust lane; not installed as stock takeover controller. |
+| METAL-01 | Dependency source | RT snapshot dd438690 contains prewarm/cache work. No independent acceptance. |
+| METAL-02 | Direct source | 86a935b texture prefetch/bindless and RT snapshot. |
+| DISP-05 | Open | No complete producer-dma-buf-to-AHB zero-copy path in this port or the examined parent display path. AHB and DRM still copy XHD shadow; buffer_probe/buffer_lease are not production zero-copy. |
+| MEDIA-01 | Isolated Rust | Pinned upstream hardware decode and codec path; C encoder remains unchanged apart from event-driven worker. |
+| HAL-01 | Isolated Rust | Pinned upstream SSC motion/ALS and additional HAL code; not wired into C runtime. |
+| NET-01 | Mixed | 45ddbe4 direct C UDP GRO; upstream AWDL/NECP/coexistence changes in isolated Rust source. |
+| TOOL-01 | Direct source / limited | 4bc99ee Studio, gated C runtime diagnostics/build actions; fork release updates in OneOS. Rust-specific mutation commands disabled on C. |
+| VM-01 | Isolated Rust | 4bc99ee pinned native EL1/KVM/Gunyah and Treble source/build lane. No C VMM or physical boot qualification. |
+| OS-03 | Partial | 25889f5,b6aa606 exact 24B156 profile, ABI/prelink records, generator selection and APFS fix. 24A446 remains default. No bulk merge of grandparent Android guest changes or 24B156 admission. |
 
-## Performance checks to prioritize
+## Local CI
 
-1. GPU policy host test, renderer patch application, KGSL fake tests and real driver coherence (when independently authorized).
-2. AHB flight/damage tests and Android NDK linkage. `ONEIOS_DISPLAY_PRESENT=ahb` is opt-in. XHD1 shadow copy remains; transaction-post statistics are not panel-presented FPS.
-3. CPU/VM counters, media worker idle wakeups, UDP GRO checksums.
-4. Metal driver-profile tests, exact runtime/translator pins and ordered patch application; record new artifact hashes.
-5. OneOS root/model tests, especially returning state, USB and admission. Do not run a live takeover from CI.
-
-Example offline test entry points from the checkout (operator only):
+Run once from a checkout of this branch in WSL:
 
 ```sh
-make -C runtime/display test
-runtime/bridges/tests/host.sh
-runtime/bridges/encoder/tests/host.sh
-(cd userland/metal && python3 -m unittest test_driver_profile)
-kernel/tests/host.sh
-JOBS=8 ./scripts/ci-local.sh test
-(cd app/app-android && ./gradlew :core:model:test :core:root:test)
+JOBS=8 bash scripts/ci-upstream-port.sh all
 ```
 
-Follow the existing local dependency and NDK setup. Host tests may skip Linux facilities unavailable in WSL (binderfs, udmabuf); do not call a skipped test a pass. No source-level claim of full seven-batch completion.
+The wrapper gathers independent C-runtime, driver-profile, hosted-generator, OneOS model/root,
+APK, Studio and isolated Rust host/build lane results under `out/ci-upstream-port/`.
+Use the already configured Android SDK/NDK, JDK 21, mksh, Rust toolchain and Linux build tools.
+The candidate submodule requires network access. Studio additionally requires its upstream GUI
+build dependencies. The native-VM preflight is not a kernel build. Actual hosted 24B156 and native
+EL1 kernels, image prelink and device compatibility remain separate owner-input checks.
+WSL may not expose binderfs or udmabuf; a skipped test does not qualify that capability.
+No script here starts a live session or claims 60 FPS. Do not merge as qualified based on source work alone.
