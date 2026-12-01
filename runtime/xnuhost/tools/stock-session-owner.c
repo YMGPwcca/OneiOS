@@ -419,10 +419,12 @@ static void nap(void)
 static int drive(struct owner *o,unsigned pct)
 {
     if(oneios_stock_session_prepare(&o->session,&o->id,pct))return -EPERM;
-    /* Stock UI only: no change to startup-v1 or thermal policy. The owned
-     * groups are still empty, before any worker can join. */
+    /* Keep the qualified 20ms refill interval. The December 1 10ms
+     * candidate improved cadence but regressed boot/interaction and did
+     * not establish clean owner return. Keep its leaf API/tests for
+     * isolated future experiments; do not select it in stock UI. */
     if(!o->startup_only){
-        if(pct!=10||oneios_owned_groups_prepare_ui_latency(&o->session.groups))return -EPERM;
+        if(o->session.groups.cpu_period_us!=20000)return -EPERM;
         fprintf(stderr,"STOCK_UI_CPU_PERIOD_US=%ld QUOTA_PCT=%u TOKEN=%s BOOT=%s\n",
             o->session.groups.cpu_period_us,pct,o->id.token,o->id.boot);
     }
