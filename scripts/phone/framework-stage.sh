@@ -169,7 +169,7 @@ install_stage() {
 
 case "$operation" in
     install|upgrade) install_stage; exit ;;
-    probe|prepare|rearm-data|upgrade-runtime|upgrade-stock-runtime|refresh-stock-runtime|refresh-stock-display|upgrade-kernel|upgrade-driver|prune-retired-data) ;;
+    probe|prepare|rearm-data|upgrade-runtime|upgrade-stock-runtime|refresh-stock-runtime|refresh-stock-display|refresh-stock-ui|upgrade-kernel|upgrade-driver|prune-retired-data) ;;
     *) fail "unknown staging operation" ;;
 esac
 
@@ -183,6 +183,11 @@ upgrade_native_runtime() {
     stock_runtime=0
     stock_refresh=0
     display_refresh=0
+    ui_refresh=0
+    if [ "$operation" = refresh-stock-ui ]; then
+        ui_refresh=1
+        operation=refresh-stock-runtime
+    fi
     if [ "$operation" = refresh-stock-display ]; then
         display_refresh=1
         operation=refresh-stock-runtime
@@ -265,6 +270,7 @@ upgrade_native_runtime() {
         elif [ "$stock_refresh" = 1 ]; then
             case "$name" in
                 xnuhost|oneios-stock-session) ;;
+                oneios-display.dex) [ "$ui_refresh" = 1 ] || source="$old" ;;
                 *) source="$old" ;;
             esac
         fi
@@ -325,7 +331,8 @@ upgrade_native_runtime() {
 }
 # END SM8850_NATIVE_RUNTIME_UPGRADE
 if [ "$operation" = upgrade-runtime ] || [ "$operation" = upgrade-stock-runtime ] ||
-   [ "$operation" = refresh-stock-runtime ] || [ "$operation" = refresh-stock-display ]; then
+   [ "$operation" = refresh-stock-runtime ] || [ "$operation" = refresh-stock-display ] ||
+   [ "$operation" = refresh-stock-ui ]; then
     upgrade_native_runtime
     exit 0
 fi

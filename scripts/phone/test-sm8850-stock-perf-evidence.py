@@ -40,7 +40,7 @@ class Tests(unittest.TestCase):
         r=present(low+low,META,{})
         self.assertEqual(r["refresh_gate"],"LOW_OR_MIXED")
         self.assertEqual(r["refresh_periods_ns"],{33333328:2})
-        self.assertEqual(r["frame_ready_to_present"]["gaps"],2)
+        self.assertEqual(r["frame_ready_to_present"]["samples"],2)
         self.assertEqual(present(sf(rows,rc=1),META,{})["refresh_gate"],"UNAVAILABLE")
         self.assertEqual(present(sf(rows),META,{})["refresh_gate"],"OBSERVED_AT_LEAST_60_CLASS")
         host=("[ 12.000] guest     sheng-exit: chronod[85] status 0x6 reason ns 2 code 0x6: (no description)\n"

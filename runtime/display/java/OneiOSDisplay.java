@@ -287,10 +287,9 @@ public final class OneiOSDisplay {
             if (token == null || mode == null || count != 1)
                 throw new IllegalStateException("STOCK_PANEL_HANDOFF=REFUSED ambiguous or unavailable physical display");
             stockPanelPowerOn(token, count);
-            Object[] after = display();
-            if ((Integer) after[2] != 1 || !after[0].equals(physicalId))
-                throw new IllegalStateException("STOCK_PANEL_HANDOFF=REFUSED changed physical display");
-            mode = mode((Long) after[0], after[1]);
+            // Reuse the verified physical ID/token. Recreating DisplayControl's
+            // class loader could try to load android_servers a second time.
+            mode = mode(physicalId, token);
             log("STOCK_PANEL_ACTIVE_MODE_PEAK_HZ=" + mode[7] + " SUPPORTED_MAX_HZ=" + mode[2]
                 + " meaning=mode_metadata_not_measured_refresh");
         }

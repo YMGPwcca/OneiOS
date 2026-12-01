@@ -151,7 +151,11 @@ def present(log, meta, touch):
     return {"layer":layer,"snapshots":snapshots,"invalid_snapshots":invalid,
             "refresh_periods_ns":dict(sorted(periods.items())), "refresh_gate":refresh,
             "low_refresh_snapshots":low,
-            "frame_ready_to_present":stats(list(ready_delays.values())),
+            "frame_ready_to_present":{
+                "samples":len(ready_delays),
+                **{f"p{q}_ms":percentile(list(ready_delays.values()), q)/1e6 if ready_delays else None
+                   for q in (50,95,99)},
+                "max_ms":max(ready_delays.values())/1e6 if ready_delays else None},
             "all_observed":stats(list(intervals.values())),"manual_span_active_gap_proxy":stats(short),
             "status":"COMPOSITOR_PRESENT_TIMESTAMPS_PARTIAL" if intervals else "UNAVAILABLE",
             "scope":"exact-layer SF FrameTracker history; incomplete coverage, no optical measurement or unique rendered-frame proof"}
