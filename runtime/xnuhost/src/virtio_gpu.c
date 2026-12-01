@@ -78,6 +78,7 @@ typedef struct {
   uint64_t size, serial;
   gpu_entry *entries;
   unsigned nentries;
+  bool slow_used;                 // sticky until this resource is destroyed
   bool scanout_compacted;          // CPU scanout only, not the backend's import list
 } blob;
 
@@ -639,6 +640,7 @@ static uint32_t command3d(gpu_state *g, const gpu_hdr *h, const uint8_t *body, s
     int r = b && (host || (a[2] & XH_GPU_BLOB_FLAG_GUEST_HANDLE)) ? b->create_blob(b, host ? h->ctx : 0, a[0], a[1], a[2], wide[0], wide[1], entries, a[3]) : 0;
     if (r && host) { nb->entries = entries; blob_del(g, nb); return r == -ENOMEM ? RESP_ERR_OUT_OF_MEMORY : RESP_ERR_UNSPEC; }
     nb->ctx = host ? h->ctx : 0; nb->mem = a[1]; nb->size = wide[1]; nb->entries = entries; nb->nentries = a[3];
+    if (host) { uint32_t *slot = ctx_find(g, h->ctx); nb->slow_used = slot && !g->ctx_fast[slot - g->ctx]; }
     if (g->trace || xh_display_trace_enabled()) nb->serial = ++g->resource_serial;  // unique across ID reuse and resets
     g->blob_bytes += wide[1];
     g->blobs_made++;
@@ -666,8 +668,11 @@ static uint32_t command3d(gpu_state *g, const gpu_hdr *h, const uint8_t *body, s
   case CMD_CTX_ATTACH_RESOURCE: case CMD_CTX_DETACH_RESOURCE: {
     if (left < 4) return RESP_ERR_INVALID_PARAMETER;
     memcpy(a, body, 4);
-    if (!ctx_find(g, h->ctx)) return RESP_ERR_INVALID_CONTEXT_ID;
-    if (!blob_find(g, a[0])) return RESP_ERR_INVALID_RESOURCE_ID;
+    uint32_t *slot = ctx_find(g, h->ctx);
+    if (!slot) return RESP_ERR_INVALID_CONTEXT_ID;
+    blob *bl = blob_find(g, a[0]);
+    if (!bl) return RESP_ERR_INVALID_RESOURCE_ID;
+    if (!g->ctx_fast[slot - g->ctx]) bl->slow_used = true;
     return b->attach(b, h->ctx, a[0], h->type == CMD_CTX_ATTACH_RESOURCE) ? RESP_ERR_UNSPEC : RESP_OK_NODATA;
   }
   case CMD_RESOURCE_UNREF: {
@@ -999,6 +1004,10 @@ static void teardown(gpu_state *g)
   g->scanout_resource = 0;
   g->scan.width = 0;
   if (!g->blobs) return;
+  // Context destruction drains draw contexts before imported BOs disappear.
+  for (unsigned i = 0; i < MAX_CTX; i++) if (g->ctx[i]) {
+    g->b->ctx_destroy(g->b, g->ctx[i]); g->ctx[i] = 0; g->ctx_fast[i] = false;
+  }
   for (unsigned i = 0; i < BLOB_SLOTS; i++) if (g->blobs[i].id) {
     if (g->b) g->b->unref(g->b, g->blobs[i].id);
     free(g->blobs[i].entries);
@@ -1006,7 +1015,6 @@ static void teardown(gpu_state *g)
   memset(g->blobs, 0, BLOB_SLOTS * sizeof *g->blobs);
   g->nblobs = 0;
   g->blob_bytes = 0;
-  for (unsigned i = 0; i < MAX_CTX; i++) if (g->ctx[i]) { g->b->ctx_destroy(g->b, g->ctx[i]); g->ctx[i] = 0; }
   pthread_mutex_lock(&g->pl);
   pending *list = g->fences;
   g->fences = NULL;
@@ -1170,13 +1178,39 @@ static bool peek_hdr(const xh_viov *iov, unsigned n, gpu_hdr *h)
   return at == sizeof *h;
 }
 
-// Whether a command is the slow lane's: a context's, and not the render server's. Context creation stays here (it
-// decides the lane of what follows).
-static bool slow_lane(gpu_state *g, const gpu_hdr *h)
+// Read the first body word across readable descriptors without consuming it.
+static bool peek_body_u32(const xh_viov *iov, unsigned n, uint32_t *id)
 {
-  if (!h->ctx || h->type == CMD_CTX_CREATE) return false;
-  for (unsigned i = 0; i < MAX_CTX; i++) if (g->ctx[i] == h->ctx) return !g->ctx_fast[i];
-  return false;
+  uint8_t prefix[sizeof(gpu_hdr) + sizeof(*id)];
+  size_t at = 0;
+  for (unsigned i = 0; i < n && at < sizeof prefix; i++) {
+    if (iov[i].writable) continue;
+    size_t k = iov[i].length < sizeof prefix - at ? iov[i].length : sizeof prefix - at;
+    memcpy(prefix + at, iov[i].data, k); at += k;
+  }
+  if (at != sizeof prefix) return false;
+  memcpy(id, prefix + sizeof(gpu_hdr), sizeof(*id)); return true;
+}
+
+// Context-free UNREF must not overtake a queued slow submit, attach or
+// create of the same resource. The fast lane's own resources stay fast.
+static bool slow_lane(gpu_state *g, const gpu_hdr *h, const xh_viov *iov, unsigned n)
+{
+  if (h->type == CMD_CTX_CREATE) return false;
+  uint32_t id;
+  if (!h->ctx) {
+    if (h->type != CMD_RESOURCE_UNREF || !slow_pending(g) || !peek_body_u32(iov,n,&id)) return false;
+    blob *bl = blob_find(g,id);
+    return bl ? bl->slow_used : !find(g,id);
+  }
+  uint32_t *slot = ctx_find(g,h->ctx);
+  bool slow = slot && !g->ctx_fast[slot-g->ctx];
+  if (slow && (h->type == CMD_CTX_ATTACH_RESOURCE || h->type == CMD_CTX_DETACH_RESOURCE) &&
+      peek_body_u32(iov,n,&id)) {
+    blob *bl = blob_find(g,id);
+    if (bl) bl->slow_used = true;
+  }
+  return slow;
 }
 
 static void *slow_worker(void *arg)
@@ -1246,7 +1280,7 @@ static void *worker(void *arg)
       gpu_hdr h;
       xh_gpu_lane_enter(&g->cmd, 0);
       bool current = sync_generation(g) == gen;
-      bool slow = current && peek_hdr(iov, n, &h) && slow_lane(g, &h);
+      bool slow = current && peek_hdr(iov, n, &h) && slow_lane(g, &h, iov, n);
       if (!current) {
         xh_gpu_lane_leave(&g->cmd);
         continue;
