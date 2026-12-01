@@ -23,6 +23,7 @@ umask 077
 stage="$TEST_ROOT/stage"
 incoming="$TEST_ROOT/incoming"
 TEST_UID=$(id -u)
+operation="${TEST_OPERATION:-upgrade-runtime}"
 fail() { echo "STAGING REFUSED: $*" >&2; exit 2; }
 root_dir() { [ ! -L "$1" ] && [ "$(stat -c '%u:%a' "$1")" = "$TEST_UID:700" ]; }
 hash_of() { sha256sum "$1" | cut -d' ' -f1; }
@@ -47,6 +48,7 @@ class NativeRuntimeUpgradeFixture(unittest.TestCase):
         if actual.count(needle) != 1:
             raise AssertionError("root ownership fixture predicate changed")
         actual = actual.replace(needle, '= "$TEST_UID:600:1" ]')
+        actual = actual.replace("= 0:1 ]", '= "$TEST_UID:1" ]')
         cls.script = HARNESS.replace("__UPGRADE_FUNCTION__", actual)
         cls.shells = [x for x in (shutil.which("bash"), shutil.which("sh")) if x]
 
@@ -54,7 +56,7 @@ class NativeRuntimeUpgradeFixture(unittest.TestCase):
     def digest(path):
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    def fixture(self, root):
+    def fixture(self, root, stock=False):
         stage = root / "stage"
         incoming = root / "incoming"
         for path in (stage, incoming, stage / "runtime", stage / "runtime/bin", incoming / "native"):
@@ -68,24 +70,30 @@ class NativeRuntimeUpgradeFixture(unittest.TestCase):
         (stage / "data/data.img").write_text("APFS GUEST STATE: MUST NEVER BE MODIFIED")
         old_manifest = []
         new_manifest = []
-        for name in NAMES:
+        for name in NAMES + (("oneios-stock-session", "thermalctl") if stock else ()):
             old = stage / "runtime/bin" / name
             new = incoming / "native" / name
             old.write_bytes((name + "-OLD").encode().ljust(300, b"0"))
             new.write_bytes((name + "-NEW").encode().ljust(400, b"1"))
             old.chmod(0o700 if name in ("xnuhost", "oneios-display") else 0o400)
             new.chmod(0o700)
+            if stock and name == "xnuhost":
+                new.write_bytes(b"STOCK_GUEST_START=AUTHORIZED_BY_CONTROLLER".ljust(400, b"0"))
+            if stock and name == "oneios-stock-session":
+                new.write_bytes(b"#!/bin/sh\necho SM8850_STOCK_OWNER_ABI=1\n#".ljust(400, b"0") + b"\n")
+            if stock and name in ("oneios-display", "liboneios-display.so", "thermalctl"):
+                new.write_bytes(old.read_bytes())
             old_manifest.append(f"{self.digest(old)}  bin/{name}\n")
             new_manifest.append(f"{self.digest(new)}  {name}\n")
         (stage / "runtime.sha256").write_text("".join(old_manifest))
         (incoming / "native.sha256").write_text("".join(new_manifest))
         return stage, incoming
 
-    def execute(self, root, shell):
+    def execute(self, root, shell, operation="upgrade-runtime"):
         path = root / "native-upgrade-fixture.sh"
         path.write_text(self.script)
         return subprocess.run(
-            [shell, str(path)], env={**os.environ, "TEST_ROOT": str(root)},
+            [shell, str(path)], env={**os.environ, "TEST_ROOT": str(root), "TEST_OPERATION": operation},
             capture_output=True, text=True, timeout=25
         )
 
@@ -112,6 +120,23 @@ class NativeRuntimeUpgradeFixture(unittest.TestCase):
                     self.assertEqual(old_digests[name], self.digest(backups[0] / "runtime/bin" / name))
                 self.assertEqual(4, len((stage / "runtime.sha256").read_text().splitlines()))
 
+    def test_stock_ui_refresh_preserves_three_companions_and_data(self):
+        for shell in self.shells:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                stage, incoming = self.fixture(root, stock=True)
+                names = NAMES + ("oneios-stock-session", "thermalctl")
+                before = {n: self.digest(stage / "runtime/bin" / n) for n in names}
+                expected = {n: self.digest(incoming / "native" / n) for n in names}
+                result = self.execute(root, shell, "refresh-stock-ui")
+                self.assertEqual(0, result.returncode, (result.stdout, result.stderr))
+                self.assertIn("STOCK_RUNTIME_STAGE=PASS", result.stdout)
+                self.assertEqual(expected, {n: self.digest(stage / "runtime/bin" / n) for n in names})
+                backup, = (stage / ".rollback").glob("runtime.*")
+                self.assertEqual(before, {n: self.digest(backup / "runtime/bin" / n) for n in names})
+                self.assertEqual("consumed\n", (stage / "data.consumed").read_text())
+                self.assertTrue((stage / "image.ready").is_file())
+
     def test_rejects_tampered_old_native_before_disarming_stage(self):
         for shell in self.shells:
             with self.subTest(shell=shell), tempfile.TemporaryDirectory() as tmp:
@@ -120,7 +145,7 @@ class NativeRuntimeUpgradeFixture(unittest.TestCase):
                 (stage / "runtime/bin/xnuhost").write_bytes(b"tampered")
                 result = self.execute(root, shell)
                 self.assertEqual(2, result.returncode)
-                self.assertIn("native source or installed runtime hash mismatch", result.stderr)
+                self.assertIn("old runtime integrity failure", result.stderr)
                 self.assertTrue((stage / "image.ready").exists())
                 self.assertFalse((stage / ".rollback").exists())
 
