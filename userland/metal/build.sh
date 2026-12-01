@@ -130,16 +130,20 @@ EOF
   if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/trace-turnip-init.patch" 2>/dev/null; then
     git -C "$R/.cache/mesa-work" apply "$HERE/trace-turnip-init.patch"
   fi
-  # Only the explicit experimental profile adds the rebased A8xx change.
-  # The upstream verifier checks the entire recorded sequence, including
-  # overlapping patches, before compilation. No edits to external Mesa.
-  if [ "$PROFILE" = sm8850-interactive ]; then
-    p="$HERE/patches/mesa/a8xx-lrz-end-pass-reset.patch"
+  # Keep the source patch stack and manifest driven by the same profile.
+  # The RT profile gets both A8xx fixes via its exact upstream snapshot.
+  # No changes to the external Mesa checkout.
+  local p name selected_mesa
+  selected_mesa=$(python3 -c 'import sys; from driver_profile import mesa_patch_names; print("\n".join(mesa_patch_names(sys.argv[1])))' "$PROFILE")
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    p="$HERE/patches/mesa/$name"
     cp "$p" "$R/patches/mesa/"
     if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$p" 2>/dev/null; then
+      git -C "$R/.cache/mesa-work" apply --check "$p"
       git -C "$R/.cache/mesa-work" apply "$p"
     fi
-  fi
+  done <<< "$selected_mesa"
   cp "$HERE/trace-metal-vulkan-init.patch" "$R/patches/metal2vulkan/"
   cp "$HERE/trace-metal-surfaces.patch" "$R/patches/"
   [ -d "$R/.cache/gpu-reference/metal2vulkan/.git" ] || git clone -q "$EXT/metal2vulkan" "$R/.cache/gpu-reference/metal2vulkan"
@@ -381,7 +385,7 @@ rt_audit() {
   saved=$(realpath "${ONEIOS_RT_AUDIT_ROOT:?Set the existing isolated rt-source directory}")
   driver=$(realpath "${ONEIOS_RT_AUDIT_DRIVER:?Set an explicit real host Vulkan driver, e.g. lavapipe}")
   test -f "$driver"
-  test "$(git -C "$saved/upstream" rev-parse HEAD)" = d96f6b998face6e57f346bf869727047c15716ca
+  test "$(git -C "$saved/upstream" rev-parse HEAD)" = dd4386907925bf261b6e4a768b26428dde49d925
   test "$(git -C "$saved/m2v-rt/src" rev-parse HEAD)" = 89fb4207967f7a354d3ae96b9d5f09d3ba852ad4
   test "$(cat "$saved/m2v-rt/src/.oneios-rt-id")" = 8cc5824257f20e41a7aee2c28ba67668
   test -z "${LD_PRELOAD:-}" || { echo 'RT_AUDIT=REFUSED_PRELOAD'; return 2; }
@@ -405,7 +409,7 @@ rt_audit() {
 }
 
 rt_build() {
-  local upstream=d96f6b998face6e57f346bf869727047c15716ca
+  local upstream=dd4386907925bf261b6e4a768b26428dde49d925
   local runtime=89fb4207967f7a354d3ae96b9d5f09d3ba852ad4
   [ "$TARGET_ID" = "iPhone18,2 24A446" ] || { echo "metal: RT candidate not qualified for this target" >&2; return 1; }
   [ -s "$IOS_TBD/usr/lib/libSystem.B.tbd" ] || { echo "metal: RT requires exact guest TBDs" >&2; return 1; }

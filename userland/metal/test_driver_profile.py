@@ -17,7 +17,9 @@ class Profiles(unittest.TestCase):
         self.assertEqual(patch_names('baseline'), ())
         self.assertEqual(patch_names('sm8850-interactive'), SHADER_PATCHES)
         self.assertEqual(mesa_patch_names('baseline'), ())
-        self.assertEqual(mesa_patch_names('sm8850-interactive'), ('a8xx-lrz-end-pass-reset.patch',))
+        self.assertEqual(mesa_patch_names('sm8850-interactive'), ('a8xx-lrz-end-pass-reset.patch',
+                          'turnip-a8xx-no-fs-tex-prefetch.patch',
+                          'turnip-a8xx-bindless-invalidate.patch'))
         with self.assertRaises(ValueError):
             patch_names('arbitrary')
         src = 'PATCHES = []\n\ndef git_tree(*steps):'

@@ -4,13 +4,15 @@ import hashlib
 import json
 
 PROFILES = ('baseline', 'sm8850-interactive', 'sm8850-rt')
-RT_UPSTREAM = 'd96f6b998face6e57f346bf869727047c15716ca'
+RT_UPSTREAM = 'dd4386907925bf261b6e4a768b26428dde49d925'
 RT_PIN = '89fb4207967f7a354d3ae96b9d5f09d3ba852ad4'
 # 0103 is deliberately excluded: the pinned Droid-VM 0019 already supplies
 # METAL2VULKAN_BLOCK_MIB and its block_bytes implementation.
 SHADER_PATCHES = ('0101-large-indexed-constants-to-blob.patch',
                   '0102-blob-constant-gep-pointers.patch')
-MESA_PATCHES = ('a8xx-lrz-end-pass-reset.patch',)
+MESA_PATCHES = ('a8xx-lrz-end-pass-reset.patch',
+                'turnip-a8xx-no-fs-tex-prefetch.patch',
+                'turnip-a8xx-bindless-invalidate.patch')
 BINARIES = {'NativeAdrenoMetal': 8, 'libvulkan_freedreno.dylib': 6}
 
 
