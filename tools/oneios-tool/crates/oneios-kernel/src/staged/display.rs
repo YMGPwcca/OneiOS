@@ -80,4 +80,7 @@ pub const SCANOUT: &[(&str, &str)] = &[
     ("        pending = {service, memory, stride, width, height, droidvm_virtgpu_submitted(), droidvm_virtgpu_holds(), pid};\n",
      concat!("        pending = {service, memory, stride, width, height, droidvm_virtgpu_submitted(), droidvm_virtgpu_holds(), pid,\n",
              "                   format == 2 ? OneiOSHalf : 0};\n")),
+    // Upstream 98977e93: land a pending inFlight swap before sleeping.
+    ("        if (!pending.memory && !bootDirty) {\n",
+     "        if (!pending.memory && !bootDirty && !inFlight) {\n"),
 ];
