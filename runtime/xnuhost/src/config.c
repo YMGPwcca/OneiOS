@@ -39,7 +39,7 @@ void xh_config_defaults(xh_config *c)
   c->bridges = -1;
   c->scale_fixup = -1;
   c->setway_skip = -1;
-  c->perf_log = c->spin_host = c->spin_task = c->map_defer = c->cpu_pin = -1;
+  c->perf_log = c->spin_host = c->spin_task = c->map_defer = c->cpu_pin = c->task_trim = -1;
   c->gpu_priority = -1;
   strcpy(c->bluetooth, "auto");
   strcpy(c->haptics, "auto");
@@ -184,6 +184,7 @@ int xh_config_set(xh_config *c, const char *key, const char *value)
     if (!rc) c->sm8850_prime_first_explicit = true;
     return rc;
   }
+  else if (!strcmp(key, "task-trim")) { bool on; if (flag(value, &on)) return -1; c->task_trim = on; }
   else if (!strcmp(key, "map-defer")) { bool on; if (flag(value, &on)) return -1; c->map_defer = on; }
   else if (!strncmp(key, "hw-backend", 10)) {
     // hw-backend, hw-backend-<bridge>, hw-backend-fallback (bridges/hw_backend.h)
@@ -397,6 +398,10 @@ int xh_config_finish(xh_config *c)
     return -1;
   }
   if (c->map_defer < 0) c->map_defer = 1;
+  if (c->task_trim < 0) c->task_trim = from_image.task_trim > 0;
+  if (c->task_trim && (strcmp(c->mode,"bench") || !c->tasks || !c->map_defer)) {
+    fprintf(stderr, "xnuhost: task-trim=1 requires bench mode, tasks and map-defer=1\n"); return -1;
+  }
   if (!c->height) c->height = from_image.height;
   if (!c->hz) c->hz = from_image.hz;
   if (!c->display_format) c->display_format = from_image.display_format ? from_image.display_format : XH_PIXELS_BGRX8;

@@ -202,6 +202,10 @@ $(H)/test_task_timing_totals: tests/test_task_timing_totals.c src/task_timing_to
 	@mkdir -p $(H)
 	$(CC) -std=gnu11 -O2 -g $(WARN) $(INC) -fsanitize=undefined -pthread tests/test_task_timing_totals.c -o $@
 
+$(H)/test_task_trim: tests/test_task_trim.c src/task_trim.h
+	@mkdir -p $(H)
+	$(CC) -std=gnu11 -O1 -g $(WARN) -Isrc -fsanitize=address,undefined tests/test_task_trim.c -o $@
+
 $(H)/test_task_order_fast: tests/test_task_order_fast.c src/task_order_fast.h
 	@mkdir -p $(H)
 	$(CC) -std=gnu11 -O1 -g $(WARN) -Isrc -pthread -fsanitize=address,undefined tests/test_task_order_fast.c -o $@
@@ -333,7 +337,7 @@ $(H)/test_stock_perf_fast: tests/test_stock_perf_fast.c $(HDR)
 	mkdir -p $(H)
 	$(CC) -std=gnu11 -O2 -g $(WARN) $(INC) -fsanitize=address,undefined $< -o $@
 
-test: $(H)/test_drm_mailbox $(H)/test_gpu_lane $(H)/test_stock_perf_fast $(H)/test_timer_program $(H)/test_quiesce_input $(H)/test_quiesce_vcpu $(H)/test_quiesce_peer $(H)/test_quiesce_board $(H)/test_quiesce_board_worker $(H)/test_quiesce_supervisor $(H)/test_quiesce $(H)/test_kgsl_drain $(H)/test_stub_event $(H)/test_stub_copy $(H)/test_sm8850_stage_admission $(H)/test_task_order_diag $(H)/test_task_order_fast $(H)/test_task_profile $(H)/test_task_timing_totals $(H)/test_gpu_fence_perf $(H)/test_xnuhost $(H)/test_display_mode $(H)/test_imageset $(H)/test_gpu_policy $(TEST_DRM2KGSL) $(TEST_GPU_LEAKS) check-arm64 check-task-profiler-arm64 check-profiler-benchmark-parser
+test: $(H)/test_task_trim $(H)/test_drm_mailbox $(H)/test_gpu_lane $(H)/test_stock_perf_fast $(H)/test_timer_program $(H)/test_quiesce_input $(H)/test_quiesce_vcpu $(H)/test_quiesce_peer $(H)/test_quiesce_board $(H)/test_quiesce_board_worker $(H)/test_quiesce_supervisor $(H)/test_quiesce $(H)/test_kgsl_drain $(H)/test_stub_event $(H)/test_stub_copy $(H)/test_sm8850_stage_admission $(H)/test_task_order_diag $(H)/test_task_order_fast $(H)/test_task_profile $(H)/test_task_timing_totals $(H)/test_gpu_fence_perf $(H)/test_xnuhost $(H)/test_display_mode $(H)/test_imageset $(H)/test_gpu_policy $(TEST_DRM2KGSL) $(TEST_GPU_LEAKS) check-arm64 check-task-profiler-arm64 check-profiler-benchmark-parser
 	ASAN_OPTIONS=detect_leaks=0 $(H)/test_stock_perf_fast
 	ASAN_OPTIONS=detect_leaks=0 $(H)/test_drm_mailbox
 	ASAN_OPTIONS=detect_leaks=0 $(H)/test_timer_program
@@ -349,6 +353,7 @@ test: $(H)/test_drm_mailbox $(H)/test_gpu_lane $(H)/test_stock_perf_fast $(H)/te
 	$(H)/test_stub_event
 	ASAN_OPTIONS=detect_leaks=0 $(H)/test_stub_copy
 	ASAN_OPTIONS=detect_leaks=0 $(H)/test_task_order_diag
+	ASAN_OPTIONS=detect_leaks=0 $(H)/test_task_trim
 	ASAN_OPTIONS=detect_leaks=0 $(H)/test_task_order_fast
 	ASAN_OPTIONS=detect_leaks=0 $(H)/test_task_profile
 	$(H)/test_task_timing_totals

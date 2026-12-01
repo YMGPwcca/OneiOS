@@ -124,6 +124,7 @@ typedef struct {
                              // only sched_setaffinity on our threads (no cpu governor/uclamp/frequency/thermal mutations)
   int   cpu_pin;            // main.c: a vCPU and the iOS thread it runs share one host CPU of the vCPU's mask: 1, 0, -1 = unset (1);
                             // 2 = also with no CPU plan (a bench run): vCPU i on host CPU i
+  int   task_trim;          // -1 unset, 0 off, 1 explicit non-takeover bench candidate
   int   map_defer;          // task.c: task_map orders ride on the next release of one of the task's threads: 1, 0, -1 = unset (1)
   bool  selftest;
   int   bridges;            // runtime/bridges devices (network, sound, haptics, Bluetooth, CPU placement): 1, 0, -1 = by mode

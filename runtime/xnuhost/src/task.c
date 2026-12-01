@@ -18,6 +18,7 @@
 #include "task_order_fast.h"
 #include "task_profile.h"
 #include "task_timing_totals.h"
+#include "task_trim.h"
 #include <errno.h>
 #include <dirent.h>
 #include <stdio.h>
@@ -87,6 +88,7 @@ unsigned xh_task_filter(struct xs_filter_insn *f, uint64_t text_lo, uint64_t tex
 #include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -103,6 +105,9 @@ extern const uint8_t xh_stub_blob[], xh_stub_blob_end[];
 
 typedef struct {
   bool used, dead;
+  bool trim_pin, trim_ready; // T.lock protects task lifetime during service ACK
+  bool trimmed;
+  uint64_t trim_active, trim_last;
   bool zombie;                               // destroyed by the kernel, its process not yet reported dead
   int pid;
   uint32_t exit_status;
@@ -147,6 +152,9 @@ unsigned xh_cpu_place_epoch;
 
 static struct {
   bool available, seccomp;
+  bool trim_enabled, trim_started, trim_stop;
+  pthread_t trim_thread;
+  uint64_t trim_reserve, trim_hz;
   bool map_defer;                            // map-defer (default on)
   bool profile_tasks;                        // perf-task=1: opt-in task-process telemetry, never enabled implicitly
   xh_task_timing_totals timing_total;        // sharded process-lifetime samples, including exited tasks
@@ -287,6 +295,8 @@ static void *reader_main(void *arg)
   return NULL;
 }
 
+static void *trim_main(void *arg);
+
 int xh_tasks_init(const xh_config *c)
 {
   size_t text = (size_t)(xh_stub_blob_end - xh_stub_blob);
@@ -325,6 +335,9 @@ int xh_tasks_init(const xh_config *c)
   T.spin_task = (uint64_t)(c->spin_task < 0 ? XH_SPIN_TASK_US : c->spin_task) * hz / 1000000;
   T.map_defer = c->map_defer != 0;
   T.profile_tasks = c->perf_task;
+  T.trim_enabled = c->task_trim > 0 && !strcmp(c->mode,"bench") && T.map_defer;
+  T.trim_hz = hz;
+  T.trim_reserve = c->ram_session_reserve > 0 ? (uint64_t)c->ram_session_reserve : XH_RAM_SESSION_RESERVE;
   // Is the filter usable here? (qemu-user and some kernels have no seccomp.) Asked in a child so
   // that xnuhost itself never carries a filter.
   bool seccomp = false;
@@ -360,6 +373,12 @@ int xh_tasks_init(const xh_config *c)
   if (pthread_create(&T.reader, NULL, reader_main, NULL)) return -1;
   T.available = true;
   T.seccomp = seccomp;
+  if (T.trim_enabled) {
+    if (pthread_create(&T.trim_thread,NULL,trim_main,NULL)) {
+      LOGE("tasks: cannot start requested trim worker"); xh_tasks_shutdown(); return -1;
+    }
+    T.trim_started=true;
+  }
   LOGI("tasks: factory pid %d, stub region 0x%llx, stub %zu bytes, filter %u instructions; hand-off spins %u us (vCPU) and %u us "
        "(iOS thread), maps %s", T.factory, (unsigned long long)T.base, text, config->filter_length,
        (unsigned)(T.spin_host * 1000000 / hz), (unsigned)(T.spin_task * 1000000 / hz),
@@ -371,6 +390,7 @@ int xh_tasks_init(const xh_config *c)
 
 void xh_tasks_shutdown(void)
 {
+  if (T.trim_started) { __atomic_store_n(&T.trim_stop,true,__ATOMIC_RELEASE); pthread_join(T.trim_thread,NULL); T.trim_started=false; }
   xhqv_invalidate();
   if (T.sock < 0) return;
   for (unsigned i = 0; i < MAX_TASKS; i++)
@@ -446,7 +466,7 @@ static void unmaps_done(task *t)
   if (__atomic_load_n(&t->unmaps_out, __ATOMIC_RELAXED)) __atomic_store_n(&t->unmaps_out, false, __ATOMIC_SEQ_CST);
 }
 
-static int64_t order(task *t, const struct xs_op *ops, unsigned count)
+static int64_t order_impl(task *t, const struct xs_op *ops, unsigned count, uint64_t idle)
 {
   struct xs_service_page *sp = slot_page(t->service_slot);
   int64_t result = 0;
@@ -456,6 +476,16 @@ static int64_t order(task *t, const struct xs_op *ops, unsigned count)
   pthread_mutex_lock(&t->qlock);
   uint64_t lock_acquired = T.profile_tasks ? xh_counter() : 0;
   if (t->dead) { t->npending = t->nunmaps = 0; pthread_mutex_unlock(&t->qlock); pthread_mutex_unlock(&t->lock); return -ESRCH; }
+  // Publish the release barrier before checking running (same SC handshake as deferred unmaps).
+  if (idle) {
+    __atomic_store_n(&t->unmaps_out,true,__ATOMIC_SEQ_CST);
+    if (!xh_trim_due(xh_counter(),__atomic_load_n(&t->trim_active,__ATOMIC_ACQUIRE),
+         __atomic_load_n(&t->trim_last,__ATOMIC_ACQUIRE),__atomic_load_n(&t->running,__ATOMIC_SEQ_CST),
+         __atomic_load_n(&t->trimmed,__ATOMIC_ACQUIRE),idle,T.trim_hz*XH_TRIM_IDLE_S)) {
+      unmaps_done(t); pthread_mutex_unlock(&t->qlock); pthread_mutex_unlock(&t->lock); return -EAGAIN;
+    }
+    __atomic_store_n(&t->trim_last,xh_counter(),__ATOMIC_RELEASE);
+  }
   // The deferred maps and unmaps first, in their order: an unmap or protect after them must find them done.
   unsigned first = t->npending;
   // flush_pending may have observed an old nonempty queue before another
@@ -511,7 +541,7 @@ static int64_t order(task *t, const struct xs_op *ops, unsigned count)
            rc ? "was not answered" : "took long: answered", took_ms);
   }
   if (rc == -ETIMEDOUT) log_task_threads(t->pid);
-  if (count) {
+  if (count && !idle) {
     static const uint8_t which[] = { [XS_OP_MAP] = XP_ORDER_MAP, [XS_OP_UNMAP] = XP_ORDER_UNMAP, [XS_OP_PROTECT] = XP_ORDER_PROTECT,
                                      [XS_OP_CLONE] = XP_ORDER_CLONE, [XS_OP_EXIT] = XP_ORDER_UNMAP };
     xh_perf *p = xh_perf_self();
@@ -522,6 +552,8 @@ static int64_t order(task *t, const struct xs_op *ops, unsigned count)
     for (unsigned i = 0; i < first; i++) log_map_failure(t, &sp->ops[i], "at the next order");
     for (unsigned i = 0; i < count; i++) if (sp->ops[first + i].result < 0) { result = sp->ops[first + i].result; break; }
   }
+  if (idle && !result) __atomic_store_n(&t->trimmed,true,__ATOMIC_RELEASE);
+  if (idle && rc == -ETIMEDOUT) xh_stop(XH_HALT_PANIC,0,"task trim service ACK timeout");
   unmaps_done(t);
   if (T.profile_tasks) {
     profile_timing(t, XH_TT_ORDER_LOCK, true, lock_start, lock_acquired);
@@ -531,6 +563,8 @@ static int64_t order(task *t, const struct xs_op *ops, unsigned count)
   pthread_mutex_unlock(&t->lock);
   return result;
 }
+
+static int64_t order(task *t, const struct xs_op *ops, unsigned count) { return order_impl(t,ops,count,0); }
 
 static int64_t task_create_one(uint64_t *handle);
 
@@ -579,6 +613,12 @@ static int64_t task_create_one(uint64_t *handle)
     xh_task_destroy((uint64_t)(t - T.tasks) + 1);
     return rc ? rc : sp->setup_error;
   }
+  if (T.trim_enabled) {
+    pthread_mutex_lock(&T.lock);
+    __atomic_store_n(&t->trim_active,xh_counter(),__ATOMIC_RELEASE);
+    t->trim_ready=true;
+    pthread_mutex_unlock(&T.lock);
+  }
   *handle = (uint64_t)(t - T.tasks) + 1;
   return 0;
 }
@@ -622,6 +662,7 @@ static bool seconds_passed(const struct timespec *since, int seconds)
 // answer the orders, or run the register state, of whoever gets the slot next. T.lock held.
 static void task_release(task *t)
 {
+  if (t->trim_pin) { t->zombie=true; return; }
   for (unsigned s = 0; s < MAX_SLOTS; s++)
     if (T.threads[s].used && T.threads[s].task == t - T.tasks) { T.threads[s].used = false; slot_free(s); }
   slot_free(t->service_slot);
@@ -651,6 +692,45 @@ int64_t xh_task_destroy(uint64_t handle)
   }
   pthread_mutex_unlock(&T.lock);
   return 0;
+}
+
+// Opt-in bench only. Bound reclaim work to four service orders per five-second pass.
+static void *trim_main(void *arg)
+{
+  (void)arg;
+  (void)setpriority(PRIO_PROCESS,0,10);
+  bool pressed=false;
+  unsigned cursor=0;
+  while (!__atomic_load_n(&T.trim_stop,__ATOMIC_ACQUIRE) && !xh_stopping()) {
+    for (unsigned i=0;i<5 && !__atomic_load_n(&T.trim_stop,__ATOMIC_ACQUIRE);++i) sleep(1);
+    if (__atomic_load_n(&T.trim_stop,__ATOMIC_ACQUIRE) || xh_stopping() || xhqv_ready()) continue;
+    uint64_t total,available;
+    if (xh_meminfo("/proc/meminfo",&total,&available)) continue;
+    pressed=xh_trim_pressure(pressed,available,T.trim_reserve);
+    uint64_t idle=T.trim_hz*(pressed?XH_TRIM_PRESSURE_IDLE_S:XH_TRIM_IDLE_S);
+    unsigned sent=0,ok=0;
+    for (unsigned n=0;n<MAX_TASKS && sent<4 && !xh_stopping() && !__atomic_load_n(&T.trim_stop,__ATOMIC_ACQUIRE);++n) {
+      unsigned index=cursor++ % MAX_TASKS;
+      pthread_mutex_lock(&T.lock);
+      task *t=&T.tasks[index];
+      bool due=t->used && !t->dead && !t->zombie && t->trim_ready && !t->trim_pin &&
+        xh_trim_due(xh_counter(),__atomic_load_n(&t->trim_active,__ATOMIC_ACQUIRE),
+          __atomic_load_n(&t->trim_last,__ATOMIC_ACQUIRE),__atomic_load_n(&t->running,__ATOMIC_SEQ_CST),
+          __atomic_load_n(&t->trimmed,__ATOMIC_ACQUIRE),idle,T.trim_hz*XH_TRIM_IDLE_S);
+      if (due) t->trim_pin=true;
+      pthread_mutex_unlock(&T.lock);
+      if (!due) continue;
+      struct xs_op op={.op=XS_OP_UNMAP,.va=0,.size=T.base};
+      int64_t rc=order_impl(t,&op,1,idle);
+      ++sent; if (!rc) ++ok;
+      pthread_mutex_lock(&T.lock);
+      t->trim_pin=false;
+      if (t->dead && t->zombie) task_release(t);
+      pthread_mutex_unlock(&T.lock);
+    }
+    if (sent) LOGI("tasks: trim: %u/%u idle tasks unmapped, pressure=%u available=%llu MiB",ok,sent,(unsigned)pressed,(unsigned long long)(available>>20));
+  }
+  return NULL;
 }
 
 static void log_task_timing(int pid, const xh_task_timing_profile *snapshot)
@@ -920,8 +1000,15 @@ int64_t xh_task_read(uint64_t handle, uint64_t va, void *buffer, uint64_t size)
   if (!t || t->dead) return -ESRCH;
   flush_pending(t);
   struct iovec local = { buffer, size }, remote = { (void *)(uintptr_t)va, size };
+  if (T.trim_enabled) pthread_mutex_lock(&t->lock);
   ssize_t n = process_vm_readv(t->pid, &local, 1, &remote, 1, 0);
-  return n < 0 ? -errno : n;
+  int saved_errno=errno;
+  if (T.trim_enabled) {
+    __atomic_store_n(&t->trim_active,xh_counter(),__ATOMIC_RELEASE);
+    __atomic_store_n(&t->trimmed,false,__ATOMIC_RELEASE);
+    pthread_mutex_unlock(&t->lock);
+  }
+  return n < 0 ? -saved_errno : n;
 }
 
 int64_t xh_task_write(uint64_t handle, uint64_t va, const void *buffer, uint64_t size)
@@ -930,8 +1017,15 @@ int64_t xh_task_write(uint64_t handle, uint64_t va, const void *buffer, uint64_t
   if (!t || t->dead) return -ESRCH;
   flush_pending(t);
   struct iovec local = { (void *)(uintptr_t)buffer, size }, remote = { (void *)(uintptr_t)va, size };
+  if (T.trim_enabled) pthread_mutex_lock(&t->lock);
   ssize_t n = process_vm_writev(t->pid, &local, 1, &remote, 1, 0);
-  return n < 0 ? -errno : n;
+  int saved_errno=errno;
+  if (T.trim_enabled) {
+    __atomic_store_n(&t->trim_active,xh_counter(),__ATOMIC_RELEASE);
+    __atomic_store_n(&t->trimmed,false,__ATOMIC_RELEASE);
+    pthread_mutex_unlock(&t->lock);
+  }
+  return n < 0 ? -saved_errno : n;
 }
 
 // ---- threads ------------------------------------------------------------------------------------
@@ -1104,6 +1198,10 @@ void xh_tasks_dump(void)
 // longer counts as running.
 static void run_ended(task *t)
 {
+  if (T.trim_enabled) {
+    __atomic_store_n(&t->trim_active,xh_counter(),__ATOMIC_RELEASE);
+    __atomic_store_n(&t->trimmed,false,__ATOMIC_RELEASE);
+  }
   __atomic_sub_fetch(&t->running, 1, __ATOMIC_SEQ_CST);
 }
 
