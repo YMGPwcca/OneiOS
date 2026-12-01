@@ -551,7 +551,13 @@ static void *frames_loop(void *arg)
     say_dhcp(w, frame, length, false);
     // A frame the receive path coalesced (GRO was on, or came back on) has no checksum of its own any more.
     const bool coalesced = h.gso_type != VIRTIO_NET_HDR_GSO_NONE || (h.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM);
-    size_t n = br_wifi_segment(frame, length, h.gso_type != VIRTIO_NET_HDR_GSO_NONE ? h.gso_size : 1448, coalesced, deliver, w);
+    const unsigned gso = h.gso_type & 0x7f; // strip GSO_ECN
+    size_t n;
+    if (gso == BR_WIFI_GSO_UDP_L4)
+      n = br_wifi_segment_udp(frame, length, h.gso_size, deliver, w);
+    else if (gso == VIRTIO_NET_HDR_GSO_NONE || gso == VIRTIO_NET_HDR_GSO_TCPV4 || gso == VIRTIO_NET_HDR_GSO_TCPV6)
+      n = br_wifi_segment(frame, length, gso != VIRTIO_NET_HDR_GSO_NONE ? h.gso_size : 1448, coalesced, deliver, w);
+    else n = 0; // unsupported offload must not reach the guest as a valid frame
     if (!n) w->rx_dropped++;
     else { w->rx_frames += n; if (n > 1) w->segmented++; }
   }

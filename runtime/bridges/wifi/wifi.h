@@ -30,6 +30,10 @@ bool br_wifi_to_guest(const uint8_t *frame, size_t length, const uint8_t mac[6])
 typedef void (*br_wifi_segment_fn)(void *ctx, const uint8_t *frame, size_t length);
 size_t br_wifi_segment(const uint8_t *frame, size_t length, uint16_t mss, bool coalesced, br_wifi_segment_fn fn, void *ctx);
 
+// virtio_net_hdr GSO_UDP_L4 (also usable with older Android UAPI headers).
+#define BR_WIFI_GSO_UDP_L4 5
+size_t br_wifi_segment_udp(const uint8_t *frame, size_t length, uint16_t size, br_wifi_segment_fn fn, void *ctx);
+
 // A DHCP message as the log names it (frames.c): whose it is (the client's hardware address), what it asks or gives.
 // A REQUEST never has a yiaddr: the address it asks for is option 50 (SELECTING, INIT-REBOOT) or its ciaddr (RENEWING,
 // REBINDING), and only a SELECTING REQUEST names the server (option 54).

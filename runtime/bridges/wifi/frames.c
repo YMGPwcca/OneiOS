@@ -47,9 +47,10 @@ static uint32_t add(uint32_t sum, const uint8_t *data, size_t length)
 }
 
 // The checksums of one IPv4 or IPv6 TCP segment: IPv4 header (when IPv4) and TCP over the pseudo-header.
-static void tcp_checksums(uint8_t *l3, bool v6, size_t l3_len, size_t tcp_len)
+static void l4_checksums(uint8_t *l3, bool v6, size_t l3_len, size_t len, uint8_t protocol)
 {
-  uint8_t *tcp = l3 + l3_len;
+  uint8_t *l4 = l3 + l3_len;
+  const size_t offset = protocol == 17 ? 6 : 16;
   uint32_t sum = 0;
   if (v6) {
     sum = add(sum, l3 + 8, 32);                                 // source and destination
@@ -58,9 +59,10 @@ static void tcp_checksums(uint8_t *l3, bool v6, size_t l3_len, size_t tcp_len)
     put16(l3 + 10, fold(add(0, l3, l3_len)));
     sum = add(sum, l3 + 12, 8);
   }
-  sum += 6 + (uint32_t)tcp_len;                                   // protocol, TCP length
-  put16(tcp + 16, 0);
-  put16(tcp + 16, fold(add(sum, tcp, tcp_len)));
+  sum += protocol + (uint32_t)len;
+  put16(l4 + offset, 0);
+  const uint16_t checksum = fold(add(sum, l4, len));
+  put16(l4 + offset, protocol == 17 && !checksum ? 0xffff : checksum);
 }
 
 size_t br_wifi_segment(const uint8_t *frame, size_t length, uint16_t mss, bool coalesced, br_wifi_segment_fn fn, void *ctx)
@@ -101,8 +103,50 @@ size_t br_wifi_segment(const uint8_t *frame, size_t length, uint16_t mss, bool c
     else { put16(o3 + 2, (uint16_t)(l3_len + tcp_hdr + part)); put16(o3 + 4, (uint16_t)(id + count)); }
     put32(ot + 4, seq + (uint32_t)done);
     ot[13] = last ? flags : (uint8_t)(flags & ~0x09);              // FIN and PSH on the last segment only
-    tcp_checksums(o3, v6, l3_len, tcp_hdr + part);
+    l4_checksums(o3, v6, l3_len, tcp_hdr + part, 6);
     fn(ctx, out, headers + part);
+  }
+  return count;
+}
+
+// UDP_L4 GRO is an aggregate of independent datagrams, not IP fragments.
+// Unlike TCP, never shrink the advertised segment size to fit the link.
+size_t br_wifi_segment_udp(const uint8_t *frame, size_t length, uint16_t size, br_wifi_segment_fn fn, void *ctx)
+{
+  if (!size || length < 14 + 20 + 8) return 0;
+  const uint16_t type = br_wifi_ethertype(frame, length);
+  const uint8_t *l3 = frame + 14;
+  size_t l3_len;
+  bool v6;
+  if (type == 0x0800 && (l3[0] >> 4) == 4 && l3[9] == 17) {
+    if (be16(l3 + 6) & 0x3fff) return 0;
+    v6 = false;
+    l3_len = (size_t)(l3[0] & 15) * 4;
+  } else if (type == 0x86dd && length >= 14 + 40 + 8 && (l3[0] >> 4) == 6 && l3[6] == 17) {
+    v6 = true;
+    l3_len = 40;
+  } else return 0;
+  const size_t headers = 14 + l3_len + 8;
+  if (l3_len < 20 || length <= headers || headers >= BR_WIFI_FRAME) return 0;
+  const size_t total = length - headers;
+  if ((total < size ? total : size) > BR_WIFI_FRAME - headers) return 0;
+  const uint16_t id = v6 ? 0 : be16(l3 + 4);
+  uint8_t out[BR_WIFI_FRAME];
+  size_t count = 0;
+  for (size_t done = 0; done < total; count++) {
+    const size_t part = total - done < size ? total - done : size;
+    memcpy(out, frame, headers);
+    memcpy(out + headers, frame + headers + done, part);
+    uint8_t *o3 = out + 14;
+    if (v6) put16(o3 + 4, (uint16_t)(8 + part));
+    else {
+      put16(o3 + 2, (uint16_t)(l3_len + 8 + part));
+      put16(o3 + 4, (uint16_t)(id + count));
+    }
+    put16(o3 + l3_len + 4, (uint16_t)(8 + part));
+    l4_checksums(o3, v6, l3_len, 8 + part, 17);
+    fn(ctx, out, headers + part);
+    done += part;
   }
   return count;
 }

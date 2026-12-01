@@ -62,8 +62,47 @@ static size_t make_tcp(uint8_t *f, bool v6, size_t payload, uint8_t flags)
   return 14 + l3 + 20 + payload;
 }
 
+static void test_udp_gro(void)
+{
+  uint8_t f[4096];
+  for (unsigned v6 = 0; v6 <= 1; v6++) {
+    const size_t ip_len = v6 ? 40 : 20, headers = 14 + ip_len + 8;
+    make_tcp(f, v6, 0, 0);
+    uint8_t *ip = f + 14, *udp = ip + ip_len;
+    ip[v6 ? 6 : 9] = 17;
+    memset(udp + 4, 0, 4);
+    for (size_t i = 0; i < 1100; i++) f[headers + i] = (uint8_t)i;
+    sink out = {0};
+    CHECK(br_wifi_segment_udp(f, headers + 1100, 500, take, &out) == 3);
+    CHECK(out.count == 3);
+    for (unsigned j = 0; j < 3; j++) {
+      const size_t part = j == 2 ? 100 : 500;
+      CHECK(out.length[j] == headers + part);
+      const uint8_t *o = out.frame[j] + 14, *u = o + ip_len;
+      CHECK((size_t)(u[4] << 8 | u[5]) == part + 8);
+      CHECK(u[6] || u[7]);
+      CHECK(sum_ok(sum16(sum16(0, o + (v6 ? 8 : 12), v6 ? 32 : 8)
+                         + 17 + (uint32_t)(part + 8), u, part + 8)));
+      if (v6) CHECK((size_t)(o[4] << 8 | o[5]) == part + 8);
+      else {
+        CHECK(sum_ok(sum16(0, o, 20)));
+        CHECK((size_t)(o[2] << 8 | o[3]) == ip_len + part + 8);
+        CHECK((unsigned)(o[4] << 8 | o[5]) == 0x1234 + j);
+      }
+      CHECK(!memcmp(u + 8, f + headers + j * 500, part));
+    }
+    out.count = 0;
+    CHECK(!br_wifi_segment_udp(f, headers + 1100, 0, take, &out));
+    CHECK(!br_wifi_segment_udp(f, headers + 2000, 2000, take, &out));
+    CHECK(!out.count);
+    if (v6) ip[6] = 44; else ip[6] = 0x20;
+    CHECK(!br_wifi_segment_udp(f, headers + 1100, 500, take, &out));
+  }
+}
+
 static void test_frames(void)
 {
+  test_udp_gro();
   uint8_t f[64] = { 0 };
   memcpy(f, "\xff\xff\xff\xff\xff\xff", 6); memcpy(f + 6, mac, 6); f[12] = 0x08; f[13] = 0x06;
   CHECK(br_wifi_ethertype(f, 60) == 0x0806 && br_wifi_ethertype(f, 13) == 0);
