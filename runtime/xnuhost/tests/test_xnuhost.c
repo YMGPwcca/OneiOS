@@ -758,6 +758,8 @@ static uint32_t rnd_seed;
 static uint32_t rnd(void) { rnd_seed = rnd_seed * 1664525u + 1013904223u; return rnd_seed >> 8; }
 static struct {
   unsigned contexts, blobs, submits, unrefs, attaches, fences;
+  unsigned reset_unrefs_with_contexts;
+  bool check_reset_order;
   uint32_t live[8];                                  // context ids
   uint8_t last[256]; size_t last_size;               // the last SUBMIT_3D's bytes
   xh_gpu_entry entries[4]; unsigned nentries; uint64_t blob_id, blob_size; uint32_t blob_mem, blob_flags, blob_ctx;
@@ -820,7 +822,7 @@ static int fake_map_blob(xh_gpu3d *b, uint32_t res, uint64_t *offset, uint32_t *
   return -EINVAL;
 }
 static int fake_attach(xh_gpu3d *b, uint32_t ctx, uint32_t res, bool on) { (void)b; (void)ctx; (void)res; fake.attaches += on ? 1 : 100; return 0; }
-static void fake_unref(xh_gpu3d *b, uint32_t res) { (void)b; (void)res; fake.unrefs++; fake.blobs--; }
+static void fake_unref(xh_gpu3d *b, uint32_t res) { (void)b; (void)res; if (fake.check_reset_order && fake.contexts) fake.reset_unrefs_with_contexts++; fake.unrefs++; fake.blobs--; }
 
 // Posts one command and lets the device's thread finish. Returns how many commands the device has returned since the last call.
 static unsigned gpu3d_send(driver *d, xh_virtio *dev, unsigned words, unsigned extra_bytes, unsigned resp_bytes)
@@ -1302,9 +1304,11 @@ static void test_virtio_gpu3d(void)
   G(24, 24);
   cmd[0] = 0x207; cmd[1] = 3; cmd[2] = 50; cmd[5] = 1; cmd[6] = 4;
   G(9, 24);                                                                                               // may be held across the reset
+  fake.check_reset_order = true;
   W(&d, 0x70, 0);
   xh_virtio_gpu_idle(dev);
-  CHECK(fake.contexts == 0 && fake.blobs == 0);
+  fake.check_reset_order = false;
+  CHECK(fake.contexts == 0 && fake.blobs == 0 && fake.reset_unrefs_with_contexts == 0);
   b.retire(dev, 3, 1, 50);                                                                                // late: its chain was the old queue's
   CHECK(driver_init(&d, 0x59, 2, GUEST_PA + 0x10000));
   CLEAR(); cmd[0] = 0x200; cmd[4] = 5; cmd[6] = 4; cmd[7] = 6; memcpy(&cmd[8], "test", 4);

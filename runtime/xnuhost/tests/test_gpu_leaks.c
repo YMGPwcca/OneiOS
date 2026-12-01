@@ -333,9 +333,9 @@ static int leaks(void)
   s = take();
   CHECK(gpu->create_blob(gpu, 1, ++res, XH_GPU_BLOB_HOST3D_GUEST, XH_GPU_BLOB_FLAG_GUEST_HANDLE, 998, 72ull << 20, &big, 1) != 0);
   same("chunked blob with no GEM_NEW (chunks parked; replaces the parked single fd?)", s);
-  // 5. "reset": every resource, then every context (virtio_gpu.c teardown's order)
-  gpu->unref(gpu, 1); gpu->unref(gpu, 2);
+  // 5. "reset": drain every context before releasing the resource imports.
   gpu->ctx_destroy(gpu, 1); gpu->ctx_destroy(gpu, 2);
+  gpu->unref(gpu, 1); gpu->unref(gpu, 2);
   CHECK(same("after reset, against before the contexts (parked dma-bufs closed: patch 0003)", start));
   printf("  fds: %d at start, %d after the renderer opened, %d now\n", fd0, start.fds, count_fds());
   const int leaked = __lsan_do_recoverable_leak_check();
