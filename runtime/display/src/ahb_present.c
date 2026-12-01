@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: MIT
  * Write-only AHB presentation: port of upstream 8ded46ce/dd438690.
- * Full copy from the existing XHD shadow, not zero-copy or panel evidence. */
+ * Copies dirty regions from the existing XHD shadow, not zero-copy or panel evidence. */
 #define _GNU_SOURCE
 #include "ahb_present.h"
 #include "ahb_flight.h"
+#include "ahb_damage.h"
 #include "xhd.h"
 #include <android/hardware_buffer.h>
 #include <android/surface_control.h>
@@ -23,6 +24,7 @@ struct xhd_ahb {
   int format, dataspace, hz, locked;
   int release[XHD_AHB_SLOTS];
   struct xhd_ahb_flight flight;
+  struct xhd_ahb_damage damage;
   pthread_mutex_t mutex;
   pthread_cond_t changed;
   atomic_uint refs;
@@ -110,6 +112,7 @@ struct xhd_ahb *xhd_ahb_open(ANativeWindow *window, uint32_t w, uint32_t h, int 
   atomic_init(&a->refs, 1);
   a->w = w; a->h = h; a->format = (int)d.format; a->dataspace = dataspace; a->hz = hz;
   a->locked = -1; a->flight.screen = -1;
+  xhd_ahb_damage_init(&a->damage, w, h);
   for (unsigned i = 0; i < XHD_AHB_SLOTS; ++i) a->release[i] = -1;
   /* Allocate first; do not create a visible child on an allocation failure. */
   for (unsigned i = 0; i < XHD_AHB_SLOTS; ++i) {
@@ -127,7 +130,7 @@ fail:
   (void)xhd_ahb_close(a);
   return NULL;
 }
-int xhd_ahb_lock(struct xhd_ahb *a, ANativeWindow_Buffer *buffer)
+int xhd_ahb_lock(struct xhd_ahb *a, ANativeWindow_Buffer *buffer, ARect *dirty)
 {
   struct timespec deadline;
   if (clock_gettime(CLOCK_MONOTONIC, &deadline)) return -errno;
@@ -150,8 +153,14 @@ int xhd_ahb_lock(struct xhd_ahb *a, ANativeWindow_Buffer *buffer)
     /* Never lock after a timeout or fence error. */
     if (n != 1 || !(p.revents & POLLIN) || (p.revents & (POLLERR | POLLHUP | POLLNVAL))) return -ETIMEDOUT;
   }
+  struct xhd_rect wanted = {(uint32_t)dirty->left, (uint32_t)dirty->top,
+    (uint32_t)(dirty->right - dirty->left), (uint32_t)(dirty->bottom - dirty->top)};
+  if (!xhd_rect_clip(&wanted, a->w, a->h)) return -EINVAL;
+  wanted = xhd_ahb_damage_lock(&a->damage, (unsigned)slot, wanted);
+  *dirty = (ARect){(int32_t)wanted.x, (int32_t)wanted.y,
+    (int32_t)(wanted.x + wanted.w), (int32_t)(wanted.y + wanted.h)};
   void *bits = NULL;
-  int e = AHardwareBuffer_lock(a->buffer[slot], AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY, -1, NULL, &bits);
+  int e = AHardwareBuffer_lock(a->buffer[slot], AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY, -1, dirty, &bits);
   if (e) return e;
   if (!bits) {
     int fence = -1;
@@ -164,7 +173,7 @@ int xhd_ahb_lock(struct xhd_ahb *a, ANativeWindow_Buffer *buffer)
     .stride = (int32_t)a->stride[slot], .format = a->format, .bits = bits };
   return 0;
 }
-int xhd_ahb_post(struct xhd_ahb *a, bool valid)
+int xhd_ahb_post(struct xhd_ahb *a, bool valid, const struct xhd_rect *changed)
 {
   if (a->locked < 0) return -EINVAL;
   unsigned slot = (unsigned)a->locked;
@@ -190,7 +199,9 @@ int xhd_ahb_post(struct xhd_ahb *a, bool valid)
     return -EIO;
   }
   *c = (struct completion){ .a = a, .id = id, .slot = slot };
-  ARect damage = { 0, 0, (int32_t)a->w, (int32_t)a->h };
+  ARect damage = { (int32_t)changed->x, (int32_t)changed->y,
+    (int32_t)(changed->x + changed->w), (int32_t)(changed->y + changed->h) };
+  if (!a->posts) damage = (ARect){0, 0, (int32_t)a->w, (int32_t)a->h};
   ASurfaceTransaction_setBuffer(t, a->child, a->buffer[slot], acquire);
   ASurfaceTransaction_setDamageRegion(t, a->child, &damage, 1);
   if (!a->posts) {
@@ -202,6 +213,21 @@ int xhd_ahb_post(struct xhd_ahb *a, bool valid)
   ASurfaceTransaction_setOnComplete(t, c, completed);
   ASurfaceTransaction_apply(t);
   ASurfaceTransaction_delete(t);
+  xhd_ahb_damage_post(&a->damage, slot, changed);
   a->posts++;
   return 0;
+}
+int xhd_ahb_park(struct xhd_ahb *a)
+{
+  if (!a) return 0;
+  struct timespec deadline;
+  if (clock_gettime(CLOCK_MONOTONIC, &deadline)) return -errno;
+  deadline.tv_sec++;
+  pthread_mutex_lock(&a->mutex);
+  int e = 0;
+  while (!a->flight.fault && xhd_ahb_count(&a->flight) && !e)
+    e = pthread_cond_timedwait(&a->changed, &a->mutex, &deadline);
+  bool ok = !e && !a->flight.fault && !xhd_ahb_count(&a->flight) && a->locked < 0;
+  pthread_mutex_unlock(&a->mutex);
+  return ok ? 0 : -EIO;
 }

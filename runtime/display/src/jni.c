@@ -280,6 +280,7 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
   for (;;) {
     // If a barrier was received during the previous window lock, the
     // buffer has now been posted/released. Never ACK inside that lock.
+    if (ahb && trace.barrier == XHD_PARK_ACK && xhd_ahb_park(ahb)) { result = -5; break; }
     int parked = xhd_quiesce_boundary(c->fd, f, &pending, &trace);
     if (parked < 0) { result = -5; break; }
     // Held: the guest's frame is not shown yet, the damage adds up, and `ready` is looked for at every flush and
@@ -299,6 +300,7 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
     if (ready < 0 && errno != EINTR) { result = -3; break; }
     if (stopping || (ready > 0 && fds[1].revents)) { result = 1; break; }
     if (xhd_drain_trace(c->fd, f, &pending, &trace) < 0) { result = 0; break; }
+    if (ahb && trace.barrier == XHD_PARK_ACK && xhd_ahb_park(ahb)) { result = -5; break; }
     parked = xhd_quiesce_boundary(c->fd, f, &pending, &trace);
     if (parked < 0) { result = -5; break; }
     uint64_t tick_ns = xhd_perf_clock_ns();
@@ -314,10 +316,10 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
     // The first posts fill whole buffers; after that the window copies back what the last frame
     // had and hands out the rectangle that has to be drawn (it may be larger than what was asked).
     ARect dirty = { (int32_t)pending.x, (int32_t)pending.y, (int32_t)(pending.x + pending.w), (int32_t)(pending.y + pending.h) };
-    if (ahb || window_posts < 4) dirty = (ARect){ 0, 0, (int32_t)f->width, (int32_t)f->height };
+    if (!ahb && window_posts < 4) dirty = (ARect){ 0, 0, (int32_t)f->width, (int32_t)f->height };
     ANativeWindow_Buffer buffer;
     uint64_t lock_start_ns = xhd_perf_clock_ns();
-    int error = ahb ? xhd_ahb_lock(ahb, &buffer) : ANativeWindow_lock(window, &buffer, &dirty);
+    int error = ahb ? xhd_ahb_lock(ahb, &buffer, &dirty) : ANativeWindow_lock(window, &buffer, &dirty);
     uint64_t lock_done_ns = xhd_perf_clock_ns();
     if (error) {
       if (ahb) {
@@ -362,7 +364,7 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
           r.x <= pending.x && r.y <= pending.y &&
           (uint64_t)r.x + r.w >= (uint64_t)pending.x + pending.w &&
           (uint64_t)r.y + r.h >= (uint64_t)pending.y + pending.h &&
-          ((!ahb && window_posts >= 4) || (r.w == f->width && r.h == f->height))) {
+          (ahb || window_posts >= 4 || (r.w == f->width && r.h == f->height))) {
         // Absorb only late damage covered by the actual granted rectangle.
         // Partial locks stop before the first outside record or control
         // packet; never enlarge the Android lock or wait for notification.
@@ -382,7 +384,7 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
     uint64_t copy_done_ns = xhd_perf_clock_ns();
     // The public API must release a successfully locked buffer even on a copy error.
     // If it posts invalid contents, report failure rather than claiming a guest frame.
-    int post_error = ahb ? xhd_ahb_post(ahb, copied_pixels != 0) : ANativeWindow_unlockAndPost(window);
+    int post_error = ahb ? xhd_ahb_post(ahb, copied_pixels != 0, &pending) : ANativeWindow_unlockAndPost(window);
     uint64_t post_done_ns = xhd_perf_clock_ns();
     if (!xhd_perf_finish_attempt(&perf, post_error, copied_pixels != 0, post_done_ns,
                                  lock_done_ns - lock_start_ns, copy_done_ns - copy_start_ns,
