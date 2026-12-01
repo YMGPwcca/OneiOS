@@ -27,9 +27,9 @@ $(A)/oneios-display: src/launcher.c
 # on the phone. DISPLAY_LIBS is a variable for ../package/elf-check-test.sh: it links this rule with 1f7dd1f's
 # libraries (`-landroid -lm`) and expects the link to fail.
 DISPLAY_LIBS := -landroid -lnativewindow -lm
-$(A)/liboneios-display.so: src/jni.c src/xhd.c src/frame_perf.c src/frame_perf.h $(XHD_H)
+$(A)/liboneios-display.so: src/jni.c src/ahb_present.c src/ahb_present.h src/ahb_flight.h src/xhd.c src/frame_perf.c src/frame_perf.h $(XHD_H)
 	@mkdir -p $(A)
-	$(ANDROID_CC) -std=gnu11 $(CFLAGS) $(WARN) -fPIC -shared -Wl,-soname,liboneios-display.so $(ANDROID_SO_LDFLAGS) src/jni.c src/xhd.c src/frame_perf.c $(DISPLAY_LIBS) -o $@
+	$(ANDROID_CC) -std=gnu11 $(CFLAGS) $(WARN) -fPIC -shared -Wl,-soname,liboneios-display.so $(ANDROID_SO_LDFLAGS) src/jni.c src/ahb_present.c src/xhd.c src/frame_perf.c $(DISPLAY_LIBS) -o $@
 $(A)/displayctl: src/displayctl.c src/buffer_probe.c src/buffer_probe.h src/xhd.c $(XHD_H)
 	@mkdir -p $(A)
 	$(ANDROID_CC) -std=gnu11 $(CFLAGS) $(WARN) src/displayctl.c src/buffer_probe.c src/xhd.c -landroid -lvulkan -lm -o $@
@@ -61,10 +61,15 @@ $(H)/test_buffer_lease: tests/test_buffer_lease.c src/buffer_lease.h
 	@mkdir -p $(H)
 	$(CC) -std=c11 -O1 -g $(WARN) -Isrc -fsanitize=address,undefined tests/test_buffer_lease.c -o $@
 
-test: $(H)/test_display $(H)/test_frame_perf $(H)/displayctl $(H)/modes/TestModes.class $(H)/test_buffer_lease
+$(H)/test_ahb_flight: tests/test_ahb_flight.c src/ahb_flight.h
+	@mkdir -p $(H)
+	$(CC) -std=c11 -O1 -g $(WARN) -Isrc -fsanitize=address,undefined tests/test_ahb_flight.c -o $@
+
+test: $(H)/test_ahb_flight $(H)/test_display $(H)/test_frame_perf $(H)/displayctl $(H)/modes/TestModes.class $(H)/test_buffer_lease
 	$(H)/test_display $(H)/displayctl
 	$(H)/test_frame_perf
 	$(H)/test_buffer_lease
+	$(H)/test_ahb_flight
 	$(JAVA) -cp $(H)/modes TestModes
 
 clean:

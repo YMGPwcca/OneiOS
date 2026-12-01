@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include "xhd.h"
 #include "frame_perf.h"
+#include "ahb_present.h"
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <errno.h>
@@ -23,7 +24,7 @@
 
 // ANativeWindow_setBuffersDataSpace and _get are API 28 and libnativewindow's (the Makefile links it: libandroid does
 // not have them); the library is built for 30, so they are there.
-struct context { int fd; struct xhd_frame frame; };
+struct context { int fd, hz; struct xhd_frame frame; };
 
 // SIGTERM, SIGINT and SIGHUP end the run loop through a pipe, so the Java half removes the layers.
 static int signal_pipe[2] = { -1, -1 };
@@ -64,6 +65,7 @@ JNIEXPORT jboolean JNICALL Java_OneiOSDisplay_nHello(JNIEnv *env, jclass type, j
 {
   (void)env; (void)type;
   struct context *c = (struct context *)(intptr_t)handle;
+  c->hz = hz;
   int error = xhd_send_panel(c->fd, (uint32_t)width, (uint32_t)height, (uint32_t)hz);
   if (error) fprintf(stderr, "oneios-display: the panel's mode could not be sent: %s\n", strerror(-error));
   error = xhd_recv_hello(c->fd, &c->frame, 10000);
@@ -183,7 +185,7 @@ static void log_frame_perf(const struct xhd_frame_perf *p, uint64_t now_ns)
 // Optional transport->buffer-post report; actual panel presentation is NOT sampled.
 // One Android post can include several guest flush records. The oldest/latest ages
 // bound coalesced flushes instead of pretending each is a separate displayed frame.
-static void log_frame_trace(const struct xhd_frame_perf *p, uint64_t now_ns)
+static void log_frame_trace(const struct xhd_frame_perf *p, uint64_t now_ns, const char *endpoint)
 {
   fprintf(stderr,
           "oneios-display: frame-trace: mono_ms=%llu traced_posts=%llu traced_flushes=%llu coalesced=%llu "
@@ -191,7 +193,7 @@ static void log_frame_trace(const struct xhd_frame_perf *p, uint64_t now_ns)
           "source_single_posts=%llu source_mixed_posts=%llu source_unknown_posts=%llu source_overflow_posts=%llu "
           "flush_to_helper_p95_us=%llu flush_to_post_latest_p95_us=%llu "
           "flush_to_post_oldest_p95_us=%llu latest_max_us=%llu oldest_max_us=%llu "
-          "endpoint=ANativeWindow_unlockAndPost_not_physical_present\n",
+          "endpoint=%s_not_physical_present\n",
           (unsigned long long)(now_ns / 1000000u),
           (unsigned long long)p->traced_posts,
           (unsigned long long)p->traced_flushes,
@@ -207,7 +209,7 @@ static void log_frame_trace(const struct xhd_frame_perf *p, uint64_t now_ns)
           (unsigned long long)xhd_perf_quantile_bound_us(&p->flush_to_post_latest, 95),
           (unsigned long long)xhd_perf_quantile_bound_us(&p->flush_to_post_oldest, 95),
           (unsigned long long)p->flush_to_post_latest.max_us,
-          (unsigned long long)p->flush_to_post_oldest.max_us);
+          (unsigned long long)p->flush_to_post_oldest.max_us, endpoint);
   // At most eight resource-identity lines in each 5-second report, not per frame.
   for (unsigned i = 0; i < XHD_PERF_SOURCES; i++) {
     const struct xhd_source_stat *src = &p->sources[i];
@@ -226,14 +228,14 @@ static void log_frame_trace(const struct xhd_frame_perf *p, uint64_t now_ns)
 
 // v2 measures CPU copy of the scanout's dirty rectangle; it does not
 // attribute Metal command submission or a specific KGSL fence to this frame.
-static void log_scanout_perf(const struct xhd_frame_perf *p, uint64_t now_ns)
+static void log_scanout_perf(const struct xhd_frame_perf *p, uint64_t now_ns, const char *endpoint)
 {
   if (!p->scanout_packets) return;
   fprintf(stderr,
           "oneios-display: scanout-trace: mono_ms=%llu copy_samples=%llu blob=%llu 2d=%llu "
           "copy_mean_us=%llu copy_max_us=%llu copy_worst_per_post_p95_us=%llu "
           "scanout_begin_to_post_oldest_p95_us=%llu "
-          "endpoint=ANativeWindow_unlockAndPost_not_physical_present\n",
+          "endpoint=%s_not_physical_present\n",
           (unsigned long long)(now_ns / 1000000u),
           (unsigned long long)p->scanout_packets,
           (unsigned long long)p->scanout_blob,
@@ -241,7 +243,7 @@ static void log_scanout_perf(const struct xhd_frame_perf *p, uint64_t now_ns)
           (unsigned long long)(p->scanout_copy_sum_ns / p->scanout_packets / 1000u),
           (unsigned long long)(p->scanout_copy_max_ns / 1000u),
           (unsigned long long)xhd_perf_quantile_bound_us(&p->scanout_copy_max_per_post, 95),
-          (unsigned long long)xhd_perf_quantile_bound_us(&p->scanout_start_to_post_oldest, 95));
+          (unsigned long long)xhd_perf_quantile_bound_us(&p->scanout_start_to_post_oldest, 95), endpoint);
 }
 
 // ready_path: SESSION/ready (--session), or NULL (--socket): the first post waits for it (xhd_hold_first). Until the
@@ -262,10 +264,16 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
     if (p) { snprintf(ready_file, sizeof ready_file, "%s", p); (*env)->ReleaseStringUTFChars(env, ready_path, p); }
   }
   struct xhd_rect pending = { 0, 0, f->width, f->height };
-  unsigned long frames = 0, held_flushes = 0;
+  unsigned long frames = 0, window_posts = 0, held_flushes = 0;
+  struct xhd_ahb *ahb = NULL;
+  const char *present = getenv("ONEIOS_DISPLAY_PRESENT");
+  if (present && !strcmp(present, "ahb") && f->format == XHD_FORMAT_BGRX)
+    ahb = xhd_ahb_open(window, f->width, f->height, format, dataspace, c->hz);
+  fprintf(stderr, "oneios-display: display-present=%s (opt-in AHB; 8-bit only)\n", ahb ? "ahb" : "window");
   bool held = false;
   struct timespec hold_start;
   int result;
+  bool ahb_used = ahb != NULL;
   struct xhd_frame_perf perf;
   struct xhd_trace_state trace = { 0 };
   xhd_perf_begin(&perf, xhd_perf_clock_ns());
@@ -296,8 +304,8 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
     uint64_t tick_ns = xhd_perf_clock_ns();
     if (xhd_perf_due(&perf, tick_ns)) {
       log_frame_perf(&perf, tick_ns);
-      if (trace.active) log_frame_trace(&perf, tick_ns);
-      if (trace.active) log_scanout_perf(&perf, tick_ns);
+      if (trace.active) log_frame_trace(&perf, tick_ns, ahb_used ? "AHB_or_window_transaction" : "ANativeWindow_unlockAndPost");
+      if (trace.active) log_scanout_perf(&perf, tick_ns, ahb_used ? "AHB_or_window_transaction" : "ANativeWindow_unlockAndPost");
       xhd_perf_next_window(&perf, tick_ns);
     }
     if (parked) continue;  // no new native-window buffer while parked
@@ -306,13 +314,21 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
     // The first posts fill whole buffers; after that the window copies back what the last frame
     // had and hands out the rectangle that has to be drawn (it may be larger than what was asked).
     ARect dirty = { (int32_t)pending.x, (int32_t)pending.y, (int32_t)(pending.x + pending.w), (int32_t)(pending.y + pending.h) };
-    if (frames < 4) dirty = (ARect){ 0, 0, (int32_t)f->width, (int32_t)f->height };
+    if (ahb || window_posts < 4) dirty = (ARect){ 0, 0, (int32_t)f->width, (int32_t)f->height };
     ANativeWindow_Buffer buffer;
     uint64_t lock_start_ns = xhd_perf_clock_ns();
-    int error = ANativeWindow_lock(window, &buffer, &dirty);
+    int error = ahb ? xhd_ahb_lock(ahb, &buffer) : ANativeWindow_lock(window, &buffer, &dirty);
     uint64_t lock_done_ns = xhd_perf_clock_ns();
     if (error) {
-      if (frames == 0 && format != FORMAT_RGBX_8888) {
+      if (ahb) {
+        fprintf(stderr, "oneios-display: AHB lock/fence failure (%d); abandoning AHB\n", error);
+        bool detached = xhd_ahb_close(ahb);
+        ahb = NULL;
+        if (!detached) { result = -2; break; }
+        pending = (struct xhd_rect){ 0, 0, f->width, f->height };
+        continue;
+      }
+      if (window_posts == 0 && format != FORMAT_RGBX_8888) {
         // No B,G,R,A buffers here: R,G,B,X and a swap. No RGBA_FP16 ones: B,G,R,A, the half floats encoded to sRGB
         // and clamped (what is outside sRGB is lost), tagged sRGB.
         int next = format == FORMAT_RGBA_FP16 ? FORMAT_BGRA_8888 : FORMAT_RGBX_8888;
@@ -346,7 +362,7 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
           r.x <= pending.x && r.y <= pending.y &&
           (uint64_t)r.x + r.w >= (uint64_t)pending.x + pending.w &&
           (uint64_t)r.y + r.h >= (uint64_t)pending.y + pending.h &&
-          (frames >= 4 || (r.w == f->width && r.h == f->height))) {
+          ((!ahb && window_posts >= 4) || (r.w == f->width && r.h == f->height))) {
         // Absorb only late damage covered by the actual granted rectangle.
         // Partial locks stop before the first outside record or control
         // packet; never enlarge the Android lock or wait for notification.
@@ -366,17 +382,26 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
     uint64_t copy_done_ns = xhd_perf_clock_ns();
     // The public API must release a successfully locked buffer even on a copy error.
     // If it posts invalid contents, report failure rather than claiming a guest frame.
-    int post_error = ANativeWindow_unlockAndPost(window);
+    int post_error = ahb ? xhd_ahb_post(ahb, copied_pixels != 0) : ANativeWindow_unlockAndPost(window);
     uint64_t post_done_ns = xhd_perf_clock_ns();
     if (!xhd_perf_finish_attempt(&perf, post_error, copied_pixels != 0, post_done_ns,
                                  lock_done_ns - lock_start_ns, copy_done_ns - copy_start_ns,
                                  post_done_ns - copy_done_ns, copied_pixels, full_copy,
                                  trace.active ? &trace.pending : NULL)) {
+      if (ahb) {
+        fprintf(stderr, "oneios-display: AHB post failure (%d); abandoning AHB\n", post_error);
+        bool detached = xhd_ahb_close(ahb);
+        ahb = NULL;
+        if (!detached || socket_closed_after_lock) { result = -4; break; }
+        pending = (struct xhd_rect){ 0, 0, f->width, f->height };
+        continue;
+      }
       fprintf(stderr, "oneios-display: buffer attempt failed (post_rc=%d copied_pixels=%llu); stopping helper\n",
               post_error, (unsigned long long)copied_pixels);
       result = -4;
       break;
     }
+    if (!ahb) window_posts++;
     trace.pending = (struct xhd_trace_pending){ 0 };  // only after a successful valid-content post
     if (frames++ == 0) {
       char waited[96] = "";
@@ -395,8 +420,8 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
   uint64_t finished_ns = xhd_perf_clock_ns();
   if (perf.posts || perf.post_attempts || xhd_perf_due(&perf, finished_ns)) {
     log_frame_perf(&perf, finished_ns);
-    if (trace.active) log_frame_trace(&perf, finished_ns);
-    if (trace.active) log_scanout_perf(&perf, finished_ns);
+    if (trace.active) log_frame_trace(&perf, finished_ns, ahb_used ? "AHB_or_window_transaction" : "ANativeWindow_unlockAndPost");
+    if (trace.active) log_scanout_perf(&perf, finished_ns, ahb_used ? "AHB_or_window_transaction" : "ANativeWindow_unlockAndPost");
   }
   if (trace.active && (trace.pending.traced || trace.pending.bad || trace.pending.legacy || trace.pending.seq_gaps))
     fprintf(stderr, "oneios-display: frame-trace: unposted_on_stop=%llu first_seq=%llu last_seq=%llu invalid=%llu legacy=%llu seq_gaps=%llu; not counted as valid posts\n",
@@ -406,6 +431,7 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
             (unsigned long long)trace.pending.bad,
             (unsigned long long)trace.pending.legacy,
             (unsigned long long)trace.pending.seq_gaps);
+  if (ahb && !xhd_ahb_close(ahb)) result = -4;
   ANativeWindow_release(window);
   fprintf(stderr, "oneios-display: %s after %lu frames\n", result == 0 ? "the socket closed" : result == 1 ? "asked to stop" : "error", frames);
   return result;
