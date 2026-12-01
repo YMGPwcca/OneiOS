@@ -46,6 +46,7 @@ static unsigned nbinds, bind_calls;
 // Queues made (DRAWCTXT_CREATE's flags; queue i + 1 is id i + 1) and power constraints set (patch 0008).
 static uint32_t queue_flags[64];
 static unsigned nqueues;
+static unsigned ioctl_serial, last_draw_destroy, last_whole_unbind, draw_destroys;
 typedef struct { uint32_t context, type, level; } constraint;
 static constraint constraints[64];
 static unsigned nconstraints;
@@ -76,6 +77,7 @@ static int object_new(uint64_t size, bool vbo, uint32_t *id)
 
 static int fake_kgsl(unsigned long request, void *arg)
 {
+  ++ioctl_serial;
   switch (request) {
   case IOCTL_KGSL_DEVICE_GETPROPERTY: {
     struct kgsl_device_getproperty *p = arg;
@@ -133,6 +135,9 @@ static int fake_kgsl(unsigned long request, void *arg)
     for (unsigned i = 0; i < r->ranges_nents && nbinds < 256; i++)
       binds[nbinds++] = (bound){ .vbo = r->id, .child = ranges[i].child_id, .op = ranges[i].op, .target = ranges[i].target_offset, .length = ranges[i].length,
                                  .child_offset = ranges[i].child_offset, .call = bind_calls };
+    for (unsigned i = 0; i < r->ranges_nents; i++)
+      if (ranges[i].op == KGSL_GPUMEM_RANGE_OP_UNBIND && !ranges[i].child_id)
+        last_whole_unbind = ioctl_serial;
     bind_calls++;
     return 0;
   }
@@ -153,7 +158,10 @@ static int fake_kgsl(unsigned long request, void *arg)
     d->drawctxt_id = nqueues;
     return 0;
   }
-  case IOCTL_KGSL_DRAWCTXT_DESTROY: return 0;
+  case IOCTL_KGSL_DRAWCTXT_DESTROY:
+    last_draw_destroy = ioctl_serial;
+    draw_destroys++;
+    return 0;
   case IOCTL_KGSL_GPU_COMMAND: {
     const struct kgsl_gpu_command *submit = arg;
     // Renderer may use a second KGSL context for short-lived clock holds.
@@ -359,11 +367,12 @@ static int with_room(void)
   // gone: every chunk of the creating context is unbound from its slice and freed, the second context's copies are freed
   live = nobjects; base = nbinds;
   unsigned freed = frees;
+  unsigned unbind_calls_before = bind_calls;
   gpu->unref(gpu, 3);
   CHECK(frees == freed + 4 && nobjects == live - 4 && binds_of(KGSL_GPUMEM_RANGE_OP_UNBIND) >= 2);
   unsigned unbound = 0;
   for (unsigned i = base; i < nbinds; i++) unbound += binds[i].op == KGSL_GPUMEM_RANGE_OP_UNBIND && (binds[i].child == first_id || binds[i].child == second_id);
-  CHECK(unbound == 2);
+  CHECK(unbound == 2 && bind_calls == unbind_calls_before + 1);
   gpu->unref(gpu, 4); gpu->unref(gpu, 5); gpu->unref(gpu, 2);
   gpu->unref(gpu, 1); gpu->unref(gpu, 11);
   gpu->ctx_destroy(gpu, 1);
@@ -374,7 +383,7 @@ static int with_room(void)
 }
 
 // drm2kgsl patch 0007: each import's flags read back. A guest buffer asks IO coherence and keeps it; on a KGSL that drops
-// the flag (an MMU without IO coherence) the loss is counted and said; an attach by a second context asks none.
+// the flag (an MMU without IO coherence) the loss is counted and said; cross-context imports request coherence too.
 typedef struct { uint64_t imports, checked, kept, dropped, plain, unreadable; } import_stats;
 static import_stats imports_now(void)
 {
@@ -405,7 +414,7 @@ static int coherence(void)
   was = imports_now();
   CHECK(gpu->attach(gpu, 2, 2, true) == 0);
   now = imports_now();
-  CHECK(now.imports == was.imports + 1 && now.plain == was.plain + 1);
+  CHECK(now.imports == was.imports + 1 && now.kept == was.kept + 1 && now.plain == was.plain);
   gpu->unref(gpu, 2); gpu->unref(gpu, 3); gpu->unref(gpu, 1); gpu->unref(gpu, 11);
   gpu->ctx_destroy(gpu, 1);
   gpu->ctx_destroy(gpu, 2);
@@ -426,6 +435,20 @@ static uint32_t queue_new(context *c, uint32_t flags)
   memcpy(&ret, (uint8_t *)c->shmem + c->shmem->rsp_mem_offset + 4, 4);
   memcpy(&id, (uint8_t *)c->shmem + c->shmem->rsp_mem_offset + 8 + 8, 4);
   return ret ? 0 : id;
+}
+
+static int teardown_order(void)
+{
+  CHECK(renderer());
+  context c;
+  CHECK(context_open(&c, 1, 1));
+  uint32_t a = queue_new(&c, 0), b = queue_new(&c, 0);
+  CHECK(a && b && a != b);
+  unsigned before = draw_destroys;
+  gpu->ctx_destroy(gpu, 1);
+  CHECK(draw_destroys == before + 2);
+  CHECK(last_draw_destroy && last_whole_unbind > last_draw_destroy);
+  return 0;
 }
 
 static unsigned priority_of(uint32_t id) { return id && id <= nqueues ? (queue_flags[id - 1] & KGSL_CONTEXT_PRIORITY_MASK) >> KGSL_CONTEXT_PRIORITY_SHIFT : 99; }
@@ -618,6 +641,7 @@ int main(void)
     bool ok = scenario("queue priorities by the owner's class (patch 0008)", classes);
     ok = scenario("a context whose surfaces the render server reads is not background", shown_surfaces) && ok;
     ok = scenario("GPU_COMMAND EPROTO: no retry, async error and reset fault", gpu_submit_ep_proto) && ok;
+  ok = scenario("draw contexts destroyed before whole-slice unbind", teardown_order) && ok;
   ok = scenario("CPU boost expires while a constrained queue remains alive", idle_boost) && ok;
     return ok ? 0 : 1;
   }
@@ -628,6 +652,7 @@ int main(void)
   ok = scenario("queue priorities by the owner's class (patch 0008)", classes) && ok;
   ok = scenario("a context whose surfaces the render server reads is not background", shown_surfaces) && ok;
   ok = scenario("GPU_COMMAND EPROTO: no retry, async error and reset fault", gpu_submit_ep_proto) && ok;
+  ok = scenario("draw contexts destroyed before whole-slice unbind", teardown_order) && ok;
   ok = scenario("CPU boost expires while a constrained queue remains alive", idle_boost) && ok;
   return ok ? 0 : 1;
 }
