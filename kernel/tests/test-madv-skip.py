@@ -8,7 +8,7 @@ default (off) and the safety constants in the patch text, so an edit that
 turns it on or changes a bound is caught without a kernel build.
 """
 
-PAGE_SHIFT = 14
+PAGE_SHIFT = 12  # 4 KiB pages (kernel/README.md, osfmk/mach/arm/vm_param.h PAGE_SHIFT_CONST)
 MIB = 1 << 20
 LIMIT_INFINITY = 0xFFFFFFFFFFFFFFFF
 SKIP_MAX_BYTES = 4 * MIB
