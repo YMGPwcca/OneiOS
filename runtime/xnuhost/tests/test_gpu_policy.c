@@ -293,7 +293,10 @@ static void run(const stream *s, enum og_mode mode, double *held_pct, unsigned *
     const uint64_t now = start0 + at;
     struct og_frame f;
     enum og_action a = og_frame_start(&p, OG_CLASS_RENDER, now, 0, &f);
-    if (a == OG_ACTION_GOVERNOR && hold_until > now) hold_until = now;
+    if (a == OG_ACTION_GOVERNOR && hold_until > now) {
+      held -= hold_until - now;
+      hold_until = now;
+    }
     if (a == OG_ACTION_TOP) {
       const uint64_t from = hold_until > now ? hold_until : now;
       held += now + hold_ns - from;
