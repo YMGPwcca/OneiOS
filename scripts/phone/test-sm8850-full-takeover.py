@@ -24,7 +24,7 @@ spec.loader.exec_module(takeover)
 
 
 class FullTakeoverOfflineTest(unittest.TestCase):
-    def test_full_runtime_is_real_iOS_8vCPU_GPU3D_touch_and_reboot600(self):
+    def test_full_runtime_is_real_iOS_8vCPU_GPU3D_touch_and_stock_admission(self):
         source = ONEOS_SWITCH.read_text()
         self.assertIn('--cpus 8 --ram 4G', source)
         self.assertIn('--gpu 3d --display shm --set touch-exclusive=1', source)
@@ -36,8 +36,14 @@ class FullTakeoverOfflineTest(unittest.TestCase):
         self.assertIn('host_allowed=$(awk', source)
         self.assertIn('[ "$host_online" = 0-7 ] && [ "$host_allowed" = 0-7 ]', source)
         self.assertIn('fw_seconds=$FW_DURATION', source)
-        self.assertIn('FW_DURATION=600', source)
-        self.assertIn('FW_DURATION=${6:-600}', source)
+        self.assertIn(
+            '[ "$6:$7:$8" = 180:stock-ui-v1:perf-frame ]',
+            source,
+        )
+        self.assertIn(
+            'SM8850_THERMAL_POLICY=BLOCKED_LEGACY_RETIRED',
+            source,
+        )
         # Full-bridges takeover does not use the older affinity-only benchmark.
         # It must opt in to actual CPU and device bridges, with vCPU pinning.
         self.assertIn('--set cpu-affinity-bench=0 --set cpu-pin=1', source)
@@ -47,7 +53,9 @@ class FullTakeoverOfflineTest(unittest.TestCase):
         self.assertIn('root thermal sensor manifest not qualified on current boot', source)
         self.assertIn('if [ "$FW_MODE" = run ]; then', source)
         self.assertIn('exec "/data/runtime/$R_XNUHOST" --session-abi 1 --mode bench', source)
-        self.assertIn('I_ACCEPT_LEGACY_WATCHDOG_FULL_600S_RISK', source)
+        self.assertNotIn('I_ACCEPT_LEGACY_WATCHDOG_FULL_600S_RISK', source)
+        self.assertIn('I_ACCEPT_SM8850_FIRST_STOCK_BOOT_180S_REBOOT_RISK', source)
+        self.assertIn('I_ACCEPT_SM8850_STARTUP_ONLY_180S_LEGACY_REBOOT_RISK', source)
         self.assertIn('SM8850_PREVIOUS_REBOOT_SMOKE=VERIFIED_DEADLINE_REQUEST_ONLY', source)
         self.assertIn('the attested 3D, 8-vCPU, 600s guest stage was not finalized', source)
         self.assertIn('reboot-deadline-or-manual*"who=framework-deadline"', source)
@@ -233,7 +241,7 @@ class FullTakeoverOfflineTest(unittest.TestCase):
 
     def test_inner_guest_mount_protects_scripts_without_busybox_file_remount(self):
         source = ONEOS_SWITCH.read_text()
-        begin = source.index('    --inner)')
+        begin = source.index('    --inner|--stock-inner)')
         end = source.index('    --stop-loop)', begin)
         inner = source[begin:end]
         self.assertIn('for d in data session; do', inner)
@@ -262,7 +270,7 @@ class FullTakeoverOfflineTest(unittest.TestCase):
         stage = STAGER.read_text()
         host = TAKEOVER_SOURCE.read_text()
         wrapper = WRAPPER.read_text()
-        self.assertIn('probe|prepare|rearm-data|upgrade-runtime|upgrade-kernel|prune-retired-data)', stage)
+        self.assertIn('probe|prepare|rearm-data|upgrade-runtime|upgrade-stock-runtime|refresh-stock-runtime|refresh-stock-display|refresh-stock-ui|upgrade-kernel|upgrade-driver|prune-retired-data)', stage)
         self.assertIn('if [ "$operation" = rearm-data-prune ]; then', stage)
         self.assertIn('discard_retired=0', stage)
         self.assertIn('discard_retired=1', stage)
@@ -278,7 +286,7 @@ class FullTakeoverOfflineTest(unittest.TestCase):
         self.assertLess(first, copied)
         self.assertLess(copied, ready)
         self.assertLess(ready, last)
-        self.assertIn('if [ "$operation" = upgrade-kernel ]; then', stage)
+        self.assertIn('if [ "$operation" = upgrade-kernel ] || [ "$operation" = upgrade-driver ]; then', stage)
         self.assertIn('if [ "$operation" = rearm-data ]; then', stage)
         # A REAL guest may write its one-shot clone; that must not make
         # it impossible to create a NEW isolated clone from the original
@@ -356,8 +364,76 @@ class FullTakeoverOfflineTest(unittest.TestCase):
         switch = ONEOS_SWITCH.read_text()
         self.assertLess(switch.index(marker),
                         switch.index("APFS_DATA_CLONE=CONSUMED_ONE_SHOT_BEFORE_FRAMEWORK_STOP"))
-        self.assertIn('if [ "$FW_MODE" = run ]; then\n        framework_block "' + marker,
-                      switch)
+        start = switch.index('# The operator withdrew the old hybrid')
+        end = switch.index('# Bounded, operator-selected duration', start)
+        gate = switch[start:end]
+
+        fixture = r"""
+set -eu
+MODE=$1
+FW_MODE=$2
+FW_STARTUP_ONLY=0
+FW_STOCK=0
+framework_block() {
+    printf '%s\n' "$*"
+    exit 2
+}
+framework_stock_startup_qualified() {
+    return 1
+}
+""" + gate + '\necho UNEXPECTED_ADMISSION\n'
+
+        cases = (
+            (
+                ["--framework-check", "run", "600"],
+                marker,
+            ),
+            (
+                ["--framework-check", "run", "180"],
+                marker,
+            ),
+            (
+                ["--framework-session", "run",
+                 "I_ACCEPT_SM8850_FRAMEWORK_TAKEOVER",
+                 "legacy-reboot-only",
+                 "I_ACCEPT_LEGACY_WATCHDOG_FULL_600S_RISK",
+                 "600"],
+                marker,
+            ),
+            (
+                ["--framework-check", "run", "600",
+                 "stock-ui-v1", "perf-frame"],
+                "only explicit stock boot 180s + perf-frame admitted",
+            ),
+            (
+                ["--framework-session", "run",
+                 "I_ACCEPT_SM8850_FRAMEWORK_TAKEOVER",
+                 "legacy-reboot-only",
+                 "INVALID_ACKNOWLEDGEMENT",
+                 "180", "stock-ui-v1", "perf-frame"],
+                "separate stock boot 180s acknowledgement required",
+            ),
+            (
+                ["--framework-check", "run", "180",
+                 "stock-ui-v1", "perf-frame"],
+                "BLOCKED_QUALIFIED_ARTIFACT_OR_BOOT_MANIFEST_MISMATCH",
+            ),
+        )
+
+        for args, expected in cases:
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    ["sh", "-c", fixture, "fixture", *args],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(
+                    2, result.returncode,
+                    (result.stdout, result.stderr),
+                )
+                self.assertIn(expected, result.stdout)
+                self.assertNotIn("UNEXPECTED_ADMISSION", result.stdout)
 
     def test_shell_syntax_bash_and_available_mksh(self):
         shells = [shutil.which("bash"), shutil.which("sh")]
