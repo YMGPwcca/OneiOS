@@ -71,10 +71,10 @@
  pub(crate) struct Work {
      state: Mutex<WorkState>,
      changed: Condvar,
-@@ -2038,6 +2045,8 @@
-                 joined.push((Arc::clone(&cb), scheduled));
-             }
-         }
+@@ -2030,6 +2037,8 @@
+         else {
+             return Step::Staged;
+         };
 +        #[cfg(test)]
 +        TEST_STAGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
          group.finished.push((cb, pending, None));

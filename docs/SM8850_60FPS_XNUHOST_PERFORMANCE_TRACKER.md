@@ -2980,7 +2980,7 @@ repeat; new observer path still needs Windows/device validation.
   and remains unverified here.
 - **Overlay manifest:** `userland/metal/rt-overlay/overlays.sha256` is the single
   source of the four overlay names, digests and runtime id
-  `f98981deeaaeec747edcf57bea0989b4`; `build.sh` verifies it and asserts the
+  `1abba9e661a00e1b33a011c645d80616`; `build.sh` verifies it and asserts the
   fetched tree's `.oneios-rt-id`, and `driver_profile.py` reads it. Manifests that
   predate the overlay fields are admitted as legacy; partial identities are
   refused. `test_driver_profile` passes 6/6.

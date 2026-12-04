@@ -72,7 +72,7 @@ Host regression and physical USB transfer remain separate qualifications.
 
 `userland/metal/rt-overlay/overlays.sha256` is the single source of the four
 local RT patches, their SHA-256 digests and the resulting runtime id
-`f98981deeaaeec747edcf57bea0989b4`. `userland/metal/build.sh` verifies the
+`1abba9e661a00e1b33a011c645d80616`. `userland/metal/build.sh` verifies the
 manifest, copies exactly those names into the fetched upstream
 `userland/metal/rt/patches/` (asserting the pristine tree gains no other
 untracked file), and after the build asserts the fetched tree's
@@ -83,7 +83,7 @@ manifest, so the script, the profile and `oneios-driver.json` cannot drift:
 |---|---|---|
 | 0031-schedule-after-vk-queue-submit | scheduled handlers and `wait_until_scheduled` strictly after `vkQueueSubmit2`, including held/grouped command buffers | `d9139ad0974f455a545eda9b64f49530a5ee146000568497367f1f5e4c94e7d5` |
 | 0032-a8unorm-fetch-no-double-swizzle | do not re-apply `alpha_in_red` when the sampled view already carries `(0,0,0,R)`; `SEMANTICS_VERSION` is the fork-private `0x4F4E4501` | `a54f545eeecdbd2c9742cfd96f08b0cd34ea2a315b35007e350f5e6995681f37` |
-| 0033-tests-scheduled-after-submit | test-only: the three upstream held-status tests now assert the post-0031 contract (`Committed` while held, not `Scheduled`) with a `#[cfg(test)]` staging counter instead of the removed status transition | `1794c734b058395ae86f85f94bc961bde6d5c4f66b631899ce56ddabca007c9b` |
+| 0033-tests-scheduled-after-submit | test-only: the three upstream held-status tests now assert the post-0031 contract (`Committed` while held, not `Scheduled`) with a `#[cfg(test)]` staging counter instead of the removed status transition | `20b87877045bcd4233cf3b7b688be5763ef34887286ea3936441777573b07dd1` |
 | 0034-a8-cache-test | test-only: artifacts at upstream semantics 2309/2310 or any non-fork value are `Stale` | `8abdb4a53af16aed1972c2634783d5ba4d2d2724d618d9098d31d4811f6185fb` |
 
 `verify_manifest` requires `runtime_id`, `local_rt_patches` and
