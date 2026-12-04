@@ -53,6 +53,8 @@ if [ "$mode" = recovery ]; then
   ONEOS_TEST_MKSH="$mksh_bin" python3 scripts/phone/test-sm8850-oneos-legacy-feeder.py -v
   python3 scripts/phone/test-sm8850-full-takeover.py -v
   ONEOS_TEST_MKSH="$mksh_bin" python3 scripts/phone/test-sm8850-stage-upgrade.py -v
+  python3 app/tests/test_sm8850_guarded_full.py -v
+  ONEOS_TEST_MKSH="$mksh_bin" python3 -u app/tests/test_oneios_activation_journal.py
   observer=()
   if [ -n "${ONEIOS_RECOVERY_OBSERVER_REPORT:-}" ]; then
     observer=(--observer-report "$ONEIOS_RECOVERY_OBSERVER_REPORT")

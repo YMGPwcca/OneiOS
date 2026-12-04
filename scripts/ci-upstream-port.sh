@@ -35,7 +35,7 @@ run() {
 skip() { echo "$1: BLOCKED ($2)" | tee -a "$summary"; failed=1; }
 run checkout-app git submodule update --init -- app
 if [ -f app/app-android/gradlew ] && [ "$(git -C app rev-parse HEAD)" = "$(git ls-tree HEAD app | awk '{print $3}')" ]; then
-  run c-runtime bash scripts/ci-local.sh "$mode" 0.0.0-upstream-port
+  run c-runtime bash scripts/ci-local.sh "$mode" 0.0.0-upstreamport
   run metal-profiles bash -c 'cd userland/metal && python3 -m unittest test_driver_profile'
   run hosted-generators cargo test --manifest-path tools/oneios-tool/Cargo.toml --workspace --locked
   run guest-manager bash -c 'cd app && scripts/build-guest-manager.sh --debug'
