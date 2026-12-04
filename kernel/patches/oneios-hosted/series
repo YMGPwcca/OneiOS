@@ -281,3 +281,20 @@
 0086-smp-scheduler-init-completed.patch
 # 0087: bounded cold contiguous data fill; explicit oneios-cold-run=2/4 only.
 0087-cold-contiguous-fill.patch
+
+# 0088 (2026-12-04): upstream 0082-dyld-rw-data-const at 0cc96d48, applied unchanged (it applies cleanly to this
+# series). Bit 21 (0x200000) of the commpage's dyld flags is set before launchd and re-added after launchd writes
+# kern.dyld_flags, so dyld maps the shared cache's __DATA_CONST copy-on-write instead of vm_protect'ing 367 MiB of it
+# in every process; this host has no TPRO. Complements 0080 (no unmap for unchanged entries). Opt-out:
+# oneios-dyld-rw-data-const=0. README.md, "0088".
+0088-dyld-rw-data-const.patch
+# 0089 (2026-12-04): upstream 0116-madvise-reusable-skip at 0cc96d48, adapted (upstream's perf line is placed after
+# this fork's 0075 line; the vm_map.c hunks apply unchanged). Advisory MADV_FREE_REUSABLE / MADV_FREE on ranges
+# <= 4 MiB stop clearing refmod when memorystatus_available_pages >= 1 GiB and the task's phys_footprint is below
+# half its jetsam limit. Default on; oneios-madv-reusable-skip=0 is the old behavior. README.md, "0089".
+0089-madvise-reusable-skip.patch
+# 0090 (2026-12-04): upstream 0117-malloc-deferred-reclaim at 0cc96d48, adapted (this fork has no
+# oneios_bluetoothd_env_add block; the call is added directly in exec_extract_strings). Opt-in, default off:
+# oneios-malloc-reclaim=NAME[,NAME...] adds MallocNanoZone=1, MallocAllowInternalSecurity=1 and
+# MallocDeferredReclaim=1 at exec for exact basenames. README.md, "0090".
+0090-malloc-deferred-reclaim.patch

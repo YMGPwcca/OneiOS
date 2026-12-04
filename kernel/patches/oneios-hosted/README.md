@@ -1296,3 +1296,40 @@ log shows the line.
 ### 0081 — Conservative fanout presence (G2.1)
 
 The hosted user TLB word protects a 128-set table of absolute user VA page blocks (64 pages each, 2 KiB per pmap). Empty/exact/unknown tags avoid false negatives: normal and fault-around fills mark before the hypercall, and history/collisions remain sticky until a new pmap is initialized. No unmap clears history, because a successful hypercall can be deferred queue acceptance and a late host munmap failure is merely logged in the current runtime. Large ranges use the legacy fanout path. The old 32 MiB nested filter remains. Only nested/commpage fanout candidates proven absent are skipped; no protection changes, no new ACK semantics, no deferred-order reordering. Set `oneios-fanout-presence=0` for the old behavior with new attribution. Each 30 s `oneios-fanout:` report separates nested/commpage/other range-page counts, targets, legacy/presence skips, and issued unmaps. The old aggregate skipped label also includes the stricter page-level never-attempted-map decisions. Local `python3 kernel/tests/test-fanout-presence.py` compiles the patch's actual helper; run it with `--xnu-dir PATH` on the patched source before staging. The source is a candidate, not a measured speedup or native-qualified kernel.
+
+## 0088-0090 — Upstream performance ports (2026-12-04)
+
+Three patches from `akshaynexus/OneiOS` `0cc96d4822e51daca5b3062a87004c39ecb0fa22`
+(the S24 Ultra milestone of 2026-12-03), rebased onto this series after 0087.
+The full 73-patch hosted series applies cleanly to the pristine series tree, and
+a hosted kernel with them built and linked on 2026-12-04 (`HOSTED_OUT=port`,
+147 s, `xnu.macho` SHA-256 `9f04e8b07fcec69b88376ab9cd279e9e509df5bf330763dc820651df78d67dc9`,
+`boot_verified: false`). Not booted; no phone result.
+
+### 0088-dyld-rw-data-const.patch (upstream 0082)
+
+Bit 21 (`0x200000`) of the commpage dyld flags is set before launchd and added
+again if launchd writes `kern.dyld_flags` without it. dyld then maps the shared
+cache's `__DATA_CONST` copy-on-write instead of calling `makeDataConstWritable`
+(about 367 MiB of `vm_protect` per process) on a host with no TPRO. Complements
+0080, which keeps unchanged pmap entries and does not unmap them. Default on;
+`oneios-dyld-rw-data-const=0` is the old behavior. The patch applies unchanged.
+
+### 0089-madvise-reusable-skip.patch (upstream 0116)
+
+Advisory `MADV_FREE_REUSABLE` and `MADV_FREE` on ranges <= 4 MiB stop clearing
+refmod (and flushing the host mapping) while `memorystatus_available_pages` is
+at least 1 GiB and the task's `phys_footprint` stays below half its jetsam
+limit. Larger ranges and tight-limit tasks keep stock behavior. Adapted only in
+where the `oneios-perf: 0089` line sits in this fork's report thread; the
+`vm_map.c` hunks are unchanged. Default on; `oneios-madv-reusable-skip=0`
+restores stock behavior.
+
+### 0090-malloc-deferred-reclaim.patch (upstream 0117)
+
+Opt-in `oneios-malloc-reclaim=NAME[,NAME...]` (exact basenames) adds
+`MallocNanoZone=1`, `MallocAllowInternalSecurity=1` and
+`MallocDeferredReclaim=1` at exec, so libmalloc batches frees in its xzone
+reclaim ring instead of issuing per-span madvise. Existing variables are kept.
+Adapted because this fork has no `oneios_bluetoothd_env_add` block: the call is
+added directly in `exec_extract_strings`. Default off (empty boot argument).
