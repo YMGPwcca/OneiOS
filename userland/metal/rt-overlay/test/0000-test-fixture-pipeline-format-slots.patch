@@ -1,0 +1,12 @@
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 4069d7f..42f2678 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -2449,6 +2449,7 @@ impl ComputePipelineState {
+                 compiled: Arc::new(compiled),
+                 numbered: Numbered::default(),
+                 source: None,
++                format_slots: 0,
+             }),
+         })
+     }
