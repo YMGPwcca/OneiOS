@@ -985,6 +985,55 @@ fn state_of(out: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(format!("{out}.part.state")).expect("the state file")).expect("one JSON object")
 }
 
+
+/// A pause freezes progress immediately; its durable checkpoint follows.
+fn wait_for_paused_state(out: &str, expected: u64) -> Value {
+    let started = Instant::now();
+    let until = started + Duration::from_secs(10);
+    let path = format!("{out}.part.state");
+
+    loop {
+        let state: Option<Value> = match std::fs::read_to_string(&path) {
+            Ok(raw) => Some(
+                serde_json::from_str(&raw).expect("valid state JSON")
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => panic!("could not read {path}: {e}"),
+        };
+
+        if let Some(ref value) = state {
+            let bytes = value["done"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    r[1].as_u64().unwrap() - r[0].as_u64().unwrap()
+                })
+                .sum::<u64>();
+
+            assert!(
+                bytes <= expected,
+                "checkpoint exceeds paused progress: {value}, expected {expected}"
+            );
+
+            if bytes == expected {
+                eprintln!(
+                    "PAUSE_STATE_SYNC=PASS bytes={bytes} wait_ms={}",
+                    started.elapsed().as_millis()
+                );
+                return state.unwrap();
+            }
+        }
+
+        assert!(
+            Instant::now() < until,
+            "checkpoint did not reach {expected} bytes: {path}: {state:?}"
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Send a download and wait until it has at least `least` bytes; the events so far.
 fn download_until(s: &mut Serve, request: Value, least: u64) -> Vec<Value> {
     let id = request["id"].as_str().unwrap().to_string();
@@ -1032,9 +1081,7 @@ fn a_download_is_paused_and_resumed() {
     }
     assert!(quiet.iter().all(|v| v["ev"] != "progress" && !is_last(v) && v["id"] != "q"), "nothing moves while it is paused: {quiet:#?}");
     // the state file lists what `paused` said, and the part holds those bytes
-    let state = state_of(&out);
-    let listed: u64 = state["done"].as_array().unwrap().iter().map(|r| r[1].as_u64().unwrap() - r[0].as_u64().unwrap()).sum();
-    assert_eq!(listed, at, "{state}");
+    let state = wait_for_paused_state(&out, at);
     assert_eq!((state["v"].as_u64(), state["source"].as_str(), state["what"].as_str(), state["size"].as_u64(), state["ranges"].as_bool()), (Some(1), Some(url("xnu.macho").as_str()), Some("file"), Some(20 << 20), Some(true)), "{state}");
     let part = std::fs::read(format!("{out}.part")).unwrap();
     for range in state["done"].as_array().unwrap() {
@@ -1107,11 +1154,7 @@ fn a_download_goes_on_in_a_new_process_unless_the_servers_file_changed() {
             s.send(json!({"cmd": "pause", "id": "d"}));
             let paused = s.until(|v| v["id"] == "d" && v["ev"] == "paused").pop().unwrap();
             // the state file is written at a pause (after the part was synced): a moment after `paused` is said
-            let until = Instant::now() + Duration::from_secs(10);
-            while listed(out) != paused["done"].as_u64().unwrap() {
-                assert!(Instant::now() < until, "the state file lists the bytes `paused` said: {} and {paused}", state_of(out));
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            wait_for_paused_state(out, paused["done"].as_u64().unwrap());
         }
         if at == 1 {
             // Safety: a signal to the process this test started.
@@ -1314,7 +1357,7 @@ fn a_server_without_ranges_is_fetched_in_one_stream() {
     // a pause keeps the bytes, but such a stream can only begin again: the count goes back to 0 after the resume
     s.send(json!({"cmd": "pause", "id": "d"}));
     let at = s.until(|v| v["id"] == "d" && v["ev"] == "paused").pop().unwrap()["done"].as_u64().unwrap();
-    assert_eq!(state_of(&out)["ranges"], false);
+    assert_eq!(wait_for_paused_state(&out, at)["ranges"], false);
     // (long enough for the connection to see the pause: a resume that comes before it does lets the stream go on)
     assert!(s.next_in(Duration::from_millis(600)).is_none(), "nothing moves while it is paused");
     s.send(json!({"cmd": "resume", "id": "d"}));
