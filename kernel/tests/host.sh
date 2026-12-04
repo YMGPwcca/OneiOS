@@ -59,8 +59,11 @@ ok "0080 sparse protect ranges"
 python3 kernel/tests/test-cold-run.py || fail "0087 cold contiguous fill"
 ok "0087 cold contiguous fill"
 
-python3 kernel/tests/test-madv-skip.py || fail "0089 madvise skip model"
-ok "0089 madvise skip model"
+python3 kernel/tests/test-madv-skip.py || fail "0089 madvise skip predicate"
+ok "0089 madvise skip predicate"
+
+python3 kernel/tests/test-malloc-reclaim.py || fail "0090 malloc reclaim matcher"
+ok "0090 malloc reclaim matcher"
 
 # The series and profile checks are `oneios-tool kernel series-check` (kernel/tests/series-check.py until 2026-11-13),
 # and the build record writer is `oneios-tool kernel build-record` (kernel/build-record.py until then). Both run

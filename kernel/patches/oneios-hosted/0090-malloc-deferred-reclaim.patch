@@ -1,30 +1,43 @@
-diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-
---- a/bsd/kern/kern_exec.c
-+++ b/bsd/kern/kern_exec.c
-@@ -6741,6 +6741,92 @@ bad:
- }
- 
- 
-+#if XNU_HOSTED
+diff --git a/bsd/kern/hosted_malloc_reclaim.h b/bsd/kern/hosted_malloc_reclaim.h
+new file mode 100644
+index 0000000..10b124a
+--- /dev/null
++++ b/bsd/kern/hosted_malloc_reclaim.h
+@@ -0,0 +1,49 @@
 +/*
-+ * OneiOS hosted (0090): opt-in libmalloc deferred reclamation for processes named by
-+ * oneios-malloc-reclaim=NAME[,NAME...] (exact basename match). Existing env vars are preserved.
-+ * Default (absent or empty): nothing added. Adapted from upstream 0117 (0cc96d48); this fork has
-+ * no oneios_bluetoothd_env_add block, so the call is added here.
++ * OneiOS hosted (0090): the exact-basename matcher for oneios-malloc-reclaim.
++ * Kept in a header so the host test compiles the exact production matcher;
++ * kern_exec.c supplies the boot-argument list and the executable path.
 + */
-+static int
-+oneios_malloc_reclaim_wants(const char *list, const char *path)
++#ifndef _BSD_KERN_HOSTED_MALLOC_RECLAIM_H_
++#define _BSD_KERN_HOSTED_MALLOC_RECLAIM_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <string.h>
++
++/*
++ * True when path's basename is one of the comma-separated exact names in list.
++ * Empty names and empty list entries never match; matching is case-sensitive
++ * and never a prefix ("backboardd2" does not match "backboardd").
++ */
++static inline bool
++hosted_malloc_reclaim_name_match(const char *list, const char *path)
 +{
 +	const char *name = path;
++	size_t length;
++
++	if (list == NULL || path == NULL) {
++		return false;
++	}
 +	for (const char *s = path; *s != '\0'; s++) {
 +		if (*s == '/') {
 +			name = s + 1;
 +		}
 +	}
-+	size_t length = strlen(name);
++	length = strlen(name);
 +	if (length == 0) {
-+		return 0;
++		return false;
 +	}
 +	for (const char *s = list; *s != '\0';) {
 +		const char *end = s;
@@ -32,13 +45,43 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			end++;
 +		}
 +		if ((size_t)(end - s) == length && strncmp(s, name, length) == 0) {
-+			return 1;
++			return true;
 +		}
 +		s = (*end == ',') ? end + 1 : end;
 +	}
-+	return 0;
++	return false;
 +}
 +
++#endif /* _BSD_KERN_HOSTED_MALLOC_RECLAIM_H_ */
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index f996348..a96b016 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -111,6 +111,10 @@
+ #if SYSV_SHM
+ #include <sys/shm_internal.h>           /* shmexec() */
+ #endif
++
++#if XNU_HOSTED
++#include "hosted_malloc_reclaim.h"
++#endif /* XNU_HOSTED */
+ #include <sys/ubc_internal.h>           /* ubc_map() */
+ #include <sys/spawn.h>
+ #include <sys/spawn_internal.h>
+@@ -6741,6 +6745,93 @@ bad:
+ }
+ 
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted (0090): opt-in libmalloc deferred reclamation for processes named by
++ * oneios-malloc-reclaim=NAME[,NAME...] (exact basename match, comma separated). Existing
++ * environment variables are preserved. Default (absent, empty or no match): nothing added.
++ * MallocAllowInternalSecurity lets libmalloc use its internal security zone for these
++ * opted-in processes; it is not a security boundary and is not applied to other processes.
++ * If the optional variables do not fit the exec argument space, the feature is skipped and
++ * exec proceeds: optional instrumentation never fails an exec.
++ */
 +static int
 +oneios_malloc_reclaim_env_add(struct image_params *imgp, int ptr_size)
 +{
@@ -49,6 +92,9 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	};
 +	char list[256];
 +	const char *path;
++	bool want[sizeof(env) / sizeof(env[0])] = { false };
++	unsigned missing = 0;
++	size_t need_strings = 0;
 +	int error, added = 0;
 +
 +	list[0] = '\0';
@@ -56,7 +102,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		return 0;
 +	}
 +	path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
-+	if (!oneios_malloc_reclaim_wants(list, path)) {
++	if (!hosted_malloc_reclaim_name_match(list, path)) {
 +		return 0;
 +	}
 +	for (unsigned i = 0; i < sizeof(env) / sizeof(env[0]); i++) {
@@ -72,15 +118,36 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +				break;
 +			}
 +		}
-+		if (named) {
++		if (!named) {
++			want[i] = true;
++			missing++;
++			need_strings += strlen(env[i]) + 1;
++		}
++	}
++	if (missing == 0) {
++		printf("oneios-malloc: %s already has libmalloc's deferred reclaim variables (0 of 3 added; oneios-malloc-reclaim)\n",
++		    path);
++		return 0;
++	}
++	if (imgp->ip_argspace < 0 || imgp->ip_strspace < 0 ||
++	    need_strings > (size_t)imgp->ip_strspace ||
++	    need_strings + (size_t)missing * (size_t)ptr_size > (size_t)imgp->ip_argspace) {
++		printf("oneios-malloc: %s not given libmalloc's deferred reclaim: optional env needs %zu bytes + %u slots, "
++		    "argument space has %d/%d; exec continues\n", path, need_strings, missing,
++		    imgp->ip_argspace, imgp->ip_strspace);
++		return 0;
++	}
++	for (unsigned i = 0; i < sizeof(env) / sizeof(env[0]); i++) {
++		if (!want[i]) {
 +			continue;
 +		}
 +		if ((error = exec_add_user_string(imgp, CAST_USER_ADDR_T(env[i]), UIO_SYSSPACE, TRUE)) != 0) {
 +			printf("oneios-malloc: %s not added to %s's environment: %d\n", env[i], path, error);
-+			return error;
++			return error == E2BIG ? 0 : error;
 +		}
 +		if (imgp->ip_argspace < ptr_size) {
-+			return E2BIG;
++			printf("oneios-malloc: %s ran out of argument space for a pointer slot; exec continues\n", path);
++			return 0;
 +		}
 +		imgp->ip_argspace -= ptr_size;
 +		imgp->ip_envc++;
@@ -95,7 +162,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  /*
   * exec_extract_strings
   *
-@@ -6941,6 +7027,13 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6941,6 +7032,13 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  

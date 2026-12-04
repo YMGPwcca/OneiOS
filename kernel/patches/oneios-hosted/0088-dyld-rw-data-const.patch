@@ -1,8 +1,8 @@
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
-
+index 94a949b..1be3b21 100644
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
-@@ -2316,6 +2316,51 @@ reset_osvariant_status(void)
+@@ -2316,6 +2316,52 @@ reset_osvariant_status(void)
  extern void commpage_update_dyld_flags(uint64_t);
  TUNABLE_WRITEABLE(uint64_t, dyld_flags, "dyld_flags", 0);
  
@@ -29,17 +29,18 @@ diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 + * __DATA_CONST (a root, interposing) copies only the page that it writes. The commpage gets the bit before launchd
 + * runs. A write of kern.dyld_flags by launchd keeps it: dyld reads the commpage and keeps bit 21 when it writes the
 + * flags back (setupDyldCommPage), and this kernel adds the bit again if it is not there.
-+ * oneios-dyld-rw-data-const=0: not done (the old way, for a comparison).
++ * OPT-IN, default 0: this changes the shared cache's mapping protection in every
++ * process, so it is an experiment until both guest profiles are physically A/B tested.
++ * oneios-dyld-rw-data-const=1 enables it; 0 keeps stock dyld behavior.
 + */
-+static TUNABLE(uint32_t, hosted_dyld_rw_data_const, "oneios-dyld-rw-data-const", 1);
++static TUNABLE(uint32_t, hosted_dyld_rw_data_const, "oneios-dyld-rw-data-const", 0);
 +#define HOSTED_DYLD_FLAG_RW_DATA_CONST 0x200000ULL
 +
 +static void
 +hosted_dyld_flags_init(void)
 +{
 +	if (hosted_dyld_rw_data_const == 0) {
-+		printf("oneios-dyld-flags: commpage dyld flags 0x%llx (oneios-dyld-rw-data-const=0: read-only __DATA_CONST, "
-+		    "every process unnests the shared cache)\n", dyld_flags);
++		printf("oneios-dyld-flags: commpage dyld flags 0x%llx (oneios-dyld-rw-data-const=0: stock read-only __DATA_CONST)\n", dyld_flags);
 +		return;
 +	}
 +	dyld_flags |= HOSTED_DYLD_FLAG_RW_DATA_CONST;
@@ -54,7 +55,7 @@ diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
  STATIC int
  sysctl_dyld_flags(__unused struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
  {
-@@ -2329,6 +2374,15 @@ sysctl_dyld_flags(__unused struct sysctl_oid *oidp, void *arg1, int arg2, struct
+@@ -2329,6 +2375,15 @@ sysctl_dyld_flags(__unused struct sysctl_oid *oidp, void *arg1, int arg2, struct
  
  	int res = sysctl_handle_quad(oidp, arg1, arg2, req);
  	if (req->newptr && res == 0) {

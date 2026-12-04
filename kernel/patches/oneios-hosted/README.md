@@ -1297,49 +1297,64 @@ log shows the line.
 
 The hosted user TLB word protects a 128-set table of absolute user VA page blocks (64 pages each, 2 KiB per pmap). Empty/exact/unknown tags avoid false negatives: normal and fault-around fills mark before the hypercall, and history/collisions remain sticky until a new pmap is initialized. No unmap clears history, because a successful hypercall can be deferred queue acceptance and a late host munmap failure is merely logged in the current runtime. Large ranges use the legacy fanout path. The old 32 MiB nested filter remains. Only nested/commpage fanout candidates proven absent are skipped; no protection changes, no new ACK semantics, no deferred-order reordering. Set `oneios-fanout-presence=0` for the old behavior with new attribution. Each 30 s `oneios-fanout:` report separates nested/commpage/other range-page counts, targets, legacy/presence skips, and issued unmaps. The old aggregate skipped label also includes the stricter page-level never-attempted-map decisions. Local `python3 kernel/tests/test-fanout-presence.py` compiles the patch's actual helper; run it with `--xnu-dir PATH` on the patched source before staging. The source is a candidate, not a measured speedup or native-qualified kernel.
 
-## 0088-0090 — Upstream performance ports (2026-12-04)
+## 0088-0090 — Upstream performance ports (2026-12-05, R3)
 
 Three patches from `akshaynexus/OneiOS` `0cc96d4822e51daca5b3062a87004c39ecb0fa22`
-(the S24 Ultra milestone of 2026-12-03), rebased onto this series after 0087.
-The full 73-patch hosted series applies cleanly to the pristine series tree, and
-a hosted kernel with them built and linked on 2026-12-04 (`HOSTED_OUT=port`,
-147 s, `xnu.macho` SHA-256 `9f04e8b07fcec69b88376ab9cd279e9e509df5bf330763dc820651df78d67dc9`,
-`boot_verified: false`). Not booted; no phone result.
+(the S24 Ultra milestone of 2026-12-03), rebased after 0087. The full 73-patch
+hosted series applies cleanly to the pristine series tree; a hosted kernel
+build with the R3 corrections is recorded in
+`docs/sm8850-upstream-20261204.md`. Not booted; no phone result.
 
-### 0088-dyld-rw-data-const.patch (upstream 0082)
+### 0088-dyld-rw-data-const.patch (upstream 0082, opt-in)
 
-Bit 21 (`0x200000`) of the commpage dyld flags is set before launchd and added
-again if launchd writes `kern.dyld_flags` without it. dyld then maps the shared
-cache's `__DATA_CONST` copy-on-write instead of calling `makeDataConstWritable`
-(about 367 MiB of `vm_protect` per process) on a host with no TPRO. Complements
-0080, which keeps unchanged pmap entries and does not unmap them. Default on;
-`oneios-dyld-rw-data-const=0` is the old behavior. The patch applies unchanged.
+Bit 21 (`0x200000`) of the commpage dyld flags is set before launchd and
+re-added if launchd writes `kern.dyld_flags` without it. When enabled, dyld
+maps the shared cache's `__DATA_CONST` copy-on-write instead of calling
+`makeDataConstWritable` (about 367 MiB of `vm_protect` per process) on a host
+without TPRO. **Default 0**: this changes mapping protection in every process,
+and neither the 24A446 nor the 24B156 guest profile has a physical A/B. The
+COW mapping keeps writes safe (a write copies only the touched page), but it
+also removes dyld's read-only enforcement for the cache; 0080 still keeps
+unchanged pmap entries. `oneios-dyld-rw-data-const=1` enables it. No live
+admission digest or artifact pin is changed.
 
-### 0089-madvise-reusable-skip.patch (upstream 0116, opt-in)
+### 0089-madvise-reusable-skip.patch (upstream 0116, opt-in, reusable only)
 
-**Default off.** With `oneios-madv-reusable-skip=1`, advisory
-`MADV_FREE_REUSABLE` and `MADV_FREE` on ranges <= 4 MiB stop clearing refmod
-(and flushing the host mapping) while `memorystatus_available_pages` is at
-least 1 GiB and the task's `phys_footprint` stays below half its jetsam limit.
-Larger ranges, tight-limit tasks and every call under the default keep stock
-behavior. Adapted from upstream in the `oneios-perf: 0089` line placement and
-hardened: `phys_footprint` is not a scalable ledger entry, so the balance is
-read with `LEO_NO_SETTLE` (same value, no settlement path) and the predicate
-stays lock-free while the reusable-pages path holds a shared map lock; the
-skipped path does not increment `reusable_pages_success` because no page was
-marked reusable. `kernel/tests/test-madv-skip.py` models the bounds.
+**Default 0.** With `oneios-madv-reusable-skip=1`, advisory
+`MADV_FREE_REUSABLE` on ranges <= 4 MiB may return success without clearing
+refmod (and flushing the host mapping) while `memorystatus_available_pages` is
+at least 1 GiB and the task's finite `phys_footprint` jetsam limit has at least
+twice the requested bytes plus its balance left. The skip runs only after
+`vm_map_reusable_pages`' `vm_map_range_sh_lock(..., VMRL_SH_ATOMIC)` accepted
+the whole range (no holes), so stock range validation and errors are unchanged.
 
-Why off by default: the only evidence for this optimization is the S24 Ultra
-batch `0cc96d48` (which also changed display, GPU and translation), not an
-isolated SM8850 A/B. The thresholds come from a 5.9 GiB device; this guest's
-RAM is locked, so a skipped reclaim is not pageout-evictable. Enable only
-after a device A/B that measures page faults, memory pressure and frame time.
+`VM_BEHAVIOR_FREE` (`MADV_FREE`) is **not** shortcut: `vm_map_msync` owns its
+`vm_sanitize_addr_size` and `VMRL_SH_STREAM_NO_HOLES` checks, and a shortcut
+could report success for a hole or an invalid range. The decision lives in
+`osfmk/vm/hosted_madv_skip.h` (a pure inline compiled by
+`kernel/tests/test-madv-skip.c`) and fails closed when the limit or balance
+query fails, when the ledger has no limit, or when accounting is invalid. The
+ledger read uses `LEO_NO_SETTLE` (phys_footprint is not scalable) so it stays
+lock-free under the map lock. The skipped path does not increment
+`reusable_pages_success`; one `oneios-perf: 0089` line is emitted per report
+interval. `kernel/tests/test-madv-skip.py` compiles the shipped predicate and
+labels the range cases as a host model; XNU concurrency is NOT RUN.
 
-### 0090-malloc-deferred-reclaim.patch (upstream 0117)
+Why off by default: the only evidence is the mixed S24 Ultra batch, not an
+isolated SM8850 A/B; thresholds derive from a 5.9 GiB device and this guest's
+RAM is locked. Enable only after a device A/B of page faults, memory pressure
+and frame time.
 
-Opt-in `oneios-malloc-reclaim=NAME[,NAME...]` (exact basenames) adds
-`MallocNanoZone=1`, `MallocAllowInternalSecurity=1` and
-`MallocDeferredReclaim=1` at exec, so libmalloc batches frees in its xzone
-reclaim ring instead of issuing per-span madvise. Existing variables are kept.
-Adapted because this fork has no `oneios_bluetoothd_env_add` block: the call is
-added directly in `exec_extract_strings`. Default off (empty boot argument).
+### 0090-malloc-deferred-reclaim.patch (upstream 0117, opt-in)
+
+Opt-in `oneios-malloc-reclaim=NAME[,NAME...]` adds `MallocNanoZone=1`,
+`MallocAllowInternalSecurity=1` and `MallocDeferredReclaim=1` at exec for exact
+basenames, so libmalloc batches frees in its xzone reclaim ring. Existing
+variables are preserved; the exact matcher is
+`bsd/kern/hosted_malloc_reclaim.h` (`kernel/tests/test-malloc-reclaim.c`).
+`char list[256]` bounds the boot argument; `PE_parse_boot_argn` truncation is
+kernel behavior, not modeled. If the optional variables do not fit the exec
+argument space, the feature is skipped and exec proceeds; it never fails an
+exec for optional env space. `MallocAllowInternalSecurity` lets libmalloc use
+its internal security zone for the named processes and is not a security
+boundary. Default off (empty or no match).

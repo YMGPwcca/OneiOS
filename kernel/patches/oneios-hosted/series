@@ -282,21 +282,23 @@
 # 0087: bounded cold contiguous data fill; explicit oneios-cold-run=2/4 only.
 0087-cold-contiguous-fill.patch
 
-# 0088 (2026-12-04): upstream 0082-dyld-rw-data-const at 0cc96d48, applied unchanged (it applies cleanly to this
-# series). Bit 21 (0x200000) of the commpage's dyld flags is set before launchd and re-added after launchd writes
-# kern.dyld_flags, so dyld maps the shared cache's __DATA_CONST copy-on-write instead of vm_protect'ing 367 MiB of it
-# in every process; this host has no TPRO. Complements 0080 (no unmap for unchanged entries). Opt-out:
-# oneios-dyld-rw-data-const=0. README.md, "0088".
+# 0088 (2026-12-05): upstream 0082-dyld-rw-data-const at 0cc96d48, made OPT-IN. Bit 21 (0x200000) of the
+# commpage's dyld flags is set before launchd and re-added after launchd writes kern.dyld_flags, so dyld maps the
+# shared cache's __DATA_CONST copy-on-write instead of vm_protect'ing 367 MiB of it in every process; this host has
+# no TPRO. Default 0: it changes mapping protection in every process, and neither guest profile is physically A/B
+# tested. oneios-dyld-rw-data-const=1 enables it. README.md, "0088".
 0088-dyld-rw-data-const.patch
-# 0089 (2026-12-04): upstream 0116-madvise-reusable-skip at 0cc96d48, adapted and hardened. Advisory
-# MADV_FREE_REUSABLE / MADV_FREE on ranges <= 4 MiB may stop clearing refmod when memorystatus_available_pages is at
-# least 1 GiB and the task's phys_footprint is below half its jetsam limit. OPT-IN: default 0 keeps stock refmod
-# unmaps; oneios-madv-reusable-skip=1 enables it after a device A/B. The ledger read uses LEO_NO_SETTLE (phys_footprint
-# is not scalable), so the predicate stays lock-free under the map lock, and the skipped path does not claim reusable
-# pages in vm_stat. README.md, "0089".
+# 0089 (2026-12-05): upstream 0116-madvise-reusable-skip, restricted to MADV_FREE_REUSABLE. The skip runs only
+# after vm_map_reusable_pages' vm_map_range_sh_lock(..., VMRL_SH_ATOMIC) accepted the whole range (no holes), so stock
+# range validation and errors are unchanged; the VM_BEHAVIOR_FREE shortcut is removed because vm_map_msync owns its
+# sanitize/NO_HOLES checks. The pure predicate is osfmk/vm/hosted_madv_skip.h and fails closed when the finite jetsam
+# limit or the balance cannot be read, or when the ledger is unlimited. OPT-IN default 0. The ledger read uses
+# LEO_NO_SETTLE under the map lock; the skipped path does not claim reusable pages in vm_stat. One telemetry line per
+# interval. README.md, "0089"; kernel/tests/test-madv-skip.{py,c}.
 0089-madvise-reusable-skip.patch
-# 0090 (2026-12-04): upstream 0117-malloc-deferred-reclaim at 0cc96d48, adapted (this fork has no
-# oneios_bluetoothd_env_add block; the call is added directly in exec_extract_strings). Opt-in, default off:
-# oneios-malloc-reclaim=NAME[,NAME...] adds MallocNanoZone=1, MallocAllowInternalSecurity=1 and
-# MallocDeferredReclaim=1 at exec for exact basenames. README.md, "0090".
+# 0090 (2026-12-05): upstream 0117-malloc-deferred-reclaim, adapted (this fork has no oneios_bluetoothd_env_add
+# block; the call is added directly in exec_extract_strings). Opt-in, default off: oneios-malloc-reclaim=NAME[,NAME...]
+# adds MallocNanoZone=1, MallocAllowInternalSecurity=1 and MallocDeferredReclaim=1 at exec for exact basenames. The
+# matcher is bsd/kern/hosted_malloc_reclaim.h (host-tested); missing optional env space skips the feature instead of
+# failing exec; existing variables are preserved. README.md, "0090"; kernel/tests/test-malloc-reclaim.{py,c}.
 0090-malloc-deferred-reclaim.patch
