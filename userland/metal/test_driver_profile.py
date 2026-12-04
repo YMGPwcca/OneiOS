@@ -2,7 +2,9 @@ import hashlib
 import json
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
+import driver_profile
 from driver_profile import (BINARIES, SHADER_PATCHES, binary_hashes, describe_binaries,
                             patch_names, mesa_patch_names, stage_bridge, stage_frontend, verify_manifest,
                             RT_UPSTREAM, RT_PIN, RT_PATCHES, RT_PATCH_SHA256, RT_RUNTIME_ID, bundle_member_mode)
@@ -103,7 +105,17 @@ class Profiles(unittest.TestCase):
             rt['runtime_id'] = RT_RUNTIME_ID
             legacy = {k: v for k, v in rt.items() if k not in ('runtime_id', 'local_rt_patches', 'local_rt_patch_sha256')}
             (bundle / 'oneios-driver.json').write_text(json.dumps(legacy))
-            self.assertEqual(verify_manifest(bundle, legacy['target'], 'sm8850-rt', describe), legacy)
+            with self.assertRaises(ValueError):
+                verify_manifest(bundle, legacy['target'], 'sm8850-rt', describe)
+            legacy_sha = hashlib.sha256((bundle / 'oneios-driver.json').read_bytes()).hexdigest()
+            with mock.patch.object(driver_profile, 'LEGACY_RT_MANIFEST_SHA256', (legacy_sha,)):
+                self.assertEqual(verify_manifest(bundle, legacy['target'], 'sm8850-rt', describe), legacy)
+            changed = dict(legacy, target=legacy['target'])
+            (bundle / 'oneios-driver.json').write_text(json.dumps(changed) + ' ')
+            with mock.patch.object(driver_profile, 'LEGACY_RT_MANIFEST_SHA256', (legacy_sha,)):
+                with self.assertRaises(ValueError):
+                    verify_manifest(bundle, legacy['target'], 'sm8850-rt', describe)
+            (bundle / 'oneios-driver.json').write_text(json.dumps(legacy))
             partial = dict(rt)
             partial.pop('runtime_id')
             (bundle / 'oneios-driver.json').write_text(json.dumps(partial))

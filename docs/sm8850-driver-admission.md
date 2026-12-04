@@ -88,10 +88,28 @@ manifest, so the script, the profile and `oneios-driver.json` cannot drift:
 
 `verify_manifest` requires `runtime_id`, `local_rt_patches` and
 `local_rt_patch_sha256` to match the manifest for a manifest that claims
-overlays; a pre-overlay driver manifest with none of those fields is admitted
-as legacy (its source pins and binary digests are still checked); a manifest
-with only part of the identity is refused. `test_driver_profile` passes 6/6,
-including the mismatched-digest, mismatched-id, legacy and partial cases.
+overlays; a manifest with only part of the identity is refused. A pre-overlay
+manifest is admitted only when its exact bytes are in
+`LEGACY_RT_MANIFEST_SHA256`. That allowlist is empty in this tree because no
+historical pre-overlay driver manifest is checked in: compatibility is
+disabled rather than guessed, so a newly built no-overlay driver cannot take
+the legacy exception. The tests pin a synthetic legacy manifest's digest to
+exercise the allowlist and prove a one-byte change is refused.
+`test_driver_profile` passes 6/6, including the mismatched-digest,
+mismatched-id, legacy-allowlist and partial cases.
+
+NativeMetal cache namespace, where source is present: the runtime exposes
+`nmb_runtime_build()` from the compile-time `NMB_RUNTIME_ID`
+(`external/NativeMetal/bridge/NativeMetalObjects.rs:311`), and the plugin's
+`PrimeShaders.h:177` `buildId()` appends Turnip's `LC_UUID` and keys the
+prime-done list with it, so a runtime or Turnip change re-primes every
+library. The runtime shader-cache directory itself is caller-supplied
+(`NativeBridgeMetalFrontend.mm:5046` passes the plugin's `.../m2v`
+candidate), not runtime-ID-namespaced; stale artifacts are instead refused by
+the runtime's own `SEMANTICS_VERSION` (fork-private `0x4F4E4501`, 0034). The
+build tool that sets `NMB_RUNTIME_ID` is not in this repository, so the
+end-to-end assignment of that id to the fork's overlay runtime id is not
+verified here.
 
 On Lavapipe (portable prefix, Khronos validation layer, `m2v_cpu_icd`), the
 targeted runtime tests pass: the 0031 scheduled-handler test fails on the

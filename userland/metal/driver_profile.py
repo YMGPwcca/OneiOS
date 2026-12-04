@@ -29,6 +29,12 @@ def _read_overlay_manifest():
 
 
 RT_RUNTIME_ID, RT_PATCHES, RT_PATCH_SHA256 = _read_overlay_manifest()
+
+# Exact SHA-256 of a previously admitted pre-overlay RT driver manifest. A manifest without
+# overlay fields is admitted only when its bytes are one of these; otherwise a newly built
+# no-overlay driver could claim the legacy exception. Empty until a historical manifest is
+# checked in: compatibility is disabled rather than guessed.
+LEGACY_RT_MANIFEST_SHA256 = ()
 # 0103 is deliberately excluded: the pinned Droid-VM 0019 already supplies
 # METAL2VULKAN_BLOCK_MIB and its block_bytes implementation.
 SHADER_PATCHES = ('0101-large-indexed-constants-to-blob.patch',
@@ -146,10 +152,13 @@ def verify_manifest(bundle, target, profile, describe):
             raise ValueError('RT source identity mismatch')
         overlays = record.get('local_rt_patches')
         if overlays is None:
-            # A pre-overlay admitted/prepared driver: it makes no overlay claim. Its files,
-            # source pins and independent binary pins are still checked above/below.
+            # A pre-overlay admitted/prepared driver: it makes no overlay claim, but it must be
+            # the exact historical artifact, not a new no-overlay build taking the exception.
             if 'local_rt_patch_sha256' in record or 'runtime_id' in record:
                 raise ValueError('RT overlay identity is partial')
+            digest = hashlib.sha256(p.read_bytes()).hexdigest()
+            if digest not in LEGACY_RT_MANIFEST_SHA256:
+                raise ValueError('legacy RT manifest is not a pinned historical artifact')
         elif (record.get('runtime_id') != RT_RUNTIME_ID or
               overlays != list(RT_PATCHES) or
               record.get('local_rt_patch_sha256') != list(RT_PATCH_SHA256)):
