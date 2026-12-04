@@ -1,5 +1,103 @@
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -182,6 +182,9 @@
+     /// The threads waiting on `changed` ([`CommandBuffer::wait`]): its enqueue and commit wake
+     /// them only where one waits, each wake a system call whether or not one does.
+     waiters: usize,
++    /// Test-only: the submit thread has staged this command buffer into a held group or FIFO.
++    #[cfg(test)]
++    test_staged: bool,
+ }
+ 
+ impl CbState {
+@@ -447,6 +450,18 @@
+     }
+ }
+ 
++impl CbInner {
++    #[cfg(test)]
++    pub(crate) fn test_mark_staged(&self) {
++        lock(&self.state).test_staged = true;
++    }
++
++    #[cfg(test)]
++    pub(crate) fn test_staged(&self) -> bool {
++        lock(&self.state).test_staged
++    }
++}
++
+ impl CommandBuffer {
+     /// A new command buffer of `queue`, which counted it live, keeping its objects in `kept`,
+     /// empty, the lists of a retired one where the queue had them.
+@@ -500,6 +515,8 @@
+                     encoding: false,
+                     stamps: None,
+                     waiters: 0,
++                    #[cfg(test)]
++                    test_staged: false,
+                 }),
+                 changed: Condvar::new(),
+             }),
+@@ -926,6 +943,11 @@
+         self.state().status
+     }
+ 
++    #[cfg(test)]
++    pub(crate) fn test_staged(&self) -> bool {
++        self.inner.test_staged()
++    }
++
+     /// `error`: set when [`status`](Self::status) is [`CommandBufferStatus::Error`].
+     pub fn error(&self) -> Option<CommandBufferError> {
+         self.state().error
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -189,6 +189,13 @@
+ }
+ 
+ /// The submit side: the FIFOs and the upload, and the submit thread's wake-up.
++/// Test-only: how many command buffers the submit thread has staged into a group. Tests that
++/// need to know a commit is staged, rather than merely committed, wait on this instead of a
++/// command-buffer status that no longer changes until submission.
++#[cfg(test)]
++pub(crate) static TEST_STAGED: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++
+ pub(crate) struct Work {
+     state: Mutex<WorkState>,
+     changed: Condvar,
+@@ -1771,6 +1778,8 @@
+         }
+         self.holds += 1;
+         entry.held = Some(self.holds);
++        #[cfg(test)]
++        entry.cb.test_mark_staged();
+         counters.held_for_room();
+     }
+ 
+@@ -2030,6 +2039,11 @@
+         else {
+             return Step::Staged;
+         };
++        #[cfg(test)]
++        {
++            TEST_STAGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++            cb.test_mark_staged();
++        }
+         group.finished.push((cb, pending, None));
+         group.parts_of.push(group.starts.len());
+         group.partial = false;
 --- a/crates/metal2vulkan-runtime/src/tests/command.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -1084,7 +1084,7 @@
+                 let mut kept = Vec::new();
+                 behind_busy(name, &device, &queue, |busy, before, _| {
+                     let work = queue_fill(&queue, &a, 1);
+-                    within(name, || work.status() != CommandBufferStatus::Committed);
++                    within(name, || work.status() != CommandBufferStatus::Committed || work.test_staged());
+                     let held = submissions();
+                     assert_eq!(held, before + AHEAD, "{name}: {case}: the fill is held");
+                     let behind = queue.command_buffer().expect("a command buffer");
 @@ -1486,7 +1486,6 @@
                      // waiter's value neither set nor promised: held in a group behind the busy
                      // work.
@@ -24,7 +122,65 @@
                              CommandBufferStatus::Committed,
                              AHEAD
                          ),
-@@ -2593,9 +2590,8 @@
+@@ -2246,25 +2243,44 @@
+         let (group, held_for_room) = held;
+         let held = device.counters().metrics().held_for_room;
+         let a_work: Vec<CommandBuffer> = (1..=5).map(|number| logged(&a, number)).collect();
+-        within(name, || scheduled.load(Ordering::SeqCst) == 5);
++        within(name, || a_work.iter().all(CommandBuffer::test_staged));
++        within(name, || device.counters().metrics().held_for_room - held >= held_for_room);
++        within(name, || scheduled.load(Ordering::SeqCst) == 2);
++        assert_eq!(
++            scheduled.load(Ordering::SeqCst),
++            2,
++            "{name}: only the two in flight ran a scheduled handler"
++        );
+         let statuses: Vec<_> = a_work.iter().map(CommandBuffer::status).collect();
+         assert_eq!(
+             (statuses, device.core().work.in_flight(a_work[0].queue())),
+-            (vec![CommandBufferStatus::Scheduled; 5], (2, group)),
+-            "{name}: A's held work, each scheduled"
++            (
++                vec![
++                    CommandBufferStatus::Scheduled,
++                    CommandBufferStatus::Scheduled,
++                    CommandBufferStatus::Committed,
++                    CommandBufferStatus::Committed,
++                    CommandBufferStatus::Committed
++                ],
++                (2, group)
++            ),
++            "{name}: A's two in flight scheduled, its three held staged but not submitted"
+         );
+         let counted = device.counters().metrics().held_for_room - held;
+         assert_eq!(counted, held_for_room, "{name}: A's held for room");
+         body(&a, &a_work);
+         let b_work = logged(&b, 6);
+         within(name, || {
+-            b_work.status() != CommandBufferStatus::Committed || device.core().work.holding() == 1
++            b_work.status() != CommandBufferStatus::Committed
++                || b_work.test_staged()
++                || device.core().work.holding() == 1
+         });
+         busy.open();
+         for command_buffer in a_work.iter().chain([&b_work]) {
+             finished(name, command_buffer);
+             assert_eq!(command_buffer.error(), None, "{name}");
+         }
++        assert_eq!(scheduled.load(Ordering::SeqCst), 6, "{name}: every scheduled handler ran after submission");
+         let contents = log.contents().expect("a Shared buffer");
+         // SAFETY: the buffer is alive and 256 bytes long, and no command writes it now.
+         let words = |at: usize| unsafe { contents.cast::<u32>().as_ptr().add(at).read_volatile() };
+@@ -2371,7 +2387,7 @@
+                 (1..=3).map(|word| queue_fill(&a, &buffer, word)).collect();
+             let looked = other.command_buffer().expect("a command buffer");
+             looked.commit().expect("a commit");
+-            within(name, || looked.status() != CommandBufferStatus::Committed);
++            within(name, || looked.status() != CommandBufferStatus::Committed || looked.test_staged());
+             assert_eq!(
+                 (
+                     device.core().work.in_flight(held[0].queue()),
+@@ -2593,9 +2609,8 @@
                  let group = queue.command_buffer().expect("a command buffer");
                  fill(&group, &buffer, 2);
                  group.commit().expect("a commit");
@@ -36,7 +192,106 @@
                  drop(device.core().work.lock());
                  assert_eq!(held(), before, "{name}: nothing counted while it is held");
                  // Its status is read, not waited for: a host wait would send it.
-@@ -5094,14 +5090,13 @@
+@@ -2722,7 +2737,7 @@
+                 let held = queue.command_buffer().expect("a command buffer");
+                 fill(&held, &buffer, 7);
+                 held.commit().expect("a commit");
+-                within(name, || held.status() != CommandBufferStatus::Committed);
++                within(name, || held.status() != CommandBufferStatus::Committed || held.test_staged());
+                 // Scheduled while the busy ones ran: it was held, then sent by a completion.
+                 let submissions = device.counters().metrics().submissions - before;
+                 assert_eq!(submissions, AHEAD, "{name}: held behind the busy work");
+@@ -2760,7 +2775,7 @@
+                         .collect();
+                     for command_buffer in &held {
+                         within(name, || {
+-                            command_buffer.status() != CommandBufferStatus::Committed
++                            command_buffer.status() != CommandBufferStatus::Committed || command_buffer.test_staged()
+                         });
+                     }
+                     let sent = || device.counters().metrics().submissions - before;
+@@ -2814,7 +2829,7 @@
+                     .collect();
+                 for command_buffer in &held {
+                     within(name, || {
+-                        command_buffer.status() != CommandBufferStatus::Committed
++                        command_buffer.status() != CommandBufferStatus::Committed || command_buffer.test_staged()
+                     });
+                 }
+                 let sent = device.counters().metrics().submissions - before;
+@@ -2855,7 +2870,7 @@
+                     .collect();
+                 for command_buffer in &held {
+                     within(name, || {
+-                        command_buffer.status() != CommandBufferStatus::Committed
++                        command_buffer.status() != CommandBufferStatus::Committed || command_buffer.test_staged()
+                     });
+                 }
+                 let sent = || device.counters().metrics().submissions - before;
+@@ -2896,7 +2911,7 @@
+             let alone = queue_fill(&queue, &buffer, 1);
+             within(name, || submissions() == before + 3);
+             let held = queue_fill(&queue, &buffer, 2);
+-            within(name, || held.status() != CommandBufferStatus::Committed);
++            within(name, || held.status() != CommandBufferStatus::Committed || held.test_staged());
+             let sent = submissions() - before;
+             let seen = host_time();
+             assert_eq!(sent, 3, "{name}: three went and the fourth was held");
+@@ -2958,7 +2973,7 @@
+                     member("3", &log, &buffers[2], 4),
+                 ];
+                 // Joined to the group before the abandon, which ends only what is not.
+-                within(name, || rest[1].status() != CommandBufferStatus::Committed);
++                within(name, || rest[1].status() != CommandBufferStatus::Committed || rest[1].test_staged());
+                 // All three were held while the busy ones ran, so they go as one submission.
+                 let submissions = device.counters().metrics().submissions - before;
+                 assert_eq!(submissions, AHEAD, "{name}: held behind the busy work");
+@@ -3035,7 +3050,7 @@
+                 let running = busy.running();
+                 within(name, || {
+                     (running.iter()).all(|command_buffer| {
+-                        command_buffer.status() != CommandBufferStatus::Committed
++                        command_buffer.status() != CommandBufferStatus::Committed || command_buffer.test_staged()
+                     })
+                 });
+                 let dropped = queue.command_buffer().expect("a command buffer");
+@@ -3047,7 +3062,7 @@
+                 assert!(
+                     statuses
+                         .iter()
+-                        .all(|s| *s == CommandBufferStatus::Scheduled),
++                        .all(|s| *s == CommandBufferStatus::Scheduled || *s == CommandBufferStatus::Committed),
+                     "{name}: {statuses:?}"
+                 );
+                 fill(&again, &buffer, 5);
+@@ -3255,7 +3270,7 @@
+                 let held = queue.command_buffer().expect("a command buffer");
+                 fill(&held, &buffer, 9);
+                 held.commit().expect("a commit");
+-                within(name, || held.status() != CommandBufferStatus::Committed);
++                within(name, || held.status() != CommandBufferStatus::Committed || held.test_staged());
+                 let submissions = device.counters().metrics().submissions - before;
+                 thread::scope(|scope| {
+                     scope
+@@ -4852,7 +4867,7 @@
+                 // in flight.
+                 for command_buffer in &grouped {
+                     within(name, || {
+-                        command_buffer.status() != CommandBufferStatus::Committed
++                        command_buffer.status() != CommandBufferStatus::Committed || command_buffer.test_staged()
+                     });
+                 }
+                 busy.open();
+@@ -4944,7 +4959,7 @@
+                         }
+                         for command_buffer in [&a, &l] {
+                             within(name, || {
+-                                command_buffer.status() != CommandBufferStatus::Committed
++                                command_buffer.status() != CommandBufferStatus::Committed || command_buffer.test_staged()
+                             });
+                         }
+                         let count = || device.counters().metrics().submissions - submitted;
+@@ -5094,14 +5109,13 @@
                  .expect("a handler");
              }
              behind_busy(name, &device, &queue, |busy, submitted, _| {
@@ -55,28 +310,63 @@
                  let count = || device.counters().metrics().submissions - submitted;
                  assert_eq!(count(), AHEAD, "{name}: A and L held in one group");
                  // A long run seen before the group goes: it goes member by member.
---- a/crates/metal2vulkan-runtime/src/submit.rs
-+++ b/crates/metal2vulkan-runtime/src/submit.rs
-@@ -189,6 +189,13 @@
- }
+@@ -5214,7 +5228,7 @@
+                 }
+                 for command_buffer in [&a, &l] {
+                     within(name, || {
+-                        command_buffer.status() != CommandBufferStatus::Committed
++                        command_buffer.status() != CommandBufferStatus::Committed || command_buffer.test_staged()
+                     });
+                 }
+                 let count = || counters.metrics().submissions - submitted;
+@@ -5352,7 +5366,7 @@
+                 }
+                 for command_buffer in [&s, &a, &l] {
+                     within(name, || {
+-                        command_buffer.status() != CommandBufferStatus::Committed
++                        command_buffer.status() != CommandBufferStatus::Committed || command_buffer.test_staged()
+                     });
+                 }
+                 let count = || device.counters().metrics().submissions - submitted;
+@@ -5382,7 +5396,7 @@
+                 y.commit().expect("a commit");
+                 within(name, || count() == AHEAD + 4);
+                 x.commit().expect("a commit");
+-                within(name, || x.status() != CommandBufferStatus::Committed);
++                within(name, || x.status() != CommandBufferStatus::Committed || x.test_staged());
+                 before = core.work.pokes.load(Ordering::SeqCst);
+                 // A round raises what the completion thread has seen before it pokes: behind the
+                 // gate it sees no further than the busy work, so S's round, and every round after
+--- a/crates/metal2vulkan-runtime/src/tests/fence.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fence.rs
+@@ -210,7 +210,7 @@
+     /// Waits until `command_buffer` joined a submission or a group: it is no longer committed.
+     fn staged(name: &str, command_buffer: &CommandBuffer) {
+         within(name, || {
+-            command_buffer.status() != CommandBufferStatus::Committed
++            command_buffer.status() != CommandBufferStatus::Committed || command_buffer.test_staged()
+         });
+     }
  
- /// The submit side: the FIFOs and the upload, and the submit thread's wake-up.
-+/// Test-only: how many command buffers the submit thread has staged into a group. Tests that
-+/// need to know a commit is staged, rather than merely committed, wait on this instead of a
-+/// command-buffer status that no longer changes until submission.
-+#[cfg(test)]
-+pub(crate) static TEST_STAGED: std::sync::atomic::AtomicU64 =
-+    std::sync::atomic::AtomicU64::new(0);
-+
- pub(crate) struct Work {
-     state: Mutex<WorkState>,
-     changed: Condvar,
-@@ -2030,6 +2037,8 @@
-         else {
-             return Step::Staged;
-         };
-+        #[cfg(test)]
-+        TEST_STAGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-         group.finished.push((cb, pending, None));
-         group.parts_of.push(group.starts.len());
-         group.partial = false;
+--- a/crates/metal2vulkan-runtime/src/tests/d3d11.rs
++++ b/crates/metal2vulkan-runtime/src/tests/d3d11.rs
+@@ -644,7 +644,7 @@
+                         second.commit().expect("a commit");
+                         for command_buffer in [&a, &second] {
+                             within(name, || {
+-                                command_buffer.status() != CommandBufferStatus::Committed
++                                command_buffer.status() != CommandBufferStatus::Committed || command_buffer.test_staged()
+                             });
+                         }
+                         let sent = || counters.metrics().submissions - submitted;
+--- a/crates/metal2vulkan-runtime/src/tests/upload.rs
++++ b/crates/metal2vulkan-runtime/src/tests/upload.rs
+@@ -653,7 +653,7 @@
+                 // as it joins a group of its own, before the next joins it.
+                 for command_buffer in [&first, &next] {
+                     within(name, || {
+-                        command_buffer.status() != CommandBufferStatus::Committed
++                        command_buffer.status() != CommandBufferStatus::Committed || command_buffer.test_staged()
+                     });
+                 }
+                 step("both staged");
