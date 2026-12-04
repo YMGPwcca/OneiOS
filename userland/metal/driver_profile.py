@@ -6,6 +6,14 @@ import json
 PROFILES = ('baseline', 'sm8850-interactive', 'sm8850-rt')
 RT_UPSTREAM = 'dd4386907925bf261b6e4a768b26428dde49d925'
 RT_PIN = '89fb4207967f7a354d3ae96b9d5f09d3ba852ad4'
+
+# The one local patch on top of the pinned upstream RT patch set. userland/metal/build.sh
+# copies it into the fetched upstream rt/patches directory, which applies patches/*.patch
+# in name order; the digest is recorded in the driver manifest.
+RT_PATCHES = ('0031-schedule-after-vk-queue-submit.patch',
+               '0032-a8unorm-fetch-no-double-swizzle.patch')
+RT_PATCH_SHA256 = ('d9139ad0974f455a545eda9b64f49530a5ee146000568497367f1f5e4c94e7d5',
+                   '9f4133d17b1577affac83da392f9b9f87b933d37e39c1441eefd5827c9a13b6f')
 # 0103 is deliberately excluded: the pinned Droid-VM 0019 already supplies
 # METAL2VULKAN_BLOCK_MIB and its block_bytes implementation.
 SHADER_PATCHES = ('0101-large-indexed-constants-to-blob.patch',
@@ -19,6 +27,10 @@ BINARIES = {'NativeAdrenoMetal': 8, 'libvulkan_freedreno.dylib': 6}
 def bundle_member_mode(relative_path):
     """Guest modes are a packaging contract, not the host filesystem's mode."""
     return 0o755 if relative_path in BINARIES else 0o644
+
+
+def rt_patch_names():
+    return RT_PATCHES
 
 
 def patch_names(profile):
@@ -117,6 +129,8 @@ def verify_manifest(bundle, target, profile, describe):
     if profile == 'sm8850-rt':
         if (record.get('runtime'), record.get('upstream'), record.get('runtime_pin')) != ('rt', RT_UPSTREAM, RT_PIN):
             raise ValueError('RT source identity mismatch')
+        if record.get('local_rt_patches') != list(RT_PATCHES) or record.get('local_rt_patch_sha256') != list(RT_PATCH_SHA256):
+            raise ValueError('RT overlay mismatch')
     if record.get('files') != describe_binaries(bundle, describe):
         raise ValueError('driver manifest binary mismatch')
     return record

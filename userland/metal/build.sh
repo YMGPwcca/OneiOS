@@ -4,7 +4,7 @@
 #   scripts/bg.sh metal userland/metal/build.sh            everything (about 25 minutes the first time)
 #   userland/metal/build.sh stage|turnip|plugin|finish|addon   one step
 #   ONEIOS_METAL_PROFILE=sm8850-interactive userland/metal/build.sh all   isolated experimental guest driver
-#   ONEIOS_METAL_PROFILE=sm8850-rt userland/metal/build.sh all   pinned upstream RT bridge, offline candidate only
+#   ONEIOS_METAL_PROFILE=sm8850-rt userland/metal/build.sh all   pinned upstream RT bridge + rt-overlay/0031, offline candidate only
 #
 # What is built (docs/gpu.md section 7, docs/userland.md 7.1):
 #   libvulkan_freedreno.dylib   Mesa's Turnip (external/mesa-droidvm cecc0e9 + Droid-VM-UniXNU patches/mesa, the list of
@@ -387,7 +387,7 @@ rt_audit() {
   test -f "$driver"
   test "$(git -C "$saved/upstream" rev-parse HEAD)" = dd4386907925bf261b6e4a768b26428dde49d925
   test "$(git -C "$saved/m2v-rt/src" rev-parse HEAD)" = 89fb4207967f7a354d3ae96b9d5f09d3ba852ad4
-  test "$(cat "$saved/m2v-rt/src/.oneios-rt-id")" = 8cc5824257f20e41a7aee2c28ba67668
+  test "$(cat "$saved/m2v-rt/src/.oneios-rt-id")" = 3ef123c5007e4150bdb52ab4ae71e4ab
   test -z "${LD_PRELOAD:-}" || { echo 'RT_AUDIT=REFUSED_PRELOAD'; return 2; }
   (
     cd "$saved/upstream"
@@ -427,6 +427,25 @@ rt_build() {
   git -C "$src" checkout -q --detach FETCH_HEAD
   test "$(git -C "$src" rev-parse HEAD)" = "$upstream"
   grep -Fx "PIN=$runtime" "$src/userland/metal/rt/build.sh"
+  # Local patches on top of the pinned upstream rt patch set: 0031 fires
+  # scheduled handlers and wait_until_scheduled only after vkQueueSubmit2
+  # succeeds, so CoreAnimation's RESOURCE_FLUSH sees the submitted frame;
+  # 0032 stops the A8Unorm [[color(n)]] double swizzle (SEMANTICS_VERSION
+  # 2308 -> 2309 on this pin). The fetched tree stays pristine except for
+  # these copies; the build applies patches/*.patch in name order, after 0021.
+  rt_overlay_dir=$ROOT/userland/metal/rt-overlay
+  rt_overlay_31=$rt_overlay_dir/0031-schedule-after-vk-queue-submit.patch
+  rt_overlay_32=$rt_overlay_dir/0032-a8unorm-fetch-no-double-swizzle.patch
+  rt_overlay_sha31=d9139ad0974f455a545eda9b64f49530a5ee146000568497367f1f5e4c94e7d5
+  rt_overlay_sha32=9f4133d17b1577affac83da392f9b9f87b933d37e39c1441eefd5827c9a13b6f
+  printf '%s  %s\n%s  %s\n' "$rt_overlay_sha31" "$rt_overlay_31" "$rt_overlay_sha32" "$rt_overlay_32" | sha256sum -c -
+  for rt_overlay in "$rt_overlay_31" "$rt_overlay_32"; do
+    test ! -e "$src/userland/metal/rt/patches/$(basename "$rt_overlay")"
+    cp "$rt_overlay" "$src/userland/metal/rt/patches/"
+  done
+  test "$(git -C "$src" status --porcelain --untracked-files=all | sed -n 's/^?? //p' | sort)" = "$(printf '%s\n%s\n' \
+    "userland/metal/rt/patches/$(basename "$rt_overlay_31")" \
+    "userland/metal/rt/patches/$(basename "$rt_overlay_32")" | sort)"
   refs=$src/external
   mkdir "$refs"
   # The RT script creates a worktree and fetches into the translator repo.
@@ -466,17 +485,20 @@ PINS
   )
   test "$(cat "$tmp/output/NativeAdrenoMetal.runtime")" = rt
   test "$(cat "$tmp/output/NativeAdrenoMetal.bundle/oneios-target")" = "$TARGET_ID"
-  python3 - "$tmp" "$OUT" "$TARGET_ID" "$upstream" "$runtime" <<'PYRT'
+  python3 - "$tmp" "$OUT" "$TARGET_ID" "$upstream" "$runtime" "$rt_overlay_sha31" "$rt_overlay_sha32" <<'PYRT'
 import json, shutil, sys
 from pathlib import Path
 from driver_profile import describe_binaries, verify_manifest
 from roottweak import macho
 tmp, out = map(Path, sys.argv[1:3])
-target, upstream, runtime = sys.argv[3:]
+target, upstream, runtime, rt_sha31, rt_sha32 = sys.argv[3:]
 built = tmp / 'output' / 'NativeAdrenoMetal.bundle'
 record = dict(schema=1, target=target, profile='sm8850-rt',
               transport='darwin-virtgpu-drm', runtime='rt', upstream=upstream,
               runtime_pin=runtime, local_shader_patches=[], local_mesa_patches=[],
+              local_rt_patches=['0031-schedule-after-vk-queue-submit.patch',
+                                '0032-a8unorm-fetch-no-double-swizzle.patch'],
+              local_rt_patch_sha256=[rt_sha31, rt_sha32],
               files=describe_binaries(built, macho.describe))
 (built / 'oneios-driver.json').write_text(json.dumps(record, sort_keys=True, indent=2) + '\n')
 verify_manifest(built, target, 'sm8850-rt', macho.describe)

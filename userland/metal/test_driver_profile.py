@@ -1,10 +1,11 @@
+import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from driver_profile import (BINARIES, SHADER_PATCHES, binary_hashes, describe_binaries,
                             patch_names, mesa_patch_names, stage_bridge, stage_frontend, verify_manifest,
-                            RT_UPSTREAM, RT_PIN, bundle_member_mode)
+                            RT_UPSTREAM, RT_PIN, RT_PATCHES, RT_PATCH_SHA256, bundle_member_mode)
 
 FRONTEND = '''  dispatch_source_t source=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE
   dispatch_source_t timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER
@@ -32,6 +33,13 @@ class Profiles(unittest.TestCase):
             compile(staged + '\n    pass\n', '<bridge>', 'exec')
         with self.assertRaises(ValueError):
             stage_bridge('missing anchor', 'sm8850-interactive')
+
+    def test_rt_overlay_matches_the_recorded_digest(self):
+        here = Path(__file__).resolve().parent
+        self.assertEqual(len(RT_PATCHES), len(RT_PATCH_SHA256))
+        for name, digest in zip(RT_PATCHES, RT_PATCH_SHA256):
+            data = (here / 'rt-overlay' / name).read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), digest, name)
 
     def test_rt_requires_its_own_builder(self):
         self.assertEqual(patch_names('sm8850-rt'), ())
@@ -73,10 +81,16 @@ class Profiles(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify_manifest(bundle, manifest['target'], 'baseline', describe)
             rt = dict(manifest, profile='sm8850-rt', runtime='rt', upstream=RT_UPSTREAM,
-                      runtime_pin=RT_PIN, local_shader_patches=[], local_mesa_patches=[])
+                      runtime_pin=RT_PIN, local_shader_patches=[], local_mesa_patches=[],
+                      local_rt_patches=list(RT_PATCHES), local_rt_patch_sha256=list(RT_PATCH_SHA256))
             (bundle / 'oneios-driver.json').write_text(json.dumps(rt))
             self.assertEqual(verify_manifest(bundle, rt['target'], 'sm8850-rt', describe), rt)
             rt['runtime_pin'] = 'wrong'
+            (bundle / 'oneios-driver.json').write_text(json.dumps(rt))
+            with self.assertRaises(ValueError):
+                verify_manifest(bundle, rt['target'], 'sm8850-rt', describe)
+            rt['runtime_pin'] = RT_PIN
+            rt['local_rt_patch_sha256'] = ['0' * 64]
             (bundle / 'oneios-driver.json').write_text(json.dumps(rt))
             with self.assertRaises(ValueError):
                 verify_manifest(bundle, rt['target'], 'sm8850-rt', describe)
