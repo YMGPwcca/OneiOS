@@ -7,13 +7,28 @@ PROFILES = ('baseline', 'sm8850-interactive', 'sm8850-rt')
 RT_UPSTREAM = 'dd4386907925bf261b6e4a768b26428dde49d925'
 RT_PIN = '89fb4207967f7a354d3ae96b9d5f09d3ba852ad4'
 
-# The one local patch on top of the pinned upstream RT patch set. userland/metal/build.sh
-# copies it into the fetched upstream rt/patches directory, which applies patches/*.patch
-# in name order; the digest is recorded in the driver manifest.
-RT_PATCHES = ('0031-schedule-after-vk-queue-submit.patch',
-               '0032-a8unorm-fetch-no-double-swizzle.patch')
-RT_PATCH_SHA256 = ('d9139ad0974f455a545eda9b64f49530a5ee146000568497367f1f5e4c94e7d5',
-                   '9f4133d17b1577affac83da392f9b9f87b933d37e39c1441eefd5827c9a13b6f')
+# The overlay manifest is the single source of the patch names, digests and the id of
+# the resulting patched translator. build.sh reads the same file, so the two cannot drift.
+RT_OVERLAY_DIR = Path(__file__).resolve().parent / 'rt-overlay'
+
+
+def _read_overlay_manifest():
+    runtime_id = None
+    patches = []
+    digests = []
+    for line in (RT_OVERLAY_DIR / 'overlays.sha256').read_text().splitlines():
+        if line.startswith('# runtime-id='):
+            runtime_id = line.split('=', 1)[1].strip()
+        elif line.strip() and not line.startswith('#'):
+            digest, name = line.split()
+            patches.append(name)
+            digests.append(digest)
+    if runtime_id is None or not patches:
+        raise ValueError('RT overlay manifest is incomplete')
+    return runtime_id, tuple(patches), tuple(digests)
+
+
+RT_RUNTIME_ID, RT_PATCHES, RT_PATCH_SHA256 = _read_overlay_manifest()
 # 0103 is deliberately excluded: the pinned Droid-VM 0019 already supplies
 # METAL2VULKAN_BLOCK_MIB and its block_bytes implementation.
 SHADER_PATCHES = ('0101-large-indexed-constants-to-blob.patch',
@@ -129,8 +144,16 @@ def verify_manifest(bundle, target, profile, describe):
     if profile == 'sm8850-rt':
         if (record.get('runtime'), record.get('upstream'), record.get('runtime_pin')) != ('rt', RT_UPSTREAM, RT_PIN):
             raise ValueError('RT source identity mismatch')
-        if record.get('local_rt_patches') != list(RT_PATCHES) or record.get('local_rt_patch_sha256') != list(RT_PATCH_SHA256):
-            raise ValueError('RT overlay mismatch')
+        overlays = record.get('local_rt_patches')
+        if overlays is None:
+            # A pre-overlay admitted/prepared driver: it makes no overlay claim. Its files,
+            # source pins and independent binary pins are still checked above/below.
+            if 'local_rt_patch_sha256' in record or 'runtime_id' in record:
+                raise ValueError('RT overlay identity is partial')
+        elif (record.get('runtime_id') != RT_RUNTIME_ID or
+              overlays != list(RT_PATCHES) or
+              record.get('local_rt_patch_sha256') != list(RT_PATCH_SHA256)):
+            raise ValueError('RT overlay identity mismatch')
     if record.get('files') != describe_binaries(bundle, describe):
         raise ValueError('driver manifest binary mismatch')
     return record

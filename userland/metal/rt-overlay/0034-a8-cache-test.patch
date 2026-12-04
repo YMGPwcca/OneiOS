@@ -1,0 +1,29 @@
+--- a/crates/metal2vulkan/src/cache/tests.rs
++++ b/crates/metal2vulkan/src/cache/tests.rs
+@@ -334,6 +334,26 @@
+     assert!(CompiledFunction::from_bytes(&good, &dev).is_ok());
+ }
+ 
++/// The semantics versions upstream used for a different lowering (2309 = 0027's, 2310 =
++/// upstream 0032's) are stale for this fork's artifacts: a cache carried across a tree change is
++/// refused rather than decoded under this fork's layout.
++#[test]
++fn upstream_semantics_versions_are_stale() {
++    let dev = device("moltenvk-m3");
++    let Some((compiled, _)) = store_const(&dev) else {
++        return;
++    };
++    for semantics in [2309u32, 2310, super::SEMANTICS_VERSION ^ 1] {
++        let mut bytes = compiled.to_bytes();
++        bytes[12..16].copy_from_slice(&semantics.to_le_bytes());
++        assert_eq!(
++            CompiledFunction::from_bytes(&bytes, &dev),
++            Err(ArtifactError::Stale),
++            "semantics {semantics}"
++        );
++    }
++}
++
+ /// An artifact framed by any earlier format version is `Stale`, even with a valid checksum: it is
+ /// refused, never decoded under this version's layout (version 4 added
+ /// `RuntimeFact::HeapNumericType`).

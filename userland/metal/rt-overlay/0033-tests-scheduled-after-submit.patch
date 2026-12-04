@@ -1,0 +1,82 @@
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -1486,7 +1486,6 @@
+                     // waiter's value neither set nor promised: held in a group behind the busy
+                     // work.
+                     let held = queue_fill(&signaller_queue, &grouped, 1);
+-                    within(name, || held.status() != CommandBufferStatus::Committed);
+                     assert_eq!(
+                         (waiter.status(), sent()),
+                         (CommandBufferStatus::Committed, AHEAD),
+@@ -1496,13 +1495,11 @@
+                     fill(&signaller, &signalled, 2);
+                     (signaller.encode_signal_event(event, 1)).expect("a signal");
+                     signaller.commit().expect("a commit");
+-                    within(name, || {
+-                        signaller.status() != CommandBufferStatus::Committed
+-                    });
++                    // Held for room until the busy work ends: not scheduled, no submission.
+                     assert_eq!(
+                         (signaller.status(), waiter.status(), sent()),
+                         (
+-                            CommandBufferStatus::Scheduled,
++                            CommandBufferStatus::Committed,
+                             CommandBufferStatus::Committed,
+                             AHEAD
+                         ),
+@@ -2593,9 +2590,8 @@
+                 let group = queue.command_buffer().expect("a command buffer");
+                 fill(&group, &buffer, 2);
+                 group.commit().expect("a commit");
+-                // Staged in the held group, then the pass over: the submit thread holds the work
+-                // lock from the staging to the pass's end unless it submits.
+-                within(name, || group.status() == CommandBufferStatus::Scheduled);
++                // Staged and held behind the busy work: no submission, and no scheduled
++                // handler or GPU start, until the busy work ends and the submit thread has room.
+                 drop(device.core().work.lock());
+                 assert_eq!(held(), before, "{name}: nothing counted while it is held");
+                 // Its status is read, not waited for: a host wait would send it.
+@@ -5094,14 +5090,13 @@
+                 .expect("a handler");
+             }
+             behind_busy(name, &device, &queue, |busy, submitted, _| {
++                let staged = crate::submit::TEST_STAGED.load(std::sync::atomic::Ordering::SeqCst);
+                 for command_buffer in [&a, &l] {
+                     command_buffer.commit().expect("a commit");
+                 }
+-                for command_buffer in [&a, &l] {
+-                    within(name, || {
+-                        command_buffer.status() != CommandBufferStatus::Committed
+-                    });
+-                }
++                within(name, || {
++                    crate::submit::TEST_STAGED.load(std::sync::atomic::Ordering::SeqCst) >= staged + 2
++                });
+                 let count = || device.counters().metrics().submissions - submitted;
+                 assert_eq!(count(), AHEAD, "{name}: A and L held in one group");
+                 // A long run seen before the group goes: it goes member by member.
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -189,6 +189,13 @@
+ }
+ 
+ /// The submit side: the FIFOs and the upload, and the submit thread's wake-up.
++/// Test-only: how many command buffers the submit thread has staged into a group. Tests that
++/// need to know a commit is staged, rather than merely committed, wait on this instead of a
++/// command-buffer status that no longer changes until submission.
++#[cfg(test)]
++pub(crate) static TEST_STAGED: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++
+ pub(crate) struct Work {
+     state: Mutex<WorkState>,
+     changed: Condvar,
+@@ -2038,6 +2045,8 @@
+                 joined.push((Arc::clone(&cb), scheduled));
+             }
+         }
++        #[cfg(test)]
++        TEST_STAGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+         group.finished.push((cb, pending, None));
+         group.parts_of.push(group.starts.len());
+         group.partial = false;

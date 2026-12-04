@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from driver_profile import (BINARIES, SHADER_PATCHES, binary_hashes, describe_binaries,
                             patch_names, mesa_patch_names, stage_bridge, stage_frontend, verify_manifest,
-                            RT_UPSTREAM, RT_PIN, RT_PATCHES, RT_PATCH_SHA256, bundle_member_mode)
+                            RT_UPSTREAM, RT_PIN, RT_PATCHES, RT_PATCH_SHA256, RT_RUNTIME_ID, bundle_member_mode)
 
 FRONTEND = '''  dispatch_source_t source=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE
   dispatch_source_t timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER
@@ -82,7 +82,8 @@ class Profiles(unittest.TestCase):
                 verify_manifest(bundle, manifest['target'], 'baseline', describe)
             rt = dict(manifest, profile='sm8850-rt', runtime='rt', upstream=RT_UPSTREAM,
                       runtime_pin=RT_PIN, local_shader_patches=[], local_mesa_patches=[],
-                      local_rt_patches=list(RT_PATCHES), local_rt_patch_sha256=list(RT_PATCH_SHA256))
+                      runtime_id=RT_RUNTIME_ID, local_rt_patches=list(RT_PATCHES),
+                      local_rt_patch_sha256=list(RT_PATCH_SHA256))
             (bundle / 'oneios-driver.json').write_text(json.dumps(rt))
             self.assertEqual(verify_manifest(bundle, rt['target'], 'sm8850-rt', describe), rt)
             rt['runtime_pin'] = 'wrong'
@@ -94,6 +95,20 @@ class Profiles(unittest.TestCase):
             (bundle / 'oneios-driver.json').write_text(json.dumps(rt))
             with self.assertRaises(ValueError):
                 verify_manifest(bundle, rt['target'], 'sm8850-rt', describe)
+            rt['local_rt_patch_sha256'] = list(RT_PATCH_SHA256)
+            rt['runtime_id'] = '0' * 32
+            (bundle / 'oneios-driver.json').write_text(json.dumps(rt))
+            with self.assertRaises(ValueError):
+                verify_manifest(bundle, rt['target'], 'sm8850-rt', describe)
+            rt['runtime_id'] = RT_RUNTIME_ID
+            legacy = {k: v for k, v in rt.items() if k not in ('runtime_id', 'local_rt_patches', 'local_rt_patch_sha256')}
+            (bundle / 'oneios-driver.json').write_text(json.dumps(legacy))
+            self.assertEqual(verify_manifest(bundle, legacy['target'], 'sm8850-rt', describe), legacy)
+            partial = dict(rt)
+            partial.pop('runtime_id')
+            (bundle / 'oneios-driver.json').write_text(json.dumps(partial))
+            with self.assertRaises(ValueError):
+                verify_manifest(bundle, partial['target'], 'sm8850-rt', describe)
             (bundle / 'oneios-driver.json').write_text(json.dumps(manifest))
             p = bundle / 'libvulkan_freedreno.dylib'
             p.write_bytes(p.read_bytes() + b'changed')
