@@ -1,0 +1,65 @@
+diff --git a/runtime/bridges/devices/virtio_net.rs b/runtime/bridges/devices/virtio_net.rs
+index 47d87cd3..eb68c7b6 100644
+--- a/runtime/bridges/devices/virtio_net.rs
++++ b/runtime/bridges/devices/virtio_net.rs
+@@ -65,6 +65,8 @@ impl RxCounts {
+ thread_local! {
+     /// Set while the device hands a guest's frame to the backend (on the vCPU): a frame for the guest made there
+     /// does not wait for buffers.
++    // Android Clippy reports a false positive on this const TLS initializer.
++    #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
+     static IN_SEND: Cell<bool> = const { Cell::new(false) };
+ }
+ 
+diff --git a/runtime/bridges/encoder/backend_ndk.rs b/runtime/bridges/encoder/backend_ndk.rs
+index b7d4fadc..9e1d8e25 100644
+--- a/runtime/bridges/encoder/backend_ndk.rs
++++ b/runtime/bridges/encoder/backend_ndk.rs
+@@ -56,6 +56,8 @@ pub const OPEN_STEPS: [&str; 6] = [
+ 
+ std::thread_local! {
+     /// True on the warm-up thread so its background MediaCodec probe does not overwrite the main thread's OPEN_STEP.
++    // Android Clippy reports a false positive on this const TLS initializer.
++    #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
+     static IGNORE_OPEN_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+ }
+ 
+diff --git a/runtime/bridges/proto/wire.rs b/runtime/bridges/proto/wire.rs
+index c624ecb0..4dd3f7a3 100644
+--- a/runtime/bridges/proto/wire.rs
++++ b/runtime/bridges/proto/wire.rs
+@@ -81,13 +81,14 @@ macro_rules! wire_struct {
+             const SIZE: usize = 0 $(+ <$t as $crate::proto::wire::Le>::SIZE)*;
+             fn layout() -> ::std::vec::Vec<(&'static str, usize, usize)> {
+                 let mut at = 0;
+-                let mut out = ::std::vec::Vec::new();
+-                $(
+-                    out.push((stringify!($f), at, <$t as $crate::proto::wire::Le>::SIZE));
+-                    at += <$t as $crate::proto::wire::Le>::SIZE;
+-                )*
+-                let _ = at;
+-                out
++                [$((stringify!($f), <$t as $crate::proto::wire::Le>::SIZE)),*]
++                    .into_iter()
++                    .map(|(name, size)| {
++                        let offset = at;
++                        at += size;
++                        (name, offset, size)
++                    })
++                    .collect()
+             }
+             #[allow(unused_assignments)]
+             fn write_to(&self, out: &mut [u8]) {
+diff --git a/runtime/xnuhost/src/imageset.rs b/runtime/xnuhost/src/imageset.rs
+index ba3c92e8..02ddccdd 100644
+--- a/runtime/xnuhost/src/imageset.rs
++++ b/runtime/xnuhost/src/imageset.rs
+@@ -691,6 +691,8 @@ impl Verify {
+     /// unchecked chunk both check it.
+     pub fn range(&self, file: &File, offset: u64, length: u64) -> Result<(), IoFailed> {
+         thread_local! {
++            // Android Clippy reports a false positive on this const TLS initializer.
++            #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
+             static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+         }
+         if length == 0 {
