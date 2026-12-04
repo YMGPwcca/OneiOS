@@ -2960,3 +2960,35 @@ hashes, uploads no replacement runtime. Read-only panel readbacks
 and SF probe status in exact-token archive; no screenshots, no
 brightness writes or deadline change. No further build for this
 repeat; new observer path still needs Windows/device validation.
+
+## Upstream audit R3 (2026-12-04) — local findings, no physical claim
+
+- **GPU lane serialization (production, not changed):** `runtime/xnuhost/src/gpu_lane.h`
+  has one `struct xh_gpu_lane` with a single `busy` flag and mutex. `slow_worker`
+  holds the lane across `create_blob`, so a fast `SUBMIT3D` queues behind it. The
+  deterministic host test reports `GPU_LANE_SERIALIZED=OBSERVED
+  fast_before_slow=NOT_ATTAINED` on 3/3 idle runs and 3/3 under bounded CPU
+  contention (26,725 checks, 0 failed). A separate fast/slow lane is a production
+  concurrency design change and was not made.
+- **A8Unorm cache identity:** the fork uses the private `SEMANTICS_VERSION`
+  `0x4F4E4501`; upstream 2309 (0027) and 2310 (upstream 0032) describe different
+  lowering, so reusing either would admit foreign cached shaders. A test-only
+  patch checks that artifacts at 2309, 2310 or any non-fork value are `Stale`.
+  The A8Unorm lowering itself is checked only at SPIR-V level (the double swizzle
+  is absent after the overlay); no fragment render/readback or Adreno execution was
+  run. The NativeMetal runtime-ID cache namespace is external to this repository
+  and remains unverified here.
+- **Overlay manifest:** `userland/metal/rt-overlay/overlays.sha256` is the single
+  source of the four overlay names, digests and runtime id
+  `f98981deeaaeec747edcf57bea0989b4`; `build.sh` verifies it and asserts the
+  fetched tree's `.oneios-rt-id`, and `driver_profile.py` reads it. Manifests that
+  predate the overlay fields are admitted as legacy; partial identities are
+  refused. `test_driver_profile` passes 6/6.
+- **Metal targeted tests (Lavapipe `m2v_cpu_icd`):** the 0031 scheduled-handler
+  contract test, batch/empty test, failure retirement, reported loss and the
+  adapted held/group tests pass on the overlayed tree; the contract test and the
+  batch/pressure tests fail on the unpatched tree. Full-suite execution was not
+  used as the gate: three upstream tests encoded the pre-0031 "Scheduled while
+  held" status and were adapted to "Committed while held" in the test-only 0033
+  patch. The NativeMetal plug-in was not built, and no iOS boot, frame rate,
+  thermal or power measurement is claimed.

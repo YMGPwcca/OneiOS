@@ -68,26 +68,47 @@ not repair an interrupted/pending transaction or a running guest.
 WSL Windows ADB upload paths are translated with wslpath before push.
 Host regression and physical USB transfer remain separate qualifications.
 
-## RT overlay (2026-12-04)
+## RT overlay (2026-12-04, corrected)
 
-`userland/metal/build.sh` (profile `sm8850-rt`) copies two verified local
-patches into the fetched upstream RT patch set before its build:
-`0031-schedule-after-vk-queue-submit.patch` and
-`0032-a8unorm-fetch-no-double-swizzle.patch` (adapted, `SEMANTICS_VERSION`
-2308 -> 2309 at this pin). Their SHA-256 digests are pinned in the script and
-in `driver_profile.py`, recorded in `oneios-driver.json`, and checked by
-`verify_manifest`; the patched set's runtime id is
-`3ef123c5007e4150bdb52ab4ae71e4ab`. On the host, metal2vulkan `89fb420` with rt
-patches 0001-0021 plus both overlays compiles (`cargo check --lib`), and
-`test_driver_profile` passes 6/6. The pinned test-only
-`PipelineInner::for_test` omits `format_slots`; `rt-overlay/test/` carries the
-minimal fixture patch and the RED/GREEN harness (it is not part of the RT
-build). On Lavapipe (portable prefix, Khronos validation layer) the 0031 test
-fails on the unpatched translator ("scheduled handler ran before
-vkQueueSubmit2") and passes on the overlayed one; the batch,
-empty-command-buffer and handler-order tests pass, and the existing
-scheduled-handler and reported-loss tests pass. The 0032 A8Unorm test shows
-the `[0, 1, 2, 4]` double swizzle without the overlay and its absence with it;
-cache tests refuse other format/semantics versions. Not covered: Adreno 840
-execution, forced hold-for-room, submission-failure injection. The iOS plug-in
-was not built here, nothing was booted, and no frame rate is claimed.
+`userland/metal/rt-overlay/overlays.sha256` is the single source of the four
+local RT patches, their SHA-256 digests and the resulting runtime id
+`f98981deeaaeec747edcf57bea0989b4`. `userland/metal/build.sh` verifies the
+manifest, copies exactly those names into the fetched upstream
+`userland/metal/rt/patches/` (asserting the pristine tree gains no other
+untracked file), and after the build asserts the fetched tree's
+`.oneios-rt-id` equals the manifest id. `driver_profile.py` reads the same
+manifest, so the script, the profile and `oneios-driver.json` cannot drift:
+
+| Patch | Purpose | SHA-256 |
+|---|---|---|
+| 0031-schedule-after-vk-queue-submit | scheduled handlers and `wait_until_scheduled` strictly after `vkQueueSubmit2`, including held/grouped command buffers | `d9139ad0974f455a545eda9b64f49530a5ee146000568497367f1f5e4c94e7d5` |
+| 0032-a8unorm-fetch-no-double-swizzle | do not re-apply `alpha_in_red` when the sampled view already carries `(0,0,0,R)`; `SEMANTICS_VERSION` is the fork-private `0x4F4E4501` | `a54f545eeecdbd2c9742cfd96f08b0cd34ea2a315b35007e350f5e6995681f37` |
+| 0033-tests-scheduled-after-submit | test-only: the three upstream held-status tests now assert the post-0031 contract (`Committed` while held, not `Scheduled`) with a `#[cfg(test)]` staging counter instead of the removed status transition | `1794c734b058395ae86f85f94bc961bde6d5c4f66b631899ce56ddabca007c9b` |
+| 0034-a8-cache-test | test-only: artifacts at upstream semantics 2309/2310 or any non-fork value are `Stale` | `8abdb4a53af16aed1972c2634783d5ba4d2d2724d618d9098d31d4811f6185fb` |
+
+`verify_manifest` requires `runtime_id`, `local_rt_patches` and
+`local_rt_patch_sha256` to match the manifest for a manifest that claims
+overlays; a pre-overlay driver manifest with none of those fields is admitted
+as legacy (its source pins and binary digests are still checked); a manifest
+with only part of the identity is refused. `test_driver_profile` passes 6/6,
+including the mismatched-digest, mismatched-id, legacy and partial cases.
+
+On Lavapipe (portable prefix, Khronos validation layer, `m2v_cpu_icd`), the
+targeted runtime tests pass: the 0031 scheduled-handler test fails on the
+unpatched tree and passes on the overlayed tree; the batch, empty, order,
+failure and loss tests pass; the three adapted upstream tests pass. The 0032
+A8Unorm check remains a SPIR-V lowering test: it shows the `[0, 1, 2, 4]`
+double swizzle without the overlay and its absence with it, but no fragment
+render/readback was executed. Not covered: Adreno 840 execution, a real
+rendering test, forced hold-for-room (the batch test exercises hold/stage
+paths but does not force the FIFO room state), submission-failure injection,
+and the NativeMetal plug-in build. Nothing was booted and no frame rate is
+claimed.
+
+The lane-level audit also found, but did not change, a production defect:
+`struct xh_gpu_lane` in `runtime/xnuhost/src/gpu_lane.h` has a single busy
+lock and mutex; `slow_worker` holds the lane across `create_blob`, so a fast
+`SUBMIT3D` and the slow 3-D submission serialize. The deterministic host test
+(even under contention) reports `GPU_LANE_SERIALIZED=OBSERVED
+fast_before_slow=NOT_ATTAINED`. A two-lane split is a design change and
+requires owner approval.
