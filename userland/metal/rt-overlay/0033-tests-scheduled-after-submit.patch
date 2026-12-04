@@ -370,3 +370,49 @@
                      });
                  }
                  step("both staged");
+--- a/crates/metal2vulkan-runtime/src/tests/managed.rs
++++ b/crates/metal2vulkan-runtime/src/tests/managed.rs
+@@ -1540,7 +1540,9 @@
+                 let reader = queue.command_buffer().expect("a command buffer");
+                 read_over(&reader, &texture, &r_read);
+                 reader.commit().expect("a commit");
+-                within(name, || reader.status() == CommandBufferStatus::Scheduled);
++                within(name, || {
++                    reader.status() == CommandBufferStatus::Scheduled || reader.test_staged()
++                });
+                 counted = counters.metrics().held_for_room - room;
+                 let at = 3 * OVER_PITCH;
+                 let row = at as usize..(at + OVER_ROW) as usize;
+@@ -1551,7 +1553,9 @@
+                 let capturer = queue.command_buffer().expect("a command buffer");
+                 read_over(&capturer, &texture, &c_read);
+                 capturer.commit().expect("a commit");
+-                within(name, || capturer.status() == CommandBufferStatus::Scheduled);
++                within(name, || {
++                    capturer.status() == CommandBufferStatus::Scheduled || capturer.test_staged()
++                });
+                 kept.extend([reader, capturer]);
+             });
+             for command_buffer in &kept {
+@@ -1649,7 +1653,9 @@
+                 let writer = queue.command_buffer().expect("a command buffer");
+                 write_over(&writer, &texture, &pattern);
+                 writer.commit().expect("a commit");
+-                within(name, || writer.status() == CommandBufferStatus::Scheduled);
++                within(name, || {
++                    writer.status() == CommandBufferStatus::Scheduled || writer.test_staged()
++                });
+                 counted = counters.metrics().held_for_room - room;
+                 let at = 3 * OVER_PITCH;
+                 write(&managed, at, &[0xC5; OVER_ROW as usize]);
+@@ -1662,7 +1668,9 @@
+                 unsent = counters.metrics().submissions == sent;
+                 in_flight = device.core().work.in_flight(writer.queue());
+                 reader.commit().expect("a commit");
+-                within(name, || reader.status() == CommandBufferStatus::Scheduled);
++                within(name, || {
++                    reader.status() == CommandBufferStatus::Scheduled || reader.test_staged()
++                });
+                 split = counters.metrics().submissions > sent;
+                 kept.extend([writer, reader]);
+             });

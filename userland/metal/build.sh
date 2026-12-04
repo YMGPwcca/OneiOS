@@ -387,7 +387,7 @@ rt_audit() {
   test -f "$driver"
   test "$(git -C "$saved/upstream" rev-parse HEAD)" = dd4386907925bf261b6e4a768b26428dde49d925
   test "$(git -C "$saved/m2v-rt/src" rev-parse HEAD)" = 89fb4207967f7a354d3ae96b9d5f09d3ba852ad4
-  test "$(cat "$saved/m2v-rt/src/.oneios-rt-id")" = b3008720ad907bc6c91398e3343b6aad
+  test "$(cat "$saved/m2v-rt/src/.oneios-rt-id")" = 464b068ce19d98dfeeb7638f4fa30690
   test -z "${LD_PRELOAD:-}" || { echo 'RT_AUDIT=REFUSED_PRELOAD'; return 2; }
   (
     cd "$saved/upstream"

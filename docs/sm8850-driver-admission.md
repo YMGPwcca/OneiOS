@@ -72,7 +72,7 @@ Host regression and physical USB transfer remain separate qualifications.
 
 `userland/metal/rt-overlay/overlays.sha256` is the single source of the four
 local RT patches, their SHA-256 digests and the resulting runtime id
-`b3008720ad907bc6c91398e3343b6aad`. `userland/metal/build.sh` verifies the
+`464b068ce19d98dfeeb7638f4fa30690`. `userland/metal/build.sh` verifies the
 manifest, copies exactly those names into the fetched upstream
 `userland/metal/rt/patches/` (asserting the pristine tree gains no other
 untracked file), and after the build asserts the fetched tree's
