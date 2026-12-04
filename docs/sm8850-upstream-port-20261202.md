@@ -2,6 +2,8 @@
 
 Branch in both repositories: `port/sm8850-upstream-20261202`.
 
+Continued on 2026-12-04 in `docs/sm8850-upstream-20261204.md` (new dated ledger; this scope ledger stays authoritative for its items).
+
 Base OneiOS: `07c9b94932908d254e680149a3fb7f9d85b5e76c` (feat/sm8850-cpu-hotpath).
 Base OneOS: `8f94b9ad893a6ee9953130f30f118f56daa8bc29` (feat/sm8850-cpu-hotpath).
 Port OneOS gitlink: `7ab551c0734b016692a59e60ff4d57102da2c9bb`.

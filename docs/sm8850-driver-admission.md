@@ -67,3 +67,19 @@ This rollback is only for a finalized image with consumed Data; it does
 not repair an interrupted/pending transaction or a running guest.
 WSL Windows ADB upload paths are translated with wslpath before push.
 Host regression and physical USB transfer remain separate qualifications.
+
+## RT overlay (2026-12-04)
+
+`userland/metal/build.sh` (profile `sm8850-rt`) copies two verified local
+patches into the fetched upstream RT patch set before its build:
+`0031-schedule-after-vk-queue-submit.patch` and
+`0032-a8unorm-fetch-no-double-swizzle.patch` (adapted, `SEMANTICS_VERSION`
+2308 -> 2309 at this pin). Their SHA-256 digests are pinned in the script and
+in `driver_profile.py`, recorded in `oneios-driver.json`, and checked by
+`verify_manifest`; the patched set's runtime id is
+`3ef123c5007e4150bdb52ab4ae71e4ab`. On the host, metal2vulkan `89fb420` with rt
+patches 0001-0021 plus both overlays compiles (`cargo check --lib`), and
+`test_driver_profile` passes 6/6. The `--cfg m2v_gpu` test build does not
+compile at this pin for a pre-existing reason unrelated to the overlays:
+`PipelineInner::for_test` omits `format_slots` in the vendored source. The iOS plug-in was not built here, nothing was booted, and no frame rate
+is claimed. 0031's on-device test needs a Vulkan ICD; this host has none.
