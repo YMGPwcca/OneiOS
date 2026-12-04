@@ -59,6 +59,9 @@ ok "0080 sparse protect ranges"
 python3 kernel/tests/test-cold-run.py || fail "0087 cold contiguous fill"
 ok "0087 cold contiguous fill"
 
+python3 kernel/tests/test-madv-skip.py || fail "0089 madvise skip model"
+ok "0089 madvise skip model"
+
 # The series and profile checks are `oneios-tool kernel series-check` (kernel/tests/series-check.py until 2026-11-13),
 # and the build record writer is `oneios-tool kernel build-record` (kernel/build-record.py until then). Both run
 # here when the tool is built (CI builds it first); `cargo test` in tools/oneios-tool runs the record's checks and

@@ -288,10 +288,12 @@
 # in every process; this host has no TPRO. Complements 0080 (no unmap for unchanged entries). Opt-out:
 # oneios-dyld-rw-data-const=0. README.md, "0088".
 0088-dyld-rw-data-const.patch
-# 0089 (2026-12-04): upstream 0116-madvise-reusable-skip at 0cc96d48, adapted (upstream's perf line is placed after
-# this fork's 0075 line; the vm_map.c hunks apply unchanged). Advisory MADV_FREE_REUSABLE / MADV_FREE on ranges
-# <= 4 MiB stop clearing refmod when memorystatus_available_pages >= 1 GiB and the task's phys_footprint is below
-# half its jetsam limit. Default on; oneios-madv-reusable-skip=0 is the old behavior. README.md, "0089".
+# 0089 (2026-12-04): upstream 0116-madvise-reusable-skip at 0cc96d48, adapted and hardened. Advisory
+# MADV_FREE_REUSABLE / MADV_FREE on ranges <= 4 MiB may stop clearing refmod when memorystatus_available_pages is at
+# least 1 GiB and the task's phys_footprint is below half its jetsam limit. OPT-IN: default 0 keeps stock refmod
+# unmaps; oneios-madv-reusable-skip=1 enables it after a device A/B. The ledger read uses LEO_NO_SETTLE (phys_footprint
+# is not scalable), so the predicate stays lock-free under the map lock, and the skipped path does not claim reusable
+# pages in vm_stat. README.md, "0089".
 0089-madvise-reusable-skip.patch
 # 0090 (2026-12-04): upstream 0117-malloc-deferred-reclaim at 0cc96d48, adapted (this fork has no
 # oneios_bluetoothd_env_add block; the call is added directly in exec_extract_strings). Opt-in, default off:

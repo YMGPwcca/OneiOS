@@ -1315,15 +1315,25 @@ cache's `__DATA_CONST` copy-on-write instead of calling `makeDataConstWritable`
 0080, which keeps unchanged pmap entries and does not unmap them. Default on;
 `oneios-dyld-rw-data-const=0` is the old behavior. The patch applies unchanged.
 
-### 0089-madvise-reusable-skip.patch (upstream 0116)
+### 0089-madvise-reusable-skip.patch (upstream 0116, opt-in)
 
-Advisory `MADV_FREE_REUSABLE` and `MADV_FREE` on ranges <= 4 MiB stop clearing
-refmod (and flushing the host mapping) while `memorystatus_available_pages` is
-at least 1 GiB and the task's `phys_footprint` stays below half its jetsam
-limit. Larger ranges and tight-limit tasks keep stock behavior. Adapted only in
-where the `oneios-perf: 0089` line sits in this fork's report thread; the
-`vm_map.c` hunks are unchanged. Default on; `oneios-madv-reusable-skip=0`
-restores stock behavior.
+**Default off.** With `oneios-madv-reusable-skip=1`, advisory
+`MADV_FREE_REUSABLE` and `MADV_FREE` on ranges <= 4 MiB stop clearing refmod
+(and flushing the host mapping) while `memorystatus_available_pages` is at
+least 1 GiB and the task's `phys_footprint` stays below half its jetsam limit.
+Larger ranges, tight-limit tasks and every call under the default keep stock
+behavior. Adapted from upstream in the `oneios-perf: 0089` line placement and
+hardened: `phys_footprint` is not a scalable ledger entry, so the balance is
+read with `LEO_NO_SETTLE` (same value, no settlement path) and the predicate
+stays lock-free while the reusable-pages path holds a shared map lock; the
+skipped path does not increment `reusable_pages_success` because no page was
+marked reusable. `kernel/tests/test-madv-skip.py` models the bounds.
+
+Why off by default: the only evidence for this optimization is the S24 Ultra
+batch `0cc96d48` (which also changed display, GPU and translation), not an
+isolated SM8850 A/B. The thresholds come from a 5.9 GiB device; this guest's
+RAM is locked, so a skipped reclaim is not pageout-evictable. Enable only
+after a device A/B that measures page faults, memory pressure and frame time.
 
 ### 0090-malloc-deferred-reclaim.patch (upstream 0117)
 
