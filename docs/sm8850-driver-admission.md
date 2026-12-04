@@ -79,7 +79,15 @@ in `driver_profile.py`, recorded in `oneios-driver.json`, and checked by
 `verify_manifest`; the patched set's runtime id is
 `3ef123c5007e4150bdb52ab4ae71e4ab`. On the host, metal2vulkan `89fb420` with rt
 patches 0001-0021 plus both overlays compiles (`cargo check --lib`), and
-`test_driver_profile` passes 6/6. The `--cfg m2v_gpu` test build does not
-compile at this pin for a pre-existing reason unrelated to the overlays:
-`PipelineInner::for_test` omits `format_slots` in the vendored source. The iOS plug-in was not built here, nothing was booted, and no frame rate
-is claimed. 0031's on-device test needs a Vulkan ICD; this host has none.
+`test_driver_profile` passes 6/6. The pinned test-only
+`PipelineInner::for_test` omits `format_slots`; `rt-overlay/test/` carries the
+minimal fixture patch and the RED/GREEN harness (it is not part of the RT
+build). On Lavapipe (portable prefix, Khronos validation layer) the 0031 test
+fails on the unpatched translator ("scheduled handler ran before
+vkQueueSubmit2") and passes on the overlayed one; the batch,
+empty-command-buffer and handler-order tests pass, and the existing
+scheduled-handler and reported-loss tests pass. The 0032 A8Unorm test shows
+the `[0, 1, 2, 4]` double swizzle without the overlay and its absence with it;
+cache tests refuse other format/semantics versions. Not covered: Adreno 840
+execution, forced hold-for-room, submission-failure injection. The iOS plug-in
+was not built here, nothing was booted, and no frame rate is claimed.
