@@ -24,6 +24,10 @@ class Readiness(unittest.TestCase):
             "sha256sum -c",
             "READINESS=PASS",
             "RUNTIME_ONLY_PREFLIGHT=PASS_NO_LIVE_AUTHORIZATION",
+            "cpu-hw-trip-*) continue",
+            "31457280",
+            '"$S/return.outcome"',
+            "RECOVERY_QUALIFIED=NO",
         ):
             self.assertIn(required, s)
         for forbidden in ("setprop ", "settings put", "mkdir ", "rm -", "mount ", "framework-check run"):
@@ -32,8 +36,9 @@ class Readiness(unittest.TestCase):
     def test_host_probe_has_no_device_mutation_commands(self):
         s = HOST.read_text()
         self.assertIn("d35394bb5630b4948ec68f6ee5485d6a7d254488382646774970ca0201142d04", s)
-        self.assertIn("shell -T", s)
-        self.assertIn("su -c '/system/bin/sh -s'", s)
+        self.assertIn("shell -n -T", s)
+        self.assertIn("base64 -d", s)
+        self.assertIn("su -c '$probe_cmd'", s)
         for forbidden in ("adb push", "adb pull", "adb root", "adb reboot", "adb install", "adb uninstall", "adb shell pm", "adb shell am"):
             self.assertNotIn(forbidden, s)
 

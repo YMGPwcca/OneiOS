@@ -29,8 +29,11 @@ say "CANDIDATE_PACKAGE_SHA256_LOCAL=${local_sha:-MISSING}"
     say "READINESS=BLOCKED_CANDIDATE_PACKAGE_MISMATCH"
     exit 2
 }
+# Base64 over `adb shell -n -T`; never feed the probe through WSL interop stdin.
+probe_b64=$(base64 -w0 "$ROOT/scripts/phone/sm8850-r7-readiness-phone.sh")
+probe_cmd="echo $probe_b64 | base64 -d | /system/bin/sh -s"
 set +e
-timeout -k 3 "${TO}s" "$ADB" "${ADB_ARGS[@]}" shell -T "su -c '/system/bin/sh -s'" < "$ROOT/scripts/phone/sm8850-r7-readiness-phone.sh"
+timeout -k 3 "${TO}s" "$ADB" "${ADB_ARGS[@]}" shell -n -T "su -c '$probe_cmd'"
 rc=$?
 set -e
 say "PHONE_PROBE_RC=$rc"

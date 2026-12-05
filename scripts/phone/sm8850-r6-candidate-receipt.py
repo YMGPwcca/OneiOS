@@ -39,10 +39,11 @@ CONTROL_ADDON = "1972a69b91a74556eaa004b646f19118d9fd4f15c256e207c749eca12f70347
 CONTROL_TRUSTCACHE = "cb2f306ab80cc12fbdbbdd14672367040600aacf5aeade7965ee04e781f6de88"
 CONTROL_REV_ONEIOS = "07c9b94932908d254e680149a3fb7f9d85b5e76c"
 CONTROL_REV_ONEOS = "8f94b9ad893a6ee9953130f30f118f56daa8bc29"
+R6_ONEOS = "c9580d98040555d50cc3b805fbf870503b39a79f"
 ORDER = ("xnuhost", "oneios-stock-session", "oneios-display", "oneios-display.dex",
          "liboneios-display.so", "thermalctl")
-REPLACE = ("xnuhost", "oneios-stock-session", "oneios-display",
-           "liboneios-display.so", "thermalctl")
+REPLACE = ("xnuhost", "oneios-stock-session")
+PRESERVE = ("oneios-display", "oneios-display.dex", "liboneios-display.so", "thermalctl")
 PIN_RE = re.compile(r"([0-9a-f]{64}):([A-Za-z0-9._-]+)")
 PANEL_RE = re.compile(r"pin=([0-9a-f]{64})")
 ANCHOR = '        AT="exec of /data/runtime/$R_XNUHOST"'
@@ -159,6 +160,21 @@ def make_switch(base: str, pins: dict[str, str], candidate: dict[str, str], sele
         raise ValueError("candidate must preserve the default startup dex pin")
     if out.count(f"pin={CONTROL_PANEL_DEX}") != 1:
         raise ValueError("candidate must preserve the Edge panel dex pin")
+    old_identity = (
+        f"PERF_CANDIDATE_ONEIOS={CONTROL_REV_ONEIOS}; "
+        f"PERF_CANDIDATE_ONEOS={CONTROL_REV_ONEOS}; "
+        f"PERF_CANDIDATE_XNUHOST={CONTROL_SIX['xnuhost']}; "
+        f"PERF_CANDIDATE_OWNER={CONTROL_SIX['oneios-stock-session']}"
+    )
+    new_identity = (
+        f"R6_CANDIDATE_ONEIOS={EXPECTED_COMMIT}; R6_CANDIDATE_ONEOS={R6_ONEOS}; "
+        f"R6_CANDIDATE_XNUHOST={candidate['xnuhost']}; "
+        f"R6_CANDIDATE_OWNER={candidate['oneios-stock-session']}; "
+        f"R6_CONTROL_SWITCH={BASE_SWITCH_SHA}"
+    )
+    if out.count(old_identity) != 1:
+        raise ValueError("base startup receipt identity count is not one")
+    out = out.replace(old_identity, new_identity, 1)
     if out.count(ANCHOR) != 1:
         raise ValueError("base exec anchor count is not one")
     value = "1" if selector == "on" else "0"
@@ -167,6 +183,7 @@ def make_switch(base: str, pins: dict[str, str], candidate: dict[str, str], sele
         f"        ONEIOS_GPU_BLOB_PREP={value}\n"
         "        export ONEIOS_GPU_BLOB_PREP\n"
         '        echo "ONEIOS_GPU_BLOB_PREP=$ONEIOS_GPU_BLOB_PREP"\n'
+        '        echo "R6_CANDIDATE_SELECTOR=$ONEIOS_GPU_BLOB_PREP R6_CONTROL_SWITCH=' + BASE_SWITCH_SHA + '"\n'
         "        # END R6_GPU_BLOB_PREP_CANDIDATE\n"
     )
     if "R6_GPU_BLOB_PREP_CANDIDATE" in out:
@@ -198,7 +215,11 @@ def main(argv=None) -> int:
     info = verify_base(base, args.base_return)
     tmp = Path(tempfile.mkdtemp(prefix="r6-candidate-"))
     package = extract_package(args.runtime_package, tmp)
-    candidate = package["six"]
+    r6_six = package["six"]
+    # refresh-stock-runtime replaces only xnuhost and the stock owner; the
+    # installed Edge display stack and thermalctl remain byte-for-byte.
+    candidate = {name: (r6_six[name] if name in REPLACE else CONTROL_SIX[name])
+                 for name in ORDER}
     switch = make_switch(base, info["startup"], candidate, args.selector)
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "oneios_switch.sh").write_text(switch)
@@ -210,6 +231,7 @@ def main(argv=None) -> int:
             subprocess.run([exe, "-n", str(args.output / "oneios_return.sh")], check=True)
     write_manifest(args.output / "previous-native.sha256", CONTROL_SIX)
     write_manifest(args.output / "candidate-native.sha256", candidate)
+    write_manifest(args.output / "native.sha256", candidate)
     (args.output / "previous-switch.sha256").write_text(f"{BASE_SWITCH_SHA}  oneios_switch.sh\n")
     (args.output / "previous-return.sha256").write_text(f"{BASE_RETURN_SHA}  oneios_return.sh\n")
     thermal_src = CONTROL / "thermal.guard.manifest"
@@ -225,10 +247,13 @@ def main(argv=None) -> int:
         native = args.output / "native"
         native.mkdir()
         for name in ORDER:
+            if name not in REPLACE:
+                continue
             rel = ("lib/" if name == "oneios-display.dex" else "bin/") + name
             shutil.copyfile(tmp / rel, native / name)
         shutil.copyfile(ROOT / "scripts/phone/framework-stage.sh", args.output / "stage.sh")
         shutil.copyfile(ROOT / "scripts/phone/sm8850-r6-candidate-prepare.sh", args.output / "prepare.sh")
+        shutil.copyfile(ROOT / "scripts/phone/sm8850-r6-candidate-bootstrap.sh", args.output / "bootstrap.sh")
         payload_files = []
         for pth in sorted(args.output.rglob("*")):
             if not pth.is_file() or pth.name in ("payload.sha256", "review.sha256", "candidate-admission.json"):
@@ -259,7 +284,10 @@ def main(argv=None) -> int:
             "package_sha256": EXPECTED_PACKAGE,
             "manifest_commit": EXPECTED_COMMIT,
             "six": candidate,
-            "changed_five": list(REPLACE),
+            "r6_package_six": r6_six,
+            "changed": list(REPLACE),
+            "preserved": list(PRESERVE),
+            "mixed_staged_configuration": True,
             "switch_sha256": sha(args.output / "oneios_switch.sh"),
             "return_sha256": sha(args.output / "oneios_return.sh"),
             "selector": "ON" if args.selector == "on" else "OFF",

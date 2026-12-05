@@ -162,10 +162,12 @@ say "CPU_PRESSURE=/proc/pressure/cpu $(cat /proc/pressure/cpu 2>/dev/null | tr '
 say "MEM_AVAILABLE_KB=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || echo UNKNOWN)"
 max_t=0; max_z=
 for z in /sys/class/thermal/thermal_zone*; do
+    typ=$(cat "$z/type" 2>/dev/null || :)
+    case "$typ" in cpu-hw-trip-*) continue ;; esac
     [ -r "$z/temp" ] || continue
     t=$(cat "$z/temp" 2>/dev/null) || continue
     case "$t" in ''|*[!0-9-]*) continue;; esac
-    [ "$t" -gt "$max_t" ] && { max_t=$t; max_z=$(cat "$z/type" 2>/dev/null || basename "$z"); }
+    [ "$t" -gt "$max_t" ] && { max_t=$t; max_z=$typ; }
 done
 say "MAX_THERMAL_ZONE=$max_z"
 say "MAX_THERMAL_TEMP=$max_t"
@@ -174,7 +176,8 @@ say "MAX_THERMAL_TEMP=$max_t"
 [ "$max_t" -lt 80000 ] || bad THERMAL_ABOVE_80C
 free_kb=$(df -k /data 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)
 case "$free_kb" in ''|*[!0-9]*) free_kb=0;; esac
-[ "$free_kb" -ge 2097152 ] || bad STORAGE_BELOW_2GIB
+# Same 30 GiB reserve plus 64 MiB headroom as framework-stage.sh.
+[ "$free_kb" -ge $((31457280 + 65536)) ] || bad STORAGE_BELOW_CONTROL_RESERVE
 
 # Report expected control and candidate identities without changing them.
 say "EXPECTED_CONTROL_KERNEL=4cd9133d90fa77ef0eecdc4950fc05767d010628147f9cd698a3f6ba33ef558b"
@@ -199,8 +202,8 @@ say "PERF_PROFILE=$perf"
 
 # A helper-exit return is not a normal deadline qualification. It is retained
 # as an unqualified prior event until a separately authorized recovery session.
-if [ -f "$S/session/return.outcome" ]; then
-    outcome=$(cat "$S/session/return.outcome" 2>/dev/null || :)
+if [ -f "$S/return.outcome" ]; then
+    outcome=$(cat "$S/return.outcome" 2>/dev/null || :)
     say "PRIOR_RETURN_OUTCOME=$outcome"
     case "$outcome" in
         reboot-*) bad PRIOR_RETURN_HELPER_EXIT_NOT_NORMAL_DEADLINE ;;
@@ -210,12 +213,13 @@ if [ -f "$S/session/return.outcome" ]; then
 else
     bad PRIOR_RETURN_OUTCOME_MISSING
 fi
-if [ -f "$S/session/return.log" ] && grep -q 'a framework recovery helper exited' "$S/session/return.log" 2>/dev/null; then
+if [ -f "$S/return.log" ] && grep -q 'a framework recovery helper exited' "$S/return.log" 2>/dev/null; then
     say "PRIOR_RETURN_HELPER_EXIT=EVIDENCE_PRESENT"
     bad PRIOR_RETURN_HELPER_EXIT_EVIDENCE
 else
     say "PRIOR_RETURN_HELPER_EXIT=EVIDENCE_NOT_FOUND"
 fi
+say "RECOVERY_QUALIFIED=NO"
 say "RECOVERY_QUALIFICATION=NOT_ESTABLISHED_PENDING_SEPARATELY_AUTHORIZED_RETURN"
 
 say "CANDIDATE_PACKAGE=out/release/oneios-runtime-0.0.0-r6-arm64.tar.zst"
