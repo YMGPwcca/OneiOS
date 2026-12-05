@@ -38,6 +38,21 @@ class Replay(unittest.TestCase):
         self.assertEqual(2, result["cfs_throttled_periods"])
         self.assertTrue(result["owner_ready_is_not_guest_ready"])
 
+    def test_scopes_to_matching_boot_and_token(self):
+        second = """STOCK_OWNER_SESSION_BEGIN token=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa boot=bbbb profile=ui-v1
+STOCK_RUNTIME_SAMPLE ms=2000 cpu_mc=65000 gpu_mc=40000 ddr_mc=40000 battery_dc=300 lrp_dc=300 ap_dc=300 severity=0 quota_pct=10 ready=1
+STOCK_OWNER_EXIT=0
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "stock-owner.log"
+            path.write_text(LOG + second)
+            result = REPLAY.replay(path, "0123456789abcdef0123456789abcdef", "b")
+            wrong_boot = REPLAY.replay(path, "0123456789abcdef0123456789abcdef", "other")
+        self.assertEqual(3, result["runtime_samples"])
+        self.assertEqual(3, result["throttle_markers"])
+        self.assertEqual(0, wrong_boot["runtime_samples"])
+        self.assertEqual("b", result["session_boot"])
+
 
 if __name__ == "__main__":
     unittest.main()

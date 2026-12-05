@@ -12,6 +12,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILDER = ROOT / "scripts/phone/sm8850-stable60-payloads.py"
+AHB_BUILDER = ROOT / "scripts/phone/sm8850-ahb-payloads.py"
+THV_BUILDER = ROOT / "scripts/phone/sm8850-thermal-v2-payloads.py"
 CONTROL = Path("/mnt/c/Users/Pwcca/Documents/oneios-physical-control")
 TOKEN = "0123456789abcdef0123456789abcdef"
 BOOT = "11111111-2222-3333-4444-555555555555"
@@ -28,16 +30,26 @@ def write_payload(path):
     (path / "review.sha256").write_text("".join(f"{sha(p)}  {p.name}\n" for p in files))
 
 
+OLD_CPU = ROOT / "out/release/sm8850-stable60-cpu-eff-20261207/CPU/native/oneios-stock-session"
+OLD_EFF = ROOT / "out/release/sm8850-stable60-cpu-eff-20261207/EFF/native"
+
+
 class Payloads(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp(prefix="stable60-payloads-"))
         cls.out = cls.tmp / "payloads"
         cls.result = subprocess.run(
-            ["python3", str(BUILDER), "--output", str(cls.out)],
+            ["python3", str(BUILDER), "--output", str(cls.out),
+             "--candidate-owner", str(OLD_CPU),
+             "--candidate-display", str(OLD_EFF / "oneios-display"),
+             "--candidate-lib", str(OLD_EFF / "liboneios-display.so")],
             cwd=ROOT, capture_output=True, text=True, timeout=180,
         )
         assert cls.result.returncode == 0, (cls.result.stdout, cls.result.stderr)
+        ahb = subprocess.run(["python3", str(AHB_BUILDER), "--eff", str(cls.out / "EFF"), "--output", str(cls.out / "AHB")],
+                             cwd=ROOT, capture_output=True, text=True, timeout=180)
+        assert ahb.returncode == 0, (ahb.stdout, ahb.stderr)
 
     @classmethod
     def tearDownClass(cls):
@@ -205,7 +217,7 @@ class APrepare(unittest.TestCase):
                        "oneios_sm8850_thermal_takeover_guard.sh", "oneios-watchdog"):
             (stage / script).write_text("#!/system/bin/sh\nexit 0\n")
             (stage / script).chmod(0o700)
-        shutil.copyfile(CONTROL / "oneios_switch.sh", stage / "oneios_switch.sh")
+        shutil.copyfile((self.payload_dir / "EFF/oneios_switch.sh") if variant in ("AHB", "THV") else (CONTROL / "oneios_switch.sh"), stage / "oneios_switch.sh")
         shutil.copyfile(CONTROL / "oneios_return.sh", stage / "oneios_return.sh")
         # Copy the generated payload, then use a fake preflight switch and a
         # host stage shim. The production prepare script remains untouched.
@@ -213,7 +225,7 @@ class APrepare(unittest.TestCase):
         for p in src.rglob("*"):
             if p.is_file():
                 rel = p.relative_to(src)
-                if rel.parts[0] == "native" and variant not in ("CPU", "EFF"):
+                if rel.parts[0] == "native" and variant not in ("CPU", "EFF", "AHB", "THV"):
                     continue
                 (incoming / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(p, incoming / rel)
@@ -262,7 +274,16 @@ class APrepare(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp(prefix="stable60-a-transaction-"))
         cls.payload_dir = cls.tmp / "payloads"
-        subprocess.run(["python3", str(BUILDER), "--output", str(cls.payload_dir)],
+        subprocess.run(["python3", str(BUILDER), "--output", str(cls.payload_dir),
+                        "--candidate-owner", str(OLD_CPU),
+                        "--candidate-display", str(OLD_EFF / "oneios-display"),
+                        "--candidate-lib", str(OLD_EFF / "liboneios-display.so")],
+                       cwd=ROOT, check=True, capture_output=True, timeout=180)
+        subprocess.run(["python3", str(AHB_BUILDER), "--eff", str(cls.payload_dir / "EFF"),
+                        "--output", str(cls.payload_dir / "AHB")],
+                       cwd=ROOT, check=True, capture_output=True, timeout=180)
+        subprocess.run(["python3", str(THV_BUILDER), "--eff", str(cls.payload_dir / "EFF"),
+                        "--output", str(cls.payload_dir / "THV")],
                        cwd=ROOT, check=True, capture_output=True, timeout=180)
 
     @classmethod
@@ -357,6 +378,98 @@ class APrepare(unittest.TestCase):
             self.assertEqual(disp_new, sha(stage / "runtime/bin/oneios-display"))
             self.assertEqual(lib_new, sha(stage / "runtime/bin/liboneios-display.so"))
             self.assertEqual(native["oneios-display.dex"], sha(stage / "runtime/bin/oneios-display.dex"))
+            self.assertEqual(native["thermalctl"], sha(stage / "runtime/bin/thermalctl"))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_thermal_v2_prepare_changes_only_the_owner(self):
+        root = Path(tempfile.mkdtemp(prefix="thv-fixture-"))
+        try:
+            stage, incoming, native = self.fixture(root, "THV")
+            owner = sha(incoming / "native/oneios-stock-session")
+            xnu = sha(incoming / "native/xnuhost")
+            disp = sha(incoming / "native/oneios-display")
+            dex = native["oneios-display.dex"]
+            lib = sha(incoming / "native/liboneios-display.so")
+            fake = root / "fakebin"
+            env = dict(os.environ)
+            env.update({
+                "TEST_ROOT": str(root), "ONEIOS_TEST_STAGE": str(stage),
+                "ONEIOS_TEST_UID": str(os.getuid()), "ONEIOS_TEST_SHELL": "/bin/sh",
+                "PATH": str(fake) + ":" + env["PATH"],
+                "ONEIOS_TEST_CONTROL_KERNEL": sha(stage / "image/kernel.kc"),
+                "ONEIOS_TEST_CONTROL_ADDON": sha(stage / "image/kernel.kc.gpuaddon"),
+                "ONEIOS_TEST_CONTROL_TRUSTCACHE": sha(stage / "image/kernel.kc.trustcache"),
+                "ONEIOS_TEST_CONTROL_XNUHOST": native["xnuhost"],
+                "ONEIOS_TEST_CONTROL_OWNER": native["oneios-stock-session"],
+                "ONEIOS_TEST_CANDIDATE_OWNER_HASH": owner,
+                "ONEIOS_TEST_CANDIDATE_XNUHOST_HASH": xnu,
+                "ONEIOS_TEST_CANDIDATE_DISPLAY_HASH": disp,
+                "ONEIOS_TEST_CANDIDATE_DEX_HASH": dex,
+                "ONEIOS_TEST_CANDIDATE_LIB_HASH": lib,
+                "ONEIOS_TEST_CONTROL_DISPLAY": native["oneios-display"],
+                "ONEIOS_TEST_CONTROL_DEX": native["oneios-display.dex"],
+                "ONEIOS_TEST_CONTROL_LIB": native["liboneios-display.so"],
+                "ONEIOS_TEST_CONTROL_THERMAL": native["thermalctl"],
+                "ONEIOS_TEST_PREVIOUS_SWITCH": sha(stage / "oneios_switch.sh"),
+                "ONEIOS_TEST_PREVIOUS_RETURN": sha(stage / "oneios_return.sh"),
+            })
+            result = subprocess.run(["/bin/sh", str(incoming / "prepare.sh")], env=env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(0, result.returncode, (result.stdout, result.stderr))
+            self.assertIn("THV_CANDIDATE=PREPARED_GRADUATED_MEASURED", result.stdout)
+            self.assertIn("THV_PREFLIGHT=PASS", result.stdout)
+            self.assertEqual(owner, sha(stage / "runtime/bin/oneios-stock-session"))
+            self.assertEqual(xnu, sha(stage / "runtime/bin/xnuhost"))
+            self.assertEqual(disp, sha(stage / "runtime/bin/oneios-display"))
+            self.assertEqual(dex, sha(stage / "runtime/bin/oneios-display.dex"))
+            self.assertEqual(lib, sha(stage / "runtime/bin/liboneios-display.so"))
+            self.assertEqual(native["thermalctl"], sha(stage / "runtime/bin/thermalctl"))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_ahb_prepare_migrates_only_the_display_triplet(self):
+        root = Path(tempfile.mkdtemp(prefix="ahb-fixture-"))
+        try:
+            stage, incoming, native = self.fixture(root, "AHB")
+            owner = sha(incoming / "native/oneios-stock-session")
+            xnu = sha(incoming / "native/xnuhost")
+            disp = sha(incoming / "native/oneios-display")
+            dex = sha(incoming / "native/oneios-display.dex")
+            lib = sha(incoming / "native/liboneios-display.so")
+            fake = root / "fakebin"
+            env = dict(os.environ)
+            env.update({
+                "TEST_ROOT": str(root), "ONEIOS_TEST_STAGE": str(stage),
+                "ONEIOS_TEST_UID": str(os.getuid()), "ONEIOS_TEST_SHELL": "/bin/sh",
+                "PATH": str(fake) + ":" + env["PATH"],
+                "ONEIOS_TEST_CONTROL_KERNEL": sha(stage / "image/kernel.kc"),
+                "ONEIOS_TEST_CONTROL_ADDON": sha(stage / "image/kernel.kc.gpuaddon"),
+                "ONEIOS_TEST_CONTROL_TRUSTCACHE": sha(stage / "image/kernel.kc.trustcache"),
+                "ONEIOS_TEST_CONTROL_XNUHOST": native["xnuhost"],
+                "ONEIOS_TEST_CONTROL_OWNER": native["oneios-stock-session"],
+                "ONEIOS_TEST_CANDIDATE_OWNER_HASH": owner,
+                "ONEIOS_TEST_CANDIDATE_XNUHOST_HASH": xnu,
+                "ONEIOS_TEST_CANDIDATE_DISPLAY_HASH": disp,
+                "ONEIOS_TEST_CANDIDATE_DEX_HASH": dex,
+                "ONEIOS_TEST_CANDIDATE_LIB_HASH": lib,
+                "ONEIOS_TEST_CONTROL_DISPLAY": native["oneios-display"],
+                "ONEIOS_TEST_CONTROL_DEX": native["oneios-display.dex"],
+                "ONEIOS_TEST_CONTROL_LIB": native["liboneios-display.so"],
+                "ONEIOS_TEST_CONTROL_THERMAL": native["thermalctl"],
+                "ONEIOS_TEST_PREVIOUS_SWITCH": sha(stage / "oneios_switch.sh"),
+                "ONEIOS_TEST_PREVIOUS_RETURN": sha(stage / "oneios_return.sh"),
+            })
+            result = subprocess.run(["/bin/sh", str(incoming / "prepare.sh")], env=env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(0, result.returncode, (result.stdout, result.stderr))
+            self.assertIn("AHB_CANDIDATE=PREPARED_DISPLAY_PARENT_HANDLE", result.stdout)
+            self.assertIn("AHB_PREFLIGHT=PASS", result.stdout)
+            self.assertEqual(owner, sha(stage / "runtime/bin/oneios-stock-session"))
+            self.assertEqual(xnu, sha(stage / "runtime/bin/xnuhost"))
+            self.assertEqual(disp, sha(stage / "runtime/bin/oneios-display"))
+            self.assertEqual(dex, sha(stage / "runtime/bin/oneios-display.dex"))
+            self.assertEqual(lib, sha(stage / "runtime/bin/liboneios-display.so"))
             self.assertEqual(native["thermalctl"], sha(stage / "runtime/bin/thermalctl"))
         finally:
             shutil.rmtree(root, ignore_errors=True)

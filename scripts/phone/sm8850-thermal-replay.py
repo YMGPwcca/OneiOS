@@ -39,13 +39,14 @@ def classify_marker(sample, marker):
     return "unclassified"
 
 
-def replay(path, token=None):
+def replay(path, token=None, boot=None):
     samples, markers, cfs = [], [], []
     current = None
-    active = token is None
+    active = token is None and boot is None
     for line in Path(path).read_text(errors="replace").splitlines():
         if "STOCK_OWNER_SESSION_BEGIN" in line:
-            active = token is None or f"token={token}" in line
+            active = ((token is None or f"token={token}" in line) and
+                      (boot is None or f"boot={boot}" in line))
             current = None
             continue
         if token is not None and "STOCK_OWNER_EXIT" in line:
@@ -74,6 +75,8 @@ def replay(path, token=None):
         if match:
             if token and match.group(1) != token:
                 continue
+            if boot and match.group(2) != boot:
+                continue
             cfs.append({
                 "token": match.group(1), "mono_ms": int(match.group(3)),
                 "valid": int(match.group(4)), "quota_pct": int(match.group(5)),
@@ -85,9 +88,22 @@ def replay(path, token=None):
     quotas = Counter(item["quota_pct"] for item in samples)
     causes = Counter(item["cause"] for item in markers)
     throttled = [item for item in cfs if item["valid"] and item["nr_periods"]]
+    # CFS counters are cumulative per session. The physical headline
+    # (8270/8549 for EFF) is the last-first delta, not the sum of samples.
+    if len(throttled) >= 2:
+        first, last = throttled[0], throttled[-1]
+        periods = last["nr_periods"] - first["nr_periods"]
+        throttled_periods = last["nr_throttled"] - first["nr_throttled"]
+        if periods < 0 or throttled_periods < 0:
+            periods = sum(item["nr_periods"] for item in throttled)
+            throttled_periods = sum(item["nr_throttled"] for item in throttled)
+    else:
+        periods = throttled[0]["nr_periods"] if throttled else 0
+        throttled_periods = throttled[0]["nr_throttled"] if throttled else 0
     result = {
         "source": str(path),
         "session_token": token or "all",
+        "session_boot": boot or "all",
         "runtime_samples": len(samples),
         "owner_ready_samples": sum(item["owner_ready"] for item in samples),
         "guest_userspace_ready": "NOT_IN_THIS_LOG",
@@ -107,13 +123,9 @@ def replay(path, token=None):
             for item in markers
         ],
         "cfs_samples": len(cfs),
-        "cfs_throttled_periods": sum(item["nr_throttled"] for item in throttled),
-        "cfs_periods": sum(item["nr_periods"] for item in throttled),
-        "cfs_throttled_ratio": (
-            sum(item["nr_throttled"] for item in throttled) /
-            sum(item["nr_periods"] for item in throttled)
-            if throttled and sum(item["nr_periods"] for item in throttled) else None
-        ),
+        "cfs_throttled_periods": throttled_periods,
+        "cfs_periods": periods,
+        "cfs_throttled_ratio": (throttled_periods / periods if periods else None),
         "owner_ready_is_not_guest_ready": True,
     }
     return result
@@ -123,10 +135,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("log", type=Path)
     parser.add_argument("--token")
+    parser.add_argument("--boot")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
-        result = replay(args.log, args.token)
+        result = replay(args.log, args.token, args.boot)
     except OSError as error:
         print(f"THERMAL_REPLAY=UNAVAILABLE reason={error}", file=sys.stderr)
         return 2
