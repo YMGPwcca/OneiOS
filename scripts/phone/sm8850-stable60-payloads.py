@@ -264,6 +264,38 @@ def apply_efficiency_bootstrap(text: str) -> str:
     return text.replace(old, new, 1)
 
 
+def apply_efficiency_collector(text: str) -> str:
+    """Teach the EFF collector about the AHB child layer.
+
+    The AHB helper posts an ASurfaceControl child named "OneiOS write-only frame";
+    SurfaceFlinger lists that child separately from the parent "OneiOS display"
+    layer. Prefer the child because its latency rows describe the buffers the
+    EFF path actually posts. The CPU-only candidate keeps its reviewed collector
+    bytes unchanged.
+    """
+    old_names = r"""        sf_names=$(printf '%s\n' "$sf_list" | sed -E 's/^RequestedLayerState\{(OneiOS display( ?\(BLAST\))?(#[0-9]+)?) z=-?[0-9]+\}$/\1/')"""
+    new_names = r"""        sf_names=$(printf '%s\n' "$sf_list" | sed -E 's/^RequestedLayerState\{(OneiOS (display( ?\(BLAST\))?|write-only frame)(#[0-9]+)?) z=-?[0-9]+\}$/\1/')"""
+    old_select = r"""        sf_layer=$(printf '%s\n' "$sf_names" | grep -E '^OneiOS display ?\(BLAST\)(#[0-9]+)?$')
+        sf_count=$(printf '%s\n' "$sf_layer" | grep -c .)
+        if [ "$sf_count" = 0 ]; then
+            sf_layer=$(printf '%s\n' "$sf_names" | grep -E '^OneiOS display(#[0-9]+)?$')
+            sf_count=$(printf '%s\n' "$sf_layer" | grep -c .)
+        fi"""
+    new_select = r"""        sf_layer=$(printf '%s\n' "$sf_names" | grep -E '^OneiOS write-only frame(#[0-9]+)?$')
+        sf_count=$(printf '%s\n' "$sf_layer" | grep -c .)
+        if [ "$sf_count" = 0 ]; then
+            sf_layer=$(printf '%s\n' "$sf_names" | grep -E '^OneiOS display ?\(BLAST\)(#[0-9]+)?$')
+            sf_count=$(printf '%s\n' "$sf_layer" | grep -c .)
+        fi
+        if [ "$sf_count" = 0 ]; then
+            sf_layer=$(printf '%s\n' "$sf_names" | grep -E '^OneiOS display(#[0-9]+)?$')
+            sf_count=$(printf '%s\n' "$sf_layer" | grep -c .)
+        fi"""
+    if old_names not in text or old_select not in text:
+        raise SystemExit("efficiency collector anchor is not unique")
+    return text.replace(old_names, new_names, 1).replace(old_select, new_select, 1)
+
+
 def corrected_a(out: Path, r6, cpu_candidate: bool = False,
                 candidate_owner: Path | None = None,
                 candidate_xnuhost: Path | None = None,
@@ -307,6 +339,7 @@ def corrected_a(out: Path, r6, cpu_candidate: bool = False,
         native["liboneios-display.so"] = lib_sha
         native["xnuhost"] = xnuhost_sha
         corrected_switch = apply_efficiency_candidate(corrected_base, owner_sha, xnuhost_sha, display_sha, lib_sha)
+        corrected_switch = apply_efficiency_collector(corrected_switch)
     elif cpu_candidate:
         corrected_switch = apply_cpu_candidate(corrected_base, owner_sha)
     else:

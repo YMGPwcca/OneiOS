@@ -103,7 +103,10 @@ fallback. Physical AHB rendering is **not** established by these host tests.
   helper only attempts AHB when that variable is exactly `ahb`, so the
   installed control path is the window path, not AHB.
 - The EFF switch contains exactly two `ONEIOS_DISPLAY_PRESENT=ahb` launch
-  sites: the stock-managed helper and the direct display helper.
+  sites: the stock-managed helper and the direct display helper. Its EFF-only
+  collector overlay recognizes the `OneiOS write-only frame` SurfaceControl
+  child and prefers it over the parent layer; the CPU-only candidate retains
+  the reviewed collector bytes unchanged.
 - The EFF launcher/library strings contain `display-present=ahb`,
   `AHB lock/fence failure`, and the write-only buffer path. The CPU-only
   payload leaves the old display pair unchanged.
@@ -125,12 +128,12 @@ Output directory:
 | CPU-only | `55dd912019abab46343ff9e06cc116fe98caf708bccd4b576c451b1ec3c7e216` | `46f0c76b...` | owner only |
 | B (selector OFF) | `ac3bb84550f5c6343d7b9c4be5ad43b45ab0e8d763944361a03464ecbe58548d` | `8562fc73...` | R6 mixed payload |
 | C (selector ON) | `d3f2fcfd38f417b024ef4408cd55fe99c1f367957c88ffe3d0427b93e3bb0216` | `b4897020...` | R6 mixed payload |
-| EFF | `41b7e292cfd2a0351c98e4fa2a98fb16e178acfa2ecf8c8f5a8f7c75054f8a81` | `4bc94884...` | owner, xnuhost, display, lib |
+| EFF | `46fb71a9c8edac8e47cc06d8a47211294c1821f1d1659d9601537a10707e97e6` | `72a02122...` | owner, xnuhost, display, lib |
 
 - CPU payload checksum:
   `e9f146c7bb5f35df379fbd7e2b0137a3dc635c8c0ccd26bb2cf79439c15f9977`.
 - EFF payload checksum:
-  `fdc587a4bdc8e69612032eab8a3af9637460c480e4b06032bf63a212ac3bc092`.
+  `fed530c8725c4a61ac6241a0244a89fae8e0ee1e70513fbe78d7c5df2fe231d3`.
 
 Native hashes in EFF:
 
@@ -162,7 +165,8 @@ prepare transaction. The EFF payload records the actual installed base
   handoff 100,000 commands PASS, drm2kgsl idle-boost test included.
 - CPU and EFF wrapper static checks: 1 + 1 tests PASS; both PowerShell files
   parse with PARSE_OK.
-- SurfaceFlinger collector classifier/dispatch tests: 4 tests PASS.
+- SurfaceFlinger collector classifier/dispatch tests: 5 tests PASS, including
+the EFF AHB child-layer selection against the generated payload.
 - Recovery-wrapper checks: 2 tests PASS.
 
 No full 13-lane CI was rerun because only host staging scripts, the C

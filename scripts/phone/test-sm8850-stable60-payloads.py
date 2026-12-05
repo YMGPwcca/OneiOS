@@ -130,6 +130,8 @@ class Payloads(unittest.TestCase):
         self.assertIn("a237b983c3de31e93ee854a7dda2fd38176fb0f74a5998f96ffeb1deee6259f6", eff_sw)
         self.assertIn("c9f8fc184d0273c8e3ccc321fe5b5f88d700ad3803915fd2d5abd7f950243f51", eff_sw)
         self.assertIn("oneios-display|liboneios-display.so", (eff / "stage.sh").read_text())
+        self.assertIn("OneiOS write-only frame", eff_sw)
+        self.assertNotIn("OneiOS write-only frame", cpu_sw)
         self.assertIn("expect_display_new", (eff / "prepare.sh").read_text())
         for name in ("payload.sha256", "review.sha256", "expected-scripts.sha256"):
             subprocess.run(["sha256sum", "-c", name], cwd=eff, check=True,
