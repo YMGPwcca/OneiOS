@@ -16,10 +16,12 @@ WRAPPER = ROOT / "scripts/phone/sm8850-stable60-cpu-stage-windows.ps1"
 class CpuStageWrapper(unittest.TestCase):
     def test_scope_and_transport(self):
         text = WRAPPER.read_text()
-        self.assertIn("out/release/sm8850-stable60-cpu-20261206/CPU", text)
+        self.assertIn("out/release/sm8850-stable60-cpu-eff-20261207/CPU", text)
         self.assertIn("CPU_CANDIDATE=PREPARED_ONE_FILE_OWNER", text)
         self.assertIn("CPU_SWITCH_SHA256=", text)
         self.assertIn("CPU_OWNER_SHA256=", text)
+        self.assertIn("e9f5d0095db6bc72263b613094b5aed193a5e32d3e95b820b1983c0efdbb6973", text)
+        self.assertIn("ONEIOS_TEST_PREVIOUS_SWITCH=", text)
         self.assertIn("Get-ChildItem -LiteralPath $winPayload -Recurse -File", text)
         self.assertIn("bootstrap.sh", text)
         self.assertIn("smoke.sh", text)
