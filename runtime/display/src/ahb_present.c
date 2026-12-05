@@ -90,25 +90,32 @@ bool xhd_ahb_close(struct xhd_ahb *a)
   drop(a);
   return detached;
 }
-struct xhd_ahb *xhd_ahb_open(ANativeWindow *window, uint32_t w, uint32_t h, int format, int dataspace, int hz)
+struct xhd_ahb *xhd_ahb_open(ANativeWindow *window, uint32_t w, uint32_t h, int format, int dataspace, int hz, const char **why)
 {
-  if (format != XHD_BUFFER_BGRA_8888 && format != XHD_BUFFER_RGBX_8888) return NULL;
+  if (why) *why = NULL;
+  if (format != XHD_BUFFER_BGRA_8888 && format != XHD_BUFFER_RGBX_8888) {
+    if (why) *why = "frame format is not 8-bit BGRA/RGBX";
+    return NULL;
+  }
   AHardwareBuffer_Desc d = { .width = w, .height = h, .layers = 1, .format = (uint32_t)format,
     .usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
              AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY };
   if (!AHardwareBuffer_isSupported(&d)) {
     d.format = XHD_BUFFER_RGBX_8888;
-    if (!AHardwareBuffer_isSupported(&d)) return NULL;
+    if (!AHardwareBuffer_isSupported(&d)) {
+      if (why) *why = "AHardwareBuffer_isSupported refused the write-only/overlay usage";
+      return NULL;
+    }
   }
   struct xhd_ahb *a = calloc(1, sizeof *a);
-  if (!a) return NULL;
-  if (pthread_mutex_init(&a->mutex, NULL)) { free(a); return NULL; }
+  if (!a) { if (why) *why = "AHB state allocation failed"; return NULL; }
+  if (pthread_mutex_init(&a->mutex, NULL)) { free(a); if (why) *why = "AHB mutex initialization failed"; return NULL; }
   pthread_condattr_t attr;
-  if (pthread_condattr_init(&attr)) { pthread_mutex_destroy(&a->mutex); free(a); return NULL; }
+  if (pthread_condattr_init(&attr)) { pthread_mutex_destroy(&a->mutex); free(a); if (why) *why = "AHB condattr initialization failed"; return NULL; }
   int e = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
   if (!e) e = pthread_cond_init(&a->changed, &attr);
   pthread_condattr_destroy(&attr);
-  if (e) { pthread_mutex_destroy(&a->mutex); free(a); return NULL; }
+  if (e) { pthread_mutex_destroy(&a->mutex); free(a); if (why) *why = "AHB condition initialization failed"; return NULL; }
   atomic_init(&a->refs, 1);
   a->w = w; a->h = h; a->format = (int)d.format; a->dataspace = dataspace; a->hz = hz;
   a->locked = -1; a->flight.screen = -1;
@@ -116,15 +123,15 @@ struct xhd_ahb *xhd_ahb_open(ANativeWindow *window, uint32_t w, uint32_t h, int 
   for (unsigned i = 0; i < XHD_AHB_SLOTS; ++i) a->release[i] = -1;
   /* Allocate first; do not create a visible child on an allocation failure. */
   for (unsigned i = 0; i < XHD_AHB_SLOTS; ++i) {
-    if (AHardwareBuffer_allocate(&d, &a->buffer[i]) || !a->buffer[i]) goto fail;
+    if (AHardwareBuffer_allocate(&d, &a->buffer[i]) || !a->buffer[i]) { if (why) *why = "AHardwareBuffer_allocate failed"; goto fail; }
     AHardwareBuffer_Desc actual;
     AHardwareBuffer_describe(a->buffer[i], &actual);
     if (actual.stride < w || actual.stride > INT32_MAX || actual.width != w ||
-        actual.height != h || actual.format != d.format) goto fail;
+        actual.height != h || actual.format != d.format) { if (why) *why = "AHardwareBuffer geometry/format mismatch"; goto fail; }
     a->stride[i] = actual.stride;
   }
   a->child = ASurfaceControl_createFromWindow(window, "OneiOS write-only frame");
-  if (!a->child) goto fail;
+  if (!a->child) { if (why) *why = "ASurfaceControl_createFromWindow failed"; goto fail; }
   return a;
 fail:
   (void)xhd_ahb_close(a);

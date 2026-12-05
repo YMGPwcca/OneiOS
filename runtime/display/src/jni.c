@@ -266,10 +266,18 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
   struct xhd_rect pending = { 0, 0, f->width, f->height };
   unsigned long frames = 0, window_posts = 0, held_flushes = 0;
   struct xhd_ahb *ahb = NULL;
+  const char *ahb_why = NULL;
   const char *present = getenv("ONEIOS_DISPLAY_PRESENT");
-  if (present && !strcmp(present, "ahb") && f->format == XHD_FORMAT_BGRX)
-    ahb = xhd_ahb_open(window, f->width, f->height, format, dataspace, c->hz);
-  fprintf(stderr, "oneios-display: display-present=%s (opt-in AHB; 8-bit only)\n", ahb ? "ahb" : "window");
+  if (present && !strcmp(present, "ahb"))
+    ahb = xhd_ahb_open(window, f->width, f->height, format, dataspace, c->hz, &ahb_why);
+  if (ahb)
+    fprintf(stderr, "oneios-display: display-present=ahb (write-only buffers; 8-bit)\n");
+  else if (present && !strcmp(present, "ahb"))
+    fprintf(stderr, "oneios-display: display-present=window; AHB unavailable: %s\n",
+            ahb_why ? ahb_why : "not requested for this format");
+  else
+    fprintf(stderr, "oneios-display: display-present=window (AHB not requested; ONEIOS_DISPLAY_PRESENT=%s)\n",
+            present ? present : "(unset)");
   bool held = false;
   struct timespec hold_start;
   int result;
