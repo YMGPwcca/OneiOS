@@ -29,6 +29,17 @@ class Transaction(unittest.TestCase):
         actual = src.split(begin, 1)[1].split(end, 1)[0]
         actual = actual.replace('= 0:600:1 ]', '= "$TEST_UID:600:1" ]')
         actual = actual.replace('= 0:1 ]', '= "$TEST_UID:1" ]')
+        old_owner_check = (
+            '        "$incoming/runtime-next/bin/oneios-stock-session" --build-info |\n'
+            '            grep -q \'SM8850_STOCK_OWNER_ABI=1\' || fail "stock owner ABI mismatch"'
+        )
+        new_owner_check = (
+            '        grep -aq \'SM8850_STOCK_OWNER_ABI=1\' "$incoming/runtime-next/bin/oneios-stock-session" ||\n'
+            '            fail "stock owner ABI mismatch"'
+        )
+        if old_owner_check not in actual:
+            raise AssertionError("owner ABI execution line changed")
+        actual = actual.replace(old_owner_check, new_owner_check)
         cls.actual = actual
         cls.shells = [x for x in (shutil.which("bash"), shutil.which("sh")) if x]
 
@@ -56,13 +67,13 @@ class Transaction(unittest.TestCase):
                  "kernel.kc.trustcache": b"trustcache-control\n"}
         for name, data in image.items():
             (stage / "image" / name).write_bytes(data)
-        # Host-executable synthetic candidate stand-ins. The production
-        # receipt tests separately verify the real R6 bytes; this fixture
-        # executes the actual prepare/transaction scripts and needs a
-        # host-runnable owner --build-info.
+        # Real R6 candidate bytes. The extracted transaction is adjusted
+        # only at its owner --build-info execution line so this host fixture
+        # does not execute an Android ARM binary; the ABI marker is checked
+        # directly, and the staged bytes remain exactly the R6 package bytes.
         actual_two = {
-            "xnuhost": b"STOCK_GUEST_START=AUTHORIZED_BY_CONTROLLER\n" + b"0" * 400,
-            "oneios-stock-session": b"#!/bin/sh\necho SM8850_STOCK_OWNER_ABI=1\n# " + b"0" * 300,
+            "xnuhost": extract(PACKAGE, "xnuhost"),
+            "oneios-stock-session": extract(PACKAGE, "oneios-stock-session"),
         }
         old = {}
         for name in ("xnuhost", "oneios-stock-session", "oneios-display",

@@ -21,6 +21,9 @@ test "$(cat "$stage/image.ready")" = sm8850-ios27-3d-8cpu-600s
 test "$(cat "$stage/control/framework.edge-spill")" = 0
 test "$(cat "$stage/control/framework.own-presence")" = 1
 test "$(cat "$stage/control/framework.cpu-profile")" = default
+test "$(cat "$stage/control/framework.stock-profile" 2>/dev/null)" = ui-v1
+test "$(cat "$stage/control/framework.duration" 2>/dev/null)" = 180
+test "$(cat "$stage/control/framework.perf-profile" 2>/dev/null)" = frame
 test -f "$stage/image/kernel.kc" && test -f "$stage/image/kernel.kc.gpuaddon" && test -f "$stage/image/kernel.kc.trustcache"
 test "$(sha256sum "$stage/image/kernel.kc" | cut -d' ' -f1)" = 4cd9133d90fa77ef0eecdc4950fc05767d010628147f9cd698a3f6ba33ef558b
 test "$(sha256sum "$stage/image/kernel.kc.gpuaddon" | cut -d' ' -f1)" = 1972a69b91a74556eaa004b646f19118d9fd4f15c256e207c749eca12f70347c
