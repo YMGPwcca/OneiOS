@@ -114,7 +114,7 @@ public final class OneiOSDisplay {
             if (fit[2] != panel[0] || fit[3] != panel[1]) {
                 back = layer("OneiOS display background");
                 backQueue = queue("OneiOS display background", back, panel[0], panel[1], RGBX_8888);
-                backSurface = backQueue.getClass().getMethod("createSurface").invoke(backQueue);
+                backSurface = createSurface(backQueue, false);
                 place(transaction, back, TOP - 1);
                 tx(transaction, "apply", new Class<?>[]{});
                 Class<?> rect = Class.forName("android.graphics.Rect");
@@ -128,7 +128,9 @@ public final class OneiOSDisplay {
             // on the GPU or in an overlay; this process only copies rows).
             layer = layer("OneiOS display");
             queue = queue("OneiOS display", layer, guest[0], guest[1], format);
-            surface = queue.getClass().getMethod("createSurface").invoke(queue);
+            // The native AHB parent path needs the SurfaceControl handle on the
+            // Surface; createSurface() omits it (AOSP includeSurfaceControlHandle=false).
+            surface = createSurface(queue, true);
             boolean exact = fit[2] == guest[0] && fit[3] == guest[1];
             float sx = fit[2] / (float) guest[0], sy = fit[3] / (float) guest[1];
             Class<?>[] f4 = {SC, float.class, float.class, float.class, float.class};
@@ -162,6 +164,22 @@ public final class OneiOSDisplay {
     }
 
     // ---- layers -------------------------------------------------------------------------------
+
+    /** A BLAST queue's Surface. createSurface() omits the SurfaceControl handle on older releases;
+     *  createSurfaceWithHandle() supplies it for ASurfaceControl_createFromWindow. Fall back to the
+     *  ordinary Surface (window presentation still works) when the method is absent or refused. */
+    static Object createSurface(Object queue, boolean withHandle) throws Exception {
+        if (withHandle) {
+            try {
+                return queue.getClass().getMethod("createSurfaceWithHandle").invoke(queue);
+            } catch (NoSuchMethodException absent) {
+                log("createSurfaceWithHandle unavailable; AHB parent handle cannot be obtained");
+            } catch (Throwable refused) {
+                log("createSurfaceWithHandle failed: " + refused + "; AHB parent handle unavailable");
+            }
+        }
+        return queue.getClass().getMethod("createSurface").invoke(queue);
+    }
 
     private static Object layer(String name) throws Exception {
         Object builder = Class.forName("android.view.SurfaceControl$Builder").getConstructor().newInstance();

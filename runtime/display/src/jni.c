@@ -267,13 +267,15 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
   unsigned long frames = 0, window_posts = 0, held_flushes = 0;
   struct xhd_ahb *ahb = NULL;
   const char *ahb_why = NULL;
+  bool ahb_present_logged = false;
+  unsigned long ahb_transactions = 0;
   const char *present = getenv("ONEIOS_DISPLAY_PRESENT");
   if (present && !strcmp(present, "ahb"))
     ahb = xhd_ahb_open(window, f->width, f->height, format, dataspace, c->hz, &ahb_why);
   if (ahb)
-    fprintf(stderr, "oneios-display: display-present=ahb (write-only buffers; 8-bit)\n");
+    fprintf(stderr, "oneios-display: display-present=ahb (write-only buffers; 8-bit) AHB_REQUESTED=1 AHB_INITIALIZED=1 AHB_FALLBACK=0\n");
   else if (present && !strcmp(present, "ahb"))
-    fprintf(stderr, "oneios-display: display-present=window; AHB unavailable: %s\n",
+    fprintf(stderr, "oneios-display: display-present=window; AHB unavailable: %s AHB_REQUESTED=1 AHB_INITIALIZED=0 AHB_FALLBACK=window\n",
             ahb_why ? ahb_why : "not requested for this format");
   else
     fprintf(stderr, "oneios-display: display-present=window (AHB not requested; ONEIOS_DISPLAY_PRESENT=%s)\n",
@@ -393,13 +395,17 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
     // The public API must release a successfully locked buffer even on a copy error.
     // If it posts invalid contents, report failure rather than claiming a guest frame.
     int post_error = ahb ? xhd_ahb_post(ahb, copied_pixels != 0, &pending) : ANativeWindow_unlockAndPost(window);
+    if (ahb && !ahb_present_logged && xhd_ahb_presented(ahb, &ahb_transactions)) {
+      ahb_present_logged = true;
+      fprintf(stderr, "oneios-display: AHB_PRESENTING=1 transactions=%lu\n", ahb_transactions);
+    }
     uint64_t post_done_ns = xhd_perf_clock_ns();
     if (!xhd_perf_finish_attempt(&perf, post_error, copied_pixels != 0, post_done_ns,
                                  lock_done_ns - lock_start_ns, copy_done_ns - copy_start_ns,
                                  post_done_ns - copy_done_ns, copied_pixels, full_copy,
                                  trace.active ? &trace.pending : NULL)) {
       if (ahb) {
-        fprintf(stderr, "oneios-display: AHB post failure (%d); abandoning AHB\n", post_error);
+        fprintf(stderr, "oneios-display: AHB post failure (%d); abandoning AHB AHB_FALLBACK=window\n", post_error);
         bool detached = xhd_ahb_close(ahb);
         ahb = NULL;
         if (!detached || socket_closed_after_lock) { result = -4; break; }
@@ -441,7 +447,12 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
             (unsigned long long)trace.pending.bad,
             (unsigned long long)trace.pending.legacy,
             (unsigned long long)trace.pending.seq_gaps);
-  if (ahb && !xhd_ahb_close(ahb)) result = -4;
+  if (ahb) {
+    (void)xhd_ahb_presented(ahb, &ahb_transactions);
+    fprintf(stderr, "oneios-display: AHB_PRESENTING=%d transactions=%lu cleanup=closing\n",
+            ahb_present_logged ? 1 : 0, ahb_transactions);
+    if (!xhd_ahb_close(ahb)) result = -4;
+  }
   ANativeWindow_release(window);
   fprintf(stderr, "oneios-display: %s after %lu frames\n", result == 0 ? "the socket closed" : result == 1 ? "asked to stop" : "error", frames);
   return result;

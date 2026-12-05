@@ -28,8 +28,8 @@ struct xhd_ahb {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
   atomic_uint refs;
-  bool closed;
-  unsigned long posts;
+  bool closed, presented;
+  unsigned long posts, transactions;
 };
 struct completion { struct xhd_ahb *a; uint64_t id; unsigned slot; };
 static void drop(struct xhd_ahb *a)
@@ -60,6 +60,7 @@ static void completed(void *context, ASurfaceTransactionStats *stats)
       }
     }
     if (fd >= 0) close(fd);
+    if (!a->flight.fault) { a->presented = true; a->transactions++; }
     pthread_cond_broadcast(&a->changed);
   }
   pthread_mutex_unlock(&a->mutex);
@@ -223,6 +224,15 @@ int xhd_ahb_post(struct xhd_ahb *a, bool valid, const struct xhd_rect *changed)
   xhd_ahb_damage_post(&a->damage, slot, changed);
   a->posts++;
   return 0;
+}
+bool xhd_ahb_presented(struct xhd_ahb *a, unsigned long *transactions)
+{
+  if (!a) return false;
+  pthread_mutex_lock(&a->mutex);
+  bool done = a->presented;
+  if (transactions) *transactions = a->transactions;
+  pthread_mutex_unlock(&a->mutex);
+  return done;
 }
 int xhd_ahb_park(struct xhd_ahb *a)
 {
