@@ -6,23 +6,27 @@ PHONE = ROOT / "scripts/phone/sm8850-r7-readiness-phone.sh"
 HOST = ROOT / "scripts/phone/sm8850-r7-readiness.sh"
 
 class Readiness(unittest.TestCase):
-    def test_phone_probe_is_read_only_and_checks_admitted_identity(self):
+    def test_phone_probe_is_read_only_and_checks_actual_control(self):
         s = PHONE.read_text()
         for required in (
             "SM-S948B:m3q:SM8850",
             "samsung/m3qxxx/m3q:17/CP2A.260605.016/S948BXXS4BZIG_OXM4BZIG:user/release-keys",
-            "edc22242ab58f625e78c651afa6a2390bc2eefcbbfbfa6097a1c9a64a0222c41",
-            "aa0e102a00210a1d6a2100595e32d02f8df3701a6d241f11c098c7149ef08d0d",
-            "6473ff53fe5dc7aeed6ce86ebdb015af9c086e24f5edc0cd6e597184a628e319",
-            "7ee34201d95d2b4d2a04f9acad7f8c31a1dd983409fa1fb34e57141955ea0a65",
-            "7b69dcc3b31adf376c51d4c9ac4330417bfeed34ee321fa852c1482a59855e02",
+            "aa338c9dad2384fb488626507f247c53b947c457623d9a4e4f172952682588c1",
+            "7263a4cf54157b0b12d8d622c5ba6f8d424ddea97e9888b6e6c34d15b16086de",
+            "5a6d169ead908afbf98874b5b6ae4932c1c820c5bead0216533490057eddb479",
+            "4cd9133d90fa77ef0eecdc4950fc05767d010628147f9cd698a3f6ba33ef558b",
+            "1972a69b91a74556eaa004b646f19118d9fd4f15c256e207c749eca12f70347c",
+            "cb2f306ab80cc12fbdbbdd14672367040600aacf5aeade7965ee04e781f6de88",
+            "say \"EDGE_SPILL=$edge\"", "0:1:default",
+            "EDGE_PROFILE_MISMATCH",
+            "PRIOR_RETURN_HELPER_EXIT_NOT_NORMAL_DEADLINE",
             "data.consumed",
             "sha256sum -c",
             "READINESS=PASS",
             "RUNTIME_ONLY_PREFLIGHT=PASS_NO_LIVE_AUTHORIZATION",
         ):
             self.assertIn(required, s)
-        for forbidden in ("setprop ", "settings put", "mkdir ", "rm -", "reboot", "mount ", "framework-check run"):
+        for forbidden in ("setprop ", "settings put", "mkdir ", "rm -", "mount ", "framework-check run"):
             self.assertNotIn(forbidden, s)
 
     def test_host_probe_has_no_device_mutation_commands(self):

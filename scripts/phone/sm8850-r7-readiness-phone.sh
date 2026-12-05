@@ -43,6 +43,20 @@ fi
 [ -f "$S/runtime.sha256" ] && [ ! -L "$S/runtime.sha256" ] || bad RUNTIME_MANIFEST_MISSING
 [ -f "$S/oneios_switch.sh" ] || bad SWITCH_MISSING
 [ -f "$S/oneios_return.sh" ] || bad RETURN_SCRIPT_MISSING
+if [ -f "$S/runtime.sha256" ]; then
+    say "RUNTIME_MANIFEST_SHA256=$(sha256sum "$S/runtime.sha256" | cut -d' ' -f1)"
+    [ "$(sha256sum "$S/runtime.sha256" | cut -d' ' -f1)" = 045c9be6ee82497e365d5cd00ea6df6226abd3833e7a6e6659e2675fd4fa4a4d ] || bad RUNTIME_MANIFEST_NOT_CONTROL
+fi
+if [ -f "$S/oneios_switch.sh" ]; then
+    sw=$(sha256sum "$S/oneios_switch.sh" | cut -d' ' -f1)
+    say "SWITCHER_SHA256=$sw"
+    [ "$sw" = d0a0455bcb0c8bfe313011bd224d4e1ad5b4b6e3172ab474abb2fd61eb585644 ] || bad SWITCHER_NOT_INSTALLED_CONTROL
+fi
+if [ -f "$S/oneios_return.sh" ]; then
+    ret=$(sha256sum "$S/oneios_return.sh" | cut -d' ' -f1)
+    say "RETURN_SHA256=$ret"
+    [ "$ret" = 34917de6f7a1186dc3aa7ffff8a032e296ca5d667137e29b192bff51000b2094 ] || bad RETURN_NOT_INSTALLED_CONTROL
+fi
 [ -f "$S/oneios-watchdog" ] || bad WATCHDOG_BINARY_MISSING
 [ -f "$S/watchdog.qualification" ] || bad WATCHDOG_QUALIFICATION_MISSING
 [ -f "$S/thermal.guard.manifest" ] || bad THERMAL_GUARD_MANIFEST_MISSING
@@ -60,6 +74,7 @@ done
 
 if [ -f "$S/thermal.guard.manifest" ]; then
     say "THERMAL_GUARD_BOOT_FIELD=$(awk 'NR==1 {print $2}' "$S/thermal.guard.manifest" 2>/dev/null || echo UNKNOWN)"
+    say "THERMAL_GUARD_ZONE_COUNT=$(awk 'NR==1 {print $3}' "$S/thermal.guard.manifest" 2>/dev/null || echo UNKNOWN)"
     [ "$(awk 'NR==1 {print $2}' "$S/thermal.guard.manifest" 2>/dev/null)" = "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ] || bad THERMAL_GUARD_NOT_CURRENT_BOOT
 fi
 if [ -f "$S/watchdog.qualification" ]; then
@@ -78,10 +93,10 @@ done
         fi
     fi
 }
-control_xnuhost=edc22242ab58f625e78c651afa6a2390bc2eefcbbfbfa6097a1c9a64a0222c41
-control_owner=aa0e102a00210a1d6a2100595e32d02f8df3701a6d241f11c098c7149ef08d0d
+control_xnuhost=aa338c9dad2384fb488626507f247c53b947c457623d9a4e4f172952682588c1
+control_owner=7263a4cf54157b0b12d8d622c5ba6f8d424ddea97e9888b6e6c34d15b16086de
 control_display=b670ddbc1d9fbcb02fe40e74553cff4ac73d939ea9cb64bbe9e4528a0f07a24c
-control_dex=44cc35c41dfeeea389301cd01f54bbdc8813a1515565650af9887ea3f3e98ced
+control_dex=5a6d169ead908afbf98874b5b6ae4932c1c820c5bead0216533490057eddb479
 control_lib=62728b9cbcbb1b16c7154abea4d90df3febb454bc4263c71afb10b523ba790c6
 control_thermal=527a81c056f304e0e0b462cf008c3ab791f10acd5b8a7ada9b67df7b1c56208f
 for entry in \
@@ -98,9 +113,9 @@ for entry in \
     fi
 done
 for entry in \
-    6473ff53fe5dc7aeed6ce86ebdb015af9c086e24f5edc0cd6e597184a628e319:image/kernel.kc:kernel \
-    7ee34201d95d2b4d2a04f9acad7f8c31a1dd983409fa1fb34e57141955ea0a65:image/kernel.kc.gpuaddon:gpuaddon \
-    7b69dcc3b31adf376c51d4c9ac4330417bfeed34ee321fa852c1482a59855e02:image/kernel.kc.trustcache:trustcache; do
+    4cd9133d90fa77ef0eecdc4950fc05767d010628147f9cd698a3f6ba33ef558b:image/kernel.kc:kernel \
+    1972a69b91a74556eaa004b646f19118d9fd4f15c256e207c749eca12f70347c:image/kernel.kc.gpuaddon:gpuaddon \
+    cb2f306ab80cc12fbdbbdd14672367040600aacf5aeade7965ee04e781f6de88:image/kernel.kc.trustcache:trustcache; do
     want=${entry%%:*}; rest=${entry#*:}; path=${rest%%:*}; label=${rest#*:}
     if [ -f "$S/$path" ]; then
         actual=$(sha256sum "$S/$path" | cut -d' ' -f1)
@@ -122,6 +137,23 @@ for entry in \
         bad "IMAGE_${up}_MISSING"
     fi
 done
+
+if [ -f "$S/image/manifest.json" ]; then
+    say "IMAGE_MANIFEST_SHA256=$(sha256sum "$S/image/manifest.json" | cut -d' ' -f1)"
+    grep -q '"build": "24A446"' "$S/image/manifest.json" 2>/dev/null || bad IMAGE_BUILD_NOT_24A446
+    grep -q '"device": "iPhone18,2"' "$S/image/manifest.json" 2>/dev/null || bad IMAGE_DEVICE_NOT_IPHONE18_2
+else
+    bad IMAGE_MANIFEST_MISSING
+fi
+if [ -f "$S/image.sha256" ]; then
+    if (cd "$S/image" && sha256sum -c "$S/image.sha256" >/dev/null 2>&1); then
+        say "IMAGE_SHA256_CHECK=PASS"
+    else
+        bad IMAGE_SHA256_CHECK_FAILED
+    fi
+else
+    bad IMAGE_SHA256_MISSING
+fi
 
 say "DATA_FREE_KB=$(df -k /data 2>/dev/null | awk 'NR==2 {print $4}' || echo UNKNOWN)"
 say "DATA_INODES_FREE=$(df -i /data 2>/dev/null | awk 'NR==2 {print $4}' || echo UNKNOWN)"
@@ -145,9 +177,47 @@ case "$free_kb" in ''|*[!0-9]*) free_kb=0;; esac
 [ "$free_kb" -ge 2097152 ] || bad STORAGE_BELOW_2GIB
 
 # Report expected control and candidate identities without changing them.
-say "EXPECTED_CONTROL_KERNEL=6473ff53fe5dc7aeed6ce86ebdb015af9c086e24f5edc0cd6e597184a628e319"
-say "EXPECTED_CONTROL_GPU_ADDON=7ee34201d95d2b4d2a04f9acad7f8c31a1dd983409fa1fb34e57141955ea0a65"
-say "EXPECTED_CONTROL_TRUSTCACHE=7b69dcc3b31adf376c51d4c9ac4330417bfeed34ee321fa852c1482a59855e02"
+say "EXPECTED_CONTROL_KERNEL=4cd9133d90fa77ef0eecdc4950fc05767d010628147f9cd698a3f6ba33ef558b"
+say "EXPECTED_CONTROL_GPU_ADDON=1972a69b91a74556eaa004b646f19118d9fd4f15c256e207c749eca12f70347c"
+say "EXPECTED_CONTROL_TRUSTCACHE=cb2f306ab80cc12fbdbbdd14672367040600aacf5aeade7965ee04e781f6de88"
+
+# The installed control is the Edge profile, not the default startup profile.
+edge=$(cat "$S/control/framework.edge-spill" 2>/dev/null || :)
+own=$(cat "$S/control/framework.own-presence" 2>/dev/null || :)
+cpu=$(cat "$S/control/framework.cpu-profile" 2>/dev/null || :)
+stock=$(cat "$S/control/framework.stock-profile" 2>/dev/null || :)
+duration=$(cat "$S/control/framework.duration" 2>/dev/null || :)
+perf=$(cat "$S/control/framework.perf-profile" 2>/dev/null || :)
+say "EDGE_SPILL=$edge"
+say "OWN_PRESENCE=$own"
+say "CPU_PROFILE=$cpu"
+say "STOCK_PROFILE=$stock"
+say "DURATION=$duration"
+say "PERF_PROFILE=$perf"
+[ "$edge:$own:$cpu" = 0:1:default ] || bad EDGE_PROFILE_MISMATCH
+[ "$stock" = ui-v1 ] && [ "$duration" = 180 ] && [ "$perf" = frame ] || bad EDGE_STOCK_CONTRACT_MISMATCH
+
+# A helper-exit return is not a normal deadline qualification. It is retained
+# as an unqualified prior event until a separately authorized recovery session.
+if [ -f "$S/session/return.outcome" ]; then
+    outcome=$(cat "$S/session/return.outcome" 2>/dev/null || :)
+    say "PRIOR_RETURN_OUTCOME=$outcome"
+    case "$outcome" in
+        reboot-*) bad PRIOR_RETURN_HELPER_EXIT_NOT_NORMAL_DEADLINE ;;
+        inplace*) ;;
+        *) bad PRIOR_RETURN_UNRECOGNIZED ;;
+    esac
+else
+    bad PRIOR_RETURN_OUTCOME_MISSING
+fi
+if [ -f "$S/session/return.log" ] && grep -q 'a framework recovery helper exited' "$S/session/return.log" 2>/dev/null; then
+    say "PRIOR_RETURN_HELPER_EXIT=EVIDENCE_PRESENT"
+    bad PRIOR_RETURN_HELPER_EXIT_EVIDENCE
+else
+    say "PRIOR_RETURN_HELPER_EXIT=EVIDENCE_NOT_FOUND"
+fi
+say "RECOVERY_QUALIFICATION=NOT_ESTABLISHED_PENDING_SEPARATELY_AUTHORIZED_RETURN"
+
 say "CANDIDATE_PACKAGE=out/release/oneios-runtime-0.0.0-r6-arm64.tar.zst"
 say "CANDIDATE_PACKAGE_SHA256=d35394bb5630b4948ec68f6ee5485d6a7d254488382646774970ca0201142d04"
 say "CANDIDATE_SELECTOR=OFF_OR_CANDIDATE_SWITCH_ON"

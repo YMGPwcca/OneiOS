@@ -6,16 +6,10 @@
 # admission/thermal/CPU policy.
 set -u
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-ADB=${ADB:-}
-if [ -z "$ADB" ]; then
-    for candidate in "$HOME/Android/Sdk/platform-tools/adb" \
-                      /mnt/c/Users/Pwcca/AppData/Local/Android/Sdk/platform-tools/adb.exe \
-                      /mnt/c/Users/Pwcca/AppData/Local/Android/Sdk/platform-tools/adb; do
-        [ -x "$candidate" ] && { ADB=$candidate; break; }
-    done
-fi
-[ -n "$ADB" ] || ADB=$(command -v adb 2>/dev/null || true)
-[ -n "$ADB" ] && [ -x "$ADB" ] || { echo "READINESS=BLOCKED ADB_NOT_FOUND" >&2; exit 2; }
+# Windows native adb only. Do not use USBIPD, WSL ADB or a Linux server.
+ADB=${ADB:-/mnt/c/Users/Pwcca/AppData/Local/Android/Sdk/platform-tools/adb.exe}
+case "$ADB" in *.exe) ;; *) echo "READINESS=BLOCKED WINDOWS_ADB_REQUIRED" >&2; exit 2 ;; esac
+[ -x "$ADB" ] || { echo "READINESS=BLOCKED WINDOWS_ADB_NOT_FOUND=$ADB" >&2; exit 2; }
 TO=${ADB_TIMEOUT:-25}
 ALT=${ANDROID_SERIAL:-}
 ADB_ARGS=()
