@@ -948,18 +948,15 @@ static void log_cpu_layout(const br_cpu_topology *host)
        boost[0] ? boost : "(no switch)");
 }
 
-// The clamp of the work on a vCPU (xnuhost.h xh_cpu_uclamp): what the guest's CLPC stand-in asks for it (DroidVMCpufreq's
-// SET_PERF, br_cpufreq_requested) or the GPU path's animation boost (xh_gpu_vcpu_boost), the higher one. thread_run gives it to
-// the iOS thread it releases.
+// The guest's CLPC stand-in request for a vCPU (DroidVMCpufreq's SET_PERF, br_cpufreq_requested).
+// This is only the request: the GPU animation boost is a separate input to xh_release_floor
+// (task.c), so a default-class daemon thread does not inherit a frame's boost.
 static br_cpufreq *cpu_freq;
 static unsigned vcpu_uclamp(unsigned vcpu)
 {
-  unsigned want = __atomic_load_n(&xh_gpu_vcpu_boost, __ATOMIC_RELAXED);
-  if (cpu_freq && vcpu < cpu_plan.nvcpu) {
-    unsigned asked = br_cpu_util_for(&cpu_plan, vcpu, br_cpufreq_requested(cpu_freq, vcpu));
-    if (asked > want) want = asked;
-  }
-  return want > 1024 ? 1024 : want;
+  if (!cpu_freq || vcpu >= cpu_plan.nvcpu) return 0;
+  unsigned asked = br_cpu_util_for(&cpu_plan, vcpu, br_cpufreq_requested(cpu_freq, vcpu));
+  return asked > 1024 ? 1024 : asked;
 }
 static uint64_t cpufreq_read(void *opaque, uint64_t offset, unsigned size) { return br_cpufreq_read(opaque, offset, size); }
 static void cpufreq_write(void *opaque, uint64_t offset, unsigned size, uint64_t value) { br_cpufreq_write(opaque, offset, size, value); }

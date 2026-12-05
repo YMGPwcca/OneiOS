@@ -2616,6 +2616,32 @@ static void test_cpu_window(void)
   CHECK(oneios_cpu_percent(5, 0) == 0);
 }
 
+// ---- the work-scoped uclamp release floor (OneiOS 03d85aca, adapted to C) -------------------------
+static void test_uclamp_release_floor(void)
+{
+  const uint32_t rt = XH_HINT_VALID | XH_HINT_REALTIME | XH_HINT_UI | 1024;
+  const uint32_t ui = XH_HINT_VALID | XH_HINT_UI | 1024;
+  const uint32_t uinit = XH_HINT_VALID | XH_HINT_UI | 768;
+  const uint32_t def = XH_HINT_VALID;
+  const uint32_t bg = XH_HINT_VALID | XH_HINT_BACKGROUND;
+  // A default-class daemon's thread does not inherit an animation boost.
+  CHECK(xh_release_floor(def, 0, 0) == 0);
+  CHECK(xh_release_floor(def, 0, 1024) == 0);
+  // An interactive group's default-class thread does when the guest asked for its vCPU.
+  CHECK(xh_release_floor(def, 512, 0) == 512);
+  CHECK(xh_release_floor(def, 512, 1024) == 1024);
+  // Class floors, with the boost only after a nonzero base.
+  CHECK(xh_release_floor(uinit, 0, 0) == 768);
+  CHECK(xh_release_floor(uinit, 0, 1024) == 1024);
+  CHECK(xh_release_floor(ui, 0, 0) == 1024 && xh_release_floor(rt, 0, 0) == 1024);
+  // Background/utility: no floor, no ceiling of ours.
+  CHECK(xh_release_floor(bg, 1024, 1024) == 0 && xh_release_floor(bg, 0, 0) == 0);
+  // A kernel before 0075 (no hint): the request or the boost, as before.
+  CHECK(xh_release_floor(0, 300, 0) == 300);
+  CHECK(xh_release_floor(0, 0, 1024) == 1024);
+  CHECK(xh_release_floor(0, 0, 4096) == 1024);
+}
+
 // ---- the deferred queue's joins (stub_abi.h xs_queue_join, host-overhead 2026-11-15) ---------------
 static struct xs_op qop(uint32_t kind, uint64_t va, uint64_t size, uint32_t prot, uint64_t offset)
 {
@@ -3914,6 +3940,7 @@ int main(int argc,char **argv)
   test_fault_access();
   test_queue_join();
   test_cpu_window();
+  test_uclamp_release_floor();
   test_perf();
   test_discard();
   fprintf(stderr, "NATIVE_TEST_STAGE=ramfix\n");

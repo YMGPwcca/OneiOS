@@ -479,7 +479,8 @@ typedef struct {
   uint64_t empty_flush_skipped;           // proven empty service flushes, no IPC
   uint64_t map_ack_trap_ready;             // trap published while host retired a map ACK
   uint64_t ops_joined;                    // task_map/task_unmap calls joined to the queue's last entry (stub_abi.h xs_queue_join)
-  uint64_t uclamp_sets;                   // sched_setattr calls that gave an iOS thread its vCPU's uclamp.min (task.c)
+  uint64_t uclamp_sets;                   // sched_setattr calls that gave an iOS thread its release floor (task.c)
+  uint64_t vuclamp_sets;                  // sched_setattr calls that gave this vCPU's own thread a floor (cpu.c)
   uint64_t kicks, kicks_skipped;          // raises of another vCPU's line that signalled or woke it; those it had up already
   // thread_run's bookkeeping between two calls
   uint64_t ret_at, ret_idle;
@@ -514,6 +515,7 @@ struct xh_vcpu {
   bool      timer_programming, timer_signal_pending; // same-thread asynchronous exclusion
   uint64_t  timer_deadline;
   uint32_t  idle;           // 1 while in cpu_idle
+  uint32_t  own_uclamp;      // (min | max << 11) + 1 this vCPU thread carries, 0: never set
   xh_sysreg_state sys;
   uint64_t  stat_irqs, stat_mmio, stat_sysreg, stat_traps;
   uint64_t  stat_acks, acks_mark;     // interrupts acknowledged; the count when the last interrupt upcall began
@@ -550,6 +552,14 @@ extern void (*xh_cpu_place_report)(void); // optional bounded placement summary
 extern unsigned (*xh_cpu_uclamp)(unsigned vcpu);
 // drm2kgsl's vCPU clamp while a constrained queue animates (its patch 0008 calls drm2kgsl_vcpu_uclamp, cpu.c): 0 = none.
 extern unsigned xh_gpu_vcpu_boost;
+// The uclamp.min an iOS thread gets at release (and its vCPU thread for the kernel work after it):
+// hint is hostcall.h perf_hint, request the guest's cpufreq request, boost drm2kgsl's animation clamp.
+// Background/utility: 0. Default-class work: the request/floor, with the boost only when that base
+// is nonzero, so a daemon's default thread does not inherit a frame's boost.
+unsigned xh_release_floor(uint32_t hint, unsigned request, unsigned boost);
+// Set this vCPU thread's own uclamp.min (tid 0: the caller), cached per value. Call only on that
+// vCPU's thread. Host test builds: no-op.
+void xh_cpu_own_uclamp(xh_vcpu *v, unsigned lo);
 
 // ---- machine stop (main.c) ----------------------------------------------------------------------
 void xh_stop(uint32_t reason, uint32_t code, const char *why);     // any thread; returns

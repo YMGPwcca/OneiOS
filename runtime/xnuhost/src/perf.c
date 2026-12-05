@@ -205,7 +205,7 @@ void xh_perf_log(bool since_start)
     for (unsigned k = 0; k < XP_COUNT; k++) hist_delta(&sum.h[k], &p->h[k], then ? &then->h[k] : NULL);
     for (unsigned k = 0; k < 16; k++) sum.traps[k] += p->traps[k] - (then ? then->traps[k] : 0);
 #define D(f) sum.f += p->f - (then ? then->f : 0)
-    D(host_sleeps); D(task_sleeps); D(host_wakes); D(task_wakes); D(maps_deferred); D(maps_ordered); D(unmaps_deferred); D(unmaps_ordered); D(timer_sets); D(timer_calls); D(timer_coalesced); D(timer_early_rearm); D(timer_rearm_errors); D(empty_flush_skipped); D(map_ack_trap_ready); D(ops_joined); D(uclamp_sets); D(kicks); D(kicks_skipped);
+    D(host_sleeps); D(task_sleeps); D(host_wakes); D(task_wakes); D(maps_deferred); D(maps_ordered); D(unmaps_deferred); D(unmaps_ordered); D(timer_sets); D(timer_calls); D(timer_coalesced); D(timer_early_rearm); D(timer_rearm_errors); D(empty_flush_skipped); D(map_ack_trap_ready); D(ops_joined); D(uclamp_sets); D(vuclamp_sets); D(kicks); D(kicks_skipped);
 #undef D
   }
   uint64_t traps = 0;
@@ -223,9 +223,10 @@ void xh_perf_log(bool since_start)
        (unsigned long long)sum.timer_coalesced, (unsigned long long)sum.timer_early_rearm,
        (unsigned long long)sum.timer_rearm_errors);
   // host-overhead (2026-11-15): what the queue joined, the clamps given to iOS threads, the cross-vCPU signals.
-  LOGI("perf:   queue: %llu maps and unmaps joined to the one before (one host call less each); uclamp: %llu given to iOS threads; "
-       "interrupt lines raised on other vCPUs: %llu signalled or woken, %llu already up (no signal)", (unsigned long long)sum.ops_joined,
-       (unsigned long long)sum.uclamp_sets, (unsigned long long)sum.kicks, (unsigned long long)sum.kicks_skipped);
+  LOGI("perf:   queue: %llu maps and unmaps joined to the one before (one host call less each); uclamp: %llu given to iOS threads, "
+       "%llu to vCPU threads; interrupt lines raised on other vCPUs: %llu signalled or woken, %llu already up (no signal)",
+       (unsigned long long)sum.ops_joined, (unsigned long long)sum.uclamp_sets,
+       (unsigned long long)sum.vuclamp_sets, (unsigned long long)sum.kicks, (unsigned long long)sum.kicks_skipped);
   LOGI("perf-order-skip: empty_flushes=%llu (vcpu totals for this report)",
        (unsigned long long)sum.empty_flush_skipped);
   LOGI("perf-ack-refresh: trap_already_ready=%llu (this report; not measured saved futex calls)",

@@ -1250,19 +1250,17 @@ int64_t xh_thread_run(xh_vcpu *v, uint64_t handle, struct xh_user_state *state, 
     uint32_t tid = __atomic_load_n(&tp->tid, __ATOMIC_ACQUIRE);
     if (tid) { xh_cpu_place((int)tid, v->cpu.index, XH_PLACE_GUEST); th->placed = (uint8_t)(v->cpu.index + 1); th->epoch = epoch; }
   }
-  // Its vCPU's clamp (xnuhost.h xh_cpu_uclamp): the host's governor picks a core's clock from what runs there, and what
-  // runs there while the vCPU waits is this thread. One sched_setattr when the value changes, none otherwise.
-  // The kernel's hint for this thread (hostcall.h perf_hint, kernel 0075): a background thread gets no floor and no
-  // ceiling of ours, whatever its vCPU asked for last (a ceiling stood here, XH_HINT_BG_MAX 512, until 2026-11-16; the
-  // owner's rule is no caps of ours on the cores, and it also slowed chronod's widget extensions, #57); a UI or
-  // realtime thread at least the floor it names. The ceiling of 1024 clears a stale one either way.
-  if (xh_cpu_uclamp) {
+  // Work-scoped release floor (OneiOS 03d85aca, adapted to C). The guest's cpufreq request and
+  // drm2kgsl's animation boost are inputs, not a blanket clamp: background/utility gets 0, a
+  // default-class daemon gets them only when its own base request/floor is nonzero, and UI/realtime
+  // keep their class floor. The same value goes on the vCPU thread for the kernel work after this
+  // release; an idle vCPU drops it in cpu_idle. One sched_setattr per changed value, none otherwise.
+  {
     const uint32_t hint = __atomic_load_n(&v->cpu.perf_hint, __ATOMIC_RELAXED);
-    unsigned lo = xh_cpu_uclamp(v->cpu.index), hi = 1024;
-    if (hint & XH_HINT_VALID) {
-      if (hint & XH_HINT_BACKGROUND) { lo = 0; }
-      else if (XH_HINT_FLOOR(hint) > lo) lo = XH_HINT_FLOOR(hint) > 1024 ? 1024 : XH_HINT_FLOOR(hint);
-    }
+    const unsigned request = xh_cpu_uclamp ? xh_cpu_uclamp(v->cpu.index) : 0;
+    const unsigned boost = __atomic_load_n(&xh_gpu_vcpu_boost, __ATOMIC_RELAXED);
+    const unsigned lo = xh_release_floor(hint, request, boost), hi = 1024;
+    xh_cpu_own_uclamp(v, lo);
     const uint32_t want = (lo | hi << 11) + 1;
     if (th->uclamp != want) {
       uint32_t tid = __atomic_load_n(&tp->tid, __ATOMIC_ACQUIRE);

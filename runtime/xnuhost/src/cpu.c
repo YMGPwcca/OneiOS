@@ -23,6 +23,23 @@ void (*xh_cpu_place_report)(void);
 unsigned (*xh_cpu_uclamp)(unsigned vcpu);
 unsigned xh_gpu_vcpu_boost;
 
+// Work-scoped release floor (OneiOS 03d85aca, adapted to C): the frame's animation clamp reaches
+// only threads with a nonzero base request/class floor. A default-class daemon does not inherit it.
+unsigned xh_release_floor(uint32_t hint, unsigned request, unsigned boost)
+{
+  unsigned lo;
+  if (!(hint & XH_HINT_VALID)) {
+    lo = request > boost ? request : boost;
+  } else if (hint & XH_HINT_BACKGROUND) {
+    lo = 0;
+  } else {
+    const unsigned floor = XH_HINT_FLOOR(hint);
+    const unsigned base = request > floor ? request : floor;
+    lo = base ? (base > boost ? base : boost) : 0;
+  }
+  return lo > 1024 ? 1024 : lo;
+}
+
 // XH_HOST_TEST: the host unit tests (tests/test_xnuhost.c) take the stand-ins at the end, also on an arm64 Linux host.
 #if defined(__aarch64__) && defined(__linux__) && !defined(XH_HOST_TEST)
 #include <linux/futex.h>
@@ -181,25 +198,43 @@ void xh_cpu_timer_set(xh_vcpu *v, uint64_t deadline)
   xh_cpu_line(v->cpu.index, false);
 }
 
-// drm2kgsl (its patch 0008) while a constrained queue animates: the clamp goes on the vCPU threads (their kernel work) and,
-// through xh_cpu_uclamp, on each iOS thread at its next release (thread_run). Returns the vCPU threads set.
+// drm2kgsl (its patch 0008) while a constrained queue animates: only the value is stored now.
+// The frame's threads take it at their next release through xh_release_floor, and their vCPU
+// thread takes the same release floor for its kernel work. No all-vCPU sched_setattr storm, no
+// clamp left on an idle or background vCPU. Returns the started vCPUs that will observe it.
 int drm2kgsl_vcpu_uclamp(uint32_t value);
 int drm2kgsl_vcpu_uclamp(uint32_t value)
 {
   __atomic_store_n(&xh_gpu_vcpu_boost, value > 1024 ? 1024 : value, __ATOMIC_RELAXED);
   int set = 0;
-  for (unsigned i = 0; i < g_ncpu; i++) {
-    if (!g_vcpu[i].started || g_vcpu[i].tid <= 0) continue;
-    struct { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t priority; uint64_t runtime, deadline, period;
-             uint32_t util_min, util_max; } attr = { .size = sizeof attr, .flags = 0x18 | 0x20, .util_min = value > 1024 ? 1024 : value };
-    if (syscall(SYS_sched_setattr, g_vcpu[i].tid, &attr, 0) == 0) set++;
-  }
+  for (unsigned i = 0; i < g_ncpu; i++) if (g_vcpu[i].started) set++;
   return set;
+}
+
+// The vCPU thread's own floor, set from the release that is about to run and dropped at cpu_idle:
+// one sched_setattr per change, none for an unchanged value. `v` is the calling vCPU's thread.
+void xh_cpu_own_uclamp(xh_vcpu *v, unsigned lo)
+{
+  if (!v) return;
+  if (lo > 1024) lo = 1024;
+  const uint32_t want = (lo | 1024u << 11) + 1;
+  if (v->own_uclamp == want) return;
+  struct { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t priority; uint64_t runtime, deadline, period;
+           uint32_t util_min, util_max; } attr = { .size = sizeof attr,
+             .flags = 0x18 /* KEEP_POLICY | KEEP_PARAMS */ | 0x20 /* UTIL_CLAMP_MIN */ | 0x40 /* UTIL_CLAMP_MAX */,
+             .util_min = lo, .util_max = 1024 };
+  if (syscall(SYS_sched_setattr, 0, &attr, 0) == 0 || errno != EINTR) {
+    v->own_uclamp = want;
+    v->perf.vuclamp_sets++;
+  }
 }
 
 void xh_cpu_idle(xh_vcpu *v)
 {
   uint64_t began = xh_counter();
+  // An idle vCPU has no floor: its timer/IPI wake is short kernel work, not the last iOS thread's
+  // work. Its next release or guest request sets the floor again.
+  xh_cpu_own_uclamp(v, 0);
   __atomic_store_n(&v->idle, 1, __ATOMIC_RELEASE);
   while (!__atomic_load_n(&v->cpu.irq_pending, __ATOMIC_ACQUIRE)) {
     xhqv_checkpoint(v->cpu.index);
@@ -562,6 +597,7 @@ bool xh_cpu_timer_due(unsigned index) { return index < g_ncpu && g_vcpu[index].t
 void xh_cpu_line(unsigned index, bool line) { if (index < g_ncpu) g_vcpu[index].cpu.irq_pending = line; }
 void xh_cpu_timer_set(xh_vcpu *v, uint64_t deadline) { v->timer_armed = deadline != UINT64_MAX; v->timer_deadline = deadline; }
 void xh_cpu_idle(xh_vcpu *v) { (void)v; }
+void xh_cpu_own_uclamp(xh_vcpu *v, unsigned lo) { (void)v; (void)lo; }
 int xh_cpu_init(unsigned ncpu) { g_ncpu = ncpu; for (unsigned i = 0; i < ncpu; i++) g_vcpu[i].cpu.index = i; return 0; }
 void xh_cpu_dump_all(void) {}
 int xh_cpu_start(unsigned index, uint64_t entry, uint64_t a0, uint64_t a1, uint64_t a2) { (void)entry; (void)a0; (void)a1; (void)a2; if (index >= g_ncpu) return -1; if (g_vcpu[index].started) return -2; g_vcpu[index].started = true; return 0; }
