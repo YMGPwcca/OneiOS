@@ -52,6 +52,9 @@ if [ "$mode" = recovery ]; then
   ONEOS_TEST_MKSH="$mksh_bin" python3 scripts/phone/test-sm8850-mksh-flock.py -v
   ONEOS_TEST_MKSH="$mksh_bin" python3 scripts/phone/test-sm8850-oneos-legacy-feeder.py -v
   python3 scripts/phone/test-sm8850-full-takeover.py -v
+  python3 scripts/phone/test-sm8850-return-receipt.py -v
+  python3 scripts/phone/test-sm8850-sf-present.py -v
+  python3 scripts/phone/test-sm8850-thermal-replay.py -v
   ONEOS_TEST_MKSH="$mksh_bin" python3 scripts/phone/test-sm8850-stage-upgrade.py -v
   python3 app/tests/test_sm8850_guarded_full.py -v
   ONEOS_TEST_MKSH="$mksh_bin" python3 -u app/tests/test_oneios_activation_journal.py

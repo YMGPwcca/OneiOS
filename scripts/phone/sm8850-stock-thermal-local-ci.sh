@@ -33,6 +33,7 @@ echo "===== OWNED GROUPS / CONTROLLER / PINNED RAW SOURCE ====="
     "$N/sm8850_thermal_source.c" -o "$OUT/controller"
 "$OUT/controller"
 python3 "$T/test_sm8850_thermal_policy_parity.py" "$OUT/controller"
+python3 scripts/phone/test-sm8850-thermal-replay.py
 python3 "$T/test_sm8850_stock_source.py" "$OUT/controller"
 for unit in sm8850_owned_groups sm8850_thermal_controller sm8850_thermal_source; do
     "$NDK_CC" -std=gnu11 -O2 -g -Wall -Wextra -Werror \

@@ -5,6 +5,14 @@ owner authorization for each bounded session.** No phone access, flashing,
 live admission change, thermal/CPU policy change, or tracker write is part of
 R6. The earlier 600 s and unrestricted sustained-run commands are retired.
 
+The Control A evidence corrections (atomic receipt, bounded SurfaceFlinger
+collector and thermal replay) are in
+`docs/perf/sm8850-control-a-corrections-20261205.md`. Those corrected scripts
+are source-only and are not part of the existing R6 package or its B/C
+switches. Recovery must be requalified before any B/C session; the next
+authorized physical action is the read-only readiness command in that
+document.
+
 ## Candidate and control
 
 - Candidate branch: `perf/sm8850-stable60`, final code tip `828a16ca`.

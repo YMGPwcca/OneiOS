@@ -76,6 +76,7 @@ echo "return_outcome=$(cat "$S/return.outcome" 2>/dev/null)"
 # Optional, read-only panel/compositor observations, in the existing poll.
 # Keep evidence even if the vendor service or exact layer is unavailable.
 if [ "$#" = 3 ] && [ "$3" = observe ] &&
+   ! grep -q -- '--sf-present' "$S/oneios_switch.sh" &&
    [ "$(cat "$C/framework.launch" 2>/dev/null)" = "$1" ] &&
    [ "$(cat /proc/sys/kernel/random/boot_id)" = "$2" ]; then
     now=$(cut -d. -f1 /proc/uptime)
