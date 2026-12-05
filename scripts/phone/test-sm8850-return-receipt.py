@@ -177,6 +177,31 @@ class ReceiptTest(unittest.TestCase):
         self.assertIn('actor=${WHO}', source)
         self.assertIn('generation=${rgen:-unavailable}', source)
 
+    def test_watcher_deadline_is_bound_and_never_masks_an_early_fault(self):
+        source = (ROOT / "app/switcher/assets/oneios_switch.sh").read_text()
+        self.check("stock_deadline_reached() {" in source)
+        self.assertIn('[ ! -e "$CTL/stock.owner.fault" ] || return 1', source)
+        self.assertIn('[ "$(cat "$CTL/framework.launch" 2>/dev/null)" = "$FW_LAUNCH" ]', source)
+        self.assertIn('[ "$(cat "$CTL/framework.stock-admission" 2>/dev/null)" =', source)
+        self.assertIn('if framework_stock_mode && stock_deadline_reached; then', source)
+        self.assertIn('go "framework deadline reached at $(watchdog_now)', source)
+        # An early helper fault still reaches the helper-exit branch with its
+        # exact reason, even if the watcher wakes after the deadline.
+        self.assertIn('go "a framework recovery helper exited${sfault:+ (stock $sfault)}"', source)
+        self.assertLess(source.index('stock_deadline_reached; then'),
+                        source.index('a framework recovery helper exited${sfault'))
+
+    def test_runner_settles_before_its_outer_proof_expires(self):
+        runner = (ROOT / "runtime/xnuhost/src/stock_session_runner.c").read_text()
+        owner = (ROOT / "runtime/xnuhost/tools/stock-session-owner.c").read_text()
+        self.check("now+XH_STOCK_PROOF_NS>=r->deadline" in runner)
+        self.assertIn("STOCK_RUNTIME_DEADLINE_BOUNDARY=settle", runner)
+        self.assertIn("deadline_boundary_reported", runner)
+        self.assertIn("if(!xhqs_now(&at)&&o->deadline&&at>=o->deadline)return 0;", owner)
+        # The controller-result fault path remains before its deadline guard.
+        fault_at = owner.index('if(r!=ONEIOS_THERMAL_RUNNING&&r!=ONEIOS_THERMAL_PAUSED)')
+        self.assertLess(fault_at, owner.index('at>=o->deadline)return 0;', fault_at))
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(ReceiptTest)

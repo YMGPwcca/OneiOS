@@ -547,10 +547,21 @@ static int drive(struct owner *o,unsigned pct)
     o->runner.startup_only=o->startup_only;
     bool reported=false;
     for(;;){
-        uint64_t now;
-        if(xhqs_now(&now)||now>=o->deadline||!current(o))return 0;
+        uint64_t now=0;
+        if(xhqs_now(&now)||now>=o->deadline||!current(o)){
+            if(o->deadline&&now>=o->deadline)
+                fprintf(stderr,"STOCK_OWNER_DEADLINE_EXIT deadline_ms=%llu now_ms=%llu token=%s\n",
+                    (unsigned long long)(o->deadline/1000000u),
+                    (unsigned long long)(xhqs_now(&now)?0:now/1000000u),o->id.token);
+            return 0;
+        }
         enum oneios_thermal_result r=xh_stock_runner_tick(&o->runner);
         if(r!=ONEIOS_THERMAL_RUNNING&&r!=ONEIOS_THERMAL_PAUSED){
+            uint64_t at;
+            /* A result that completes at or after the independent deadline
+             * is a normal deadline exit, not a controller fault. Failures
+             * before the deadline retain the exact fault path. */
+            if(!xhqs_now(&at)&&o->deadline&&at>=o->deadline)return 0;
             fprintf(stderr,"STOCK_OWNER_CONTROLLER_RESULT=%d\n",r);return -EIO;
         }
         if(heartbeat(o,r==ONEIOS_THERMAL_PAUSED?"paused":"running",&o->session.controller.last))return -ESTALE;

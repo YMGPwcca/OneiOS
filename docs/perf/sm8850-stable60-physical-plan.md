@@ -13,6 +13,21 @@ switches. Recovery must be requalified before any B/C session; the next
 authorized physical action is the read-only readiness command in that
 document.
 
+## 2026-12-06 candidate update
+
+The next candidate is the CPU-policy payload described in
+`docs/perf/sm8850-cpu-recovery-candidate-20261206.md`:
+`out/release/sm8850-stable60-cpu-20261206/CPU`, switch SHA-256
+`46f0c76b1876935fb7ed28340b8662582a38de0c64af8f3cc18d9d31d6ef83ec` and one
+new `oneios-stock-session` owner SHA-256
+`76badbcf38ec6178c39018b937851009d5d775fefe7633a65d2e657d74144a35`.
+It is corrected A plus the opt-in `interactive-v1` stock CPU policy (50% UI
+initial demand, 50% predictive floor, 70 C immediate cut retained) and the
+deadline-boundary owner fix. The transaction is valid only over installed
+corrected A. Recovery must be requalified before any B/C or interactive
+session. B/C remain suspended. This update is host-side only; no physical
+result is claimed.
+
 ## Candidate and control
 
 - Candidate branch: `perf/sm8850-stable60`, final code tip `828a16ca`.

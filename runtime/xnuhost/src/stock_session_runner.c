@@ -120,6 +120,23 @@ enum oneios_thermal_result xh_stock_runner_tick(struct xh_stock_runner *r)
   struct xh_stock_reading raw;
   const struct oneios_thermal_sample *s=NULL;
   const struct oneios_thermal_native_sample *n=NULL;
+  /* The outer membership proof has a 250ms absolute budget. Starting it
+   * inside the final 250ms before the independent deadline can only end in
+   * a false ETIMEDOUT fault and an early helper exit. Settle the already
+   * authorized state until the owner's own deadline check exits cleanly.
+   * This neither extends the deadline nor accepts a failed early proof:
+   * before this boundary the same proof and fail-closed result apply. */
+  if(!xhqs_now(&now)&&r->activated&&r->deadline&&
+     (now>=r->deadline||now+XH_STOCK_PROOF_NS>=r->deadline)){
+    if(!r->deadline_boundary_reported){
+      r->deadline_boundary_reported=true;
+      fprintf(stderr,"STOCK_RUNTIME_DEADLINE_BOUNDARY=settle deadline_ms=%llu now_ms=%llu remaining_ms=%llu result=%d token=%s\n",
+        (unsigned long long)(r->deadline/1000000u),(unsigned long long)(now/1000000u),
+        (unsigned long long)((r->deadline>now?r->deadline-now:0)/1000000u),(int)r->last,
+        r->session->id.token);
+    }
+    return r->last==ONEIOS_THERMAL_PAUSED?ONEIOS_THERMAL_PAUSED:ONEIOS_THERMAL_RUNNING;
+  }
   if(!xhqs_now(&now)&&now<r->deadline){
     uint64_t budget=(uint64_t)ONEIOS_THERMAL_MAX_SAMPLE_AGE_MS*1000000u;
     limit=r->deadline-now<budget?r->deadline:now+budget;

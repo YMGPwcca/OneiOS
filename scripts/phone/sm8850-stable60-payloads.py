@@ -21,6 +21,8 @@ CONTROL = Path("/mnt/c/Users/Pwcca/Documents/oneios-physical-control")
 APP = ROOT / "app/switcher/assets"
 R6_SCRIPT = ROOT / "scripts/phone/sm8850-r6-candidate-receipt.py"
 A_PREPARE = ROOT / "scripts/phone/sm8850-stable60-a-prepare.sh"
+CPU_PREPARE = ROOT / "scripts/phone/sm8850-stable60-cpu-prepare.sh"
+DEFAULT_CANDIDATE_OWNER = ROOT / "runtime/xnuhost/build/android/oneios-stock-session"
 STAGE = ROOT / "scripts/phone/framework-stage.sh"
 BOOTSTRAP = ROOT / "scripts/phone/sm8850-r6-candidate-bootstrap.sh"
 A_SMOKE = ROOT / "scripts/phone/sm8850-stable60-a-smoke.sh"
@@ -29,7 +31,7 @@ PACKAGE = ROOT / "out/release/oneios-runtime-0.0.0-r6-arm64.tar.zst"
 PACKAGE_SHA = "d35394bb5630b4948ec68f6ee5485d6a7d254488382646774970ca0201142d04"
 BASE_SWITCH_SHA = "d0a0455bcb0c8bfe313011bd224d4e1ad5b4b6e3172ab474abb2fd61eb585644"
 BASE_RETURN_SHA = "34917de6f7a1186dc3aa7ffff8a032e296ca5d667137e29b192bff51000b2094"
-CORRECTED_SWITCH_SHA = "cc637fb407eee175edb3190ac77752f7e370c0bfefb8c62f6e150c6dbb2d6d77"
+CORRECTED_SWITCH_SHA = "ad671233714551261ab81ad402279f76cc66ca587677422a1c32cc11190b601e"
 CORRECTED_RETURN_SHA = "b41568494187379611195ef3042d7abcdd6dbf9d6952d454d8cdc75acc5d5b22"
 CONTROL_SIX = {
     "xnuhost": "aa338c9dad2384fb488626507f247c53b947c457623d9a4e4f172952682588c1",
@@ -115,10 +117,30 @@ def apply_switch_overlay(base: str) -> str:
     spawn_start = source.index('if [ "$FRAMEWORK" = 1 ] && [ "$FW_MODE" = run ]; then\n    sf_token=')
     spawn_end = source.index('echo "=== [5/5]', spawn_start)
     spawn = source[spawn_start:spawn_end]
+    # The deadline-bound stock-owner helper is part of the reviewed recovery
+    # overlay. Extract the exact predicate and watcher branch from the
+    # canonical source; never import unrelated canonical admission/DEX pins.
+    helper_start = source.index("# The stock owner is a deadline-bounded helper.")
+    helper_end = source.index("framework_stock_admitted() {", helper_start)
+    helper = source[helper_start:helper_end]
+    branch_start = source.index(
+        '            if [ "$FRAMEWORK" = 1 ]; then\n'
+        '                if ! { framework_recovery_ready')
+    branch_end = source.index(
+        '                framework_down || go "Android Framework restarted unexpectedly"',
+        branch_start)
+    new_branch = source[branch_start:branch_end]
+    old_branch = (
+        "            if [ \"$FRAMEWORK\" = 1 ]; then\n"
+        "                framework_recovery_ready && framework_pid_alive \"$CTL/framework.stoploop\" ||\n"
+        "                    go \"a framework recovery helper exited\"\n"
+    )
     for name, snippet in (("header", header_anchor), ("elapsed", old_elapsed),
                           ("collector", "framework_pid_alive() {"),
                           ("dispatch", "    --framework-deadline)"),
-                          ("spawn", 'echo "=== [5/5]')):
+                          ("spawn", 'echo "=== [5/5]'),
+                          ("helper", "framework_stock_admitted() {"),
+                          ("branch", old_branch)):
         if base.count(snippet) != 1:
             raise SystemExit(f"overlay base anchor count is not one: {name}")
     out = base.replace(header_anchor, header_anchor + header, 1)
@@ -126,20 +148,84 @@ def apply_switch_overlay(base: str) -> str:
     out = out.replace("framework_pid_alive() {", collector + "framework_pid_alive() {", 1)
     out = out.replace("    --framework-deadline)", dispatch + "    --framework-deadline)", 1)
     out = out.replace('echo "=== [5/5]', spawn + 'echo "=== [5/5]', 1)
+    out = out.replace("framework_stock_admitted() {", helper + "framework_stock_admitted() {", 1)
+    out = out.replace(old_branch, new_branch, 1)
     if out.count("--sf-present") != 3:
         raise SystemExit("overlay collector/dispatch/header count is not exactly three")
     if out.count("sf_present_collector()") != 1:
         raise SystemExit("overlay collector body changed")
+    if out.count("stock_deadline_reached()") != 1:
+        raise SystemExit("overlay deadline helper changed")
     return out
 
 
-def corrected_a(out: Path, r6) -> dict:
+def apply_cpu_candidate(switch: str, owner_sha: str) -> str:
+    """Select the one reviewed stock CPU candidate without touching pins.
+
+    The exact literal environment assignment reaches only the setsid'd stock
+    owner. The UI-profile initial demand is 50%; startup-only remains 10%.
+    No global export, arbitrary environment forwarding or admission pin
+    change is introduced.
+    """
+    budget_old = (
+        "            FW_STOCK=1\n"
+        "            FW_STOCK_BUDGET=10\n"
+        '            echo "SM8850_STOCK_BOOT_TRIAL=180S; INITIAL_CPU_DEMAND_PCT=10'
+    )
+    budget_new = (
+        "            FW_STOCK=1\n"
+        "            FW_STOCK_BUDGET=50\n"
+        '            echo "SM8850_STOCK_BOOT_TRIAL=180S; INITIAL_CPU_DEMAND_PCT=50'
+    )
+    if switch.count(budget_old) != 1:
+        raise SystemExit("CPU candidate UI budget anchor is not unique")
+    switch = switch.replace(budget_old, budget_new, 1)
+    owner_old = '    "$BB" setsid "$SH" "$SELF" --stock-owner "$WD_GEN"'
+    owner_new = '    ONEIOS_STOCK_CPU_POLICY=interactive-v1 "$BB" setsid "$SH" "$SELF" --stock-owner "$WD_GEN"'
+    if switch.count(owner_old) != 1:
+        raise SystemExit("CPU candidate owner launch anchor is not unique")
+    switch = switch.replace(owner_old, owner_new, 1)
+    old_owner_pin = "7263a4cf54157b0b12d8d622c5ba6f8d424ddea97e9888b6e6c34d15b16086de:oneios-stock-session"
+    new_owner_pin = owner_sha + ":oneios-stock-session"
+    if switch.count(old_owner_pin) != 1:
+        raise SystemExit("CPU candidate owner admission pin is not unique")
+    switch = switch.replace(old_owner_pin, new_owner_pin, 1)
+    old_owner_receipt = "PERF_CANDIDATE_OWNER=7263a4cf54157b0b12d8d622c5ba6f8d424ddea97e9888b6e6c34d15b16086de"
+    new_owner_receipt = "PERF_CANDIDATE_OWNER=" + owner_sha
+    if switch.count(old_owner_receipt) != 1:
+        raise SystemExit("CPU candidate owner receipt is not unique")
+    switch = switch.replace(old_owner_receipt, new_owner_receipt, 1)
+    if switch.count("ONEIOS_STOCK_CPU_POLICY=") != 1:
+        raise SystemExit("CPU candidate selector placement changed")
+    if "export ONEIOS_STOCK_CPU_POLICY" in switch:
+        raise SystemExit("CPU candidate must not export the selector")
+    return switch
+
+
+def corrected_a(out: Path, r6, cpu_candidate: bool = False,
+                candidate_owner: Path | None = None) -> dict:
     out.mkdir(parents=True, exist_ok=False)
     base_switch = (CONTROL / "oneios_switch.sh").read_text()
-    corrected_switch = apply_switch_overlay(base_switch)
+    corrected_base = apply_switch_overlay(base_switch)
+    native = dict(CONTROL_SIX)
+    owner_sha = None
+    if cpu_candidate:
+        if candidate_owner is None or not candidate_owner.is_file():
+            raise SystemExit("CPU candidate requires an exact --candidate-owner binary")
+        owner_sha = sha(candidate_owner)
+        if candidate_owner.stat().st_size < 256:
+            raise SystemExit("CPU candidate owner is implausibly small")
+        if b"SM8850_STOCK_OWNER_ABI=1" not in candidate_owner.read_bytes():
+            raise SystemExit("CPU candidate owner lacks the owner ABI marker")
+        if b"STOCK_CPU_POLICY=interactive-v1" not in candidate_owner.read_bytes():
+            raise SystemExit("CPU candidate owner lacks the selected policy marker")
+        native["oneios-stock-session"] = owner_sha
+        corrected_switch = apply_cpu_candidate(corrected_base, owner_sha)
+    else:
+        corrected_switch = corrected_base
     (out / "oneios_switch.sh").write_text(corrected_switch)
     shutil.copyfile(APP / "oneios_return.sh", out / "oneios_return.sh")
-    shutil.copyfile(A_PREPARE, out / "prepare.sh")
+    shutil.copyfile(CPU_PREPARE if cpu_candidate else A_PREPARE, out / "prepare.sh")
     shutil.copyfile(STAGE, out / "stage.sh")
     shutil.copyfile(BOOTSTRAP, out / "bootstrap.sh")
     shutil.copyfile(A_SMOKE, out / "smoke.sh")
@@ -151,27 +237,63 @@ def corrected_a(out: Path, r6) -> dict:
     (out / "expected-scripts.sha256").write_text(
         f"{corrected_switch_sha}  oneios_switch.sh\n"
         f"{corrected_return_sha}  oneios_return.sh\n")
-    (out / "previous-switch.sha256").write_text(f"{BASE_SWITCH_SHA}  oneios_switch.sh\n")
-    (out / "previous-return.sha256").write_text(f"{BASE_RETURN_SHA}  oneios_return.sh\n")
+    # CPU is an owner-only native transaction applied after corrected A.
+    previous_switch = hashlib.sha256(corrected_base.encode()).hexdigest()
+    if cpu_candidate:
+        (out / "native").mkdir()
+        shutil.copyfile(candidate_owner, out / "native/oneios-stock-session")
+        (out / "native/oneios-stock-session").chmod(0o700)
+        (out / "previous-native.sha256").write_text("".join(
+            f"{CONTROL_SIX[n]}  {n}\n" for n in ORDER))
+        (out / "native.sha256").write_text("".join(
+            f"{native[n]}  {n}\n" for n in ORDER))
+        (out / "candidate-native.sha256").write_text((out / "native.sha256").read_text())
+        (out / "previous-switch.sha256").write_text(
+            f"{previous_switch}  oneios_switch.sh\n")
+        (out / "previous-return.sha256").write_text(
+            f"{corrected_return_sha}  oneios_return.sh\n")
+    else:
+        (out / "previous-switch.sha256").write_text(f"{BASE_SWITCH_SHA}  oneios_switch.sh\n")
+        (out / "previous-return.sha256").write_text(f"{BASE_RETURN_SHA}  oneios_return.sh\n")
     (out / "control-image.sha256").write_text(
         "4cd9133d90fa77ef0eecdc4950fc05767d010628147f9cd698a3f6ba33ef558b  image/kernel.kc\n"
         "1972a69b91a74556eaa004b646f19118d9fd4f15c256e207c749eca12f70347c  image/kernel.kc.gpuaddon\n"
         "cb2f306ab80cc12fbdbbdd14672367040600aacf5aeade7965ee04e781f6de88  image/kernel.kc.trustcache\n")
     pins = r6.startup_pins((CONTROL / "oneios_switch.sh").read_text())
+    expected_pins = dict(pins)
+    if cpu_candidate:
+        expected_pins["oneios-stock-session"] = owner_sha
     corrected_pins = r6.startup_pins((out / "oneios_switch.sh").read_text())
-    if corrected_pins != pins or r6.panel_pin((out / "oneios_switch.sh").read_text()) != r6.panel_pin((CONTROL / "oneios_switch.sh").read_text()):
-        raise SystemExit("A switch does not preserve the installed admission pins")
+    if corrected_pins != expected_pins or r6.panel_pin((out / "oneios_switch.sh").read_text()) != r6.panel_pin((CONTROL / "oneios_switch.sh").read_text()):
+        raise SystemExit("candidate switch changed an admission pin")
     admission = {
-        "variant": "A",
-        "status": "CORRECTED_RECOVERY_OVERLAY_NOT_INSTALLED",
-        "native": CONTROL_SIX,
-        "native_unchanged": True,
-        "base_switch_sha256": BASE_SWITCH_SHA,
-        "base_return_sha256": BASE_RETURN_SHA,
+        "variant": "CPU" if cpu_candidate else "A",
+        "status": "CORRECTED_RECOVERY_AND_CPU_CANDIDATE_NOT_INSTALLED"
+        if cpu_candidate else "CORRECTED_RECOVERY_OVERLAY_NOT_INSTALLED",
+        "native": native,
+        "native_unchanged": not cpu_candidate,
+        "native_changed": ["oneios-stock-session"] if cpu_candidate else [],
+        "base_switch_sha256": BASE_SWITCH_SHA if not cpu_candidate else previous_switch,
+        "base_return_sha256": BASE_RETURN_SHA if not cpu_candidate else corrected_return_sha,
         "corrected_switch_sha256": corrected_switch_sha,
         "corrected_return_sha256": corrected_return_sha,
-        "overlay": ["atomic_generation_bound_return_receipt", "framework_elapsed_deadline", "sf_present_collector"],
-        "policy": {"profile": "stock-ui-v1", "perf": "frame", "duration": 180, "edge_spill": 0, "own_presence": 1, "cpu": "default"},
+        "candidate_owner_sha256": owner_sha,
+        "overlay": [
+            "atomic_generation_bound_return_receipt",
+            "framework_elapsed_deadline",
+            "sf_present_collector",
+            "stock_deadline_boundary_reason",
+        ] + (["stock_cpu_interactive_v1"] if cpu_candidate else []),
+        "policy": {
+            "profile": "stock-ui-v1",
+            "perf": "frame",
+            "duration": 180,
+            "edge_spill": 0,
+            "own_presence": 1,
+            "cpu": "interactive-v1" if cpu_candidate else "default",
+            "cpu_initial_budget": 50 if cpu_candidate else 10,
+            "cpu_predictive_floor": 50 if cpu_candidate else 10,
+        },
         "rollback": ["oneios_switch.sh", "oneios_return.sh", "runtime", "thermal.guard.manifest"],
     }
     (out / "admission.json").write_text(json.dumps(admission, indent=2, sort_keys=True) + "\n")
@@ -220,7 +342,8 @@ def corrected_r6(out: Path, selector: str, r6) -> dict:
             "base_switch_sha256": BASE_SWITCH_SHA,
             "corrected_switch_sha256": sha(generated / "oneios_switch.sh"),
             "corrected_return_sha256": sha(generated / "oneios_return.sh"),
-            "corrections": ["atomic_generation_bound_return_receipt", "framework_elapsed_deadline", "sf_present_collector"],
+            "corrections": ["atomic_generation_bound_return_receipt", "framework_elapsed_deadline",
+                            "sf_present_collector", "stock_deadline_boundary_reason"],
         }
         receipt["candidate"]["native_changed"] = ["xnuhost", "oneios-stock-session"]
         receipt["candidate"]["preserved"] = list(r6.PRESERVE)
@@ -239,6 +362,8 @@ def corrected_r6(out: Path, selector: str, r6) -> dict:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--output", type=Path, required=True)
+    ap.add_argument("--candidate-owner", type=Path,
+                    help="exact built oneios-stock-session for the CPU candidate")
     args = ap.parse_args()
     verify_corrected_source()
     r6 = load_r6()
@@ -246,9 +371,15 @@ def main():
     a = corrected_a(args.output / "A", r6)
     b = corrected_r6(args.output / "B", "off", r6)
     c = corrected_r6(args.output / "C", "on", r6)
+    owner = args.candidate_owner
+    if owner is None and DEFAULT_CANDIDATE_OWNER.is_file():
+        owner = DEFAULT_CANDIDATE_OWNER
+    d = (corrected_a(args.output / "CPU", r6, cpu_candidate=True,
+                     candidate_owner=owner) if owner else None)
     a_hash = sha(args.output / "A" / "oneios_switch.sh")
     b_hash = sha(args.output / "B" / "oneios_switch.sh")
     c_hash = sha(args.output / "C" / "oneios_switch.sh")
+    d_hash = sha(args.output / "CPU" / "oneios_switch.sh") if d else None
     b_native = (args.output / "B" / "native.sha256").read_text()
     c_native = (args.output / "C" / "native.sha256").read_text()
     b_previous = (args.output / "B" / "previous-native.sha256").read_text()
@@ -263,15 +394,22 @@ def main():
         "A": {"switch": a_hash, "return": a["corrected_return_sha256"], "admission": a},
         "B": {"switch": b_hash, "return": b["candidate"]["return_sha256"], "selector": "OFF", "native_sha256": hashlib.sha256(b_native.encode()).hexdigest()},
         "C": {"switch": c_hash, "return": c["candidate"]["return_sha256"], "selector": "ON", "native_sha256": hashlib.sha256(c_native.encode()).hexdigest()},
+        **({"CPU": {"switch": d_hash, "return": d["corrected_return_sha256"], "admission": d,
+                    "cpu_policy": "interactive-v1", "initial_budget": 50}} if d else {}),
     }
     (args.output / "payloads-summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     root_names = []
-    for variant in ("A", "B", "C"):
+    for variant in ("A", "B", "C", "CPU"):
+        if variant == "CPU" and d is None:
+            continue
         for name in ("payload.sha256", "review.sha256", "oneios_switch.sh", "oneios_return.sh"):
             root_names.append(f"{variant}/{name}")
     (args.output / "payloads.sha256").write_text(
         "".join(f"{sha(args.output / rel)}  {rel}\n" for rel in root_names))
-    for variant in ("A", "B", "C"):
+    for variant in ("A", "B", "C", "CPU"):
+        if variant == "CPU" and d is None:
+            print("CPU_PAYLOAD=NOT_BUILT reason=candidate_owner_missing")
+            continue
         print(f"{variant}_PAYLOAD={args.output / variant}")
         print(f"{variant}_SWITCH_SHA256={summary[variant]['switch']}")
         print(f"{variant}_REVIEW_SHA256={sha(args.output / variant / 'review.sha256')}")

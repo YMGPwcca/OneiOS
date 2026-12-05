@@ -25,7 +25,7 @@ struct xh_stock_runner {
   void *ctx;
   struct oneios_thermal_native_sample native_cache;
   bool native_valid;
-  bool attempted,bound,activated;
+  bool attempted,bound,activated,deadline_boundary_reported;
   bool startup_hard,startup_paused; // policy intent only; set before first tick
   bool startup_only; // permanently deny CPU0 START for this session
   enum oneios_thermal_result last;

@@ -67,6 +67,49 @@ class Payloads(unittest.TestCase):
             self.assertTrue((a / name).is_file())
             self.assertTrue(os.access(a / name, os.X_OK))
 
+    def test_cpu_candidate_is_explicit_and_preserves_a_control(self):
+        a = self.out / "A"
+        d = self.out / "CPU"
+        if not (d / "admission.json").is_file():
+            self.skipTest("candidate owner binary not built")
+        admission = json.loads((d / "admission.json").read_text())
+        self.assertEqual("CPU", admission["variant"])
+        self.assertEqual("interactive-v1", admission["policy"]["cpu"])
+        self.assertEqual(50, admission["policy"]["cpu_initial_budget"])
+        self.assertFalse(admission["native_unchanged"])
+        self.assertEqual(["oneios-stock-session"], admission["native_changed"])
+        a_switch = (a / "oneios_switch.sh").read_text()
+        d_switch = (d / "oneios_switch.sh").read_text()
+        self.assertNotIn("ONEIOS_STOCK_CPU_POLICY=", a_switch)
+        self.assertIn("FW_STOCK_BUDGET=10", a_switch)
+        self.assertEqual(1, d_switch.count("ONEIOS_STOCK_CPU_POLICY=interactive-v1"))
+        self.assertNotIn("export ONEIOS_STOCK_CPU_POLICY", d_switch)
+        self.assertIn("FW_STOCK_BUDGET=50", d_switch)
+        self.assertIn("INITIAL_CPU_DEMAND_PCT=50", d_switch)
+        # The candidate differs from A only by the reviewed CPU selector,
+        # UI budget and the one new owner admission pin/receipt. All other
+        # native and admission entries remain byte-identical.
+        expected = d_switch.replace(
+            "ONEIOS_STOCK_CPU_POLICY=interactive-v1 ", "", 1)
+        expected = expected.replace("FW_STOCK_BUDGET=50", "FW_STOCK_BUDGET=10", 1)
+        expected = expected.replace("INITIAL_CPU_DEMAND_PCT=50", "INITIAL_CPU_DEMAND_PCT=10", 1)
+        owner = admission["candidate_owner_sha256"]
+        old_owner = "7263a4cf54157b0b12d8d622c5ba6f8d424ddea97e9888b6e6c34d15b16086de"
+        expected = expected.replace(owner + ":oneios-stock-session",
+                                    old_owner + ":oneios-stock-session", 1)
+        expected = expected.replace("PERF_CANDIDATE_OWNER=" + owner,
+                                    "PERF_CANDIDATE_OWNER=" + old_owner, 1)
+        self.assertEqual(a_switch, expected)
+        a_admission = json.loads((a / "admission.json").read_text())
+        self.assertEqual(a_admission["native"]["xnuhost"], admission["native"]["xnuhost"])
+        self.assertNotEqual(a_admission["native"]["oneios-stock-session"],
+                            admission["native"]["oneios-stock-session"])
+        self.assertEqual(owner, admission["native"]["oneios-stock-session"])
+        self.assertIn("stock_deadline_reached()", d_switch)
+        for name in ("payload.sha256", "review.sha256", "expected-scripts.sha256"):
+            subprocess.run(["sha256sum", "-c", name], cwd=d, check=True,
+                           capture_output=True)
+
     def test_b_and_c_preserve_native_and_differ_only_by_selector(self):
         b = self.out / "B"
         c = self.out / "C"
@@ -103,7 +146,7 @@ class Payloads(unittest.TestCase):
 
 
 class APrepare(unittest.TestCase):
-    def fixture(self, root):
+    def fixture(self, root, variant="A"):
         stage = root / "stage"
         incoming = root / "incoming"
         fake = root / "fakebin"
@@ -137,12 +180,16 @@ class APrepare(unittest.TestCase):
             (stage / script).chmod(0o700)
         shutil.copyfile(CONTROL / "oneios_switch.sh", stage / "oneios_switch.sh")
         shutil.copyfile(CONTROL / "oneios_return.sh", stage / "oneios_return.sh")
-        # Copy the generated A payload, then use a fake preflight switch and a
+        # Copy the generated payload, then use a fake preflight switch and a
         # host stage shim. The production prepare script remains untouched.
-        src = Path(self.payload_dir) / "A"
-        for p in src.iterdir():
+        src = Path(self.payload_dir) / variant
+        for p in src.rglob("*"):
             if p.is_file():
-                shutil.copyfile(p, incoming / p.name)
+                rel = p.relative_to(src)
+                if rel.parts[0] == "native" and variant != "CPU":
+                    continue
+                (incoming / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, incoming / rel)
         (incoming / "oneios_switch.sh").write_text(
             "#!/system/bin/sh\n[ \"$1\" = --framework-check ] && [ \"$2\" = run ] && "
             "[ \"$3\" = 180 ] && [ \"$4\" = stock-ui-v1 ] && [ \"$5\" = perf-frame ] && "
@@ -156,6 +203,7 @@ class APrepare(unittest.TestCase):
             "#!/bin/sh\nset -eu\nroot=$TEST_ROOT; stage=$root/stage; incoming=$root/incoming\n"
             "test \"$1\" = \"$incoming\" && test \"$2\" = refresh-stock-runtime\n"
             "mkdir -m 700 -p \"$stage/.rollback/oneos-test\" \"$stage/.rollback/runtime-test\"\n"
+            "chmod 700 \"$stage/.rollback\"\n"
             "cp -p \"$stage/oneios_switch.sh\" \"$stage/.rollback/oneos-test/oneios_switch.sh\"\n"
             "cp -p \"$stage/oneios_return.sh\" \"$stage/.rollback/oneos-test/oneios_return.sh\"\n"
             "cp -p \"$stage/runtime\" \"$stage/.rollback/runtime-test/runtime\" 2>/dev/null || true\n"
@@ -193,6 +241,45 @@ class APrepare(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_cpu_prepare_replaces_only_the_owner_and_preserves_five_native(self):
+        root = Path(tempfile.mkdtemp(prefix="cpu-fixture-"))
+        try:
+            stage, incoming, native = self.fixture(root, "CPU")
+            owner_new = sha(incoming / "native/oneios-stock-session")
+            fake = root / "fakebin"
+            env = dict(os.environ)
+            env.update({
+                "TEST_ROOT": str(root), "ONEIOS_TEST_STAGE": str(stage),
+                "ONEIOS_TEST_UID": str(os.getuid()), "ONEIOS_TEST_SHELL": "/bin/sh",
+                "PATH": str(fake) + ":" + env["PATH"],
+                "ONEIOS_TEST_CONTROL_KERNEL": sha(stage / "image/kernel.kc"),
+                "ONEIOS_TEST_CONTROL_ADDON": sha(stage / "image/kernel.kc.gpuaddon"),
+                "ONEIOS_TEST_CONTROL_TRUSTCACHE": sha(stage / "image/kernel.kc.trustcache"),
+                "ONEIOS_TEST_CONTROL_XNUHOST": native["xnuhost"],
+                "ONEIOS_TEST_CONTROL_OWNER": native["oneios-stock-session"],
+                "ONEIOS_TEST_CANDIDATE_OWNER_HASH": owner_new,
+                "ONEIOS_TEST_CONTROL_DISPLAY": native["oneios-display"],
+                "ONEIOS_TEST_CONTROL_DEX": native["oneios-display.dex"],
+                "ONEIOS_TEST_CONTROL_LIB": native["liboneios-display.so"],
+                "ONEIOS_TEST_CONTROL_THERMAL": native["thermalctl"],
+                "ONEIOS_TEST_PREVIOUS_SWITCH": sha(stage / "oneios_switch.sh"),
+                "ONEIOS_TEST_PREVIOUS_RETURN": sha(stage / "oneios_return.sh"),
+            })
+            result = subprocess.run(["/bin/sh", str(incoming / "prepare.sh")], env=env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(0, result.returncode, (result.stdout, result.stderr))
+            self.assertIn("CPU_CANDIDATE=PREPARED_ONE_FILE_OWNER", result.stdout)
+            self.assertIn("CPU_POLICY=interactive-v1", result.stdout)
+            self.assertIn("CPU_PREFLIGHT=PASS", result.stdout)
+            self.assertEqual(owner_new, sha(stage / "runtime/bin/oneios-stock-session"))
+            for name in ("xnuhost", "oneios-display", "oneios-display.dex",
+                         "liboneios-display.so", "thermalctl"):
+                self.assertEqual(native[name], sha(stage / "runtime/bin" / name))
+            self.assertEqual("consumed\n", (stage / "data.consumed").read_text())
+            self.assertTrue((stage / ".rollback").is_dir())
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
     def test_a_prepare_installs_only_corrected_scripts_and_preserves_native(self):
         root = Path(tempfile.mkdtemp(prefix="a-fixture-"))
