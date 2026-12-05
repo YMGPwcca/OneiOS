@@ -22,7 +22,12 @@ APP = ROOT / "app/switcher/assets"
 R6_SCRIPT = ROOT / "scripts/phone/sm8850-r6-candidate-receipt.py"
 A_PREPARE = ROOT / "scripts/phone/sm8850-stable60-a-prepare.sh"
 CPU_PREPARE = ROOT / "scripts/phone/sm8850-stable60-cpu-prepare.sh"
+EFF_PREPARE = ROOT / "scripts/phone/sm8850-stable60-efficiency-prepare.sh"
 DEFAULT_CANDIDATE_OWNER = ROOT / "runtime/xnuhost/build/android/oneios-stock-session"
+DEFAULT_CANDIDATE_XNUHOST = ROOT / "runtime/xnuhost/build/android/xnuhost"
+DEFAULT_CANDIDATE_DISPLAY = ROOT / "runtime/display/build/android/oneios-display"
+DEFAULT_CANDIDATE_LIB = ROOT / "runtime/display/build/android/liboneios-display.so"
+EFF_PREVIOUS_SWITCH_SHA = "e9f5d0095db6bc72263b613094b5aed193a5e32d3e95b820b1983c0efdbb6973"
 STAGE = ROOT / "scripts/phone/framework-stage.sh"
 BOOTSTRAP = ROOT / "scripts/phone/sm8850-r6-candidate-bootstrap.sh"
 A_SMOKE = ROOT / "scripts/phone/sm8850-stable60-a-smoke.sh"
@@ -202,32 +207,122 @@ def apply_cpu_candidate(switch: str, owner_sha: str) -> str:
     return switch
 
 
+def apply_efficiency_candidate(switch: str, owner_sha: str, xnuhost_sha: str,
+                               display_sha: str, lib_sha: str) -> str:
+    """CPU policy plus the verified missing efficiency changes.
+
+    The new xnuhost carries work-scoped uclamp. The display helper is launched
+    with the write-only AHB path selected, and its reviewed launcher/library
+    pins replace the older pair that does not implement that path. Nothing
+    else in the GPU/display/guest stack changes.
+    """
+    switch = apply_cpu_candidate(switch, owner_sha)
+    old_xnu = "aa338c9dad2384fb488626507f247c53b947c457623d9a4e4f172952682588c1"
+    if switch.count(old_xnu + ":xnuhost") != 1:
+        raise SystemExit("efficiency xnuhost admission pin is not unique")
+    switch = switch.replace(old_xnu + ":xnuhost", xnuhost_sha + ":xnuhost", 1)
+    old_receipt = "PERF_CANDIDATE_XNUHOST=" + old_xnu
+    if switch.count(old_receipt) != 1:
+        raise SystemExit("efficiency xnuhost receipt is not unique")
+    switch = switch.replace(old_receipt, "PERF_CANDIDATE_XNUHOST=" + xnuhost_sha, 1)
+    old_display = "b670ddbc1d9fbcb02fe40e74553cff4ac73d939ea9cb64bbe9e4528a0f07a24c:oneios-display"
+    old_lib = "62728b9cbcbb1b16c7154abea4d90df3febb454bc4263c71afb10b523ba790c6:liboneios-display.so"
+    if switch.count(old_display) != 1 or switch.count(old_lib) != 1:
+        raise SystemExit("efficiency display admission pins are not unique")
+    switch = switch.replace(old_display, display_sha + ":oneios-display", 1)
+    switch = switch.replace(old_lib, lib_sha + ":liboneios-display.so", 1)
+    stock_old = '        exec "$DH" "$@" >>"$CTL/display.log" 2>&1'
+    stock_new = '        ONEIOS_DISPLAY_PRESENT=ahb exec "$DH" "$@" >>"$CTL/display.log" 2>&1'
+    if switch.count(stock_old) != 1:
+        raise SystemExit("stock display launch anchor is not unique")
+    switch = switch.replace(stock_old, stock_new, 1)
+    direct_old = '        "$BB" setsid "$DH" --socket "$SESSION/display.sock" --wait 30'
+    direct_new = '        ONEIOS_DISPLAY_PRESENT=ahb "$BB" setsid "$DH" --socket "$SESSION/display.sock" --wait 30'
+    if switch.count(direct_old) != 1:
+        raise SystemExit("direct display launch anchor is not unique")
+    switch = switch.replace(direct_old, direct_new, 1)
+    if switch.count("ONEIOS_DISPLAY_PRESENT=ahb") != 2:
+        raise SystemExit("efficiency display selection placement changed")
+    return switch
+
+
+def apply_efficiency_stage(text: str) -> str:
+    old = '            case "$name" in\n                xnuhost|oneios-stock-session) ;;\n                oneios-display.dex) [ "$ui_refresh" = 1 ] || source="$old" ;;\n                *) source="$old" ;;\n            esac'
+    new = '            case "$name" in\n                xnuhost|oneios-stock-session) ;;\n                oneios-display|liboneios-display.so)\n                    [ -f "$incoming/native/$name" ] || source="$old" ;;\n                oneios-display.dex) [ "$ui_refresh" = 1 ] || source="$old" ;;\n                *) source="$old" ;;\n            esac'
+    if text.count(old) != 1:
+        raise SystemExit("efficiency stage display anchor is not unique")
+    return text.replace(old, new, 1)
+
+
+def apply_efficiency_bootstrap(text: str) -> str:
+    old = "for f in prepare.sh stage.sh oneios_switch.sh oneios_return.sh native/xnuhost native/oneios-stock-session; do"
+    new = ("for f in prepare.sh stage.sh oneios_switch.sh oneios_return.sh "
+           "native/xnuhost native/oneios-stock-session native/oneios-display "
+           "native/liboneios-display.so; do")
+    if text.count(old) != 1:
+        raise SystemExit("efficiency bootstrap executable anchor is not unique")
+    return text.replace(old, new, 1)
+
+
 def corrected_a(out: Path, r6, cpu_candidate: bool = False,
-                candidate_owner: Path | None = None) -> dict:
+                candidate_owner: Path | None = None,
+                candidate_xnuhost: Path | None = None,
+                candidate_display: Path | None = None,
+                candidate_lib: Path | None = None,
+                efficiency: bool = False) -> dict:
     out.mkdir(parents=True, exist_ok=False)
     base_switch = (CONTROL / "oneios_switch.sh").read_text()
     corrected_base = apply_switch_overlay(base_switch)
     native = dict(CONTROL_SIX)
     owner_sha = None
-    if cpu_candidate:
+    xnuhost_sha = None
+    if cpu_candidate or efficiency:
         if candidate_owner is None or not candidate_owner.is_file():
-            raise SystemExit("CPU candidate requires an exact --candidate-owner binary")
+            raise SystemExit("CPU/efficiency candidate requires an exact --candidate-owner binary")
         owner_sha = sha(candidate_owner)
+        ob = candidate_owner.read_bytes()
         if candidate_owner.stat().st_size < 256:
-            raise SystemExit("CPU candidate owner is implausibly small")
-        if b"SM8850_STOCK_OWNER_ABI=1" not in candidate_owner.read_bytes():
-            raise SystemExit("CPU candidate owner lacks the owner ABI marker")
-        if b"STOCK_CPU_POLICY=interactive-v1" not in candidate_owner.read_bytes():
-            raise SystemExit("CPU candidate owner lacks the selected policy marker")
+            raise SystemExit("candidate owner is implausibly small")
+        if b"SM8850_STOCK_OWNER_ABI=1" not in ob:
+            raise SystemExit("candidate owner lacks the owner ABI marker")
+        if b"STOCK_CPU_POLICY=interactive-v1" not in ob:
+            raise SystemExit("candidate owner lacks the selected policy marker")
         native["oneios-stock-session"] = owner_sha
+    if efficiency:
+        if candidate_xnuhost is None or not candidate_xnuhost.is_file():
+            raise SystemExit("efficiency candidate requires an exact --candidate-xnuhost binary")
+        xnuhost_sha = sha(candidate_xnuhost)
+        xb = candidate_xnuhost.read_bytes()
+        if candidate_xnuhost.stat().st_size < 256:
+            raise SystemExit("candidate xnuhost is implausibly small")
+        if b"given to iOS threads, %llu to vCPU threads" not in xb:
+            raise SystemExit("candidate xnuhost lacks work-scoped uclamp telemetry")
+        if b"STOCK_GUEST_START=AUTHORIZED_BY_CONTROLLER" not in xb:
+            raise SystemExit("candidate xnuhost lacks stock startup marker")
+        if candidate_display is None or candidate_lib is None or not candidate_display.is_file() or not candidate_lib.is_file():
+            raise SystemExit("efficiency candidate requires exact display launcher and library binaries")
+        display_sha = sha(candidate_display)
+        lib_sha = sha(candidate_lib)
+        native["oneios-display"] = display_sha
+        native["liboneios-display.so"] = lib_sha
+        native["xnuhost"] = xnuhost_sha
+        corrected_switch = apply_efficiency_candidate(corrected_base, owner_sha, xnuhost_sha, display_sha, lib_sha)
+    elif cpu_candidate:
         corrected_switch = apply_cpu_candidate(corrected_base, owner_sha)
     else:
         corrected_switch = corrected_base
     (out / "oneios_switch.sh").write_text(corrected_switch)
     shutil.copyfile(APP / "oneios_return.sh", out / "oneios_return.sh")
-    shutil.copyfile(CPU_PREPARE if cpu_candidate else A_PREPARE, out / "prepare.sh")
-    shutil.copyfile(STAGE, out / "stage.sh")
-    shutil.copyfile(BOOTSTRAP, out / "bootstrap.sh")
+    prepare = EFF_PREPARE if efficiency else CPU_PREPARE if cpu_candidate else A_PREPARE
+    shutil.copyfile(prepare, out / "prepare.sh")
+    stage_text = STAGE.read_text()
+    if efficiency:
+        stage_text = apply_efficiency_stage(stage_text)
+    (out / "stage.sh").write_text(stage_text)
+    bootstrap_text = BOOTSTRAP.read_text()
+    if efficiency:
+        bootstrap_text = apply_efficiency_bootstrap(bootstrap_text)
+    (out / "bootstrap.sh").write_text(bootstrap_text)
     shutil.copyfile(A_SMOKE, out / "smoke.sh")
     shutil.copyfile(A_COLLECT, out / "collect.sh")
     for name in ("prepare.sh", "stage.sh", "bootstrap.sh", "smoke.sh", "collect.sh", "oneios_switch.sh", "oneios_return.sh"):
@@ -237,12 +332,21 @@ def corrected_a(out: Path, r6, cpu_candidate: bool = False,
     (out / "expected-scripts.sha256").write_text(
         f"{corrected_switch_sha}  oneios_switch.sh\n"
         f"{corrected_return_sha}  oneios_return.sh\n")
-    # CPU is an owner-only native transaction applied after corrected A.
-    previous_switch = hashlib.sha256(corrected_base.encode()).hexdigest()
-    if cpu_candidate:
+    # CPU/efficiency are native transactions over an admitted recovery state.
+    previous_switch = (EFF_PREVIOUS_SWITCH_SHA if efficiency else
+                       hashlib.sha256(corrected_base.encode()).hexdigest())
+    if cpu_candidate or efficiency:
         (out / "native").mkdir()
-        shutil.copyfile(candidate_owner, out / "native/oneios-stock-session")
-        (out / "native/oneios-stock-session").chmod(0o700)
+        if owner_sha:
+            shutil.copyfile(candidate_owner, out / "native/oneios-stock-session")
+            (out / "native/oneios-stock-session").chmod(0o700)
+        if efficiency:
+            shutil.copyfile(candidate_xnuhost, out / "native/xnuhost")
+            (out / "native/xnuhost").chmod(0o700)
+            shutil.copyfile(candidate_display, out / "native/oneios-display")
+            (out / "native/oneios-display").chmod(0o700)
+            shutil.copyfile(candidate_lib, out / "native/liboneios-display.so")
+            (out / "native/liboneios-display.so").chmod(0o700)
         (out / "previous-native.sha256").write_text("".join(
             f"{CONTROL_SIX[n]}  {n}\n" for n in ORDER))
         (out / "native.sha256").write_text("".join(
@@ -261,38 +365,51 @@ def corrected_a(out: Path, r6, cpu_candidate: bool = False,
         "cb2f306ab80cc12fbdbbdd14672367040600aacf5aeade7965ee04e781f6de88  image/kernel.kc.trustcache\n")
     pins = r6.startup_pins((CONTROL / "oneios_switch.sh").read_text())
     expected_pins = dict(pins)
-    if cpu_candidate:
+    if owner_sha:
         expected_pins["oneios-stock-session"] = owner_sha
+    if xnuhost_sha:
+        expected_pins["xnuhost"] = xnuhost_sha
+        expected_pins["oneios-display"] = display_sha
+        expected_pins["liboneios-display.so"] = lib_sha
     corrected_pins = r6.startup_pins((out / "oneios_switch.sh").read_text())
     if corrected_pins != expected_pins or r6.panel_pin((out / "oneios_switch.sh").read_text()) != r6.panel_pin((CONTROL / "oneios_switch.sh").read_text()):
         raise SystemExit("candidate switch changed an admission pin")
+    variant = "EFF" if efficiency else "CPU" if cpu_candidate else "A"
+    changed = []
+    if owner_sha:
+        changed.append("oneios-stock-session")
+    if xnuhost_sha:
+        changed.extend(["xnuhost", "oneios-display", "liboneios-display.so"])
     admission = {
-        "variant": "CPU" if cpu_candidate else "A",
-        "status": "CORRECTED_RECOVERY_AND_CPU_CANDIDATE_NOT_INSTALLED"
-        if cpu_candidate else "CORRECTED_RECOVERY_OVERLAY_NOT_INSTALLED",
+        "variant": variant,
+        "status": "CORRECTED_RECOVERY_AND_CPU_EFFICIENCY_CANDIDATE_NOT_INSTALLED" if efficiency else
+                  "CORRECTED_RECOVERY_AND_CPU_CANDIDATE_NOT_INSTALLED" if cpu_candidate else
+                  "CORRECTED_RECOVERY_OVERLAY_NOT_INSTALLED",
         "native": native,
-        "native_unchanged": not cpu_candidate,
-        "native_changed": ["oneios-stock-session"] if cpu_candidate else [],
-        "base_switch_sha256": BASE_SWITCH_SHA if not cpu_candidate else previous_switch,
-        "base_return_sha256": BASE_RETURN_SHA if not cpu_candidate else corrected_return_sha,
+        "native_unchanged": not (cpu_candidate or efficiency),
+        "native_changed": changed,
+        "base_switch_sha256": previous_switch if (cpu_candidate or efficiency) else BASE_SWITCH_SHA,
+        "base_return_sha256": corrected_return_sha if (cpu_candidate or efficiency) else BASE_RETURN_SHA,
         "corrected_switch_sha256": corrected_switch_sha,
         "corrected_return_sha256": corrected_return_sha,
         "candidate_owner_sha256": owner_sha,
+        **({"candidate_xnuhost_sha256": xnuhost_sha} if efficiency else {}),
         "overlay": [
             "atomic_generation_bound_return_receipt",
             "framework_elapsed_deadline",
             "sf_present_collector",
             "stock_deadline_boundary_reason",
-        ] + (["stock_cpu_interactive_v1"] if cpu_candidate else []),
+        ] + (["stock_cpu_interactive_v1"] if (cpu_candidate or efficiency) else []) +
+            (["work_scoped_uclamp", "ahb_write_only_present"] if efficiency else []),
         "policy": {
             "profile": "stock-ui-v1",
             "perf": "frame",
             "duration": 180,
             "edge_spill": 0,
             "own_presence": 1,
-            "cpu": "interactive-v1" if cpu_candidate else "default",
-            "cpu_initial_budget": 50 if cpu_candidate else 10,
-            "cpu_predictive_floor": 50 if cpu_candidate else 10,
+            "cpu": "interactive-v1" if (cpu_candidate or efficiency) else "default",
+            "cpu_initial_budget": 50 if (cpu_candidate or efficiency) else 10,
+            "cpu_predictive_floor": 50 if (cpu_candidate or efficiency) else 10,
         },
         "rollback": ["oneios_switch.sh", "oneios_return.sh", "runtime", "thermal.guard.manifest"],
     }
@@ -363,7 +480,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--candidate-owner", type=Path,
-                    help="exact built oneios-stock-session for the CPU candidate")
+                    help="exact built oneios-stock-session for the CPU candidates")
+    ap.add_argument("--candidate-xnuhost", type=Path,
+                    help="exact built xnuhost for the CPU+efficiency candidate")
+    ap.add_argument("--candidate-display", type=Path,
+                    help="exact built oneios-display launcher for the efficiency candidate")
+    ap.add_argument("--candidate-lib", type=Path,
+                    help="exact built liboneios-display.so for the efficiency candidate")
     args = ap.parse_args()
     verify_corrected_source()
     r6 = load_r6()
@@ -376,10 +499,19 @@ def main():
         owner = DEFAULT_CANDIDATE_OWNER
     d = (corrected_a(args.output / "CPU", r6, cpu_candidate=True,
                      candidate_owner=owner) if owner else None)
+    xnu = args.candidate_xnuhost
+    if xnu is None and DEFAULT_CANDIDATE_XNUHOST.is_file():
+        xnu = DEFAULT_CANDIDATE_XNUHOST
+    disp = args.candidate_display if args.candidate_display else (DEFAULT_CANDIDATE_DISPLAY if DEFAULT_CANDIDATE_DISPLAY.is_file() else None)
+    lib = args.candidate_lib if args.candidate_lib else (DEFAULT_CANDIDATE_LIB if DEFAULT_CANDIDATE_LIB.is_file() else None)
+    e = (corrected_a(args.output / "EFF", r6, candidate_owner=owner,
+                     candidate_xnuhost=xnu, candidate_display=disp, candidate_lib=lib,
+                     efficiency=True) if owner and xnu and disp and lib else None)
     a_hash = sha(args.output / "A" / "oneios_switch.sh")
     b_hash = sha(args.output / "B" / "oneios_switch.sh")
     c_hash = sha(args.output / "C" / "oneios_switch.sh")
     d_hash = sha(args.output / "CPU" / "oneios_switch.sh") if d else None
+    e_hash = sha(args.output / "EFF" / "oneios_switch.sh") if e else None
     b_native = (args.output / "B" / "native.sha256").read_text()
     c_native = (args.output / "C" / "native.sha256").read_text()
     b_previous = (args.output / "B" / "previous-native.sha256").read_text()
@@ -396,19 +528,26 @@ def main():
         "C": {"switch": c_hash, "return": c["candidate"]["return_sha256"], "selector": "ON", "native_sha256": hashlib.sha256(c_native.encode()).hexdigest()},
         **({"CPU": {"switch": d_hash, "return": d["corrected_return_sha256"], "admission": d,
                     "cpu_policy": "interactive-v1", "initial_budget": 50}} if d else {}),
+        **({"EFF": {"switch": e_hash, "return": e["corrected_return_sha256"], "admission": e,
+                    "cpu_policy": "interactive-v1", "efficiency": ["work_scoped_uclamp", "ahb_present"]}} if e else {}),
     }
     (args.output / "payloads-summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     root_names = []
-    for variant in ("A", "B", "C", "CPU"):
+    for variant in ("A", "B", "C", "CPU", "EFF"):
         if variant == "CPU" and d is None:
+            continue
+        if variant == "EFF" and e is None:
             continue
         for name in ("payload.sha256", "review.sha256", "oneios_switch.sh", "oneios_return.sh"):
             root_names.append(f"{variant}/{name}")
     (args.output / "payloads.sha256").write_text(
         "".join(f"{sha(args.output / rel)}  {rel}\n" for rel in root_names))
-    for variant in ("A", "B", "C", "CPU"):
+    for variant in ("A", "B", "C", "CPU", "EFF"):
         if variant == "CPU" and d is None:
             print("CPU_PAYLOAD=NOT_BUILT reason=candidate_owner_missing")
+            continue
+        if variant == "EFF" and e is None:
+            print("EFF_PAYLOAD=NOT_BUILT reason=candidate_owner_or_xnuhost_missing")
             continue
         print(f"{variant}_PAYLOAD={args.output / variant}")
         print(f"{variant}_SWITCH_SHA256={summary[variant]['switch']}")

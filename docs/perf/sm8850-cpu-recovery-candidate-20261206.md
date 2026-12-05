@@ -146,3 +146,23 @@ functional testing.
   interactive candidate session.
 - No claim is made that the baseline policy or the candidate is safe beyond
   the existing bounded 180 s stock-managed contract.
+
+## 2026-12-07 addendum — actual installed control and later evidence
+
+The device is actually running OneiOS `07c9b94932908d254e680149a3fb7f9d85b5e76c`
+with switcher `e9f5d0095db6bc72263b613094b5aed193a5e32d3e95b820b1983c0efdbb6973`,
+not the earlier assumed `e48764ca...` path. The CPU payload remains
+byte-identical, but its wrapper now accepts either `e9f5d009...` or
+`e48764ca...` and passes the exact installed switch to the verified prepare
+transaction. The payload's recorded base remains `e48764ca...`; this is an
+explicit migration override, not a rebuilt CPU candidate.
+
+The later archive
+`oneios-corrected-A-live-c60068e9aef441beabbfbd00e5eb091e` contains 140
+SurfaceFlinger snapshots at a `16666664 ns` refresh period and a 19.18/s
+manual-span compositor cadence proxy. That is real collector evidence, but it
+is still not unique presented FPS. The same archive's `stock-owner.log`
+contains **27** predictive throttle markers, not eight; the eight-marker
+result belongs to an earlier archive. The CPU-only and efficiency outputs and
+their current hashes are recorded in
+`docs/perf/sm8850-efficiency-candidate-20261207.md`.

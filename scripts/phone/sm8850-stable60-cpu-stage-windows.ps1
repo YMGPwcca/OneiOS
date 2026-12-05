@@ -52,11 +52,11 @@ function Wsl([string]$Command) {
 }
 
 if (-not (Test-Path -LiteralPath $Adb -PathType Leaf)) { throw "ADB_NOT_FOUND: $Adb" }
-$Payload = "$Repo/out/release/sm8850-stable60-cpu-20261206/CPU"
+$Payload = "$Repo/out/release/sm8850-stable60-cpu-eff-20261207/CPU"
 Say "SCOPE=STAGE_CPU_OWNER_CANDIDATE_AND_20S_RECOVERY_SMOKE"
 Say "NO_IOS_LAUNCH=1; NO_APFS_REARM=1; NO_B_C_STAGE=1"
-Say "ONEIOS_BASE=d2761837be042b6d56112547a9139d27408d4018"
-Say "ONEOS_BASE=83f5a152db3ecefd8aa85822c30047425710f4ba"
+Say "ONEIOS_BASE=752498e9ff53f9f1b970c45051cae19c01f652d2"
+Say "ONEOS_BASE=d98bed13cf8b276fd424bc3b8ab8605671e56fd6"
 
 # 1. Host payload integrity, then copy the exact directory (including native)
 # to Windows temp. The CPU payload is a one-owner transaction applied over
@@ -110,7 +110,7 @@ foreach ($line in ($probeText -split "`r?`n")) {
 if ($kv['DEVICE'] -ne 'SM-S948B:m3q:SM8850') { throw 'DEVICE_IDENTITY_MISMATCH' }
 if ($kv['BOOT_COMPLETED'] -ne '1' -or $kv['ZYGOTE'] -ne 'running' -or $kv['ZYGOTE_NEXT'] -ne 'running' -or -not $kv['SYSTEM_SERVER']) { throw 'ONE_UI_NOT_HEALTHY' }
 if ($kv['SELINUX'] -ne 'Enforcing') { throw 'SELINUX_NOT_ENFORCING' }
-if ($kv['SWITCH'] -ne 'e48764caad1f172cdebff9b94a2c9ba0be4210c070216140a272b67d3acf9661') { throw 'INSTALLED_SWITCH_NOT_CORRECTED_A' }
+if ($kv['SWITCH'] -notin @('e9f5d0095db6bc72263b613094b5aed193a5e32d3e95b820b1983c0efdbb6973', 'e48764caad1f172cdebff9b94a2c9ba0be4210c070216140a272b67d3acf9661')) { throw 'INSTALLED_SWITCH_NOT_CORRECTED_A_OR_LEGACY_A' }
 if ($kv['RETURN_SCRIPT'] -ne 'b41568494187379611195ef3042d7abcdd6dbf9d6952d454d8cdc75acc5d5b22') { throw 'INSTALLED_RETURN_NOT_CORRECTED_A' }
 $expectedNative = @{
     'xnuhost' = 'aa338c9dad2384fb488626507f247c53b947c457623d9a4e4f172952682588c1'
@@ -138,6 +138,7 @@ if ($kv['PRIOR_LAUNCH'] -and $kv['PRIOR_LAUNCH'] -notmatch '^[0-9a-f]{32}$') {
     throw 'PRIOR_SESSION_ID_NOT_EXACT'
 }
 if ($kv['CONTROL_BOOT'] -and $kv['CONTROL_BOOT'] -eq $kv['BOOT']) { throw 'CONTROL_BOOT_IS_CURRENT_WITH_OPEN_SESSION' }
+Say "INSTALLED_RECOVERY_SWITCH=$($kv['SWITCH'])"
 Say "CONTROL_A_BOOT=$($kv['BOOT']) CONTROL_BOOT=$($kv['CONTROL_BOOT']) PRIOR_OUTCOME=$($kv['RETURN_OUTCOME'])"
 $oldBoot = $kv['BOOT']
 
@@ -150,7 +151,8 @@ Get-ChildItem -LiteralPath $winPayload -Recurse -File | ForEach-Object {
     $rel = $_.FullName.Substring($winPayload.Length + 1).Replace('\', '/')
     $r = Require-Adb ("push -Z `"$($_.FullName)`" `"$remote/$rel`"") 120 ("push-" + $rel.Replace('/', '-'))
 }
-$prep = Require-Adb "shell -n -T `"su -c '/system/bin/sh $remote/bootstrap.sh'`"" 360 'stage-cpu'
+$prepEnv = "ONEIOS_TEST_PREVIOUS_SWITCH=$($kv['SWITCH']) "
+$prep = Require-Adb "shell -n -T `"su -c '$prepEnv/system/bin/sh $remote/bootstrap.sh'`"" 360 'stage-cpu'
 $prepText = $prep.Out
 if ($prepText -notmatch 'CPU_CANDIDATE=PREPARED_ONE_FILE_OWNER') { throw 'CPU_OVERLAY_NOT_PREPARED' }
 if ($prepText -notmatch 'CPU_PREFLIGHT=PASS') { throw 'CPU_RECOVERY_PREFLIGHT_FAILED' }
