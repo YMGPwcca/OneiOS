@@ -134,7 +134,8 @@ static struct {
   pthread_mutex_t lock;
   stat_ctx ctx[STAT_CTX];
   uint64_t since, render_n, render_sum, render_max, other_n, other_sum, submit_n, submit_sum, submit_max, blob_n, blob_sum, blob_max, holds, keepalives, udma_sum;
-  uint64_t blob_prep_n, blob_prep_sum, blob_prep_max, blob_commit_n, blob_commit_sum, blob_commit_max;
+  uint64_t blob_prep_n, blob_prep_sum, blob_prep_max, blob_prep_udma_sum;
+  uint64_t blob_commit_n, blob_commit_sum, blob_commit_max;
   uint64_t fence_refused, fence_untracked;    // reporting windows, not completed GPU work
   uint64_t dropped, plain, unreadable;       // the import line's last figures (0007)
   bool imports_said;
@@ -169,7 +170,7 @@ static void stat_report(uint64_t now)         // with st.lock held
   if (st.render_n || st.other_n || st.blob_n || st.blob_prep_n)
     say(1, "gpu: %llu s host: backboardd fences %llu, submit->retired mean %llu us max %llu us; submit calls mean %llu us max %llu us; "
         "other fences %llu, mean %llu us; blobs made %llu, mean %llu us max %llu us (udmabufs %llu us of it); "
-        "prep %llu mean %llu us max %llu us; prepared commit %llu mean %llu us max %llu us; clock held +%llu times, keep-alives +%llu",
+        "prep %llu mean %llu us max %llu us (udmabufs %llu us of it); prepared commit %llu mean %llu us max %llu us; clock held +%llu times, keep-alives +%llu",
         (unsigned long long)((now - st.since) / 1000000u),
         (unsigned long long)st.render_n, (unsigned long long)(st.render_n ? st.render_sum / st.render_n : 0), (unsigned long long)st.render_max,
         (unsigned long long)(st.submit_n ? st.submit_sum / st.submit_n : 0), (unsigned long long)st.submit_max,
@@ -178,6 +179,7 @@ static void stat_report(uint64_t now)         // with st.lock held
         (unsigned long long)(st.blob_n ? st.udma_sum / st.blob_n : 0),
         (unsigned long long)st.blob_prep_n, (unsigned long long)(st.blob_prep_n ? st.blob_prep_sum / st.blob_prep_n : 0),
         (unsigned long long)st.blob_prep_max,
+        (unsigned long long)(st.blob_prep_n ? st.blob_prep_udma_sum / st.blob_prep_n : 0),
         (unsigned long long)st.blob_commit_n, (unsigned long long)(st.blob_commit_n ? st.blob_commit_sum / st.blob_commit_n : 0),
         (unsigned long long)st.blob_commit_max,
         (unsigned long long)(holds - st.holds), (unsigned long long)(keepalives - st.keepalives));
@@ -241,6 +243,8 @@ static void stat_report(uint64_t now)         // with st.lock held
   st.since = now;
   st.render_n = st.render_sum = st.render_max = st.other_n = st.other_sum = st.submit_n = st.submit_sum = st.submit_max = 0;
   st.blob_n = st.blob_sum = st.blob_max = st.udma_sum = 0;
+  st.blob_prep_n = st.blob_prep_sum = st.blob_prep_max = st.blob_prep_udma_sum = 0;
+  st.blob_commit_n = st.blob_commit_sum = st.blob_commit_max = 0;
 }
 
 // Serialize policy decisions with the backend level updates from both
@@ -675,6 +679,8 @@ static int create_blob(xh_gpu3d *b, uint32_t id, uint32_t res, uint32_t blob_mem
 struct xh_gpu3d_blob_prep {
   xh_gpu_chunk *chunks;
   int n;
+  xh_gpu_entry *entries;                 // original request's page list, for note_pages parity
+  unsigned nentries;
 };
 
 /* The independently safe half: guest pages to dma-bufs. No virglrenderer or
@@ -698,8 +704,16 @@ static int blob_prepare(xh_gpu3d *b, const xh_gpu_entry *entries, unsigned nentr
   }
   prep->chunks = chunks;
   prep->n = n;
+  prep->entries = malloc(nentries * sizeof *entries);
+  if (!prep->entries) {
+    xh_gpu3d_chunks_free(chunks, (unsigned)n);
+    free(prep);
+    return -ENOMEM;
+  }
+  memcpy(prep->entries, entries, nentries * sizeof *entries);
+  prep->nentries = nentries;
   pthread_mutex_lock(&st.lock);
-  st.udma_sum += t1 - t0;
+  st.blob_prep_udma_sum += t1 - t0;
   st.blob_prep_n++;
   st.blob_prep_sum += t1 - t0;
   if (t1 - t0 > st.blob_prep_max) st.blob_prep_max = t1 - t0;
@@ -713,6 +727,7 @@ static void blob_prep_discard(xh_gpu3d *b, xh_gpu3d_blob_prep *prep)
   (void)b;
   if (!prep) return;
   xh_gpu3d_chunks_free(prep->chunks, (unsigned)prep->n);
+  free(prep->entries);
   free(prep);
 }
 
@@ -724,6 +739,10 @@ static int create_blob_prepared(xh_gpu3d *b, uint32_t id, uint32_t res, uint32_t
   int n = prep->n;
   prep->chunks = NULL;
   prep->n = 0;
+  xh_gpu_entry *entries = prep->entries;
+  unsigned nentries = prep->nentries;
+  prep->entries = NULL;
+  prep->nentries = 0;
   uint64_t t0 = now_us();
   int r = create_blob_now(b, id, res, blob_mem, flags, blob_id, size, NULL, 0, chunks, n);
   uint64_t t1 = now_us();
@@ -732,6 +751,8 @@ static int create_blob_prepared(xh_gpu3d *b, uint32_t id, uint32_t res, uint32_t
   st.blob_commit_sum += t1 - t0;
   if (t1 - t0 > st.blob_commit_max) st.blob_commit_max = t1 - t0;
   pthread_mutex_unlock(&st.lock);
+  if (!r && id && nentries && blob_mem != XH_GPU_BLOB_GUEST) note_pages(id, res, entries[0].addr);
+  free(entries);
   free(prep);
   return r;
 }

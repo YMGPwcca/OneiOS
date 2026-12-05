@@ -1104,6 +1104,7 @@ static int test_gate_resume(xh_virtio *dev, uint64_t ticket)
 
 static void test_virtio_gpu3d(void)
 {
+  setenv("ONEIOS_GPU_BLOB_PREP", "1", 1);
   capture_scanout = true;
   static xh_gpu3d b = { .capset_count = fake_capset_count, .capset_info = fake_capset_info, .capset = fake_capset, .ctx_create = fake_ctx_create,
                         .ctx_destroy = fake_ctx_destroy, .submit = fake_submit, .submit_fence = fake_submit_fence, .create_blob = fake_create_blob,
@@ -1608,6 +1609,8 @@ static void test_virtio_gpu3d(void)
     driver_send(&d, 0, (const uint64_t[][3]){ { GUEST_PA + 0x33000, 22 * 4, 0 }, { GUEST_PA + 0x34000, 24, 1 } }, 2, true);
     CHECK(fake_lane_wait_held(2000));                                                               // the slow worker reached the held blob
     CHECK(ra[0] == 0xeeeeeeee);                                                                     // its response is not published
+    // The commit must use the immutable request prepared above, not these changed guest words.
+    ca[6] = 999; ca[10] = 0xbeef; ca[12] = 1;
     driver_send(&d, 0, (const uint64_t[][3]){ { GUEST_PA + 0x35000, 10 * 4, 0 }, { GUEST_PA + 0x36000, 24, 1 } }, 2, true);
     // The blob's udmabufs are prepared outside the command gate; an unrelated
     // render-server submission is answered before the slow preparation returns.
@@ -1619,11 +1622,12 @@ static void test_virtio_gpu3d(void)
     CHECK(fake_wait_used(used0, (uint16_t)(seen + 2), 2000));
     CHECK(ra[0] == 0x1100 && rb[0] == 0x1100);
     CHECK(fake_fast_submits == 1 && fake_slow_creates == 1 && fake_preps == 1 && !fake_lane_timeout);
+    CHECK(fake.blob_id == 0x5105 && fake.blob_ctx == 40);       // prepared identity, not the mutated guest words
     xh_virtio_gpu_idle(dev);
     d.used_seen[0] = used0[1];
-    // Negative control: the same backend without the prep split blocks the fast
-    // lane behind the serialized create_blob, as the old baseline did.
-    b.blob_prepare = NULL; b.blob_prep_discard = NULL; b.create_blob_prepared = NULL;
+    // Negative control: the same backend and build with the selector off block
+    // the fast lane behind the serialized create_blob, as the old baseline did.
+    unsetenv("ONEIOS_GPU_BLOB_PREP");
     memset(ca, 0, 4096); memset(cb, 0, 4096); memset(ra, 0xee, 64); memset(rb, 0xee, 64);
     ca[0] = 0x10c; ca[4] = 40; ca[6] = 602; ca[7] = 3; ca[9] = 2;
     ca[10] = 0x5105; ca[12] = 16384;
@@ -1642,8 +1646,7 @@ static void test_virtio_gpu3d(void)
     CHECK(fake_wait_used(used0, (uint16_t)(seen + 1), 2000));
     CHECK(fake_wait_used(used0, (uint16_t)(seen + 2), 2000));
     CHECK(ra[0] == 0x1100 && rb[0] == 0x1100);
-    b.blob_prepare = fake_blob_prepare; b.blob_prep_discard = fake_blob_prep_discard;
-    b.create_blob_prepared = fake_create_blob_prepared;
+    setenv("ONEIOS_GPU_BLOB_PREP", "1", 1);
     xh_virtio_gpu_idle(dev);
     d.used_seen[0] = used0[1];
     // A preparation already dequeued is not a drain receipt: the ingress
