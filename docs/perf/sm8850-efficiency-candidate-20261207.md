@@ -96,6 +96,24 @@ new helper logs `display-present=ahb` only when
 uses bounded in-flight ownership, and remains behind the existing display
 fallback. Physical AHB rendering is **not** established by these host tests.
 
+## Active-path audit (2026-12-07)
+
+- The installed `e9f5d009...` switch contains **no** `ONEIOS_DISPLAY_PRESENT`;
+  its `b670...` launcher and `62728...` library are the pre-AHB pair. The
+  helper only attempts AHB when that variable is exactly `ahb`, so the
+  installed control path is the window path, not AHB.
+- The EFF switch contains exactly two `ONEIOS_DISPLAY_PRESENT=ahb` launch
+  sites: the stock-managed helper and the direct display helper.
+- The EFF launcher/library strings contain `display-present=ahb`,
+  `AHB lock/fence failure`, and the write-only buffer path. The CPU-only
+  payload leaves the old display pair unchanged.
+- The EFF `xnuhost` contains `gpu: deadline budgets: default %u us, slow
+  cadence %u us` and `vCPU uclamp.min`; the physical switch passes `--hz 60`,
+  which makes the no-deadline budget `16667 us`. The host policy test checks
+  that exact fallback and the retirement/background paths.
+- The guest kernel, GPU addon, trustcache, DEX and thermal controller pins are
+  unchanged in both candidates.
+
 ## Payloads
 
 Output directory:
