@@ -42,7 +42,7 @@ measurement.
 | Artifact | Status | Identity |
 |---|---|---|
 | Hosted XNU kernel | PASS | `out/kernel/current-hosted-port/xnu.macho`, 24,852,512 bytes, SHA-256 `56a5aca1a54b65c8d95c22e8559171b24a08ccc94c324c8a2db18e328904eee2`; arm64e Mach-O |
-| Native C runtime package | PASS | `out/release/oneios-runtime-0.0.0-r5-arm64.tar.zst`, 5,885,349 bytes, SHA-256 `57da284a2c1ae7e1e578700f2ed5e261663cfe64ee1d123c7c36f1c53ff0ec06` |
+| Native C runtime package (final clean tree) | PASS | `out/release/oneios-runtime-0.0.0-upstreamport-arm64.tar.zst`, 5,885,430 bytes, SHA-256 `adc3f9bcf851c0060a4f43e73485d5f67265770990ce3f9bc93444ae61b548eb`; `runtime.json` commit `cc5daed388dbd0c191a766f37e6b5a5e5e93510d`, dirty false, 22 files |
 | Android host tool | PASS | `out/release/oneios-tool-0.0.0-r5-android-arm64`, 14,803,816 bytes, SHA-256 `66c3ceeaa2dbcae8009160aabdf5d41a057211b430e1b646d8010b33482c0c63` |
 | sm8850-rt Metal plug-in / Turnip dylib | **BLOCKED** | no exact iOS 24A446 TBD stubs, no `out/ios27-cache`/`out/image/24A446/systemos.img`, and no ld64 in `out/ios-toolchain`; not substituting the 27.1 SDK |
 | GPU addon / verified driver manifest | **BLOCKED** | depends on the plug-in |

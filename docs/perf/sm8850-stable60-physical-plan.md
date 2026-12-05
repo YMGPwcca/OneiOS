@@ -74,3 +74,31 @@ resource, duplicate completion or false drain; owner request.
 No 120 Hz target, no speculative FPS tuning after 58-60 is physically achieved;
 functional testing takes priority. No thermal/CPU policy, live admission, APK
 deployment, or tracker mutation is included.
+
+## Proposed commands (not executed)
+
+These are the proposed invocations for a separately authorized operator; the
+runner's own `--help` and preflight must be checked first, and the existing
+admission/recovery rules are not changed by this document.
+
+```sh
+# 0. Read-only help/preflight only; no takeover.
+python3 scripts/phone/sm8850-600s-thermal-telemetry.py --help
+python3 scripts/phone/sm8850-600s-thermal-telemetry.py --self-test
+python3 scripts/phone/sm8850-600s-thermal-telemetry.py --preflight-only   --repo /path/to/OneiOS --serial <SERIAL>
+
+# 1. After recovery qualification and explicit owner authorization: a bounded
+#    candidate session, 60 Hz, stock thermal policy, no rearm.
+python3 scripts/phone/sm8850-600s-thermal-telemetry.py   --repo /path/to/OneiOS --serial <SERIAL> --duration 60   --perf-profile frame --interaction-profile swipe-60s --no-rearm
+
+# 2. Control session under the same runner and duration, after restoring the
+#    byte-identical admitted control package.
+python3 scripts/phone/sm8850-600s-thermal-telemetry.py   --repo /path/to/OneiOS --serial <SERIAL> --duration 60   --perf-profile frame --interaction-profile swipe-60s --no-rearm
+
+# 3. Recovery return check before any further candidate run.
+python3 scripts/phone/observe-s26-recovery.py --help
+```
+
+The exact candidate/control package paths, runtime ids, manifest hashes and
+session serial must be filled from the reviewed artifacts; the commands must
+not be run from this branch without a new owner authorization.
