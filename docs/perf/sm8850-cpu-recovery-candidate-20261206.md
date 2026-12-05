@@ -113,11 +113,28 @@ assignment and the one owner admission pin; the new owner carries the CPU
 policy and the deadline-boundary fix. The transaction is valid only after
 corrected A is installed (switch `e48764ca...`, return `b4156849...`).
 
-## Verification status
+## Next physical transaction
 
-Targeted local regressions are run without a phone. Physical presented-FPS
-qualification remains unverified; the target is 58–60 unique presented FPS at
-60 Hz during bounded normal interaction, followed by functional testing.
+`scripts/phone/sm8850-stable60-cpu-stage-windows.ps1` implements one
+noninteractive Windows PowerShell 7 transaction for the next bounded recovery
+step. It:
+
+1. Verifies the exact CPU payload on WSL and copies it to Windows temp.
+2. Reads the installed corrected-A state and the six installed native hashes;
+   the immediately preceding incomplete watcher receipt is recorded as
+   incomplete, not misclassified as a deadline qualification.
+3. Pushes the payload recursively, creates a root-owned bootstrap copy and
+   runs the real `prepare.sh` -> `bootstrap.sh` transaction; it requires the
+   installed A switch `e48764ca...` and return `b4156849...`.
+4. Verifies the staged CPU switch, return and owner hashes and runs the
+   existing bounded 20-second Framework-only recovery smoke.
+5. Verifies the new generation-bound receipt and `framework.elapsed`, collects
+   the SHA-256-checked Base64 TAR, and never starts iOS, rearms Data or stages
+   B/C.
+
+Physical presented-FPS qualification remains unverified; the target is 58–60
+unique presented FPS at 60 Hz during bounded normal interaction, followed by
+functional testing.
 
 ## Remaining limitations
 

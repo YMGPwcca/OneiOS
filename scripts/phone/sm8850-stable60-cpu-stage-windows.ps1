@@ -124,8 +124,19 @@ foreach ($name in $expectedNative.Keys) {
     if ($kv["NATIVE_$name"] -ne $expectedNative[$name]) { throw "INSTALLED_NATIVE_NOT_CONTROL_A_BASELINE: $name" }
 }
 if ($kv['XNUHOST_PID'] -or $kv['OWNER_PID']) { throw 'SESSION_PROCESS_ALREADY_RUNNING' }
-if ($kv['RETURN_OUTCOME'] -notmatch 'reason=framework deadline reached') { throw 'HISTORICAL_DEADLINE_EVIDENCE_MISSING' }
-if ($kv['PRIOR_LAUNCH'] -notmatch '^[0-9a-f]{32}$') { throw 'PRIOR_SESSION_ID_NOT_EXACT' }
+# The immediately preceding corrected-A session may have an incomplete
+# receipt (the defect this candidate fixes). Do not fabricate a deadline
+# qualification or treat the absence of an old reason as a staging blocker;
+# record exactly what was observed. A prior receipt that does contain the
+# exact deadline reason is reported separately as historical evidence.
+if ($kv['RETURN_OUTCOME'] -match 'reason=framework deadline reached') {
+    Say "PRIOR_RECEIPT=HISTORICAL_DEADLINE_TEXT_PRESENT"
+} else {
+    Say "PRIOR_RECEIPT=INCOMPLETE_OR_ABSENT; NOT A QUALIFICATION"
+}
+if ($kv['PRIOR_LAUNCH'] -and $kv['PRIOR_LAUNCH'] -notmatch '^[0-9a-f]{32}$') {
+    throw 'PRIOR_SESSION_ID_NOT_EXACT'
+}
 if ($kv['CONTROL_BOOT'] -and $kv['CONTROL_BOOT'] -eq $kv['BOOT']) { throw 'CONTROL_BOOT_IS_CURRENT_WITH_OPEN_SESSION' }
 Say "CONTROL_A_BOOT=$($kv['BOOT']) CONTROL_BOOT=$($kv['CONTROL_BOOT']) PRIOR_OUTCOME=$($kv['RETURN_OUTCOME'])"
 $oldBoot = $kv['BOOT']
