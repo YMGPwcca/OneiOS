@@ -160,7 +160,10 @@ prepare transaction. The EFF payload records the actual installed base
   prototype PASS, AHB ownership regression PASS, 24 mode checks, 0 failures.
 - `make -C runtime/xnuhost test`: GPU policy 405 checks/0 failures, GPU lane
   handoff 100,000 commands PASS, drm2kgsl idle-boost test included.
-- PowerShell parser check for the EFF wrapper: `PARSE_OK`.
+- CPU and EFF wrapper static checks: 1 + 1 tests PASS; both PowerShell files
+  parse with PARSE_OK.
+- SurfaceFlinger collector classifier/dispatch tests: 4 tests PASS.
+- Recovery-wrapper checks: 2 tests PASS.
 
 No full 13-lane CI was rerun because only host staging scripts, the C
 controller test, display candidate build and payload generation changed;
