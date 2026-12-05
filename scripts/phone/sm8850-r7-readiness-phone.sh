@@ -7,8 +7,10 @@ set -u
 S=/data/adb/oneios-m3q-framework
 ok=1
 block=""
+expected_block=""
 say() { printf '%s\n' "$*"; }
 bad() { ok=0; block="${block}${block:+,} $1"; say "BLOCK=$1"; }
+expected() { expected_block="${expected_block}${expected_block:+,} $1"; say "EXPECTED=$1"; }
 
 say "READINESS_SCOPE=READ_ONLY_DEVICE_INSPECTION"
 say "UID=$(id -u)"
@@ -50,12 +52,20 @@ fi
 if [ -f "$S/oneios_switch.sh" ]; then
     sw=$(sha256sum "$S/oneios_switch.sh" | cut -d' ' -f1)
     say "SWITCHER_SHA256=$sw"
-    [ "$sw" = d0a0455bcb0c8bfe313011bd224d4e1ad5b4b6e3172ab474abb2fd61eb585644 ] || bad SWITCHER_NOT_INSTALLED_CONTROL
+    case "$sw" in
+        d0a0455bcb0c8bfe313011bd224d4e1ad5b4b6e3172ab474abb2fd61eb585644) say SWITCHER_VARIANT=CONTROL_A_BASE ;;
+        e9f5d0095db6bc72263b613094b5aed193a5e32d3e95b820b1983c0efdbb6973) say SWITCHER_VARIANT=CONTROL_A_CORRECTED ;;
+        *) bad SWITCHER_NOT_APPROVED_CONTROL_A ;;
+    esac
 fi
 if [ -f "$S/oneios_return.sh" ]; then
     ret=$(sha256sum "$S/oneios_return.sh" | cut -d' ' -f1)
     say "RETURN_SHA256=$ret"
-    [ "$ret" = 34917de6f7a1186dc3aa7ffff8a032e296ca5d667137e29b192bff51000b2094 ] || bad RETURN_NOT_INSTALLED_CONTROL
+    case "$ret" in
+        34917de6f7a1186dc3aa7ffff8a032e296ca5d667137e29b192bff51000b2094) say RETURN_VARIANT=CONTROL_A_BASE ;;
+        b41568494187379611195ef3042d7abcdd6dbf9d6952d454d8cdc75acc5d5b22) say RETURN_VARIANT=CONTROL_A_CORRECTED ;;
+        *) bad RETURN_NOT_APPROVED_CONTROL_A ;;
+    esac
 fi
 [ -f "$S/oneios-watchdog" ] || bad WATCHDOG_BINARY_MISSING
 [ -f "$S/watchdog.qualification" ] || bad WATCHDOG_QUALIFICATION_MISSING
@@ -72,11 +82,24 @@ for base in /dev/cpuctl /sys/fs/cgroup; do
     done
 done
 
+# BEGIN READINESS_THERMAL_CLASSIFY
 if [ -f "$S/thermal.guard.manifest" ]; then
-    say "THERMAL_GUARD_BOOT_FIELD=$(awk 'NR==1 {print $2}' "$S/thermal.guard.manifest" 2>/dev/null || echo UNKNOWN)"
+    thermal_boot=$(awk 'NR==1 {print $2}' "$S/thermal.guard.manifest" 2>/dev/null || echo UNKNOWN)
+    current_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo UNKNOWN)
+    control_boot=$(cat "$S/control/boot" 2>/dev/null || echo UNKNOWN)
+    say "THERMAL_GUARD_BOOT_FIELD=$thermal_boot"
     say "THERMAL_GUARD_ZONE_COUNT=$(awk 'NR==1 {print $3}' "$S/thermal.guard.manifest" 2>/dev/null || echo UNKNOWN)"
-    [ "$(awk 'NR==1 {print $2}' "$S/thermal.guard.manifest" 2>/dev/null)" = "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ] || bad THERMAL_GUARD_NOT_CURRENT_BOOT
+    if [ "$thermal_boot" = "$current_boot" ]; then
+        say "THERMAL_GUARD_CURRENT_BOOT=YES"
+    elif [ "$control_boot" != UNKNOWN ] && [ "$thermal_boot" = "$control_boot" ] && [ "$control_boot" != "$current_boot" ] &&
+         [ -z "$(pidof xnuhost oneios-stock-session 2>/dev/null || true)" ]; then
+        expected THERMAL_MANIFEST_STALE_EXPECTED_REFRESH
+        say "THERMAL_GUARD_STALE_EXPECTED=YES"
+    else
+        bad THERMAL_GUARD_NOT_CURRENT_BOOT
+    fi
 fi
+# END READINESS_THERMAL_CLASSIFY
 if [ -f "$S/watchdog.qualification" ]; then
     say "WATCHDOG_QUALIFICATION=$(stat -c '%u:%a' "$S/watchdog.qualification" 2>/dev/null || echo UNKNOWN) SHA256=$(sha256sum "$S/watchdog.qualification" 2>/dev/null | cut -d' ' -f1 || echo UNKNOWN)"
 fi
@@ -200,13 +223,35 @@ say "PERF_PROFILE=$perf"
 [ "$edge:$own:$cpu" = 0:1:default ] || bad EDGE_PROFILE_MISMATCH
 [ "$stock" = ui-v1 ] && [ "$duration" = 180 ] && [ "$perf" = frame ] || bad EDGE_STOCK_CONTRACT_MISMATCH
 
-# A helper-exit return is not a normal deadline qualification. It is retained
-# as an unqualified prior event until a separately authorized recovery session.
+# BEGIN READINESS_RETURN_CLASSIFY
+# A reboot return is not automatically a helper failure. A deadline reason is
+# retained as deadline evidence, but it is not promoted to strict recovery
+# qualification. Only an unrecognized reboot reason is an unexpected blocker.
+deadline_evidence=0
+generation_bound=0
 if [ -f "$S/return.outcome" ]; then
     outcome=$(cat "$S/return.outcome" 2>/dev/null || :)
     say "PRIOR_RETURN_OUTCOME=$outcome"
     case "$outcome" in
-        reboot-*) bad PRIOR_RETURN_HELPER_EXIT_NOT_NORMAL_DEADLINE ;;
+        *"generation="*"boot="*) generation_bound=1 ;;
+    esac
+    case "$outcome" in
+        *"reason=framework deadline reached"*|*"framework deadline reached"*)
+            deadline_evidence=1 ;;
+    esac
+    case "$outcome" in
+        reboot-*)
+            if [ "$deadline_evidence" = 1 ]; then
+                say "PRIOR_RETURN_DEADLINE=EVIDENCE_PRESENT"
+                say "PRIOR_RETURN_GENERATION_BOUND=$generation_bound"
+                if [ "$generation_bound" = 1 ]; then
+                    say "PRIOR_RETURN_STRICT_RECOVERY=NO_NOT_INDEPENDENTLY_QUALIFIED"
+                else
+                    say "PRIOR_RETURN_STRICT_RECOVERY=NO_HISTORICAL_OR_NOT_GENERATION_BOUND"
+                fi
+            else
+                bad PRIOR_RETURN_NOT_DEADLINE_AUTO_RETURN
+            fi ;;
         inplace*) ;;
         *) bad PRIOR_RETURN_UNRECOGNIZED ;;
     esac
@@ -215,23 +260,30 @@ else
 fi
 if [ -f "$S/return.log" ] && grep -q 'a framework recovery helper exited' "$S/return.log" 2>/dev/null; then
     say "PRIOR_RETURN_HELPER_EXIT=EVIDENCE_PRESENT"
-    bad PRIOR_RETURN_HELPER_EXIT_EVIDENCE
+    [ "$deadline_evidence" = 1 ] || bad PRIOR_RETURN_HELPER_EXIT_EVIDENCE
 else
     say "PRIOR_RETURN_HELPER_EXIT=EVIDENCE_NOT_FOUND"
 fi
+# END READINESS_RETURN_CLASSIFY
 say "RECOVERY_QUALIFIED=NO"
 say "RECOVERY_QUALIFICATION=NOT_ESTABLISHED_PENDING_SEPARATELY_AUTHORIZED_RETURN"
 
 say "CANDIDATE_PACKAGE=out/release/oneios-runtime-0.0.0-r6-arm64.tar.zst"
 say "CANDIDATE_PACKAGE_SHA256=d35394bb5630b4948ec68f6ee5485d6a7d254488382646774970ca0201142d04"
 say "CANDIDATE_SELECTOR=OFF_OR_CANDIDATE_SWITCH_ON"
-if [ "$ok" = 1 ]; then
+if [ "$ok" = 1 ] && [ -z "$expected_block" ]; then
     say "READINESS=PASS"
     say "RUNTIME_ONLY_PREFLIGHT=PASS_NO_LIVE_AUTHORIZATION"
     say "PROCEED=YES_ONLY_AFTER_OWNER_AUTHORIZATION"
+elif [ "$ok" = 1 ]; then
+    say "READINESS=READY_FOR_EXPECTED_REFRESH"
+    say "EXPECTED_BLOCKERS=$expected_block"
+    say "RUNTIME_ONLY_PREFLIGHT=PASS_EXPECTED_REFRESH_ONLY"
+    say "PROCEED=YES_ONLY_FOR_CONTROL_A_REFRESH_AFTER_OWNER_AUTHORIZATION"
 else
     say "READINESS=BLOCKED"
     say "BLOCKERS=$block"
+    [ -z "$expected_block" ] || say "EXPECTED_BLOCKERS=$expected_block"
     say "PROCEED=NO"
 fi
 [ "$ok" = 1 ]

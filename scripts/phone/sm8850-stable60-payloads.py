@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Build corrected A/B/C payloads from the reviewed physical variants.
+
+A is the exported installed control with only the reviewed recovery/collector
+overlay. B/C are the existing R6 mixed-native payloads with the same overlay.
+Native pins, selector placement, kernel, GPU addon, trustcache, guest image
+and thermal/CPU policy are not changed.
+"""
+from __future__ import annotations
+import argparse
+import hashlib
+import importlib.util
+import json
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+CONTROL = Path("/mnt/c/Users/Pwcca/Documents/oneios-physical-control")
+APP = ROOT / "app/switcher/assets"
+R6_SCRIPT = ROOT / "scripts/phone/sm8850-r6-candidate-receipt.py"
+A_PREPARE = ROOT / "scripts/phone/sm8850-stable60-a-prepare.sh"
+STAGE = ROOT / "scripts/phone/framework-stage.sh"
+BOOTSTRAP = ROOT / "scripts/phone/sm8850-r6-candidate-bootstrap.sh"
+A_SMOKE = ROOT / "scripts/phone/sm8850-stable60-a-smoke.sh"
+A_COLLECT = ROOT / "scripts/phone/sm8850-stable60-a-collect.sh"
+PACKAGE = ROOT / "out/release/oneios-runtime-0.0.0-r6-arm64.tar.zst"
+PACKAGE_SHA = "d35394bb5630b4948ec68f6ee5485d6a7d254488382646774970ca0201142d04"
+BASE_SWITCH_SHA = "d0a0455bcb0c8bfe313011bd224d4e1ad5b4b6e3172ab474abb2fd61eb585644"
+BASE_RETURN_SHA = "34917de6f7a1186dc3aa7ffff8a032e296ca5d667137e29b192bff51000b2094"
+CORRECTED_SWITCH_SHA = "cc637fb407eee175edb3190ac77752f7e370c0bfefb8c62f6e150c6dbb2d6d77"
+CORRECTED_RETURN_SHA = "b41568494187379611195ef3042d7abcdd6dbf9d6952d454d8cdc75acc5d5b22"
+CONTROL_SIX = {
+    "xnuhost": "aa338c9dad2384fb488626507f247c53b947c457623d9a4e4f172952682588c1",
+    "oneios-stock-session": "7263a4cf54157b0b12d8d622c5ba6f8d424ddea97e9888b6e6c34d15b16086de",
+    "oneios-display": "b670ddbc1d9fbcb02fe40e74553cff4ac73d939ea9cb64bbe9e4528a0f07a24c",
+    "oneios-display.dex": "5a6d169ead908afbf98874b5b6ae4932c1c820c5bead0216533490057eddb479",
+    "liboneios-display.so": "62728b9cbcbb1b16c7154abea4d90df3febb454bc4263c71afb10b523ba790c6",
+    "thermalctl": "527a81c056f304e0e0b462cf008c3ab791f10acd5b8a7ada9b67df7b1c56208f",
+}
+ORDER = ("xnuhost", "oneios-stock-session", "oneios-display", "oneios-display.dex",
+         "liboneios-display.so", "thermalctl")
+
+
+def sha(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_manifest(path: Path, names):
+    path.write_text("".join(f"{sha(path.parent / n)}  {n}\n" for n in names))
+
+
+def write_payload(path: Path):
+    files = sorted(p for p in path.rglob("*") if p.is_file() and p.name not in ("payload.sha256", "review.sha256"))
+    path.joinpath("payload.sha256").write_text(
+        "".join(f"{sha(p)}  {p.relative_to(path).as_posix()}\n" for p in files))
+    files = sorted(p for p in path.rglob("*") if p.is_file() and p.name != "review.sha256")
+    path.joinpath("review.sha256").write_text(
+        "".join(f"{sha(p)}  {p.relative_to(path).as_posix()}\n" for p in files))
+
+
+def load_r6():
+    spec = importlib.util.spec_from_file_location("r6_receipt", R6_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def verify_corrected_source():
+    if sha(APP / "oneios_switch.sh") != CORRECTED_SWITCH_SHA:
+        raise SystemExit("corrected switch hash changed")
+    if sha(APP / "oneios_return.sh") != CORRECTED_RETURN_SHA:
+        raise SystemExit("corrected return hash changed")
+    if sha(CONTROL / "oneios_switch.sh") != BASE_SWITCH_SHA:
+        raise SystemExit("exported control switch hash changed")
+    if sha(CONTROL / "oneios_return.sh") != BASE_RETURN_SHA:
+        raise SystemExit("exported control return hash changed")
+    if not PACKAGE.is_file() or sha(PACKAGE) != PACKAGE_SHA:
+        raise SystemExit("R6 package hash changed")
+
+
+def apply_switch_overlay(base: str) -> str:
+    """Apply only the reviewed corrections to an installed/R6 switch.
+
+    The canonical tree also contains newer, unrelated admission and DEX pins.
+    Extracting the correction blocks from it and splicing them into the exact
+    reviewed base avoids importing any of those changes.
+    """
+    source = (APP / "oneios_switch.sh").read_text()
+    header = "#   oneios_switch.sh --sf-present TOK GEN (internal) records bounded SurfaceFlinger latency rows\n"
+    header_anchor = "#   oneios_switch.sh --usb-watch (internal) keeps adb on the USB gadget through the session\n"
+    start = source.index("            # The deadline itself")
+    end = source.index('        fi\n        publish_return_request "$why"', start)
+    new_elapsed = source[start:end]
+    old_elapsed = (
+        "            mode=$(cat \"$CTL/framework.mode\" 2>/dev/null)\n"
+        "            if [ \"$mode\" = run ]; then\n"
+        "                guest_pid=$(cat \"$CTL/xnuhost.pid\" 2>/dev/null)\n"
+        "                guest_ns=$(cat \"$CTL/mntns\" 2>/dev/null)\n"
+        "                [ -n \"$guest_ns\" ] && [ \"$(readlink \"$P/$guest_pid/ns/mnt\" 2>/dev/null)\" = \"$guest_ns\" ] || mode=\n"
+        "            fi\n"
+        "            [ -z \"$mode\" ] || printf '%s\\n' \"$why\" > \"$CTL/framework.elapsed\"\n"
+    )
+    collector_start = source.index("# Session-scoped SurfaceFlinger presentation evidence.")
+    collector_end = source.index("framework_pid_alive() {", collector_start)
+    collector = source[collector_start:collector_end]
+    dispatch_start = source.index("    --sf-present)")
+    dispatch_end = source.index("    --framework-deadline)", dispatch_start)
+    dispatch = source[dispatch_start:dispatch_end]
+    spawn_start = source.index('if [ "$FRAMEWORK" = 1 ] && [ "$FW_MODE" = run ]; then\n    sf_token=')
+    spawn_end = source.index('echo "=== [5/5]', spawn_start)
+    spawn = source[spawn_start:spawn_end]
+    for name, snippet in (("header", header_anchor), ("elapsed", old_elapsed),
+                          ("collector", "framework_pid_alive() {"),
+                          ("dispatch", "    --framework-deadline)"),
+                          ("spawn", 'echo "=== [5/5]')):
+        if base.count(snippet) != 1:
+            raise SystemExit(f"overlay base anchor count is not one: {name}")
+    out = base.replace(header_anchor, header_anchor + header, 1)
+    out = out.replace(old_elapsed, new_elapsed, 1)
+    out = out.replace("framework_pid_alive() {", collector + "framework_pid_alive() {", 1)
+    out = out.replace("    --framework-deadline)", dispatch + "    --framework-deadline)", 1)
+    out = out.replace('echo "=== [5/5]', spawn + 'echo "=== [5/5]', 1)
+    if out.count("--sf-present") != 3:
+        raise SystemExit("overlay collector/dispatch/header count is not exactly three")
+    if out.count("sf_present_collector()") != 1:
+        raise SystemExit("overlay collector body changed")
+    return out
+
+
+def corrected_a(out: Path, r6) -> dict:
+    out.mkdir(parents=True, exist_ok=False)
+    base_switch = (CONTROL / "oneios_switch.sh").read_text()
+    corrected_switch = apply_switch_overlay(base_switch)
+    (out / "oneios_switch.sh").write_text(corrected_switch)
+    shutil.copyfile(APP / "oneios_return.sh", out / "oneios_return.sh")
+    shutil.copyfile(A_PREPARE, out / "prepare.sh")
+    shutil.copyfile(STAGE, out / "stage.sh")
+    shutil.copyfile(BOOTSTRAP, out / "bootstrap.sh")
+    shutil.copyfile(A_SMOKE, out / "smoke.sh")
+    shutil.copyfile(A_COLLECT, out / "collect.sh")
+    for name in ("prepare.sh", "stage.sh", "bootstrap.sh", "smoke.sh", "collect.sh", "oneios_switch.sh", "oneios_return.sh"):
+        (out / name).chmod(0o700)
+    corrected_switch_sha = sha(out / "oneios_switch.sh")
+    corrected_return_sha = sha(out / "oneios_return.sh")
+    (out / "expected-scripts.sha256").write_text(
+        f"{corrected_switch_sha}  oneios_switch.sh\n"
+        f"{corrected_return_sha}  oneios_return.sh\n")
+    (out / "previous-switch.sha256").write_text(f"{BASE_SWITCH_SHA}  oneios_switch.sh\n")
+    (out / "previous-return.sha256").write_text(f"{BASE_RETURN_SHA}  oneios_return.sh\n")
+    (out / "control-image.sha256").write_text(
+        "4cd9133d90fa77ef0eecdc4950fc05767d010628147f9cd698a3f6ba33ef558b  image/kernel.kc\n"
+        "1972a69b91a74556eaa004b646f19118d9fd4f15c256e207c749eca12f70347c  image/kernel.kc.gpuaddon\n"
+        "cb2f306ab80cc12fbdbbdd14672367040600aacf5aeade7965ee04e781f6de88  image/kernel.kc.trustcache\n")
+    pins = r6.startup_pins((CONTROL / "oneios_switch.sh").read_text())
+    corrected_pins = r6.startup_pins((out / "oneios_switch.sh").read_text())
+    if corrected_pins != pins or r6.panel_pin((out / "oneios_switch.sh").read_text()) != r6.panel_pin((CONTROL / "oneios_switch.sh").read_text()):
+        raise SystemExit("A switch does not preserve the installed admission pins")
+    admission = {
+        "variant": "A",
+        "status": "CORRECTED_RECOVERY_OVERLAY_NOT_INSTALLED",
+        "native": CONTROL_SIX,
+        "native_unchanged": True,
+        "base_switch_sha256": BASE_SWITCH_SHA,
+        "base_return_sha256": BASE_RETURN_SHA,
+        "corrected_switch_sha256": corrected_switch_sha,
+        "corrected_return_sha256": corrected_return_sha,
+        "overlay": ["atomic_generation_bound_return_receipt", "framework_elapsed_deadline", "sf_present_collector"],
+        "policy": {"profile": "stock-ui-v1", "perf": "frame", "duration": 180, "edge_spill": 0, "own_presence": 1, "cpu": "default"},
+        "rollback": ["oneios_switch.sh", "oneios_return.sh", "runtime", "thermal.guard.manifest"],
+    }
+    (out / "admission.json").write_text(json.dumps(admission, indent=2, sort_keys=True) + "\n")
+    write_payload(out)
+    return admission
+
+
+def corrected_r6(out: Path, selector: str, r6) -> dict:
+    tmp = Path(tempfile.mkdtemp(prefix=f"r6-{selector}-"))
+    try:
+        subprocess.run([
+            "python3", str(R6_SCRIPT), "--runtime-package", str(PACKAGE),
+            "--output", str(tmp / "payload"), "--selector", selector, "--payload",
+        ], cwd=ROOT, check=True, capture_output=True, text=True)
+        generated = tmp / "payload"
+        base = (CONTROL / "oneios_switch.sh").read_text()
+        control_return = CONTROL / "oneios_return.sh"
+        info = r6.verify_base(base, control_return)
+        (tmp / "extract").mkdir()
+        package = r6.extract_package(PACKAGE, tmp / "extract")
+        r6_six = package["six"]
+        candidate = {name: (r6_six[name] if name in r6.REPLACE else CONTROL_SIX[name]) for name in ORDER}
+        corrected_switch = apply_switch_overlay(r6.make_switch(base, info["startup"], candidate, selector))
+        corrected_return = (APP / "oneios_return.sh").read_text()
+        (generated / "oneios_switch.sh").write_text(corrected_switch)
+        (generated / "oneios_return.sh").write_text(corrected_return)
+        (generated / "oneios_switch.sh").chmod(0o700)
+        (generated / "oneios_return.sh").chmod(0o700)
+        # Verify the generated startup pins and Edge panel pin are unchanged
+        # from the reviewed R6 candidate, not the canonical tree.
+        expected_startup = dict(info["startup"])
+        for name in ("xnuhost", "oneios-stock-session"):
+            expected_startup[name] = candidate[name]
+        if r6.startup_pins(corrected_switch) != expected_startup:
+            raise SystemExit("B/C switch changed an admission pin")
+        if r6.panel_pin(corrected_switch) != r6.panel_pin(base):
+            raise SystemExit("B/C switch changed the Edge panel pin")
+        if corrected_switch.count("ONEIOS_GPU_BLOB_PREP=1" if selector == "on" else "ONEIOS_GPU_BLOB_PREP=0") != 1:
+            raise SystemExit("B/C selector placement changed")
+        receipt_path = generated / "candidate-admission.json"
+        receipt = json.loads(receipt_path.read_text())
+        receipt["candidate"]["switch_sha256"] = sha(generated / "oneios_switch.sh")
+        receipt["candidate"]["return_sha256"] = sha(generated / "oneios_return.sh")
+        receipt["candidate"]["recovery_overlay"] = {
+            "status": "APPLIED",
+            "base_switch_sha256": BASE_SWITCH_SHA,
+            "corrected_switch_sha256": sha(generated / "oneios_switch.sh"),
+            "corrected_return_sha256": sha(generated / "oneios_return.sh"),
+            "corrections": ["atomic_generation_bound_return_receipt", "framework_elapsed_deadline", "sf_present_collector"],
+        }
+        receipt["candidate"]["native_changed"] = ["xnuhost", "oneios-stock-session"]
+        receipt["candidate"]["preserved"] = list(r6.PRESERVE)
+        receipt["candidate"]["selector"] = "ON" if selector == "on" else "OFF"
+        receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        # Refresh both manifests after replacing the two scripts and receipt.
+        write_payload(generated)
+        if out.exists():
+            raise SystemExit(f"output exists: {out}")
+        shutil.copytree(generated, out)
+        return receipt
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--output", type=Path, required=True)
+    args = ap.parse_args()
+    verify_corrected_source()
+    r6 = load_r6()
+    args.output.mkdir(parents=True, exist_ok=False)
+    a = corrected_a(args.output / "A", r6)
+    b = corrected_r6(args.output / "B", "off", r6)
+    c = corrected_r6(args.output / "C", "on", r6)
+    a_hash = sha(args.output / "A" / "oneios_switch.sh")
+    b_hash = sha(args.output / "B" / "oneios_switch.sh")
+    c_hash = sha(args.output / "C" / "oneios_switch.sh")
+    b_native = (args.output / "B" / "native.sha256").read_text()
+    c_native = (args.output / "C" / "native.sha256").read_text()
+    b_previous = (args.output / "B" / "previous-native.sha256").read_text()
+    c_previous = (args.output / "C" / "previous-native.sha256").read_text()
+    if b_native != c_native or b_previous != c_previous:
+        raise SystemExit("B/C native manifests differ")
+    if b_hash == c_hash:
+        raise SystemExit("B/C switches are not selector-distinct")
+    summary = {
+        "schema": 1,
+        "package": {"path": str(PACKAGE), "sha256": PACKAGE_SHA},
+        "A": {"switch": a_hash, "return": a["corrected_return_sha256"], "admission": a},
+        "B": {"switch": b_hash, "return": b["candidate"]["return_sha256"], "selector": "OFF", "native_sha256": hashlib.sha256(b_native.encode()).hexdigest()},
+        "C": {"switch": c_hash, "return": c["candidate"]["return_sha256"], "selector": "ON", "native_sha256": hashlib.sha256(c_native.encode()).hexdigest()},
+    }
+    (args.output / "payloads-summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    root_names = []
+    for variant in ("A", "B", "C"):
+        for name in ("payload.sha256", "review.sha256", "oneios_switch.sh", "oneios_return.sh"):
+            root_names.append(f"{variant}/{name}")
+    (args.output / "payloads.sha256").write_text(
+        "".join(f"{sha(args.output / rel)}  {rel}\n" for rel in root_names))
+    for variant in ("A", "B", "C"):
+        print(f"{variant}_PAYLOAD={args.output / variant}")
+        print(f"{variant}_SWITCH_SHA256={summary[variant]['switch']}")
+        print(f"{variant}_REVIEW_SHA256={sha(args.output / variant / 'review.sha256')}")
+    print(f"CORRECTED_PAYLOADS={args.output}")
+
+
+if __name__ == "__main__":
+    main()

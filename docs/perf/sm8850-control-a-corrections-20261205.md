@@ -236,6 +236,9 @@ scripts have a reviewed payload, recovery is requalified, and the owner approves
 the staging/session sequence. Do not reuse the old R6 ON switch as evidence
 for the new receipt/collector.
 
+Deployable corrected A/B/C payloads, exact hashes and the next recovery transaction are in
+`docs/perf/sm8850-corrected-payloads-20261205.md`.
+
 ## 6. Corrected source hashes
 
 - `app/switcher/assets/oneios_switch.sh`: `cc637fb407eee175edb3190ac77752f7e370c0bfefb8c62f6e150c6dbb2d6d77`
