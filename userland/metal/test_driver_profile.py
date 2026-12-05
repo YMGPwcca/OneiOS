@@ -1,5 +1,7 @@
 import hashlib
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -16,6 +18,70 @@ FRONTEND = '''  dispatch_source_t source=dispatch_source_create(DISPATCH_SOURCE_
 
 
 class Profiles(unittest.TestCase):
+    def _stage_fixture(self, root):
+        overlay = root / 'overlay'
+        overlay.mkdir()
+        here = Path(__file__).resolve().parent / 'rt-overlay'
+        for name in ('overlays.sha256', '0031-schedule-after-vk-queue-submit.patch',
+                     '0032-a8unorm-fetch-no-double-swizzle.patch',
+                     '0033-tests-scheduled-after-submit.patch', '0034-a8-cache-test.patch'):
+            shutil.copy2(here / name, overlay / name)
+        src = root / 'src'
+        (src / 'userland' / 'metal' / 'rt' / 'patches').mkdir(parents=True)
+        (src / 'userland' / 'metal' / 'rt' / 'patches' / '.keep').write_text('')
+        subprocess.run(['git', 'init', '-q', str(src)], check=True)
+        subprocess.run(['git', '-C', str(src), 'add', '.'], check=True)
+        subprocess.run(['git', '-C', str(src), '-c', 'user.name=t', '-c', 'user.email=t@t',
+                        'commit', '-qm', 'base'], check=True)
+        return overlay, src
+
+    def test_staging_uses_every_manifest_name(self):
+        root = Path(tempfile.mkdtemp())
+        try:
+            overlay, src = self._stage_fixture(root)
+            stage = Path(__file__).resolve().parent / 'rt-overlay' / 'stage.sh'
+            out = subprocess.run(['bash', str(stage), str(src), str(overlay)],
+                                 check=True, text=True, capture_output=True)
+            names = out.stdout.split()
+            self.assertEqual(len(names), 4)
+            for name in names:
+                self.assertEqual((src / 'userland' / 'metal' / 'rt' / 'patches' / name).read_bytes(),
+                                 (overlay / name).read_bytes())
+            status = subprocess.run(['git', '-C', str(src), 'status', '--porcelain'],
+                                    check=True, text=True, capture_output=True).stdout
+            self.assertEqual(len([l for l in status.splitlines() if l.startswith('?? ')]), 4)
+        finally:
+            shutil.rmtree(root)
+
+    def test_staging_refuses_an_unmanifested_patch(self):
+        root = Path(tempfile.mkdtemp())
+        try:
+            overlay, src = self._stage_fixture(root)
+            (overlay / '0099-extra.patch').write_text('not in the manifest')
+            with self.assertRaises(subprocess.CalledProcessError):
+                subprocess.run(['bash', str(Path(__file__).resolve().parent / 'rt-overlay' / 'stage.sh'),
+                                str(src), str(overlay)], check=True, text=True, capture_output=True)
+        finally:
+            shutil.rmtree(root)
+
+    def test_staging_refuses_a_missing_digest_entry(self):
+        root = Path(tempfile.mkdtemp())
+        try:
+            overlay, src = self._stage_fixture(root)
+            lines = (overlay / 'overlays.sha256').read_text().splitlines()
+            (overlay / 'overlays.sha256').write_text('\n'.join(lines[:-1]) + '\n')
+            with self.assertRaises(subprocess.CalledProcessError):
+                subprocess.run(['bash', str(Path(__file__).resolve().parent / 'rt-overlay' / 'stage.sh'),
+                                str(src), str(overlay)], check=True, text=True, capture_output=True)
+        finally:
+            shutil.rmtree(root)
+
+    def test_manifest_has_the_four_current_overlays(self):
+        here = Path(__file__).resolve().parent / 'rt-overlay'
+        names = [line.split()[1] for line in (here / 'overlays.sha256').read_text().splitlines()
+                 if line and not line.startswith('#')]
+        self.assertEqual(len(names), 4)
+        self.assertEqual(names, list(RT_PATCHES))
     def test_patch_list(self):
         self.assertEqual(patch_names('baseline'), ())
         self.assertEqual(patch_names('sm8850-interactive'), SHADER_PATCHES)

@@ -434,20 +434,14 @@ rt_build() {
   # 2308 -> 2309 on this pin). The fetched tree stays pristine except for
   # these copies; the build applies patches/*.patch in name order, after 0021.
   # One manifest is the single source of the overlay names, digests and the resulting
-  # runtime id; the shell and driver_profile.py both read it.
+  # runtime id; the shell, stage.sh and driver_profile.py all read it. stage.sh has
+  # no fixed count: it validates and copies exactly the manifest's set.
   rt_overlay_dir=$ROOT/userland/metal/rt-overlay
   rt_overlay_manifest=$rt_overlay_dir/overlays.sha256
   rt_runtime_id=$(sed -n 's/^# runtime-id=//p' "$rt_overlay_manifest")
   test -n "$rt_runtime_id"
-  ( cd "$rt_overlay_dir" && sha256sum -c overlays.sha256 )
+  bash "$rt_overlay_dir/stage.sh" "$src"
   rt_names=$(awk '!/^#/ && NF {print $2}' "$rt_overlay_manifest")
-  test "$(printf '%s\n' $rt_names | wc -l)" = 2
-  for rt_overlay_name in $rt_names; do
-    test ! -e "$src/userland/metal/rt/patches/$rt_overlay_name"
-    cp "$rt_overlay_dir/$rt_overlay_name" "$src/userland/metal/rt/patches/$rt_overlay_name"
-  done
-  rt_expected=$(for rt_overlay_name in $rt_names; do echo "userland/metal/rt/patches/$rt_overlay_name"; done | sort)
-  test "$(git -C "$src" status --porcelain --untracked-files=all | sed -n 's/^?? //p' | sort)" = "$rt_expected"
   refs=$src/external
   mkdir "$refs"
   # The RT script creates a worktree and fetches into the translator repo.
