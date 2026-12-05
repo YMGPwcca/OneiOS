@@ -54,6 +54,12 @@ def main() -> int:
     s = s.replace("THV_SWITCH_SHA256", "THV_SWITCH_SHA256")
     p.write_text(s)
 
+    p = out / "bootstrap.sh"
+    s = p.read_text()
+    s = s.replace("while read -r hash path; do",
+                  "cp -p \"$src/payload.sha256\" \"$tmp/payload.sha256\"\nwhile read -r hash path; do", 1)
+    p.write_text(s)
+
     p = out / "oneios_switch.sh"
     s = p.read_text()
     if s.count(OLD_OWNER) < 2:

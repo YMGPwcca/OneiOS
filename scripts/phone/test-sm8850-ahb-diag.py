@@ -35,6 +35,7 @@ class AhbDiagnostic(unittest.TestCase):
     def test_bootstrap_copies_and_verifies_manifest(self):
         text = BOOTSTRAP.read_text()
         self.assertIn("payload.sha256", text)
+        self.assertIn('cp -p "$src/payload.sha256" "$tmp/payload.sha256"', text)
         self.assertIn("sha256sum -c", text)
         self.assertIn("chmod 700", text)
         self.assertIn("chmod 600", text)

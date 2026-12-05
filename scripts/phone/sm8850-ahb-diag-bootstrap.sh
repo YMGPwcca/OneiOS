@@ -11,6 +11,7 @@ test -f "$src/payload.sha256"
 tmp=$(mktemp -d /data/adb/oneios-ahb-diag.XXXXXXXX) || exit 2
 chmod 700 "$tmp"
 trap 'echo "AHB_DIAG_DIR=$tmp"' EXIT
+cp -p "$src/payload.sha256" "$tmp/payload.sha256"
 while read -r hash path; do
     case "$path" in ''|/*|*..*) exit 2 ;; esac
     mkdir -p "$tmp/${path%/*}" 2>/dev/null || true

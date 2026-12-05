@@ -130,6 +130,8 @@ def main() -> int:
 
     p = out / "bootstrap.sh"
     s = p.read_text()
+    s = s.replace("while read -r hash path; do",
+                  "cp -p \"$src/payload.sha256\" \"$tmp/payload.sha256\"\nwhile read -r hash path; do", 1)
     old = "native/xnuhost native/oneios-stock-session native/oneios-display native/liboneios-display.so; do"
     if old not in s:
         raise SystemExit("bootstrap chmod anchor missing")
