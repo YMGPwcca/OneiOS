@@ -17,8 +17,8 @@ default-branch change was performed.
 | Runtime package | `d35394bb5630b4948ec68f6ee5485d6a7d254488382646774970ca0201142d04` |
 | OneOS gitlink | `c9580d98040555d50cc3b805fbf870503b39a79f` |
 
-R7's correct source branch is local `r7/candidate-readiness`, based on
-`fed98c2d`; its published revision is reported in the handoff.
+R7's corrected source branch is published as `r7/candidate-readiness` at
+`aa1c345e3f81a089b060ffc50379d8b37bfa75e2` (based on `fed98c2d`).
 
 ## Actual installed control (read-only export)
 
