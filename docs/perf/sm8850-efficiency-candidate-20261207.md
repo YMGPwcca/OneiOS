@@ -132,8 +132,8 @@ prepare transaction. The EFF payload records the actual installed base
 
 ## Local verification
 
-- `python3 scripts/phone/test-sm8850-stable60-payloads.py`: 7 tests PASS,
-  including the actual prepare transaction fixture for EFF, exact final
+- `python3 scripts/phone/test-sm8850-stable60-payloads.py`: 8 tests PASS,
+  including the actual prepare transaction fixture for EFF, the CPU-only-to-EFF previous-state transaction, exact final
   display/owner/xnuhost bytes, preserved DEX/thermal bytes, and EFF-only stage
   selection.
 - `cc ... test_sm8850_thermal_controller.c ...`: `THERMAL_CONTROLLER=PASS

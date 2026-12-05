@@ -311,6 +311,54 @@ class APrepare(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_efficiency_prepare_accepts_cpu_only_previous_state(self):
+        root = Path(tempfile.mkdtemp(prefix="eff-after-cpu-fixture-"))
+        try:
+            stage, incoming, native = self.fixture(root, "EFF")
+            owner_new = sha(incoming / "native/oneios-stock-session")
+            xnu_new = sha(incoming / "native/xnuhost")
+            disp_new = sha(incoming / "native/oneios-display")
+            lib_new = sha(incoming / "native/liboneios-display.so")
+            # The CPU-only candidate changed the owner; it did not change the
+            # old xnuhost or display pair.
+            shutil.copyfile(incoming / "native/oneios-stock-session",
+                            stage / "runtime/bin/oneios-stock-session")
+            (stage / "runtime/bin/oneios-stock-session").chmod(0o700)
+            fake = root / "fakebin"
+            env = dict(os.environ)
+            env.update({
+                "TEST_ROOT": str(root), "ONEIOS_TEST_STAGE": str(stage),
+                "ONEIOS_TEST_UID": str(os.getuid()), "ONEIOS_TEST_SHELL": "/bin/sh",
+                "PATH": str(fake) + ":" + env["PATH"],
+                "ONEIOS_TEST_CONTROL_KERNEL": sha(stage / "image/kernel.kc"),
+                "ONEIOS_TEST_CONTROL_ADDON": sha(stage / "image/kernel.kc.gpuaddon"),
+                "ONEIOS_TEST_CONTROL_TRUSTCACHE": sha(stage / "image/kernel.kc.trustcache"),
+                "ONEIOS_TEST_CONTROL_XNUHOST": native["xnuhost"],
+                "ONEIOS_TEST_CONTROL_OWNER": owner_new,
+                "ONEIOS_TEST_CANDIDATE_OWNER_HASH": owner_new,
+                "ONEIOS_TEST_CANDIDATE_XNUHOST_HASH": xnu_new,
+                "ONEIOS_TEST_CANDIDATE_DISPLAY_HASH": disp_new,
+                "ONEIOS_TEST_CANDIDATE_LIB_HASH": lib_new,
+                "ONEIOS_TEST_CONTROL_DISPLAY": native["oneios-display"],
+                "ONEIOS_TEST_CONTROL_DEX": native["oneios-display.dex"],
+                "ONEIOS_TEST_CONTROL_LIB": native["liboneios-display.so"],
+                "ONEIOS_TEST_CONTROL_THERMAL": native["thermalctl"],
+                "ONEIOS_TEST_PREVIOUS_SWITCH": sha(stage / "oneios_switch.sh"),
+                "ONEIOS_TEST_PREVIOUS_RETURN": sha(stage / "oneios_return.sh"),
+            })
+            result = subprocess.run(["/bin/sh", str(incoming / "prepare.sh")], env=env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(0, result.returncode, (result.stdout, result.stderr))
+            self.assertIn("EFF_CANDIDATE=PREPARED_TWO_FILE_CPU_AND_XNUHOST", result.stdout)
+            self.assertEqual(owner_new, sha(stage / "runtime/bin/oneios-stock-session"))
+            self.assertEqual(xnu_new, sha(stage / "runtime/bin/xnuhost"))
+            self.assertEqual(disp_new, sha(stage / "runtime/bin/oneios-display"))
+            self.assertEqual(lib_new, sha(stage / "runtime/bin/liboneios-display.so"))
+            self.assertEqual(native["oneios-display.dex"], sha(stage / "runtime/bin/oneios-display.dex"))
+            self.assertEqual(native["thermalctl"], sha(stage / "runtime/bin/thermalctl"))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
     def test_cpu_prepare_replaces_only_the_owner_and_preserves_five_native(self):
         root = Path(tempfile.mkdtemp(prefix="cpu-fixture-"))
         try:
