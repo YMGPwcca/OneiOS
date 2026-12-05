@@ -41,6 +41,7 @@ def main() -> int:
 
     p = out / "prepare.sh"
     s = p.read_text()
+    s = s.replace("e9f5d0095db6bc72263b613094b5aed193a5e32d3e95b820b1983c0efdbb6973", "72a02122adca76832c158184ba04d31442e311b4ec83eabd4086cef50d444990")
     s = s.replace("expect_owner_new=${ONEIOS_TEST_CANDIDATE_OWNER_HASH:-" + OLD_OWNER + "}",
                   "expect_owner_new=${ONEIOS_TEST_CANDIDATE_OWNER_HASH:-" + owner + "}", 1)
     s = s.replace("grep -aq 'STOCK_CPU_POLICY=interactive-v1' \"$incoming/native/oneios-stock-session\"",

@@ -9,6 +9,12 @@ PAYLOAD = ROOT / "scripts/phone/sm8850-ahb-diag-payloads.py"
 
 
 class AhbDiagnostic(unittest.TestCase):
+    def test_java_uses_handle_capable_surface(self):
+        java = (ROOT / "runtime/display/java/OneiOSDisplay.java").read_text()
+        self.assertIn("createSurfaceWithHandle", java)
+        self.assertIn("createSurface(queue, true)", java)
+        self.assertIn("createSurface(backQueue, false)", java)
+
     def test_wrapper_is_bounded_and_requires_real_presentation(self):
         text = WRAPPER.read_text()
         self.assertIn("sm8850-ahb-diag-20261207", text)

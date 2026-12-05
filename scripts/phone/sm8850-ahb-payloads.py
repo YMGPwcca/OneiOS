@@ -84,6 +84,7 @@ def main() -> int:
     # install the new dex while verifying the old EFF dex as previous state.
     p = out / "prepare.sh"
     s = p.read_text()
+    s = s.replace("e9f5d0095db6bc72263b613094b5aed193a5e32d3e95b820b1983c0efdbb6973", "72a02122adca76832c158184ba04d31442e311b4ec83eabd4086cef50d444990")
     old_def = "expect_dex=${ONEIOS_TEST_CONTROL_DEX:-" + OLD_DEX + "}"
     if old_def not in s:
         raise SystemExit("prepare dex definition anchor missing")

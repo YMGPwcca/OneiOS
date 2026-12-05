@@ -209,6 +209,17 @@ extended sRGB: components below 0 and above 1), white at 1.0, white at 2.0. What
   headroom and nits should be set from, `drivers/brightness`).
 - after it, One UI's colours, brightness and resolution as before (nothing of the display was changed).
 
+## AHB parent handle (2026-12-07)
+
+`BLASTBufferQueue.createSurface()` deliberately calls `nativeGetSurface` with
+`includeSurfaceControlHandle=false`; `ASurfaceControl_createFromWindow` needs
+that handle. The helper now uses `createSurfaceWithHandle()` for the frame
+Surface when the release provides it, retaining `createSurface()` and the
+ordinary window path as fallback. The AHB library reports requested,
+initialized, presenting and fallback states explicitly; only a completed
+SurfaceControl transaction counts as presenting. The collector recognizes the
+`OneiOS write-only frame` child layer.
+
 ## Not done
 
 - The dataspaces, `RGBA_FP16` buffers and the half-float path (2026-11-13) are host-tested only (`make test`: 110 +
