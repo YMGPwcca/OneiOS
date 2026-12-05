@@ -23,6 +23,14 @@ test "$(cat "$stage/image.ready")" = sm8850-ios27-3d-8cpu-600s
 test -f "$stage/image/kernel.kc"
 test -f "$stage/image/kernel.kc.gpuaddon"
 test -f "$stage/image/kernel.kc.trustcache"
+# The installed Edge profile is part of the control contract; do not let a
+# candidate stage silently change it.
+test "$(cat "$stage/control/framework.edge-spill" 2>/dev/null)" = 0
+test "$(cat "$stage/control/framework.own-presence" 2>/dev/null)" = 1
+test "$(cat "$stage/control/framework.cpu-profile" 2>/dev/null)" = default
+test "$(cat "$stage/control/framework.stock-profile" 2>/dev/null)" = ui-v1
+test "$(cat "$stage/control/framework.duration" 2>/dev/null)" = 180
+test "$(cat "$stage/control/framework.perf-profile" 2>/dev/null)" = frame
 test -f "$incoming/payload.sha256"
 cd "$incoming"
 sha256sum -c payload.sha256
