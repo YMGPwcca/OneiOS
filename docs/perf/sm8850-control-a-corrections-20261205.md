@@ -188,6 +188,17 @@ candidate selector block:
 | B | mixed R6 package, OFF switch `73e70872…` | `ONEIOS_GPU_BLOB_PREP=0` | runtime-only OFF |
 | C | same mixed R6 package, ON switch `93ba6ae4…` | `ONEIOS_GPU_BLOB_PREP=1` | runtime-only ON |
 
+Reproduce the B/C payloads without touching the package or device:
+
+```sh
+python3 scripts/phone/sm8850-r6-candidate-receipt.py \
+  --runtime-package out/release/oneios-runtime-0.0.0-r6-arm64.tar.zst \
+  --output out/integration/r6-b --selector off --payload
+python3 scripts/phone/sm8850-r6-candidate-receipt.py \
+  --runtime-package out/release/oneios-runtime-0.0.0-r6-arm64.tar.zst \
+  --output out/integration/r6-c --selector on --payload
+```
+
 Both B/C retain the installed `oneios-display`, Edge handoff DEX,
 `liboneios-display.so`, `thermalctl`, kernel, GPU addon, trustcache and guest.
 `refresh-stock-runtime` replaces only `xnuhost` and
