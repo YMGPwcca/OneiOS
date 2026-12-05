@@ -1102,6 +1102,45 @@ static int test_gate_resume(xh_virtio *dev, uint64_t ticket)
   return -ETIMEDOUT;
 }
 
+static void test_virtio_gpu3d_prep_reset(void)
+{
+  static xh_gpu3d b = { .capset_count = fake_capset_count, .capset_info = fake_capset_info, .capset = fake_capset,
+                        .ctx_create = fake_ctx_create, .ctx_destroy = fake_ctx_destroy, .submit = fake_submit,
+                        .submit_fence = fake_submit_fence, .create_blob = fake_create_blob,
+                        .blob_prepare = fake_blob_prepare, .blob_prep_discard = fake_blob_prep_discard,
+                        .create_blob_prepared = fake_create_blob_prepared,
+                        .map_blob = fake_map_blob, .attach = fake_attach, .unref = fake_unref, .hint = fake_hint };
+  memset(&fake, 0, sizeof fake);
+  fake_lane_arm();
+  setenv("ONEIOS_GPU_BLOB_PREP", "1", 1);
+  driver d = { .dev = xh_virtio_gpu_create_3d(0, 43, 8, 4, &b) };
+  CHECK(d.dev && driver_init(&d, 0x59, 2, GUEST_PA + 0x10000));
+  uint32_t *cmd = xh_ram(GUEST_PA + 0x30000, 4096);
+  uint32_t *resp = xh_ram(GUEST_PA + 0x31000, 24);
+  const uint32_t create[] = { 0x200, 0, 0, 0, 40, 0, 4, 6, 0x74736574 };
+  memcpy(cmd, create, sizeof create);
+  CHECK(gpu3d_send(&d, d.dev, 20, 0, 24) == 1 && resp[0] == 0x1100);
+  memset(cmd, 0, 4096);
+  cmd[0] = 0x10c; cmd[4] = 40; cmd[6] = 700; cmd[7] = 3; cmd[9] = 2;
+  cmd[10] = 0x5105; cmd[12] = 16384;
+  cmd[14] = GUEST_PA + 0x70000; cmd[16] = 0x2000;
+  cmd[18] = GUEST_PA + 0x72000; cmd[20] = 0x2000;
+  memset(resp, 0xee, 24);
+  uint16_t *used = xh_ram(d.queue_pa[0] + 0x2000, 0x1000);
+  uint16_t before = __atomic_load_n(&used[1], __ATOMIC_ACQUIRE);
+  driver_send(&d, 0, (const uint64_t[][3]){ { GUEST_PA + 0x30000, 22 * 4, 0 },
+      { GUEST_PA + 0x31000, 24, 1 } }, 2, true);
+  CHECK(fake_lane_wait_held(2000));
+  W(&d, 0x70, 0);                                         // reset while preparation is held
+  for (unsigned i = 0; i < 2000 && fake.contexts; i++) usleep(1000);
+  CHECK(fake.contexts == 0);                              // the reset reached the device before the prep was released
+  fake_lane_release();
+  xh_virtio_gpu_idle(d.dev);
+  CHECK(fake_prep_discards == 1 && fake_preps == 1 && fake.blobs == 0);
+  CHECK(__atomic_load_n(&used[1], __ATOMIC_ACQUIRE) == before);
+  CHECK(resp[0] == 0xeeeeeeee);
+}
+
 static void test_virtio_gpu3d(void)
 {
   setenv("ONEIOS_GPU_BLOB_PREP", "1", 1);
@@ -3861,6 +3900,7 @@ int main(int argc,char **argv)
   test_virtio_blk_quiesce_faults();
   test_virtio_gpu();
   test_virtio_gpu3d();
+  test_virtio_gpu3d_prep_reset();
   test_virtio_gpu3d_reset_overlap();
   test_virtio_gpu_combined_quiesce();
   fprintf(stderr, "NATIVE_TEST_STAGE=virtio_input\n");
