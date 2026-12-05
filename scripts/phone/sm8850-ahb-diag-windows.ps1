@@ -125,7 +125,7 @@ if ($out -notmatch 'displayctl: the helper removed its layer and exited 0') { th
 if ($out -notmatch 'displayctl: ok') { throw 'DISPLAYCTL_NOT_OK' }
 if ($out -notmatch 'AHB_REQUESTED=1') { throw 'AHB_NOT_REQUESTED' }
 if ($out -notmatch 'AHB_INITIALIZED=1') { throw 'AHB_NOT_INITIALIZED' }
-if ($out -notmatch 'AHB_PRESENTING=1 transactions=([1-9][0-9]*)') { throw 'AHB_NO_COMPLETED_TRANSACTION' }
+if ($out -notmatch 'AHB_PRESENTING=1 transactions=([2-9]|[1-9][0-9]+)') { throw 'AHB_NO_COMPLETED_TRANSACTION' }
 if ($out -match 'AHB_FALLBACK=window') { throw 'AHB_FELL_BACK_TO_WINDOW' }
 $tx = [regex]::Match($out, 'AHB_PRESENTING=1 transactions=([0-9]+)').Groups[1].Value
 Say "AHB_REQUESTED=1 AHB_INITIALIZED=1 AHB_PRESENTING=1 TRANSACTIONS=$tx"
