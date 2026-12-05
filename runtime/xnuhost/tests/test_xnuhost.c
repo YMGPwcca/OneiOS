@@ -1671,6 +1671,21 @@ static void test_virtio_gpu3d(void)
     CHECK(test_gate_resume(dev, ticket) == 0);
     d.used_seen[0] = used0[1];
 
+    // A prepared object for a request that command3d refuses (resource 600
+    // already exists) is discarded, not leaked, and the error is answered once.
+    memset(ca, 0, 4096); memset(ra, 0xee, 64);
+    ca[0] = 0x10c; ca[4] = 40; ca[6] = 600; ca[7] = 3; ca[9] = 2;
+    ca[10] = 0x6001; ca[12] = 16384;
+    ca[14] = GUEST_PA + 0x70000; ca[16] = 0x2000;
+    ca[18] = GUEST_PA + 0x72000; ca[20] = 0x2000;
+    seen = __atomic_load_n(&used0[1], __ATOMIC_ACQUIRE);
+    fake_lane_arm();
+    driver_send(&d, 0, (const uint64_t[][3]){ { GUEST_PA + 0x33000, 22 * 4, 0 }, { GUEST_PA + 0x34000, 24, 1 } }, 2, true);
+    CHECK(fake_wait_used(used0, (uint16_t)(seen + 1), 2000));
+    CHECK(ra[0] == 0x1203);                               // invalid resource
+    CHECK(fake_preps == 1 && fake_prep_discards == 1);    // prepared object freed
+    d.used_seen[0] = used0[1];
+
     // Enqueue a slow resource creation and its fast dependent attach
     // before a single kick. Depending on scheduling, the attach either
     // finds the resource immediately or retries after the slow watermark.
