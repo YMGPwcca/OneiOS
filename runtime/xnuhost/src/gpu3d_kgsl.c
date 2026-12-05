@@ -134,6 +134,7 @@ static struct {
   pthread_mutex_t lock;
   stat_ctx ctx[STAT_CTX];
   uint64_t since, render_n, render_sum, render_max, other_n, other_sum, submit_n, submit_sum, submit_max, blob_n, blob_sum, blob_max, holds, keepalives, udma_sum;
+  uint64_t blob_prep_n, blob_prep_sum, blob_prep_max, blob_commit_n, blob_commit_sum, blob_commit_max;
   uint64_t fence_refused, fence_untracked;    // reporting windows, not completed GPU work
   uint64_t dropped, plain, unreadable;       // the import line's last figures (0007)
   bool imports_said;
@@ -165,15 +166,21 @@ static void stat_report(uint64_t now)         // with st.lock held
   if (now <= st.since || now - st.since < 10000000u) return;
   uint64_t holds = 0, keepalives = 0;
   drm2kgsl_renderer_hold_stats(&holds, &keepalives);
-  if (st.render_n || st.other_n || st.blob_n)
+  if (st.render_n || st.other_n || st.blob_n || st.blob_prep_n)
     say(1, "gpu: %llu s host: backboardd fences %llu, submit->retired mean %llu us max %llu us; submit calls mean %llu us max %llu us; "
-        "other fences %llu, mean %llu us; blobs made %llu, mean %llu us max %llu us (udmabufs %llu us of it); clock held +%llu times, keep-alives +%llu",
+        "other fences %llu, mean %llu us; blobs made %llu, mean %llu us max %llu us (udmabufs %llu us of it); "
+        "prep %llu mean %llu us max %llu us; prepared commit %llu mean %llu us max %llu us; clock held +%llu times, keep-alives +%llu",
         (unsigned long long)((now - st.since) / 1000000u),
         (unsigned long long)st.render_n, (unsigned long long)(st.render_n ? st.render_sum / st.render_n : 0), (unsigned long long)st.render_max,
         (unsigned long long)(st.submit_n ? st.submit_sum / st.submit_n : 0), (unsigned long long)st.submit_max,
         (unsigned long long)st.other_n, (unsigned long long)(st.other_n ? st.other_sum / st.other_n : 0),
         (unsigned long long)st.blob_n, (unsigned long long)(st.blob_n ? st.blob_sum / st.blob_n : 0), (unsigned long long)st.blob_max,
-        (unsigned long long)(st.blob_n ? st.udma_sum / st.blob_n : 0), (unsigned long long)(holds - st.holds), (unsigned long long)(keepalives - st.keepalives));
+        (unsigned long long)(st.blob_n ? st.udma_sum / st.blob_n : 0),
+        (unsigned long long)st.blob_prep_n, (unsigned long long)(st.blob_prep_n ? st.blob_prep_sum / st.blob_prep_n : 0),
+        (unsigned long long)st.blob_prep_max,
+        (unsigned long long)st.blob_commit_n, (unsigned long long)(st.blob_commit_n ? st.blob_commit_sum / st.blob_commit_n : 0),
+        (unsigned long long)st.blob_commit_max,
+        (unsigned long long)(holds - st.holds), (unsigned long long)(keepalives - st.keepalives));
   if (st.fence_refused || st.fence_untracked)
     say(1, "gpu: fence-bookkeeping: refused=%llu untracked_capacity_or_ring=%llu foreground_pending=%u",
         (unsigned long long)st.fence_refused, (unsigned long long)st.fence_untracked, st.fg_pending);
@@ -693,6 +700,9 @@ static int blob_prepare(xh_gpu3d *b, const xh_gpu_entry *entries, unsigned nentr
   prep->n = n;
   pthread_mutex_lock(&st.lock);
   st.udma_sum += t1 - t0;
+  st.blob_prep_n++;
+  st.blob_prep_sum += t1 - t0;
+  if (t1 - t0 > st.blob_prep_max) st.blob_prep_max = t1 - t0;
   pthread_mutex_unlock(&st.lock);
   *out = prep;
   return 0;
@@ -714,7 +724,14 @@ static int create_blob_prepared(xh_gpu3d *b, uint32_t id, uint32_t res, uint32_t
   int n = prep->n;
   prep->chunks = NULL;
   prep->n = 0;
+  uint64_t t0 = now_us();
   int r = create_blob_now(b, id, res, blob_mem, flags, blob_id, size, NULL, 0, chunks, n);
+  uint64_t t1 = now_us();
+  pthread_mutex_lock(&st.lock);
+  st.blob_commit_n++;
+  st.blob_commit_sum += t1 - t0;
+  if (t1 - t0 > st.blob_commit_max) st.blob_commit_max = t1 - t0;
+  pthread_mutex_unlock(&st.lock);
   free(prep);
   return r;
 }
