@@ -89,22 +89,37 @@ def main():
     ok("absence is off", "list[0] == '\\0'" in patch, True)
     ok("exact basename matcher", "hosted_malloc_reclaim_name_match(list, path)" in patch, True)
     ok("existing variables preserved", "strncmp(s, env[i], key) == 0" in patch, True)
-    ok("all-or-nothing preflight", "need_strings + (size_t)missing * (size_t)ptr_size" in patch, True)
-    ok("optional space never fails exec", "return error == E2BIG ? 0 : error;" in patch, True)
+    ok("envv NULL and padding reserved",
+       "((size_t)missing + 1) * (size_t)ptr_size + pad" in patch, True)
+    ok("alignment padding computed", "free_strings % (size_t)ptr_size" in patch, True)
+    ok("optional failure rolls back", "rollback:" in patch and "ip_envc = saved_envc;" in patch, True)
+    ok("optional failure never fails exec", "return error == E2BIG ? 0 : error;" not in patch, True)
     ok("internal security documented", "MallocAllowInternalSecurity" in patch, True)
     ok("three variables", patch.count('"Malloc') >= 3, True)
 
     # Host model of the argument-space preflight (not kernel ip_argspace behavior).
     cases = [
+        # argspace, strspace, missing, need_strings, ptr_size, expected
         ("fits", 4096, 4096, 3, 64, 64, True),
         ("strings too big", 4096, 40, 3, 64, 64, False),
         ("slots too big", 40, 4096, 3, 64, 64, False),
         ("negative argspace", -1, 4096, 3, 64, 64, False),
+        # Without the envv NULL slot the old preflight passed; it must not.
+        ("exact without envv NULL", 256, 4096, 3, 64, 64, False),
+        # 5 bytes of alignment padding after strings: 325 fits, 324 does not.
+        ("with alignment padding", 325, 4091, 3, 64, 64, True),
+        ("one byte short of padding", 324, 4091, 3, 64, 64, False),
+        ("8-byte alignment fit", 99, 4093, 3, 64, 8, True),
+        ("8-byte alignment short", 98, 4093, 3, 64, 8, False),
     ]
     model_checks = 0
     for name, argspace, strspace, missing, need, ptr, fits in cases:
         model_checks += 1
-        reached = argspace >= 0 and strspace >= 0 and need <= strspace and need + missing * ptr <= argspace
+        reached = False
+        if argspace >= 0 and strspace >= 0 and ptr > 0 and need <= strspace:
+            free_strings = strspace - need
+            pad = (ptr - (free_strings % ptr)) % ptr
+            reached = need + (missing + 1) * ptr + pad <= argspace
         if reached != fits:
             raise AssertionError(f"argspace model {name}: {reached}, want {fits}")
     print(f"MALLOC_RECLAIM_ARGSPACE_MODEL=PASS checks={model_checks} (host model)")

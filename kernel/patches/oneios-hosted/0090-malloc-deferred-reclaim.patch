@@ -95,6 +95,9 @@ index f996348..a96b016 100644
 +	bool want[sizeof(env) / sizeof(env[0])] = { false };
 +	unsigned missing = 0;
 +	size_t need_strings = 0;
++	char *saved_strendp;
++	int saved_strspace, saved_argspace, saved_envc;
++	size_t need_arg, pad;
 +	int error, added = 0;
 +
 +	list[0] = '\0';
@@ -129,25 +132,45 @@ index f996348..a96b016 100644
 +		    path);
 +		return 0;
 +	}
-+	if (imgp->ip_argspace < 0 || imgp->ip_strspace < 0 ||
-+	    need_strings > (size_t)imgp->ip_strspace ||
-+	    need_strings + (size_t)missing * (size_t)ptr_size > (size_t)imgp->ip_argspace) {
++	/*
++	 * Reserve the mandatory envv[] NULL slot and the padding that the tail
++	 * alignment after the existing envv NULL consumes. Padding is computed on
++	 * the string space left after these strings; missing pointers do not move
++	 * ip_strspace. Skipping is all-or-nothing: exec continues unchanged.
++	 */
++	if (imgp->ip_argspace < 0 || imgp->ip_strspace < 0 || ptr_size <= 0 ||
++	    need_strings > (size_t)imgp->ip_strspace) {
 +		printf("oneios-malloc: %s not given libmalloc's deferred reclaim: optional env needs %zu bytes + %u slots, "
 +		    "argument space has %d/%d; exec continues\n", path, need_strings, missing,
 +		    imgp->ip_argspace, imgp->ip_strspace);
 +		return 0;
 +	}
++	{
++		size_t free_strings = (size_t)imgp->ip_strspace - need_strings;
++		pad = ((size_t)ptr_size - (free_strings % (size_t)ptr_size)) % (size_t)ptr_size;
++	}
++	need_arg = need_strings + ((size_t)missing + 1) * (size_t)ptr_size + pad;
++	if (need_arg > (size_t)imgp->ip_argspace) {
++		printf("oneios-malloc: %s not given libmalloc's deferred reclaim: optional env needs %zu bytes (strings, envv NULL, %zu padding) + %u slots, "
++		    "argument space has %d/%d; exec continues\n", path, need_arg, pad, missing,
++		    imgp->ip_argspace, imgp->ip_strspace);
++		return 0;
++	}
++	saved_strendp = imgp->ip_strendp;
++	saved_strspace = imgp->ip_strspace;
++	saved_argspace = imgp->ip_argspace;
++	saved_envc = imgp->ip_envc;
 +	for (unsigned i = 0; i < sizeof(env) / sizeof(env[0]); i++) {
 +		if (!want[i]) {
 +			continue;
 +		}
 +		if ((error = exec_add_user_string(imgp, CAST_USER_ADDR_T(env[i]), UIO_SYSSPACE, TRUE)) != 0) {
-+			printf("oneios-malloc: %s not added to %s's environment: %d\n", env[i], path, error);
-+			return error == E2BIG ? 0 : error;
++			printf("oneios-malloc: %s not added to %s's environment: %d; rolling back\n", env[i], path, error);
++			goto rollback;
 +		}
 +		if (imgp->ip_argspace < ptr_size) {
-+			printf("oneios-malloc: %s ran out of argument space for a pointer slot; exec continues\n", path);
-+			return 0;
++			printf("oneios-malloc: %s ran out of argument space for a pointer slot; rolling back\n", path);
++			goto rollback;
 +		}
 +		imgp->ip_argspace -= ptr_size;
 +		imgp->ip_envc++;
@@ -155,6 +178,13 @@ index f996348..a96b016 100644
 +	}
 +	printf("oneios-malloc: %s gets libmalloc's deferred reclaim (%d of 3 variables added; oneios-malloc-reclaim)\n",
 +	    path, added);
++	return 0;
++
++rollback:
++	imgp->ip_strendp = saved_strendp;
++	imgp->ip_strspace = saved_strspace;
++	imgp->ip_argspace = saved_argspace;
++	imgp->ip_envc = saved_envc;
 +	return 0;
 +}
 +#endif /* XNU_HOSTED */
