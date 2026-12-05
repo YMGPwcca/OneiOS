@@ -797,6 +797,9 @@ static pthread_mutex_t fake_lane_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t fake_lane_cond = PTHREAD_COND_INITIALIZER;
 static bool fake_slow_held, fake_slow_release, fake_block_fast, fake_lane_timeout;
 static unsigned fake_slow_creates, fake_fast_submits;
+static unsigned fake_preps, fake_prep_discards;
+static bool fake_in_prepared;
+typedef struct { unsigned marker; xh_gpu_entry entries[4]; unsigned n; } fake_blob_prep;
 
 static void
 fake_deadline(struct timespec *ts, int ms)
@@ -816,6 +819,8 @@ fake_lane_arm(void)
 	pthread_mutex_lock(&fake_lane_lock);
 	fake_slow_held = fake_slow_release = fake_block_fast = fake_lane_timeout = false;
 	fake_slow_creates = fake_fast_submits = 0;
+	fake_preps = fake_prep_discards = 0;
+	fake_in_prepared = false;
 	pthread_mutex_unlock(&fake_lane_lock);
 }
 
@@ -902,11 +907,65 @@ static int fake_submit_fence(xh_gpu3d *b, uint32_t ctx, uint32_t ring, uint64_t 
   if (ring == 0) b->retire(b->dev, ctx, ring, fence);
   return 0;
 }
+static int fake_create_blob(xh_gpu3d *b, uint32_t ctx, uint32_t res, uint32_t mem, uint32_t flags, uint64_t blob_id, uint64_t size, const xh_gpu_entry *entries, unsigned n);
+static int fake_blob_prepare(xh_gpu3d *b, const xh_gpu_entry *entries, unsigned n, uint64_t blob_id, uint64_t size, xh_gpu3d_blob_prep **out)
+{
+  (void)b; (void)size;
+  if (blob_id == 0xbad) return -EINVAL;
+  fake_blob_prep *p = malloc(sizeof *p);
+  if (!p) return -ENOMEM;
+  p->marker = 0x5151;
+  p->n = n < 4 ? n : 4;
+  if (n) memcpy(p->entries, entries, p->n * sizeof *entries);
+  *out = (xh_gpu3d_blob_prep *)p;
+  if (blob_id == 0x5105) {
+    struct timespec until;
+    fake_deadline(&until, 5000);
+    pthread_mutex_lock(&fake_lane_lock);
+    fake_slow_held = true;
+    pthread_cond_broadcast(&fake_lane_cond);
+    while (!fake_slow_release) {
+      if (pthread_cond_timedwait(&fake_lane_cond, &fake_lane_lock, &until) == ETIMEDOUT) {
+        fake_lane_timeout = true;
+        break;
+      }
+    }
+    fake_preps++;
+    pthread_mutex_unlock(&fake_lane_lock);
+  } else {
+    fake_preps++;
+  }
+  return 0;
+}
+
+static void fake_blob_prep_discard(xh_gpu3d *b, xh_gpu3d_blob_prep *prep)
+{
+  (void)b;
+  if (prep) { fake_prep_discards++; free(prep); }
+}
+
+static int fake_create_blob_prepared(xh_gpu3d *b, uint32_t ctx, uint32_t res, uint32_t mem, uint32_t flags,
+                                     uint64_t blob_id, uint64_t size, xh_gpu3d_blob_prep *prep)
+{
+  fake_blob_prep *p = (fake_blob_prep *)prep;
+  if (!p || p->marker != 0x5151) return -EINVAL;
+  fake_in_prepared = true;
+  int r = fake_create_blob(b, ctx, res, mem, flags, blob_id, size, p->entries, p->n);
+  fake_in_prepared = false;
+  free(p);
+  if (blob_id == 0x5105) {
+    pthread_mutex_lock(&fake_lane_lock);
+    fake_slow_creates++;
+    pthread_mutex_unlock(&fake_lane_lock);
+  }
+  return r;
+}
+
 static int fake_create_blob(xh_gpu3d *b, uint32_t ctx, uint32_t res, uint32_t mem, uint32_t flags, uint64_t blob_id, uint64_t size, const xh_gpu_entry *entries, unsigned n)
 {
   (void)b;
   if (blob_id == 0xbad) return -EINVAL;
-  if (blob_id == 0x5105) {
+  if (blob_id == 0x5105 && !fake_in_prepared) {
     struct timespec until;
     fake_deadline(&until, 5000);
     pthread_mutex_lock(&fake_lane_lock);
@@ -1048,6 +1107,8 @@ static void test_virtio_gpu3d(void)
   capture_scanout = true;
   static xh_gpu3d b = { .capset_count = fake_capset_count, .capset_info = fake_capset_info, .capset = fake_capset, .ctx_create = fake_ctx_create,
                         .ctx_destroy = fake_ctx_destroy, .submit = fake_submit, .submit_fence = fake_submit_fence, .create_blob = fake_create_blob,
+                        .blob_prepare = fake_blob_prepare, .blob_prep_discard = fake_blob_prep_discard,
+                        .create_blob_prepared = fake_create_blob_prepared,
                         .map_blob = fake_map_blob, .attach = fake_attach, .unref = fake_unref, .hint = fake_hint };
   fake_display = (xh_display){ .width = 8, .height = 4, .stride = 32, .pixels = calloc(4, 32) };
   ready_count = 0;
@@ -1534,29 +1595,79 @@ static void test_virtio_gpu3d(void)
     CHECK(G(24, 24) == 1 && resp[0] == 0x1100);
     uint32_t *ca = xh_ram(GUEST_PA + 0x33000, 4096), *ra = xh_ram(GUEST_PA + 0x34000, 4096), *cb = xh_ram(GUEST_PA + 0x35000, 4096), *rb = xh_ram(GUEST_PA + 0x36000, 4096);
     memset(ca, 0, 4096); memset(cb, 0, 4096); memset(ra, 0xee, 64); memset(rb, 0xee, 64);
-    ca[0] = 0x10c; ca[4] = 40; ca[6] = 600; ca[7] = 2; ca[10] = 0x5105; ca[12] = 16384;              // the app's blob, held
+    // HOST3D_GUEST: two 8 KiB guest pages, 16 KiB blob; udmabuf preparation can
+    // run outside the gate while the render server's SUBMIT_3D goes through.
+    ca[0] = 0x10c; ca[4] = 40; ca[6] = 600; ca[7] = 3; ca[9] = 2;
+    ca[10] = 0x5105; ca[12] = 16384;
+    ca[14] = GUEST_PA + 0x70000; ca[15] = 0; ca[16] = 0x2000; ca[17] = 0;
+    ca[18] = GUEST_PA + 0x72000; ca[19] = 0; ca[20] = 0x2000; ca[21] = 0;
     cb[0] = 0x207; cb[4] = 41; cb[6] = 8; memcpy(&cb[8], "frame!!!", 8);                            // the render server's SUBMIT_3D
     uint16_t *used0 = xh_ram(d.queue_pa[0] + 0x2000, 0x1000);
     uint16_t seen = __atomic_load_n(&used0[1], __ATOMIC_ACQUIRE);
     fake_lane_arm();
-    driver_send(&d, 0, (const uint64_t[][3]){ { GUEST_PA + 0x33000, 14 * 4, 0 }, { GUEST_PA + 0x34000, 24, 1 } }, 2, true);
+    driver_send(&d, 0, (const uint64_t[][3]){ { GUEST_PA + 0x33000, 22 * 4, 0 }, { GUEST_PA + 0x34000, 24, 1 } }, 2, true);
     CHECK(fake_lane_wait_held(2000));                                                               // the slow worker reached the held blob
     CHECK(ra[0] == 0xeeeeeeee);                                                                     // its response is not published
     driver_send(&d, 0, (const uint64_t[][3]){ { GUEST_PA + 0x35000, 10 * 4, 0 }, { GUEST_PA + 0x36000, 24, 1 } }, 2, true);
-    // Deterministic finding: the device's single xh_gpu_lane busy lock is held by the
-    // slow worker across the backend create_blob, so the render server's SUBMIT_3D
-    // cannot be answered before the slow blob returns. The old timed poll passed only
-    // when the fast chain won the race before the slow worker took the lane.
-    CHECK(!fake_wait_used(used0, (uint16_t)(seen + 1), 300));                                       // the lane is serialized: no fast response
+    // The blob's udmabufs are prepared outside the command gate; an unrelated
+    // render-server submission is answered before the slow preparation returns.
+    CHECK(fake_wait_used(used0, (uint16_t)(seen + 1), 2000));
+    CHECK(rb[0] == 0x1100);
+    CHECK(ra[0] == 0xeeeeeeee);
+    printf("GPU_FAST_BEFORE_SLOW=ATTAINED fast_before_slow=ATTAINED (prep outside xh_gpu_lane)\n");
+    fake_lane_release();
+    CHECK(fake_wait_used(used0, (uint16_t)(seen + 2), 2000));
+    CHECK(ra[0] == 0x1100 && rb[0] == 0x1100);
+    CHECK(fake_fast_submits == 1 && fake_slow_creates == 1 && fake_preps == 1 && !fake_lane_timeout);
+    xh_virtio_gpu_idle(dev);
+    d.used_seen[0] = used0[1];
+    // Negative control: the same backend without the prep split blocks the fast
+    // lane behind the serialized create_blob, as the old baseline did.
+    b.blob_prepare = NULL; b.blob_prep_discard = NULL; b.create_blob_prepared = NULL;
+    memset(ca, 0, 4096); memset(cb, 0, 4096); memset(ra, 0xee, 64); memset(rb, 0xee, 64);
+    ca[0] = 0x10c; ca[4] = 40; ca[6] = 602; ca[7] = 3; ca[9] = 2;
+    ca[10] = 0x5105; ca[12] = 16384;
+    ca[14] = GUEST_PA + 0x70000; ca[15] = 0; ca[16] = 0x2000; ca[17] = 0;
+    ca[18] = GUEST_PA + 0x72000; ca[19] = 0; ca[20] = 0x2000; ca[21] = 0;
+    cb[0] = 0x207; cb[4] = 41; cb[6] = 8; memcpy(&cb[8], "frame!!!", 8);
+    seen = __atomic_load_n(&used0[1], __ATOMIC_ACQUIRE);
+    fake_lane_arm();
+    driver_send(&d, 0, (const uint64_t[][3]){ { GUEST_PA + 0x33000, 22 * 4, 0 }, { GUEST_PA + 0x34000, 24, 1 } }, 2, true);
+    CHECK(fake_lane_wait_held(2000));
+    driver_send(&d, 0, (const uint64_t[][3]){ { GUEST_PA + 0x35000, 10 * 4, 0 }, { GUEST_PA + 0x36000, 24, 1 } }, 2, true);
+    CHECK(!fake_wait_used(used0, (uint16_t)(seen + 1), 300));
     CHECK(rb[0] == 0xeeeeeeee);
-    printf("GPU_LANE_SERIALIZED=OBSERVED fast_before_slow=NOT_ATTAINED (single xh_gpu_lane busy lock; slow_worker holds it across create_blob)\n");
+    printf("GPU_FAST_BEFORE_SLOW=NOT_ATTAINED_NEGATIVE_CONTROL (prep disabled; serialized create_blob)\n");
     fake_lane_release();
     CHECK(fake_wait_used(used0, (uint16_t)(seen + 1), 2000));
     CHECK(fake_wait_used(used0, (uint16_t)(seen + 2), 2000));
     CHECK(ra[0] == 0x1100 && rb[0] == 0x1100);
-    CHECK(fake_fast_submits == 1 && fake_slow_creates == 1 && !fake_lane_timeout);
+    b.blob_prepare = fake_blob_prepare; b.blob_prep_discard = fake_blob_prep_discard;
+    b.create_blob_prepared = fake_create_blob_prepared;
     xh_virtio_gpu_idle(dev);
     d.used_seen[0] = used0[1];
+    // A preparation already dequeued is not a drain receipt: the ingress
+    // stays closed until it commits/answers, and only then does status drain.
+    memset(ca, 0, 4096); memset(ra, 0xee, 64);
+    ca[0] = 0x10c; ca[4] = 40; ca[6] = 603; ca[7] = 3; ca[9] = 2;
+    ca[10] = 0x5105; ca[12] = 16384;
+    ca[14] = GUEST_PA + 0x70000; ca[16] = 0x2000;
+    ca[18] = GUEST_PA + 0x72000; ca[20] = 0x2000;
+    seen = __atomic_load_n(&used0[1], __ATOMIC_ACQUIRE);
+    fake_lane_arm();
+    driver_send(&d, 0, (const uint64_t[][3]){ { GUEST_PA + 0x33000, 22 * 4, 0 }, { GUEST_PA + 0x34000, 24, 1 } }, 2, true);
+    CHECK(fake_lane_wait_held(2000));
+    uint64_t ticket = 0;
+    struct xh_gpu_gate_state gs = { 0 };
+    CHECK(test_gate_close(dev, &ticket) == 0 && ticket);
+    CHECK(test_gate_status(dev, ticket, &gs) == 0 && !gs.host_drained && !gs.lanes_idle);
+    fake_lane_release();
+    CHECK(fake_wait_used(used0, (uint16_t)(seen + 1), 2000) && ra[0] == 0x1100);
+    xh_virtio_gpu_idle(dev);
+    CHECK(test_gate_status(dev, ticket, &gs) == 0 && gs.host_drained);
+    CHECK(test_gate_resume(dev, ticket) == 0);
+    d.used_seen[0] = used0[1];
+
     // Enqueue a slow resource creation and its fast dependent attach
     // before a single kick. Depending on scheduling, the attach either
     // finds the resource immediately or retries after the slow watermark.

@@ -23,6 +23,9 @@ enum { XH_GPU_MAP_CACHE_CACHED = 1, XH_GPU_MAP_CACHE_UNCACHED = 2, XH_GPU_MAP_CA
 typedef void (*xh_gpu3d_retire)(xh_virtio *dev, uint32_t ctx, uint32_t ring, uint64_t fence);
 
 typedef struct xh_gpu3d xh_gpu3d;
+/* Opaque preparation for a guest blob: the independently safe udmabuf part
+ * before the serialized renderer import/bind/publication. */
+typedef struct xh_gpu3d_blob_prep xh_gpu3d_blob_prep;
 struct xh_gpu3d {
   void *opaque;
   // Capsets: count, then each one's id, highest version and size; the bytes of one.
@@ -41,6 +44,14 @@ struct xh_gpu3d {
   // must copy it. Command calls are serialized by the device; retire can arrive on another thread.
   int      (*create_blob)(xh_gpu3d *b, uint32_t ctx, uint32_t res, uint32_t blob_mem, uint32_t flags, uint64_t blob_id,
                           uint64_t size, const xh_gpu_entry *entries, unsigned nentries);
+  /* Optional host-only preparation split. blob_prepare may run off the command
+   * gate and must touch no renderer table; create_blob_prepared consumes the
+   * preparation and runs the existing serialized import/bind/publication. */
+  int      (*blob_prepare)(xh_gpu3d *b, const xh_gpu_entry *entries, unsigned nentries,
+                           uint64_t blob_id, uint64_t size, xh_gpu3d_blob_prep **out);
+  void     (*blob_prep_discard)(xh_gpu3d *b, xh_gpu3d_blob_prep *prep);
+  int      (*create_blob_prepared)(xh_gpu3d *b, uint32_t ctx, uint32_t res, uint32_t blob_mem, uint32_t flags,
+                                   uint64_t blob_id, uint64_t size, xh_gpu3d_blob_prep *prep);
   // Where a host blob is in the pool the guest knows (/arm-io/virtio-gpu drm-host-pool), and how to cache it.
   int      (*map_blob)(xh_gpu3d *b, uint32_t res, uint64_t *pool_offset, uint32_t *map_info);
   int      (*attach)(xh_gpu3d *b, uint32_t ctx, uint32_t res, bool attach);

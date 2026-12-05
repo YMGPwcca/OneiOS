@@ -150,6 +150,7 @@ typedef struct slow_job {
   uint16_t head;
   unsigned n;
   uint64_t gen, queued_ns;
+  xh_gpu3d_blob_prep *prep;             // udmabufs made off the gate; consumed by command3d
   xh_viov iov[];
 } slow_job;
 
@@ -555,7 +556,8 @@ static void gpu_retire(xh_virtio *dev, uint32_t ctx, uint32_t ring, uint64_t fen
 }
 
 // The 3D commands and the blob ones. 0: not one of them (command() goes on to the 2D ones).
-static uint32_t command3d(gpu_state *g, const gpu_hdr *h, const uint8_t *body, size_t left, uint8_t *resp, size_t resp_max, size_t *resp_size)
+static uint32_t command3d(gpu_state *g, const gpu_hdr *h, const uint8_t *body, size_t left, uint8_t *resp, size_t resp_max,
+                          size_t *resp_size, xh_gpu3d_blob_prep **prep)
 {
   xh_gpu3d *b = g->b;
   uint32_t a[4];
@@ -637,7 +639,15 @@ static uint32_t command3d(gpu_state *g, const gpu_hdr *h, const uint8_t *body, s
     blob *nb = blob_add(g, a[0]);
     if (!nb) { free(entries); return RESP_ERR_OUT_OF_MEMORY; }
     // The renderer makes every blob of a context, and a display blob it may be asked to attach to one later.
-    int r = b && (host || (a[2] & XH_GPU_BLOB_FLAG_GUEST_HANDLE)) ? b->create_blob(b, host ? h->ctx : 0, a[0], a[1], a[2], wide[0], wide[1], entries, a[3]) : 0;
+    xh_gpu3d_blob_prep *prepared = prep ? *prep : NULL;
+    if (prep) *prep = NULL;
+    int r;
+    if (b && prepared && b->create_blob_prepared) {
+      r = b->create_blob_prepared(b, host ? h->ctx : 0, a[0], a[1], a[2], wide[0], wide[1], prepared);
+    } else {
+      if (b && prepared && b->blob_prep_discard) b->blob_prep_discard(b, prepared);
+      r = b && (host || (a[2] & XH_GPU_BLOB_FLAG_GUEST_HANDLE)) ? b->create_blob(b, host ? h->ctx : 0, a[0], a[1], a[2], wide[0], wide[1], entries, a[3]) : 0;
+    }
     if (r && host) { nb->entries = entries; blob_del(g, nb); return r == -ENOMEM ? RESP_ERR_OUT_OF_MEMORY : RESP_ERR_UNSPEC; }
     nb->ctx = host ? h->ctx : 0; nb->mem = a[1]; nb->size = wide[1]; nb->entries = entries; nb->nentries = a[3];
     if (host) { uint32_t *slot = ctx_find(g, h->ctx); nb->slow_used = slot && !g->ctx_fast[slot - g->ctx]; }
@@ -730,7 +740,8 @@ static void blob_note(gpu_state *g)
   g->noted_unref = g->blobs_unref;
 }
 
-static uint32_t command(gpu_state *g, const uint8_t *req, size_t size, uint8_t *resp, size_t resp_max, size_t *resp_size)
+static uint32_t command(gpu_state *g, const uint8_t *req, size_t size, uint8_t *resp, size_t resp_max, size_t *resp_size,
+                        xh_gpu3d_blob_prep **prep)
 {
   const gpu_hdr *h = (const gpu_hdr *)req;
   const uint8_t *body = req + sizeof *h;
@@ -738,7 +749,7 @@ static uint32_t command(gpu_state *g, const uint8_t *req, size_t size, uint8_t *
   *resp_size = sizeof *h;
   if (g->blobs) {
     blob_note(g);
-    uint32_t status = command3d(g, h, body, left, resp, resp_max, resp_size);
+    uint32_t status = command3d(g, h, body, left, resp, resp_max, resp_size, prep);
     if (status) return status;
   }
   switch (h->type) {
@@ -915,7 +926,7 @@ static uint64_t trace_serial(gpu_state *g, uint32_t id, uint32_t *owner)
 // Runs the command of a chain and writes its response. Returns the response's length (0: a chain that is no command)
 // and the command's header in `in`.
 static int64_t serve(gpu_state *g, unsigned queue, uint16_t head, xh_viov *iov, unsigned n, gpu_hdr *in, uint32_t *status,
-                     pending **reserved)
+                     pending **reserved, xh_gpu3d_blob_prep **prep)
 {
   // Gather the readable parts (the command), find the writable ones (the response).
   size_t req_size = 0, resp_max = 0;
@@ -954,7 +965,7 @@ static int64_t serve(gpu_state *g, unsigned queue, uint16_t head, xh_viov *iov, 
     serial = trace_serial(g, id, &owner);
   }
   out.type = need && !*reserved ? RESP_ERR_OUT_OF_MEMORY :
-             queue == 0 ? command(g, req, req_size, resp, resp_max, &resp_size) : RESP_OK_NODATA;
+             queue == 0 ? command(g, req, req_size, resp, resp_max, &resp_size, prep) : RESP_OK_NODATA;
   if (event) {
     if (!serial) serial = trace_serial(g, id, &owner);
     LOGI("gpu trace: %s queue_gen=%llu head=%u context=%u resource=%u resource_gen=%llu owner=%u ring=%u fence=%llu status=%#x",
@@ -982,7 +993,7 @@ static int64_t gpu_handle(xh_virtio *dev, unsigned queue, uint16_t head, xh_viov
   gpu_state *g = xh_virtio_opaque(dev);
   gpu_hdr in = { 0 };
   uint32_t status;
-  int64_t written = serve(g, queue, head, iov, n, &in, &status, NULL);
+  int64_t written = serve(g, queue, head, iov, n, &in, &status, NULL, NULL);
   if (g->trace && !g->b && queue == 0)
     LOGI("gpu trace: complete queue_gen=%llu head=%u context=%u ring=%u fence=%llu bytes=%lld",
          (unsigned long long)g->state_gen, head, in.ctx, in.ring,
@@ -1124,14 +1135,18 @@ static void queue_report(gpu_state *g, uint64_t now)
 // Serves a chain and answers it (now, or when its fence retires). With `may_wait`, a command that names a resource
 // the slow lane may still be making is not answered: RESP_PENDING_RETRY, and the caller runs it again later.
 static uint32_t work(gpu_state *g, uint16_t head, xh_viov *iov, unsigned n, uint64_t gen, bool may_wait,
-                     uint64_t queued_ns, bool slow_path)
+                     uint64_t queued_ns, bool slow_path, xh_gpu3d_blob_prep **prep)
 {
   if (sync_generation(g) != gen) return 0;           // the old queue's chain was invalidated by reset
   gpu_hdr in = { 0 };
   uint32_t status = 0;
   pending *reserved = NULL;
   uint64_t began = g->fence_trace ? scanout_now_ns() : 0;
-  int64_t written = serve(g, 0, head, iov, n, &in, &status, &reserved);
+  int64_t written = serve(g, 0, head, iov, n, &in, &status, &reserved, prep);
+  if (prep && *prep) {
+    if (g->b && g->b->blob_prep_discard) g->b->blob_prep_discard(g->b, *prep);
+    *prep = NULL;
+  }
   if (g->fence_trace) {
     uint64_t end = scanout_now_ns();
     if (queued_ns) queue_sample(g, &g->queue_wait[slow_path], queued_ns, began);
@@ -1213,6 +1228,60 @@ static bool slow_lane(gpu_state *g, const gpu_hdr *h, const xh_viov *iov, unsign
   return slow;
 }
 
+// Prepare only a slow host blob's guest pages outside the command gate. The
+// renderer tables, resource IDs, context and generation are rechecked by
+// command3d under the gate; a failure here falls back to the old path.
+static xh_gpu3d_blob_prep *prepare_slow_blob(gpu_state *g, slow_job *j)
+{
+  xh_gpu3d *b = g->b;
+  gpu_hdr h;
+  if (!b || !b->blob_prepare || !b->blob_prep_discard || !b->create_blob_prepared ||
+      !j->n || !peek_hdr(j->iov, j->n, &h) ||
+      h.type != CMD_RESOURCE_CREATE_BLOB || !h.ctx) {
+    return NULL;
+  }
+  size_t req_size = 0;
+  for (unsigned i = 0; i < j->n; i++) if (!j->iov[i].writable) req_size += j->iov[i].length;
+  if (req_size < sizeof h + 32 || req_size > (1u << 20)) return NULL;
+  uint8_t *req = malloc(req_size);
+  if (!req) return NULL;
+  size_t at = 0;
+  for (unsigned i = 0; i < j->n; i++) if (!j->iov[i].writable && j->iov[i].length) {
+    memcpy(req + at, j->iov[i].data, j->iov[i].length); at += j->iov[i].length;
+  }
+  const uint8_t *body = req + sizeof h;
+  size_t left = req_size - sizeof h;
+  uint32_t a[4];
+  uint64_t wide[2];
+  memcpy(a, body, 16);
+  memcpy(wide, body + 16, 16);
+  bool guest = a[1] == XH_GPU_BLOB_GUEST || a[1] == XH_GPU_BLOB_HOST3D_GUEST;
+  bool host = a[1] == XH_GPU_BLOB_HOST3D || a[1] == XH_GPU_BLOB_HOST3D_GUEST;
+  xh_gpu3d_blob_prep *prep = NULL;
+  gpu_entry *entries = NULL;
+  if (!host || !a[3] || a[3] > MAX_BLOB_ENTRIES || !wide[1] ||
+      left < 32 + (size_t)a[3] * sizeof(gpu_entry) || (guest && !a[3]) || (!guest && a[3] != 0)) {
+    free(req);
+    return NULL;
+  }
+  entries = malloc(a[3] * sizeof *entries);
+  if (!entries) { free(req); return NULL; }
+  memcpy(entries, body + 32, a[3] * sizeof *entries);
+  uint64_t total = 0;
+  for (unsigned i = 0; i < a[3]; i++) {
+    if (!entries[i].length || ((entries[i].addr | entries[i].length) & 0xfff) ||
+        !xh_virtio_translate(entries[i].addr, entries[i].length)) {
+      free(entries); free(req); return NULL;
+    }
+    total += entries[i].length;
+  }
+  if (total < wide[1]) { free(entries); free(req); return NULL; }
+  if (b->blob_prepare(b, entries, a[3], wide[0], wide[1], &prep)) prep = NULL;
+  free(entries);
+  free(req);
+  return prep;
+}
+
 static void *slow_worker(void *arg)
 {
   gpu_state *g = arg;
@@ -1223,9 +1292,14 @@ static void *slow_worker(void *arg)
     g->slow_head = j->next;
     if (!g->slow_head) g->slow_tail = &g->slow_head;
     pthread_mutex_unlock(&g->pl);
+    j->prep = prepare_slow_blob(g, j);
     xh_gpu_lane_enter(&g->cmd, 1);
-    work(g, j->head, j->iov, j->n, j->gen, false, j->queued_ns, true);
+    work(g, j->head, j->iov, j->n, j->gen, false, j->queued_ns, true, &j->prep);
     xh_gpu_lane_leave(&g->cmd);
+    if (j->prep) {
+      if (g->b && g->b->blob_prep_discard) g->b->blob_prep_discard(g->b, j->prep);
+      j->prep = NULL;
+    }
     free(j);
     pthread_mutex_lock(&g->pl);
     g->slow_done++;
@@ -1296,11 +1370,11 @@ static void *worker(void *arg)
           while (g->slow_done < before) pthread_cond_wait(&g->slow_cv, &g->pl);
           pthread_mutex_unlock(&g->pl);
           xh_gpu_lane_enter(&g->cmd, 0);
-          work(g, head, iov, n, gen, false, queued_ns, true);
+          work(g, head, iov, n, gen, false, queued_ns, true, NULL);
           xh_gpu_lane_leave(&g->cmd);
           continue;
         }
-        *j = (slow_job){ .head = head, .n = n, .gen = gen, .queued_ns = queued_ns };
+        *j = (slow_job){ .head = head, .n = n, .gen = gen, .queued_ns = queued_ns, .prep = NULL };
         memcpy(j->iov, iov, n * sizeof *iov);
         pthread_mutex_lock(&g->pl);
         *g->slow_tail = j;
@@ -1312,7 +1386,7 @@ static void *worker(void *arg)
       }
       // Classify and serve the fast chain under the same cmd hold.
       // work() still rechecks the device generation before execution.
-      uint32_t status = work(g, head, iov, n, gen, true, queued_ns, false);
+      uint32_t status = work(g, head, iov, n, gen, true, queued_ns, false, NULL);
       xh_gpu_lane_leave(&g->cmd);
       if (status == RESP_PENDING_RETRY) {
         uint64_t retry_ns = g->fence_trace ? scanout_now_ns() : 0;
@@ -1326,7 +1400,7 @@ static void *worker(void *arg)
         pthread_mutex_unlock(&g->pl);
         xh_gpu_lane_enter(&g->cmd, 0);
         if (g->fence_trace) queue_sample(g, &g->dependency_wait, retry_ns, scanout_now_ns());
-        work(g, head, iov, n, gen, false, 0, false);
+        work(g, head, iov, n, gen, false, 0, false, NULL);
         xh_gpu_lane_leave(&g->cmd);
       }
     }

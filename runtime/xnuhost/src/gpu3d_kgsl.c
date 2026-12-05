@@ -526,14 +526,18 @@ static void chunked_remove(uint32_t res)
 }
 
 static int create_blob_now(xh_gpu3d *b, uint32_t id, uint32_t res, uint32_t blob_mem, uint32_t flags, uint64_t blob_id,
-                           uint64_t size, const xh_gpu_entry *entries, unsigned nentries)
+                           uint64_t size, const xh_gpu_entry *entries, unsigned nentries,
+                           xh_gpu_chunk *prechunks, int prenchunks)
 {
   kgsl *k = b->opaque;
   struct virgl_context_blob blob = { 0 };
-  if (!res || virgl_resource_lookup(res)) return -EINVAL;
-  xh_gpu_chunk *chunks = NULL;         // the guest's pages; with more than one chunk the list stays ours (chunked_add)
-  int nchunks = 0;
-  if (nentries) {
+  if (!res || virgl_resource_lookup(res)) {
+    xh_gpu3d_chunks_free(prechunks, (unsigned)prenchunks);
+    return -EINVAL;
+  }
+  xh_gpu_chunk *chunks = prechunks;    // prepared outside the gate, or made here as a fallback
+  int nchunks = prechunks ? prenchunks : 0;
+  if (!chunks && nentries) {
     uint64_t u0 = now_us();
     nchunks = xh_gpu3d_udmabufs(k->ram_fd, k->ram_phys, k->ram_size, entries, nentries, &chunks);
     uint64_t u1 = now_us();
@@ -651,13 +655,67 @@ static int create_blob(xh_gpu3d *b, uint32_t id, uint32_t res, uint32_t blob_mem
                        uint64_t size, const xh_gpu_entry *entries, unsigned nentries)
 {
   uint64_t start = now_us();
-  int r = create_blob_now(b, id, res, blob_mem, flags, blob_id, size, entries, nentries);
+  int r = create_blob_now(b, id, res, blob_mem, flags, blob_id, size, entries, nentries, NULL, 0);
   uint64_t took = now_us() - start;
   pthread_mutex_lock(&st.lock);
   st.blob_n++; st.blob_sum += took; if (took > st.blob_max) st.blob_max = took;
   stat_report(now_us());
   pthread_mutex_unlock(&st.lock);
   if (!r && id && nentries && blob_mem != XH_GPU_BLOB_GUEST) note_pages(id, res, entries[0].addr);
+  return r;
+}
+
+struct xh_gpu3d_blob_prep {
+  xh_gpu_chunk *chunks;
+  int n;
+};
+
+/* The independently safe half: guest pages to dma-bufs. No virglrenderer or
+ * KGSL table is touched; the caller owns the preparation until commit/discard. */
+static int blob_prepare(xh_gpu3d *b, const xh_gpu_entry *entries, unsigned nentries,
+                        uint64_t blob_id, uint64_t size, xh_gpu3d_blob_prep **out)
+{
+  (void)blob_id;
+  (void)size;
+  if (!b || !b->opaque || !out || !nentries) return -EINVAL;
+  kgsl *k = b->opaque;
+  xh_gpu_chunk *chunks = NULL;
+  uint64_t t0 = now_us();
+  int n = xh_gpu3d_udmabufs(k->ram_fd, k->ram_phys, k->ram_size, entries, nentries, &chunks);
+  uint64_t t1 = now_us();
+  if (n < 0) return -errno;
+  xh_gpu3d_blob_prep *prep = calloc(1, sizeof *prep);
+  if (!prep) {
+    xh_gpu3d_chunks_free(chunks, (unsigned)n);
+    return -ENOMEM;
+  }
+  prep->chunks = chunks;
+  prep->n = n;
+  pthread_mutex_lock(&st.lock);
+  st.udma_sum += t1 - t0;
+  pthread_mutex_unlock(&st.lock);
+  *out = prep;
+  return 0;
+}
+
+static void blob_prep_discard(xh_gpu3d *b, xh_gpu3d_blob_prep *prep)
+{
+  (void)b;
+  if (!prep) return;
+  xh_gpu3d_chunks_free(prep->chunks, (unsigned)prep->n);
+  free(prep);
+}
+
+static int create_blob_prepared(xh_gpu3d *b, uint32_t id, uint32_t res, uint32_t blob_mem, uint32_t flags,
+                                uint64_t blob_id, uint64_t size, xh_gpu3d_blob_prep *prep)
+{
+  if (!prep) return -EINVAL;
+  xh_gpu_chunk *chunks = prep->chunks;
+  int n = prep->n;
+  prep->chunks = NULL;
+  prep->n = 0;
+  int r = create_blob_now(b, id, res, blob_mem, flags, blob_id, size, NULL, 0, chunks, n);
+  free(prep);
   return r;
 }
 
@@ -817,6 +875,7 @@ xh_gpu3d *xh_gpu3d_kgsl_open(int ram_fd, uint64_t ram_phys, uint64_t ram_size, v
   k->pool_host = pool_host; k->pool_size = pool_size;
   k->base = (xh_gpu3d){ .opaque = k, .capset_count = capset_count, .capset_info = capset_info, .capset = capset, .ctx_create = ctx_create,
                         .ctx_destroy = ctx_destroy, .submit = submit, .submit_fence = submit_fence, .create_blob = create_blob,
+                        .blob_prepare = blob_prepare, .blob_prep_discard = blob_prep_discard, .create_blob_prepared = create_blob_prepared,
                         .map_blob = map_blob, .attach = attach, .unref = unref, .hint = hint,
                         .drain_close = drain_close, .drain_poll = drain_poll, .drain_resume = drain_resume };
   the = &k->base;
