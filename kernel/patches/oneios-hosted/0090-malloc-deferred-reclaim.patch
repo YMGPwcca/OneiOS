@@ -68,7 +68,7 @@ index f996348..a96b016 100644
  #include <sys/ubc_internal.h>           /* ubc_map() */
  #include <sys/spawn.h>
  #include <sys/spawn_internal.h>
-@@ -6741,6 +6745,93 @@ bad:
+@@ -6741,6 +6745,123 @@ bad:
  }
  
  
