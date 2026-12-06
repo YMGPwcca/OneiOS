@@ -219,8 +219,16 @@ function Assert-Bundle {
     $buildJson = Join-Path $Bundle 'kernel/kernel.kc.build.json'
     if (-not (Test-Path -LiteralPath $buildJson)) { Fail 'the bundle has no kernel/kernel.kc.build.json' }
     $build = Get-Content -LiteralPath $buildJson -Raw | ConvertFrom-Json
-    if ($build.inputs.kernelcache.sha256 -ne $kcGot) {
-        Fail "the bundle kernel was not built from kb/kernelcache.macho ($($build.inputs.kernelcache.sha256) vs $kcGot)"
+    $buildKcSha = if ($build.inputs.PSObject.Properties.Name -contains 'kernelcache') { $build.inputs.kernelcache.sha256 } else { $null }
+    if ($buildKcSha -ne $kcGot) {
+        Fail "the bundle kernel was not built from kb/kernelcache.macho ($buildKcSha vs $kcGot)"
+    }
+    $manifestKernelSha = if ($manifest.kernel -and $manifest.kernel.PSObject.Properties.Name -contains 'sha256') { $manifest.kernel.sha256 } else { $null }
+    if ($manifestKernelSha) {
+        $buildKernelSha = if ($build.inputs.PSObject.Properties.Name -contains 'kernel') { $build.inputs.kernel.sha256 } else { $null }
+        if ($buildKernelSha -ne $manifestKernelSha) {
+            Fail "kernel.kc.build.json links xnu $buildKernelSha, the runtime manifest expects $manifestKernelSha"
+        }
     }
     [pscustomobject]@{
         Tar = $tar
