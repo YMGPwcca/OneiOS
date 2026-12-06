@@ -56,6 +56,7 @@ $script:WslAdb = $null
 $script:WslTool = $null
 $script:Evidence = $null
 $script:ReturnDone = $false
+$script:ReturnFailed = $false
 
 function Say([string]$m) { Write-Host "[sm8850] $m" }
 function Fail([string]$m) { throw "[sm8850] $m" }
@@ -579,7 +580,7 @@ $script:Migrated = $false
 $script:MigrationToken = ''
 try {
     if ($RollbackOnly) {
-        try { $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds } catch { Say "return not needed or failed: $_" }
+        try { $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds } catch { $script:ReturnFailed = $true; Say "return not needed or failed: $_" }
         $list = Invoke-Adb @('shell', 'ls', '-d', '/data/local/tmp/oneios-migration.*') -AllowFail
         $first = (($list.Text -split "`n") | Where-Object { $_ -match '/oneios-migration\.' } | Select-Object -First 1)
         if ($first) {
@@ -676,7 +677,7 @@ try {
 finally {
     if ($Execute -and $script:SwitchAttempted) {
         if ($Swipes) { Stop-Swipes }
-        try { $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds } catch { Say "return failed: $_" }
+        try { $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds } catch { $script:ReturnFailed = $true; Say "return failed: $_" }
     }
     if ($Execute -and -not $RollbackOnly -and -not $script:SwitchAttempted -and $script:Migrated) {
         Say 'the session did not start: rolling the migration back (the migrated stage is preserved)'
@@ -712,3 +713,7 @@ finally {
 
 Say "evidence: $script:Evidence"
 Say 'done. Completed KMS frames are software-confirmed presentation completions; a photon-level claim needs a camera capture.'
+if ($Execute -and $script:ReturnFailed) {
+    Say 'recovery did not complete; the exit code is nonzero even though evidence was collected'
+    exit 1
+}
