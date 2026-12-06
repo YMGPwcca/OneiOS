@@ -144,7 +144,7 @@ Results on the WSL Arch machine, 2026-12-06 (WSL2 6.18, rustc 1.98.0, NDK 28.2.1
 | deadline regression | absolute expiry after readiness, late watcher, stale boot/token, missing deadline, receipt: pass |
 | thermal guard regression | normal, 91 C emergency, lost battery sensor, foreign boot: pass |
 | watcher/return regression | expired ready guest + failed in-place return → reboot failsafe + `deadline-75` receipt: pass |
-| migration regression | inventory, private image/Data copies, verify, rollback, 24B156 refusal: pass |
+| migration regression | inventory, private image/Data copies, verify, rollback, incomplete-publish restore, 24B156 refusal: pass |
 | `runtime/host-tests.sh` | workspace pass; lint pass; lint-android pass; port pass; net-script pass; links pass; package pass (39/39); boot skipped (QEMU=0); metal-amd skipped (opt-in) |
 | `kernel/tests/host.sh` | 22/22 (unchanged tree) |
 | host Metal build (`METAL_RUNTIME=rt`) | bundle and add-on built, 4K-signed, CDHashes `f4ab854f…`/`0899c39a…` |
@@ -157,19 +157,19 @@ GitHub Actions is the remote check; it is not used for the local loop. Nothing h
 
 | Artifact | Path | Identity |
 |---|---|---|
-| Runtime package | `out/release/oneios-runtime-0.0.0-sm8850-arm64.tar.zst` | 23,451,789 bytes, sha256 `8ab833cb2f32c61ea14b1ad43e9696377b4577438a1b838de54a277a096b9c8d` |
-| Runtime manifest | `...runtime.json` | built from `238094b72aaae9129f87b77044b7896f034a873d`; kernel `xnu-12377.121.6-ios-27.0.1-24A446-c0c0483bfed1`, Metal `iPhone18,2 24A446`, image formats `[1]`, session ABI `1` |
+| Runtime package | `out/release/oneios-runtime-0.0.0-sm8850-arm64.tar.zst` | 23,451,738 bytes, sha256 `b5ffad97c0ff5689ef6e784badb20fb3a2117047bce4c9d9dcee749ed1fa56ce` |
+| Runtime manifest | `...runtime.json` | built from `805711b7aaba9a31ba33e89fe74a2439d60d362a`; kernel `xnu-12377.121.6-ios-27.0.1-24A446-c0c0483bfed1`, Metal `iPhone18,2 24A446`, image formats `[1]`, session ABI `1` |
 | Hosted kernel (Mach-O) | `out/kernel/current/xnu.macho` | 24,994,200 bytes, sha256 `6bf358852d3ac1f31527e98d9a05352e7421af81217cb7adb232a7a1fdacce6c`; 205 patches, source corecrypto only |
 | Prelinked collection | `out/kernel/24A446-24A446/kernel.kc` | 96,583,680 bytes, sha256 `5607483b8358b4435419f1c5cd48694d429aca6f06132499c8f521c122969376`; audit 0 failures, stubs 666 good / 0 bad |
 | Metal add-on (rt) | `out/metal-rt/NativeAdrenoMetal.gpuaddon` | 9,734,936 bytes, sha256 `8fb48ee6bb630f364e227f7413e49ba517c583d196149dddd3c4b4aa918786b8`; CDHashes `f4ab854faf872bc8436e704dddd6eea3e9c37052` (NativeAdrenoMetal), `0899c39a01047f9612365c02d0e493d944fbd93c` (libvulkan_freedreno.dylib) |
-| Qualification bundle | `out/sm8850-qual/bundle/` | `MANIFEST.sha256` sha256 `27b566fd27ac93dbcb3fcc1fad566924fb6aa891217df034571004d241f77acb` (23 files: runtime, kernel, kb inputs, migration helper, scripts, tool, docs; the transaction is `6ff8fb38`, the runtime `238094b7`) |
+| Qualification bundle | `out/sm8850-qual/bundle/` | `MANIFEST.sha256` sha256 `3e9db0765754e57d2c7d5d7eb74bf26359ea1d732a4ab9024022628bae00dcac` (23 files: runtime, kernel, kb inputs, migration helper, scripts, tool, docs; the transaction is `f6217b60`, the runtime `805711b7`) |
 
 Commands: `runtime/host-tests.sh` (local CI), `oneios-tool build kernel --profile 24A446 --out 24A446 --crypto
 original`, `METAL_RUNTIME=rt userland/metal/build.sh all`, `deploy/sm8850-upstream/build-bundle.sh 0.0.0-sm8850`.
 The package carries `kernel/xnu.macho`, `kernel/gpuaddon` and the built `oneios-tool`; the bundle adds the prelinked
 `kernel.kc`, the prelink inputs, the migration helper and the upstream app scripts. The built bundle is preserved
-outside the worktree at `/home/pwcca/projects/OneiOS/out/sm8850-upstream-qual-238094b7/` (bundle plus its
-`SHA256SUMS`; the runtime tar there is `8ab833cb…`, the kernel `5607483b…`, the add-on `8fb48ee6…`).
+outside the worktree at `/home/pwcca/projects/OneiOS/out/sm8850-upstream-qual-805711b7/` (bundle plus its
+`SHA256SUMS`; the runtime tar there is `b5ffad97…`, the kernel `5607483b…`, the add-on `8fb48ee6…`).
 
 Remote verification: [pull request 11](https://github.com/YMGPwcca/OneiOS/pull/11) targets
 `integration/baseline-dec4` (the pinned December 4 tree) so the branch is mergeable and reviewable. GitHub Actions
