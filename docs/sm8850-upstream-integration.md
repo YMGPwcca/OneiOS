@@ -93,6 +93,28 @@ helper because xnuhost is DRM master.
 4. **No AHardwareBuffer presentation as the primary path.** `display-present=ahb` remains available as the
    fallback it is in upstream (the display helper's three write-only buffers); the DRM/KMS backend is what the
    qualification session selects.
+5. **The qualification session's independent safety, in the app scripts only.** A positive
+   `config/session.max=180` makes `oneios_switch.sh` arm a deadline from kernel uptime before the framework stops,
+   bind it to the boot id and session token, and have `--watch` return when it expires — whether or not a PC, adb or
+   the guest is healthy. The switch also starts `--thermal-guard`, a separate root process outside xnuhost's
+   namespace and cgroup. It reads the verified junction/auxiliary sensors every second, requests the normal return
+   on the prior emergency envelope (90/95/95 C junction, 48/50/70 C battery/LRP/AP), and fails closed on lost,
+   stale or foreign-boot sensor data. It writes no clock, trip, governor or SELinux state and never changes the
+   deadline. The receipt (`control/deadline.receipt`) is written before the return starts and completed with
+   `inplace` or `failsafe`; the return keeps the previous session scripts under `$STAGE/rollback/`.
+   An ordinary session without `session.max` keeps upstream's behaviour (no cap, no guard).
+   The prior envelope is the fork's last physically qualified one; this is not a new SM8850 calibration, and
+   changing it needs separate operator approval.
+6. **Migration from the installed AHB1 stage.** `migrate-ahb1.sh` inventories
+   `/data/adb/oneios-m3q-framework` read-only, copies its image files into a private new stage (not hard links, so
+   no later kernel or add-on write can reach AHB1), copies the APFS Data, verifies every `image.sha256` entry, and
+   atomically renames the previous `/data/local/tmp/oneios` aside. `rollback` restores that previous stage and keeps
+   the migrated one under `…failed.<token>`. AHB1 and its Data are never modified.
+7. **Measurement-only KMS instrumentation.** `runtime/xnuhost/src/display.rs` counts queued, committed and
+   driver-confirmed completions (a signalled fence or `DRM_EVENT_FLIP_COMPLETE`), plus replaced frames and stale or
+   duplicate completion events, and reports the actual window duration and completion p50/p95/p99. Overdue
+   retirements free buffers but are not completions. `qualify.ps1` computes sustained FPS only from confirmed
+   completions; queued/committed cadences are separate facts. This changes telemetry, not presentation behaviour.
 
 ## 5. Validation
 
@@ -102,6 +124,12 @@ Local, before any phone access:
 cargo test --manifest-path runtime/Cargo.toml -p xnuhost sm8850_qualification_session_is_drm_at_60_hz
 cargo test --manifest-path runtime/Cargo.toml -p xnuhost config::tests::session_mode
 cargo test --manifest-path runtime/Cargo.toml -p xnuhost config::tests::host_device
+cargo test --manifest-path runtime/Cargo.toml -p xnuhost --lib display::tests::queued_frames_do_not_become_completed_frames
+sh deploy/sm8850-upstream/tests/deadline-test.sh
+sh deploy/sm8850-upstream/tests/thermal-guard-test.sh
+sh deploy/sm8850-upstream/tests/watcher-recovery-test.sh
+sh deploy/sm8850-upstream/tests/migration-test.sh
+pwsh -File deploy/sm8850-upstream/qualify.ps1 -SelfTest
 cargo test --manifest-path runtime/Cargo.toml -p oneios-phone host
 runtime/host-tests.sh            # the full local CI, when the machine has the NDK and the references
 kernel/tests/host.sh             # the hosted kernel's patch series, build record and generators
@@ -112,11 +140,16 @@ Results on the WSL Arch machine, 2026-12-06 (WSL2 6.18, rustc 1.98.0, NDK 28.2.1
 | Check | Result |
 |---|---|
 | targeted config/host tests (above) | 3 + 4 passed |
+| KMS completion regression | `queued_frames_do_not_become_completed_frames` passed (600 queued, 0 completed) |
+| deadline regression | absolute expiry after readiness, late watcher, stale boot/token, missing deadline, receipt: pass |
+| thermal guard regression | normal, 91 C emergency, lost battery sensor, foreign boot: pass |
+| watcher/return regression | expired ready guest + failed in-place return → reboot failsafe + `deadline-75` receipt: pass |
+| migration regression | inventory, private image/Data copies, verify, rollback, 24B156 refusal: pass |
 | `runtime/host-tests.sh` | workspace pass; lint pass; lint-android pass; port pass; net-script pass; links pass; package pass (39/39); boot skipped (QEMU=0); metal-amd skipped (opt-in) |
-| `kernel/tests/host.sh` | 22/22 |
+| `kernel/tests/host.sh` | 22/22 (unchanged tree) |
 | host Metal build (`METAL_RUNTIME=rt`) | bundle and add-on built, 4K-signed, CDHashes `f4ab854f…`/`0899c39a…` |
 | hosted kernel build + prelink | 205 patches, source corecrypto only; audit 0 failures, stubs 666 good / 0 bad |
-| PowerShell transaction `-SelfTest` | `Measure-Log` and WSL path conversion pass |
+| PowerShell transaction `-SelfTest` | measure parsing, WSL paths, exit-code propagation and timeout all pass |
 
 GitHub Actions is the remote check; it is not used for the local loop. Nothing here ran on a phone.
 

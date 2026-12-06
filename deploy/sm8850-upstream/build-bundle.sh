@@ -30,6 +30,8 @@ cp "$ROOT/out/release/oneios-runtime-$VERSION-arm64.tar.zst.sha256" "$B/"
 cp "$ROOT/out/release/oneios-runtime-$VERSION-arm64.runtime.json" "$B/"
 cp "$TOOL" "$B/bin/oneios-tool-linux-x86_64"
 cp "$ROOT/deploy/sm8850-upstream/session.conf" "$B/"
+cp "$ROOT/deploy/sm8850-upstream/session.max" "$B/"
+cp "$ROOT/deploy/sm8850-upstream/migrate-ahb1.sh" "$B/"
 cp "$ROOT/deploy/sm8850-upstream/qualify.ps1" "$B/"
 cp "$ROOT/deploy/sm8850-upstream/README.md" "$B/"
 # The upstream session scripts the transaction installs into $STAGE (with a rollback copy of the old ones).

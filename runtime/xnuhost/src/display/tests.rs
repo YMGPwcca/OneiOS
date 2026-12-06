@@ -1403,3 +1403,47 @@ fn kms_pick_bounce_mode_and_vrr_bounce_trigger() {
     assert_eq!(panel_vrr::read_vrr_hz_at(&dir), Some(120));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Queued frames are not presentation evidence (SM8850 qualification). A session that queues 600 buffers but gets no
+/// driver completion has 600 queued and 0 completed; only a signalled fence or the flip event retires a completion,
+/// and an overdue retirement is not one.
+#[test]
+fn queued_frames_do_not_become_completed_frames() {
+    let full = (0, 0, 64, 64);
+    let mut c = Chain::new(3, 64, 64);
+    for _ in 0..600 {
+        c.damage(full);
+        let (b, _) = c.begin().expect("a free buffer");
+        assert_eq!(c.written(b), Some(b));
+        c.queue_ready(b);
+    }
+    assert_eq!(c.queued, 600);
+    assert_eq!(c.committed, 0);
+    assert_eq!(c.completed, 0);
+
+    // One successful commit is counted as committed, not completed until the driver confirms it.
+    c.damage(full);
+    let (b, _) = c.begin().expect("a free buffer");
+    assert_eq!(c.written(b), Some(b));
+    c.queue_ready(b);
+    let b = c.begin_submit().expect("the mailbox is submittable");
+    let seq = c.next_flip_seq();
+    c.finish_submit_ok(b, seq, 0, None);
+    assert_eq!(c.committed, 1);
+    assert_eq!(c.completed, 0);
+    assert!(c.retire_oldest_confirmed().is_some());
+    assert_eq!(c.completed, 1);
+
+    // An overdue retirement frees the buffer but is not a completion.
+    c.damage(full);
+    let b = c.begin().expect("a free buffer").0;
+    let _ = c.written(b);
+    let seq = c.next_flip_seq();
+    c.flipped_commit(b, seq, 0, None);
+    assert!(c.retire_oldest().is_some());
+    assert_eq!(c.completed, 1);
+
+    // A completion event older than the oldest in-flight commit is stale and must not retire it.
+    c.flipped_commit(0, 10, 0, None);
+    assert!(!c.accept_flip_event(9));
+}

@@ -33,7 +33,7 @@
 [CmdletBinding()]
 param(
     [string]$Bundle,
-    [string]$Serial,
+    [string]$Serial = 'R5GL64LZ9HA',
     [string]$WslDistro = 'archlinux',
     [string]$WslRepo = '/home/pwcca/projects/oneios-upstream',
     [string]$WslTool = '',
@@ -78,20 +78,39 @@ function Resolve-Adb {
     Fail 'adb.exe not found: install Android platform-tools, or set ADB to adb.exe'
 }
 
-function Invoke-Adb {
-    param([string[]]$AdbArgs, [switch]$AllowFail)
-    $out = & $script:Adb -s $Serial @AdbArgs 2>&1
-    $code = $LASTEXITCODE
-    $text = (($out | Out-String) -replace "`r", '').Trim()
-    if ($code -ne 0 -and -not $AllowFail) {
-        Fail "adb $($AdbArgs -join ' ') failed ($code): $text"
+function Invoke-Bounded {
+    param([string]$File, [string[]]$ArgList, [int]$TimeoutSeconds = 120)
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $File
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    foreach ($a in $ArgList) { $psi.ArgumentList.Add($a) }
+    $p = [Diagnostics.Process]::Start($psi)
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($TimeoutSeconds * 1000)) {
+        try { $p.Kill($true) } catch { }
+        return [pscustomobject]@{ Code = 124; Text = "timed out after ${TimeoutSeconds}s: $File $($ArgList -join ' ')" }
     }
-    [pscustomobject]@{ Code = $code; Text = $text }
+    $p.WaitForExit()
+    $text = (($outTask.Result + $errTask.Result) -replace "`r", '').Trim()
+    [pscustomobject]@{ Code = $p.ExitCode; Text = $text }
 }
 
-function Invoke-Root([string]$Command) {
+function Invoke-Adb {
+    param([string[]]$AdbArgs, [int]$TimeoutSeconds = 90, [switch]$AllowFail)
+    $r = Invoke-Bounded $script:Adb (@('-s', $Serial) + $AdbArgs) $TimeoutSeconds
+    if ($r.Code -ne 0 -and -not $AllowFail) {
+        Fail "adb $($AdbArgs -join ' ') failed ($($r.Code)): $($r.Text)"
+    }
+    [pscustomobject]@{ Code = $r.Code; Text = $r.Text }
+}
+
+function Invoke-Root([string]$Command, [int]$TimeoutSeconds = 90) {
     $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Command))
-    (Invoke-Adb @('shell', "su -c 'echo $b64 | base64 -d | sh'")).Text
+    (Invoke-Adb @('shell', "su -c 'echo $b64 | base64 -d | sh'") -TimeoutSeconds $TimeoutSeconds).Text
 }
 
 function Get-Prop([string]$Name) {
@@ -99,14 +118,12 @@ function Get-Prop([string]$Name) {
 }
 
 function Invoke-OneiosTool {
-    param([string[]]$ToolArgs, [switch]$AllowFail)
-    $out = & wsl.exe -d $WslDistro -- env "ADB=$script:WslAdb" $script:WslTool @ToolArgs 2>&1
-    $code = $LASTEXITCODE
-    $text = (($out | Out-String) -replace "`r", '').Trim()
-    if ($code -ne 0 -and -not $AllowFail) {
-        Fail "oneios-tool $($ToolArgs -join ' ') failed ($code): $text"
+    param([string[]]$ToolArgs, [switch]$AllowFail, [int]$TimeoutSeconds = 300)
+    $r = Invoke-Bounded 'wsl.exe' (@('-d', $WslDistro, '--', 'env', "ADB=$script:WslAdb", "ANDROID_SERIAL=$Serial", $script:WslTool) + $ToolArgs) $TimeoutSeconds
+    if ($r.Code -ne 0 -and -not $AllowFail) {
+        Fail "oneios-tool $($ToolArgs -join ' ') failed ($($r.Code)): $($r.Text)"
     }
-    [pscustomobject]@{ Code = $code; Text = $text }
+    [pscustomobject]@{ Code = $r.Code; Text = $r.Text }
 }
 
 function Save-Evidence([string]$Name, [string]$Text) {
@@ -147,9 +164,11 @@ function Assert-Bundle {
     $expected = ((Get-Content -LiteralPath $sha.FullName -Raw) -split '\s+')[0].ToLowerInvariant()
     $actual = (Get-FileHash -LiteralPath $tar.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($expected -ne $actual) { Fail "runtime sha256 mismatch: .sha256 says $expected, file is $actual" }
-    foreach ($f in 'runtime.json', 'session.conf', 'MANIFEST.sha256') {
+    foreach ($f in 'runtime.json', 'session.conf', 'session.max', 'migrate-ahb1.sh', 'MANIFEST.sha256') {
         if (-not (Test-Path -LiteralPath (Join-Path $Bundle $f))) { Fail "the bundle has no $f" }
     }
+    $max = (Get-Content -LiteralPath (Join-Path $Bundle 'session.max') -Raw).Trim()
+    if ($max -ne '180') { Fail "session.max is '$max', not the qualification 180" }
     if (-not (Test-Path -LiteralPath (Join-Path $Bundle 'bin/oneios-tool-linux-x86_64'))) {
         Fail 'the bundle has no bin/oneios-tool-linux-x86_64'
     }
@@ -187,7 +206,7 @@ for e in /dev/input/event*; do
   [ "$(cat /sys/class/input/${e##*/}/device/name 2>/dev/null)" = "sec_touchscreen" ] && D=$e && break
 done
 [ -n "$D" ] || exit 1
-while [ -e /data/local/tmp/oneios_swipe.run ]; do
+while [ -e "$1" ]; do
   sendevent "$D" 3 47 0
   sendevent "$D" 3 57 1001
   sendevent "$D" 1 330 1
@@ -207,13 +226,20 @@ done
 '@
     $local = Join-Path ([IO.Path]::GetTempPath()) 'oneios_swipe.sh'
     Set-Content -LiteralPath $local -Value $script -Encoding ascii -NoNewline
-    (Invoke-Adb @('push', $local, '/data/local/tmp/oneios_swipe.sh')).Text | Out-Null
-    Invoke-Root "rm -f /data/local/tmp/oneios_swipe.run; touch /data/local/tmp/oneios_swipe.run; setsid sh /data/local/tmp/oneios_swipe.sh >/dev/null 2>&1 &" | Out-Null
-    Say 'interaction: fixed vertical swipes started'
+    $remote = "$Stage/control/oneios_swipe.sh"
+    $run = "$Stage/control/oneios_swipe.run"
+    $tmp = "/data/local/tmp/oneios-swipe.sh"
+    (Invoke-Adb @('push', $local, $tmp)).Text | Out-Null
+    $want = (Get-FileHash -LiteralPath $local -Algorithm SHA256).Hash.ToLowerInvariant()
+    $prep = Invoke-Root "set -e; cp $tmp $remote; chown 0:0 $remote; chmod 0500 $remote; rm -f $tmp; sha256sum $remote"
+    Save-Evidence 'swipe-admission.txt' $prep | Out-Null
+    if ($prep -notmatch [regex]::Escape($want)) { Fail "the admitted swipe helper is not the generated one ($prep)" }
+    Invoke-Root "rm -f $run; touch $run; chown 0:0 $run; chmod 0600 $run; setsid sh $remote $run >/dev/null 2>&1 &" | Out-Null
+    Say 'interaction: fixed vertical swipes started from the trusted control file'
 }
 
 function Stop-Swipes {
-    Invoke-Root 'rm -f /data/local/tmp/oneios_swipe.run' | Out-Null
+    Invoke-Root "rm -f $Stage/control/oneios_swipe.run" | Out-Null
     Say 'interaction: swipes stopped'
 }
 
@@ -248,12 +274,13 @@ function Install-SessionScripts {
     foreach ($f in 'oneios_root.sh', 'oneios_switch.sh', 'oneios_return.sh') {
         if (-not (Test-Path -LiteralPath (Join-Path $dir $f))) { Fail "the bundle has no scripts/$f" }
     }
-    $inc = '/data/local/tmp/oneios-incoming'
-    Invoke-Root "rm -rf $inc && mkdir -p $inc" | Out-Null
-    foreach ($f in 'oneios_root.sh', 'oneios_switch.sh', 'oneios_return.sh') {
-        (Invoke-Adb @('push', (Join-Path $dir $f), "$inc/$f")).Text | Out-Null
-    }
     $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+    $inc = "/data/local/tmp/oneios-incoming.$stamp"
+    $stageDir = "/data/local/tmp/oneios-incoming-stage.$stamp"
+    (Invoke-Adb @('shell', "rm -rf $stageDir && mkdir -m 700 $stageDir")).Text | Out-Null
+    foreach ($f in 'oneios_root.sh', 'oneios_switch.sh', 'oneios_return.sh') {
+        (Invoke-Adb @('push', (Join-Path $dir $f), "$stageDir/$f")).Text | Out-Null
+    }
     $installer = @"
 #!/system/bin/sh
 set -e
@@ -277,8 +304,20 @@ echo "@@OK session scripts"
 "@
     $local = Join-Path ([IO.Path]::GetTempPath()) 'oneios_install_scripts.sh'
     Set-Content -LiteralPath $local -Value $installer -Encoding ascii
-    (Invoke-Adb @('push', $local, '/data/local/tmp/oneios_install_scripts.sh')).Text | Out-Null
-    $r = Invoke-Root 'sh /data/local/tmp/oneios_install_scripts.sh'
+    (Invoke-Adb @('push', $local, "$stageDir/install-session-scripts.sh")).Text | Out-Null
+    $expected = @{}
+    foreach ($f in 'oneios_root.sh', 'oneios_switch.sh', 'oneios_return.sh') {
+        $expected[$f] = (Get-FileHash -LiteralPath (Join-Path $dir $f) -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    $expected['install-session-scripts.sh'] = (Get-FileHash -LiteralPath $local -Algorithm SHA256).Hash.ToLowerInvariant()
+    $prep = Invoke-Root "set -e; rm -rf $inc; mkdir -m 700 $inc; cp $stageDir/* $inc/; chown 0:0 $inc/*; chmod 0500 $inc/*; rm -rf $stageDir; sha256sum $inc/*"
+    Save-Evidence 'session-scripts-admission.txt' $prep | Out-Null
+    foreach ($f in $expected.Keys) {
+        if ($prep -notmatch ([regex]::Escape($expected[$f]) + '\s+.*/' + [regex]::Escape($f))) {
+            Fail "the admitted $f is not the bundle's ($prep)"
+        }
+    }
+    $r = Invoke-Root "sh $inc/install-session-scripts.sh"
     Save-Evidence 'session-scripts.txt' $r | Out-Null
     if ($r -notmatch '@@OK session scripts') { Fail "installing the upstream session scripts failed: $r" }
     Say "session scripts: upstream oneios_root.sh / oneios_switch.sh / oneios_return.sh installed (old copies in $Stage/rollback/session-$stamp)"
@@ -372,27 +411,97 @@ function Update-KernelIfNeeded {
     $script:KernelUpdated = $true
 }
 
+function Install-MigrationScript([string]$Token) {
+    $dir = "/data/local/tmp/oneios-migration.$Token"
+    $tmp = "/data/local/tmp/oneios-migration-$Token.sh"
+    $script:MigrationDir = $dir
+    $local = Join-Path $Bundle 'migrate-ahb1.sh'
+    (Invoke-Adb @('push', $local, $tmp) 120).Text | Out-Null
+    $want = (Get-FileHash -LiteralPath $local -Algorithm SHA256).Hash.ToLowerInvariant()
+    $prep = Invoke-Root "set -e; rm -rf $dir; mkdir -m 700 $dir; cp $tmp $dir/migrate-ahb1.sh; chown 0:0 $dir/migrate-ahb1.sh; chmod 0500 $dir/migrate-ahb1.sh; rm -f $tmp; echo PREP_OK"
+    if ($prep -notmatch 'PREP_OK') { Fail "could not install the migration helper: $prep" }
+    $got = (Invoke-Root "sha256sum $dir/migrate-ahb1.sh | cut -d' ' -f1").Trim().ToLowerInvariant()
+    if ($want -ne $got) { Fail "the installed migration script is not the bundle's ($got vs $want)" }
+    $dir
+}
+
+function Invoke-Migration([string]$Verb, [string]$Token, [switch]$AllowFail) {
+    $r = Invoke-Root "sh $script:MigrationDir/migrate-ahb1.sh $Verb $Token" 1800
+    Save-Evidence "migration-$Verb.txt" $r | Out-Null
+    if (-not $AllowFail) {
+        switch ($Verb) {
+            'inventory' { if ($r -notmatch 'MIGRATION_INVENTORY=OK') { Fail "migration inventory refused: $r" } }
+            'apply' { if ($r -notmatch 'MIGRATION=APPLIED') { Fail "migration apply failed: $r" } }
+            'rollback' { if ($r -notmatch 'MIGRATION=ROLLED_BACK') { Fail "migration rollback failed: $r" } }
+            default { }
+        }
+    }
+    $r
+}
+
+function Show-Summary([string]$Result) {
+    $lines = @(
+        "SM8850 qualification: $Result",
+        "serial: $Serial",
+        "oneios: 5c5f54c9 (runtime 963c0072)",
+        "bundle: $Bundle",
+        "evidence: $script:Evidence"
+    )
+    if (Test-Path -LiteralPath (Join-Path $script:Evidence 'measure.json')) {
+        $lines += (Get-Content -LiteralPath (Join-Path $script:Evidence 'measure.json') -Raw).Trim()
+    }
+    $text = $lines -join "`n"
+    try { Set-Clipboard -Value $text } catch { Say "clipboard unavailable: $_" }
+    Save-Evidence 'summary.txt' $text | Out-Null
+    Say 'summary copied to the Windows clipboard'
+}
+
 function Measure-Log([string]$Path) {
     $lines = Get-Content -LiteralPath $Path -ErrorAction Stop
-    $kms = [regex]::Matches(($lines -join "`n"), 'display: 10 s: KMS (\d+) frames by [^\n]*?(\d+) replaced before their flip')
+    $kms = [regex]::Matches(($lines -join "`n"), 'display: 10 s: KMS (\d+) queued, (\d+) committed, (\d+) completed, (\d+) replaced before completion, (\d+) stale, (\d+) duplicate events,[^\n]*?over ([0-9.]+) s')
     $guest = [regex]::Matches(($lines -join "`n"), 'frame: 10 s: (\d+) guest frames \(([0-9.]+)/s\)')
     $n = [math]::Max(1, [math]::Floor($MeasureSeconds / 10))
     $k = @($kms | Select-Object -Last $n)
     $g = @($guest | Select-Object -Last $n)
-    $kShown = 0; $kReplaced = 0
-    foreach ($m in $k) { $kShown += [int]$m.Groups[1].Value; $kReplaced += [int]$m.Groups[2].Value }
+    $queued = 0; $committed = 0; $completed = 0; $replaced = 0; $stale = 0; $duplicate = 0; $seconds = 0.0
+    foreach ($m in $k) {
+        $queued += [int]$m.Groups[1].Value
+        $committed += [int]$m.Groups[2].Value
+        $completed += [int]$m.Groups[3].Value
+        $replaced += [int]$m.Groups[4].Value
+        $stale += [int]$m.Groups[5].Value
+        $duplicate += [int]$m.Groups[6].Value
+        $seconds += [double]::Parse($m.Groups[7].Value, [Globalization.CultureInfo]::InvariantCulture)
+    }
     $gFrames = 0
     foreach ($m in $g) { $gFrames += [int]$m.Groups[1].Value }
-    $seconds = [math]::Max(1, $k.Count * 10)
-    $sufficient = $k.Count -ge [math]::Max(1, [math]::Floor($n / 2))
+    if ($seconds -le 0) { $seconds = 1 }
+    $sufficient = $k.Count -ge [math]::Max(1, [math]::Ceiling($n * 0.8))
+    $arr = @($lines)
+    $p50 = $null; $p95 = $null; $p99 = $null
+    for ($i = $arr.Count - 1; $i -ge 0; $i--) {
+        if ($arr[$i] -match 'interval p50/p95/p99 ([0-9.]+)/([0-9.]+)/([0-9.]+) ms') {
+            $p50 = [double]$Matches[1]; $p95 = [double]$Matches[2]; $p99 = [double]$Matches[3]
+            break
+        }
+    }
     [pscustomobject]@{
         ExpectedWindows = $n
         Windows = $k.Count
         Sufficient = $sufficient
-        Seconds = $seconds
-        KmsFrames = $kShown
-        KmsFps = [math]::Round($kShown / $seconds, 2)
-        KmsReplaced = $kReplaced
+        Seconds = [math]::Round($seconds, 1)
+        Queued = $queued
+        Committed = $committed
+        Completed = $completed
+        Replaced = $replaced
+        StaleEvents = $stale
+        DuplicateEvents = $duplicate
+        CompletedFps = [math]::Round($completed / $seconds, 2)
+        QueuedFps = [math]::Round($queued / $seconds, 2)
+        CommittedFps = [math]::Round($committed / $seconds, 2)
+        CompletionP50Ms = $p50
+        CompletionP95Ms = $p95
+        CompletionP99Ms = $p99
         GuestFrames = $gFrames
         GuestFps = [math]::Round($gFrames / $seconds, 2)
         LastKms = if ($k.Count) { ($k[-1].Value) } else { '' }
@@ -405,20 +514,31 @@ if ($SelfTest) {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $log = Join-Path $dir 'xnuhost.log'
     @(
-        'display: 10 s: KMS 600 frames by atomic, 3 flipped by the flip thread at a later vblank, 2 replaced before their flip, 0 copies waited for a buffer, 0 flips later than 50 ms',
+        'display: 10 s: KMS 600 queued, 600 committed, 600 completed, 2 replaced before completion, 0 stale, 0 duplicate events, 0 copies waited for a buffer, 0 late (> 50 ms), 0 flipped later over 10.0 s; by atomic; interval p50/p95/p99 8.3/8.5/8.9 ms',
         'frame: 10 s: 300 guest frames (30.0/s), 280 of them under 0.5 s apart; ms p50/p95/max: interval 8.4/9.0/12.0',
-        'display: 10 s: KMS 600 frames by atomic, 0 flipped by the flip thread at a later vblank, 1 replaced before their flip, 0 copies waited for a buffer, 0 flips later than 50 ms',
+        'display: 10 s: KMS 600 queued, 600 committed, 600 completed, 0 replaced before completion, 0 stale, 0 duplicate events, 0 copies waited for a buffer, 0 late (> 50 ms), 0 flipped later over 10.0 s; by atomic; interval p50/p95/p99 8.3/8.5/8.9 ms',
         'frame: 10 s: 300 guest frames (30.0/s), 280 of them under 0.5 s apart; ms p50/p95/max: interval 8.4/9.0/12.0'
     ) | Set-Content -LiteralPath $log
     $m = Measure-Log $log
-    if ($m.Windows -ne 2 -or $m.KmsFrames -ne 1200 -or [math]::Abs($m.KmsFps - 60) -gt 0.01 -or
-        $m.KmsReplaced -ne 3 -or $m.GuestFrames -ne 600 -or [math]::Abs($m.GuestFps - 30) -gt 0.01) {
+    if ($m.Windows -ne 2 -or $m.Completed -ne 1200 -or [math]::Abs($m.CompletedFps - 60) -gt 0.01 -or
+        $m.Replaced -ne 2 -or $m.GuestFrames -ne 600 -or [math]::Abs($m.GuestFps - 30) -gt 0.01 -or
+        $m.CompletionP99Ms -lt 8.8) {
         Fail "self-test: measure $($m | ConvertTo-Json -Compress)"
+    }
+    Set-Content -LiteralPath $log -Value 'display: 10 s: KMS 600 queued, 600 committed, 0 completed, 0 replaced before completion, 0 stale, 0 duplicate events, 0 copies waited for a buffer, 0 late (> 50 ms), 0 flipped later over 10.0 s; by atomic'
+    $z = Measure-Log $log
+    if ($z.Completed -ne 0 -or $z.CompletedFps -ne 0 -or $z.Queued -ne 600) {
+        Fail "self-test: 600 queued frames became completed frames: $($z | ConvertTo-Json -Compress)"
     }
     if ((ConvertTo-WslPath 'C:\Users\x\bundle') -ne '/mnt/c/Users/x/bundle') { Fail 'self-test: drive path' }
     if ((ConvertTo-WslPath '\\wsl.localhost\archlinux\home\pwcca\x') -ne '/home/pwcca/x') { Fail 'self-test: UNC path' }
+    $pwsh = (Get-Process -Id $PID).Path
+    $exitTest = Invoke-Bounded $pwsh @('-NoProfile', '-Command', 'exit 7') 20
+    if ($exitTest.Code -ne 7) { Fail "self-test: exit code was not propagated: $($exitTest.Code)" }
+    $slow = Invoke-Bounded $pwsh @('-NoProfile', '-Command', 'Start-Sleep -Seconds 5') 1
+    if ($slow.Code -ne 124) { Fail "self-test: timeout was not reported: $($slow.Code)" }
     Remove-Item -LiteralPath $dir -Recurse -Force
-    Say 'self-test: Measure-Log and path conversion pass'
+    Say 'self-test: measure, paths, exit codes and timeouts pass'
     exit 0
 }
 
@@ -438,18 +558,15 @@ Save-Evidence 'device.txt' (($device | Format-List | Out-String)) | Out-Null
 Save-Evidence 'bundle.txt' (($b | Format-List | Out-String)) | Out-Null
 & wsl.exe -d $WslDistro -- bash -c "chmod +x '$script:WslTool'" 2>&1 | Out-Null
 
-if (-not $RollbackOnly) {
-    Say 'verifying the staged runtime and the session config'
-    $status = Invoke-OneiosTool @('phone', 'status')
-    Save-Evidence 'status-before.txt' $status.Text | Out-Null
-    if ($status.Text -notmatch 'ready 1') { Fail 'the staged OneOS session is not ready; open the app once and check its iOS step' }
-    $prev = Invoke-OneiosTool @('phone', 'conf', 'show') -AllowFail
-    Save-Evidence 'conf-before.txt' $prev.Text | Out-Null
-    if ($prev.Code -eq 0 -and $prev.Text.Trim()) { Set-Content -LiteralPath (Join-Path $script:Evidence 'conf-before.conf') -Value $prev.Text -Encoding utf8 }
-}
+$status = Invoke-OneiosTool @('phone', 'status') -AllowFail
+Save-Evidence 'status-before.txt' $status.Text | Out-Null
+$prev = Invoke-OneiosTool @('phone', 'conf', 'show') -AllowFail
+Save-Evidence 'conf-before.txt' $prev.Text | Out-Null
+if ($prev.Code -eq 0 -and $prev.Text.Trim()) { Set-Content -LiteralPath (Join-Path $script:Evidence 'conf-before.conf') -Value $prev.Text -Encoding utf8 }
 
 if (-not $Execute) {
-    Say 'dry run: bundle verified, device identity checked, nothing changed. Re-run with -Execute to stage and switch.'
+    Say 'dry run: bundle verified, device identity checked, nothing changed.'
+    Say 'the AHB1 inventory, admission, staging and switch run only with -Execute.'
     Say "evidence: $script:Evidence"
     exit 0
 }
@@ -458,16 +575,38 @@ $script:SwitchAttempted = $false
 $script:KernelUpdated = $false
 $script:AddonUpdated = $false
 $script:AddonBackup = ''
+$script:Migrated = $false
+$script:MigrationToken = ''
 try {
     if ($RollbackOnly) {
-        $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds
+        try { $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds } catch { Say "return not needed or failed: $_" }
+        $list = Invoke-Adb @('shell', 'ls', '-d', '/data/local/tmp/oneios-migration.*') -AllowFail
+        $first = (($list.Text -split "`n") | Where-Object { $_ -match '/oneios-migration\.' } | Select-Object -First 1)
+        if ($first) {
+            $script:MigrationDir = $first.Trim()
+            $script:MigrationToken = ($script:MigrationDir -replace '^.*/oneios-migration\.', '')
+            $null = Invoke-Migration rollback $script:MigrationToken
+            Say 'full rollback: the previous stage is back; the migrated stage is preserved beside it'
+        }
+        else { Say 'no migration journal on the device: only the return was performed' }
+        Show-Summary 'rollback complete'
+        exit 0
     }
     else {
         Say 'unpacking the runtime in WSL'
         $runtimeDir = "$WslRepo/out/sm8850-qual/runtime"
         $tarWsl = ConvertTo-WslPath $b.Tar
-        & wsl.exe -d $WslDistro -- bash -c "rm -rf '$runtimeDir' && mkdir -p '$runtimeDir' && zstd -dc '$tarWsl' | tar -xf - -C '$runtimeDir'"
-        if ($LASTEXITCODE -ne 0) { Fail 'unpacking the runtime failed' }
+        $r = Invoke-Bounded 'wsl.exe' @('-d', $WslDistro, '--', 'bash', '-c', "rm -rf '$runtimeDir' && mkdir -p '$runtimeDir' && zstd -dc '$tarWsl' | tar -xf - -C '$runtimeDir'") 600
+        if ($r.Code -ne 0) { Fail "unpacking the runtime failed: $($r.Text)" }
+
+        $token = "$stamp-$(Get-Random -Maximum 65535)"
+        $script:MigrationToken = $token
+        Say "migration: trusted helper, read-only inventory of the AHB1 stage (token $token)"
+        $null = Install-MigrationScript $token
+        $null = Invoke-Migration inventory $token
+        $null = Invoke-Migration apply $token
+        $script:Migrated = $true
+        Say 'migration: the upstream stage is published; the previous stage and AHB1 are preserved'
 
         Say 'staging the runtime'
         Install-SessionScripts
@@ -478,9 +617,15 @@ try {
         Install-GpuAddon $runtimeDir
         Update-KernelIfNeeded
 
-        Say 'pushing the qualification session config'
+        Say 'pushing the qualification session config and the 180 s cap'
         $conf = Invoke-OneiosTool @('phone', 'conf', 'push', (ConvertTo-WslPath (Join-Path $Bundle 'session.conf')))
         Save-Evidence 'conf-push.txt' $conf.Text | Out-Null
+        $maxLocal = Join-Path $Bundle 'session.max'
+        $maxRemote = "/data/local/tmp/oneios-session.max.$token"
+        (Invoke-Adb @('push', $maxLocal, $maxRemote) -TimeoutSeconds 60).Text | Out-Null
+        $mx = Invoke-Root "mkdir -p $Stage/config && cp $maxRemote $Stage/config/session.max && chmod 0600 $Stage/config/session.max && chown 0:0 $Stage/config/session.max && rm -f $maxRemote && echo MAX_OK"
+        Save-Evidence 'session-max.txt' $mx | Out-Null
+        if ($mx -notmatch 'MAX_OK') { Fail "session.max was not staged: $mx" }
         $shown = Invoke-OneiosTool @('phone', 'conf', 'show')
         Save-Evidence 'conf-effective.txt' $shown.Text | Out-Null
         foreach ($want in 'session-mode=takeover', 'display=drm', 'hz=60') {
@@ -498,10 +643,16 @@ try {
         if ($sw.Text -notmatch '@@OK') { Fail "the switch did not report @@OK: $($sw.Text)" }
 
         if ($Swipes) { Start-Swipes }
+        $workload = if ($Swipes) { 'automated evdev swipes (unqualified touch injection)' } else { 'operator interaction: repeated scrolling and gestures during the marked window' }
+        Set-Content -LiteralPath (Join-Path $script:Evidence 'workload.txt') -Value "mode=$workload`nwarmup=$WarmupSeconds`nmeasure=$MeasureSeconds`nstart=$(Get-Date -Format o)" -Encoding utf8
+        Say "WARMUP: $WarmupSeconds s; iOS startup and cache initialization are excluded from the measurement"
         Start-Sleep -Seconds $WarmupSeconds
         $cpu = Invoke-OneiosTool @('phone', 'cpu', '--trace', '5', '--out', (Join-Path $script:Evidence 'cpu.txt')) -AllowFail
         Save-Evidence 'cpu-tool.txt' $cpu.Text | Out-Null
+        Say "MEASUREMENT WINDOW START ($(Get-Date -Format o)): $MeasureSeconds s of $workload"
         Start-Sleep -Seconds $MeasureSeconds
+        Say "MEASUREMENT WINDOW END ($(Get-Date -Format o))"
+        Add-Content -LiteralPath (Join-Path $script:Evidence 'workload.txt') -Value "end=$(Get-Date -Format o)"
         $logPath = Join-Path $script:Evidence 'xnuhost.log'
         $log = Invoke-OneiosTool @('phone', 'log', '--save', (ConvertTo-WslPath $logPath))
         Save-Evidence 'log-save.txt' $log.Text | Out-Null
@@ -511,12 +662,14 @@ try {
         Save-Evidence 'sums.txt' $sum.Text | Out-Null
         $m = Measure-Log $logPath
         $m | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:Evidence 'measure.json') -Encoding utf8
-        Say ("measure: KMS {0} frames in {1} s = {2} fps (replaced {3}); guest {4} frames = {5} fps" -f $m.KmsFrames, $m.Seconds, $m.KmsFps, $m.KmsReplaced, $m.GuestFrames, $m.GuestFps)
+        Say ("measure: {0} queued, {1} committed, {2} completed over {3} s = {4} completed FPS; replaced {5}, stale {6}, duplicate {7}; completion p50/p95/p99 {8}/{9}/{10} ms; guest {11} frames = {12} FPS" -f `
+                $m.Queued, $m.Committed, $m.Completed, $m.Seconds, $m.CompletedFps, $m.Replaced, $m.StaleEvents, $m.DuplicateEvents,
+                $m.CompletionP50Ms, $m.CompletionP95Ms, $m.CompletionP99Ms, $m.GuestFrames, $m.GuestFps)
         if (-not $m.Sufficient) {
-            Say ("measure: only {0} of {1} expected 10 s windows; the figure is not a sustained result" -f $m.Windows, $m.ExpectedWindows)
+            Say ("measure: only {0} of {1} expected 10 s windows ({2} s); not sustained evidence" -f $m.Windows, $m.ExpectedWindows, $m.Seconds)
         }
-        elseif ($m.KmsFps -lt 55) {
-            Say "measure: below the 58-60 target; this is a result, not a reason to extend the session"
+        elseif ($m.CompletedFps -lt 55) {
+            Say 'measure: below the 58-60 target; this is a result, not a reason to extend the session'
         }
     }
 }
@@ -525,7 +678,12 @@ finally {
         if ($Swipes) { Stop-Swipes }
         try { $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds } catch { Say "return failed: $_" }
     }
-    if ($Execute -and -not $RollbackOnly -and -not $script:SwitchAttempted -and $script:KernelUpdated) {
+    if ($Execute -and -not $RollbackOnly -and -not $script:SwitchAttempted -and $script:Migrated) {
+        Say 'the session did not start: rolling the migration back (the migrated stage is preserved)'
+        try { $null = Invoke-Migration rollback $script:MigrationToken; $script:Migrated = $false }
+        catch { Say "migration rollback failed: $_" }
+    }
+    if ($Execute -and -not $RollbackOnly -and -not $script:Migrated -and -not $script:SwitchAttempted -and $script:KernelUpdated) {
         Say 'the session did not start: restoring the kernel set the update set aside'
         try {
             $r = Invoke-Root "cd $Stage && sh bin/oneios_root.sh restore kernel"
@@ -533,11 +691,11 @@ finally {
         }
         catch { Say "kernel restore failed: $_" }
     }
-    if ($Execute -and -not $RollbackOnly -and -not $script:SwitchAttempted -and $script:AddonUpdated) {
+    if ($Execute -and -not $RollbackOnly -and -not $script:Migrated -and -not $script:SwitchAttempted -and $script:AddonUpdated) {
         Say 'the session did not start: restoring the pre-change GPU add-on state'
         try { Restore-GpuAddon } catch { Say "add-on restore failed: $_" }
     }
-    if ($Execute -and -not $RollbackOnly) {
+    if ($Execute -and -not $RollbackOnly -and -not $script:Migrated -and -not $script:SwitchAttempted) {
         $prevFile = Join-Path $script:Evidence 'conf-before.conf'
         if (Test-Path -LiteralPath $prevFile) {
             Say 'restoring the previous session config'
@@ -549,7 +707,8 @@ finally {
             Save-Evidence 'conf-restore.txt' $r.Text | Out-Null
         }
     }
+    if ($Execute) { Show-Summary 'finished (see evidence and measure.json)' }
 }
 
 Say "evidence: $script:Evidence"
-Say 'done. The KMS figure is software-verifiable presentation completion; a photon-level claim needs a camera capture.'
+Say 'done. Completed KMS frames are software-confirmed presentation completions; a photon-level claim needs a camera capture.'

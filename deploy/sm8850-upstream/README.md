@@ -1,88 +1,88 @@
 # SM8850 qualification bundle and transaction
 
-One bounded, noninteractive physical run of the upstream-first port on the Galaxy S26 Ultra. The architecture and
-pins are in [docs/sm8850-upstream-integration.md](../../docs/sm8850-upstream-integration.md); this directory is the
-operator side.
+One bounded, noninteractive physical run of the upstream-first port on the Galaxy S26 Ultra. Architecture and pins:
+[docs/sm8850-upstream-integration.md](../../docs/sm8850-upstream-integration.md).
 
-## Build the bundle (WSL Arch, this checkout)
+## Build (WSL Arch)
 
 ```sh
 deploy/sm8850-upstream/build-bundle.sh 0.0.0-sm8850
-# -> out/sm8850-qual/bundle/
-#    oneios-runtime-0.0.0-sm8850-arm64.tar.zst (+ .sha256, .runtime.json)
-#    bin/oneios-tool-linux-x86_64
-#    scripts/oneios_root.sh, oneios_switch.sh, oneios_return.sh   (the integration branch's app scripts)
-#    kernel/kernel.kc, kernel.kc.hashes, *.json                   (when a hosted kernel was built here)
-#    session.conf, qualify.ps1, README.md, MANIFEST.sha256
+# out/sm8850-qual/bundle/:
+#   oneios-runtime-0.0.0-sm8850-arm64.tar.zst (+ .sha256, .runtime.json)
+#   bin/oneios-tool-linux-x86_64
+#   scripts/oneios_root.sh, oneios_switch.sh (the deadline and thermal guard live here), oneios_return.sh
+#   kernel/kernel.kc, kernel.kc.hashes, *.json   (when built here)
+#   kb/                                          (the 24A446 prelink inputs, not Apple's kernelcache)
+#   migrate-ahb1.sh, session.conf, session.max (180), qualify.ps1, README.md, MANIFEST.sha256
 ```
 
-The runtime package is built from the checkout's commit; its `runtime.json` names the commit, session ABI 1 and the
-files. The guest image set and its Data volume are **not** rebuilt here: the phone's already-qualified 24A446 set is
-preserved. The transaction installs the integration branch's session scripts, stages the bundle's prelink inputs into
-`$STAGE/kb` (the phone's Apple kernelcache stays its own), and, when the bundle carries a kernel, replaces the image's
-kernel through upstream's `finish kernel` (the old set stays in `$STAGE/kernel.prev`), so the runtime, kernel and
-Metal add-on are one generation. It refuses to switch if the runtime's kernel build id and the image's still disagree.
+## What the transaction does
 
-If the bundle also carries a Metal add-on (`out/metal`), the package builder includes it; without it the runtime says
-so and the image composites on the CPU.
+The installed AHB1 stage is `/data/adb/oneios-m3q-framework`. The transaction never modifies it.
 
-## Run (Windows, PowerShell 7, Windows adb)
+1. Verifies the bundle, the device (`SM-S948B / m3q / SM8850`, fingerprint `S948BXXS4BZIG`), SELinux Enforcing,
+   root, One UI booted with zygote/system_server, no guest, and battery below 45 C.
+2. Pushes `migrate-ahb1.sh` to a shell-staging path, admits it into a root-owned 0700 directory after a SHA-256
+   check, and runs **inventory**: AHB1 ownership, switch identity (`9f226c30…`), `image.conf` 24A446/format 1, every
+   `image.ids` inode/size/mtime, the sidecar hashes, Data size, free space (Data copy + 2 GiB).
+3. **apply**: builds `/data/local/tmp/oneios.new.<token>`, hard-links the AHB1 image files (same filesystem; Data is
+   copied, never shared), copies `data/data.img` and `unique-chip-id`, verifies every `image.sha256` entry and the
+   Data hash, journals every path, renames the previous `/data/local/tmp/oneios` to
+   `…pre-migration.<token>`, and publishes the new stage. A failed publish puts the previous stage back.
+4. Installs the bundle's session scripts and runtime (root-owned, hash-admitted), the GPU add-on, the bundle kernel
+   through `finish kernel`, `session.conf` and `config/session.max=180`; `phone image-check` runs before the switch.
+5. Switches. The device-side watcher enforces the absolute 180 s deadline from kernel uptime, checks boot/token,
+   and writes `control/deadline.receipt` before requesting the return. The independent thermal guard runs outside
+   xnuhost and requests the same return on the prior emergency envelope (90/95/95 C junction, 48/50/70 C
+   battery/LRP/AP) or on lost/stale/foreign-boot sensors. Neither extends the deadline.
+6. Warmup 45 s is excluded. The 60 s measurement window is marked in the console and in `workload.txt`; the
+   operator interacts (repeated scrolling/gestures) or `-Swipes` uses the unqualified evdev helper.
+7. Return: in place, else the return's reboot failsafe and a verified One UI. Evidence, including partial evidence on
+   failure, is written under `bundle/evidence/<UTC stamp>/` and the summary is copied to the Windows clipboard.
 
-Dry run first: verifies the bundle's SHA-256, the session config, the device identity (SM-S948B / m3q / SM8850 /
-S948BXXS4BZIG), SELinux Enforcing, root, battery below 45 C — and changes nothing.
+## Run (Windows PowerShell 7, native Windows adb)
 
 ```powershell
-pwsh -File qualify.ps1 -Bundle '\\wsl.localhost\archlinux\home\pwcca\projects\oneios-upstream\out\sm8850-qual\bundle' `
-    -Serial '<adb serial>' -WslRepo '/home/pwcca/projects/oneios-upstream'
+pwsh -File '\\wsl.localhost\archlinux\home\pwcca\projects\oneios-upstream\out\sm8850-qual\bundle\qualify.ps1' `
+  -Bundle '\\wsl.localhost\archlinux\home\pwcca\projects\oneios-upstream\out\sm8850-qual\bundle' -Execute
 ```
 
-Then the same with `-Execute`. Options: `-Swipes` (fixed vertical swipe on `sec_touchscreen` during the measurement
-window; untested until the first run), `-WarmupSeconds` (default 45), `-MeasureSeconds` (default 60),
-`-DeadlineSeconds` (60–180, default 180 — the script never extends it), `-RollbackOnly`.
+`-Serial` defaults to `R5GL64LZ9HA`; it is passed to every `adb -s` and as `ANDROID_SERIAL` to `oneios-tool`. No
+stdin crosses WSL/Windows; privileged commands use the base64 transport; every external command is bounded. Without
+`-Execute` it is a dry run.
 
-The transaction:
+Options: `-WarmupSeconds 45`, `-MeasureSeconds 60`, `-DeadlineSeconds 60..180` (return wait; the session cap stays
+180), `-Swipes`, `-RollbackOnly -Execute` (return, then full migration rollback), `-EvidenceDir`.
 
-1. verifies the bundle and the device gates; stops before the first change on any failure;
-2. records the current session config and status as evidence;
-3. installs the integration branch's session scripts into `$STAGE` (the old copies are kept under
-   `$STAGE/rollback/session-<stamp>`), unpacks the runtime in WSL and stages it with
-   `oneios-tool phone stage runtime`;
-4. pushes `session.conf` (`session-mode=takeover`, `display=drm`, `hz=60`, `scale=3`) and reads the effective values
-   back;
-5. installs the runtime's `kernel/gpuaddon` with its CDHashes (the previous add-on is saved first), then runs
-   `phone image-check`, then `phone switch --version-code <installed app>`;
-6. waits the warmup, samples `phone cpu`, waits the measurement window, saves `xnuhost.log` and `phone sums`;
-7. asks for the in-place return; if it fails, waits for the return's reboot failsafe and verifies One UI is running;
-8. restores the previous session config and writes everything under `bundle/evidence/<UTC stamp>/`.
+## Evidence
 
-## What the evidence means
-
-| Fact | Where | What it does and does not prove |
+| Fact | Log | Meaning |
 |---|---|---|
-| Guest flushes | `frame: 10 s: N guest frames (X/s)` | the compositor's flush cadence, not presentation |
-| KMS submissions/completions | `display: 10 s: KMS N frames by atomic, ...` | frames the DRM backend committed; the last software-verifiable presentation step |
-| Frames replaced before flip | the same line, `R replaced before their flip` | submissions superseded before a vblank; posting cadence, not unique frames |
-| Sustained KMS fps | `measure.json` | `N` summed over the measured 10 s windows ÷ seconds; **not** a photon-level claim |
-| CPU/thermal state | `cpu.txt`, `thermal:` lines in `xnuhost.log` | placement, uclamp, caps, case/SoC levels at the same time |
-| GPU fences | `gpu:` lines in `xnuhost.log` | submission→retire latency, separate from display completion |
+| Guest flushes | `frame: 10 s:` | compositor cadence, not presentation |
+| Queued | `KMS … queued` | frames handed to the DRM mailbox |
+| Committed | `… committed` | successful atomic/page-flip ioctl |
+| Completed | `… completed` | retired by a signalled fence or `DRM_EVENT_FLIP_COMPLETE`; **the only FPS numerator** |
+| Replaced / stale-dup | the same line | superseded buffers and unrelated completion events |
+| Completion interval | `interval p50/p95/p99` | completion-to-completion cadence |
+| Window duration | `over N.N s` | the actual report window, not an assumed 10 s |
+| Sustained completion cadence | `measure.json` | sum(completed) / sum(actual durations) over ≥80% of the expected windows |
 
-A photon-level claim needs a camera capture of the panel; the transaction does not make one.
+`measure.json` also keeps queued/committed cadences, replaced, stale/duplicate events and p50/p95/p99. A photon-level
+claim needs a camera; KMS completion is software-confirmed presentation.
 
 ## Recovery and rollback
 
-- The switch arms its watcher, key readers, wake lock and the bounded `ONEIOS_RETURN_MAX` before it stops anything.
-- The return's Gate A/B checks must pass for the in-place path; any failure reboots into One UI (its failsafe).
-- Hardware backstop: **Power + Volume Down** held until the phone restarts.
-- `-RollbackOnly -Execute` only asks for the return, verifies One UI and restores the saved config.
-- The image set and the Data volume are not written by this transaction; the runtime and the session config are the
-  only staged changes, and the config is restored.
+- Deadline: armed and read back before the framework stop; 180 s from kernel uptime; boot/token bound; independent of
+  PC, USB, adb and guest health; receipt before return; no extension.
+- Thermal: prior emergency envelope only; no clock/trip/governor writes; sensor loss or foreign boot fails closed.
+- Return: Gate A/B; failed or incomplete return ends in the reboot failsafe (verified `system_server` after reboot).
+- Hardware backstop: **Power + Volume Down** held until restart.
+- `-RollbackOnly -Execute`: return, then the migration journal restores the previous `/data/local/tmp/oneios`; the
+  migrated stage is preserved as `…failed.<token>`. AHB1 and its Data are never touched.
 
-## Still unqualified on this firmware
+## Still unqualified
 
-- The watchdog hand-off: `system_server` holds `/dev/watchdog`, the numbered node is `/dev/watchdog0`, the sysfs
-  identity/timeout are unreadable and a magic close after the framework stop returned `EBUSY` (recorded in
-  `docs/SM8850_WATCHDOG_ACCEPTANCE.md` of the fork). Upstream's feeder writes its magic close to the nodes
-  `system_server` had open and retries every 2 s; whether that wins the race is what this run checks.
-- The in-place return.
-- The kernel's SoC trip semantics and any thermal threshold override; the port deliberately does not copy the
-  S24/S25 rule.
+- Watchdog hand-off (`/dev/watchdog` held by `system_server`; magic close `EBUSY`) and the in-place return.
+- The emergency thermal thresholds are the prior envelope, not a new SM8850 calibration; changing them needs separate
+  operator approval.
+- Automated evdev swipe injection is unqualified; the default workload is operator interaction.
