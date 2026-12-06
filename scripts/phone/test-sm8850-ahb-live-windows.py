@@ -64,6 +64,21 @@ class AhbLiveWrapper(unittest.TestCase):
         self.assertIn("One UI recovered", text)
         self.assertIn("1200", text)
 
+    def test_recovery_receipt_is_bound_and_not_overclaimed(self):
+        text = WRAPPER.read_text()
+        self.assertIn("control/framework.launch", text)
+        self.assertIn("control/boot", text)
+        self.assertIn("return.outcome", text)
+        self.assertIn("control/framework.elapsed", text)
+        self.assertIn("RECOVERY_RECEIPT_MISSING", text)
+        self.assertIn("RECOVERY_RECEIPT_BOOT_MISMATCH", text)
+        self.assertIn("RECOVERY_RECEIPT_INCOMPLETE", text)
+        self.assertIn("status = $recoveryReceipt", text)
+        self.assertIn("FRAMEWORK_ELAPSED_PRESENT=$elapsedOk", text)
+        control = text.index("recovery control launch matches this token")
+        collect = text.index("collect.sh $Token")
+        self.assertLess(control, collect)
+
 
 if __name__ == "__main__":
     unittest.main()

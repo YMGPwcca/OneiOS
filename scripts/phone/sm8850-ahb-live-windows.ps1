@@ -209,6 +209,12 @@ for ($i = 0; $i -lt 60; $i++) {
 if (-not $rootReady) { throw 'ROOT_UNAVAILABLE_AFTER_RECOVERY; logs preserved on device' }
 Require 'root available after recovery' $rootReady
 
+$control = '/data/adb/oneios-m3q-framework/control'
+$recordedLaunch = (Root "cat $control/framework.launch").Trim()
+$recordedBoot = (Root "cat $control/boot").Trim()
+Require 'recovery control launch matches this token' ($recordedLaunch -eq $Token)
+Require 'recovery control boot matches the session boot' ($recordedBoot -eq $sessionBoot)
+
 # --- collect and verify the exact archive ----------------------------------
 $collect = Root "/system/bin/sh $incoming/collect.sh $Token"
 $collect | Set-Content -LiteralPath (Join-Path $Evidence 'collect.log') -Encoding utf8
@@ -230,6 +236,46 @@ $archiveWsl = (Wsl "wslpath -a '$archive'").Trim()
 $extractWin = Join-Path $Evidence 'extracted'
 $extractWsl = (Wsl "wslpath -a '$extractWin'").Trim()
 Wsl "rm -rf '$extractWsl'; mkdir -p '$extractWsl'; tar -xf '$archiveWsl' -C '$extractWsl'"
+
+# Verify the generation/boot-bound return evidence. A healthy reboot alone is
+# not a strict recovery receipt: known earlier sessions returned with an empty
+# reason and no framework.elapsed. Preserve that distinction explicitly.
+$returnOutcome = Join-Path $extractWin 'return.outcome'
+if (-not (Test-Path -LiteralPath $returnOutcome)) {
+    throw 'RECOVERY_RECEIPT_MISSING; archive preserved'
+}
+$outcomeText = ([IO.File]::ReadAllText($returnOutcome)).Trim()
+if (-not $outcomeText) { throw 'RECOVERY_RECEIPT_EMPTY; archive preserved' }
+$outcomeBoot = ([regex]::Match($outcomeText, '(?:^|\s)boot=([^\s]+)')).Groups[1].Value
+$outcomeGeneration = ([regex]::Match($outcomeText, '(?:^|\s)generation=([^\s]+)')).Groups[1].Value
+$outcomeWho = ([regex]::Match($outcomeText, '(?:^|\s)who=([^\s]+)')).Groups[1].Value
+$outcomeReason = ([regex]::Match($outcomeText, '(?:^|\s)reason=([^=]*?)(?=\s(?:generation|boot|actor|who)=|$)')).Groups[1].Value.Trim()
+if ($outcomeBoot -ne $sessionBoot) {
+    throw "RECOVERY_RECEIPT_BOOT_MISMATCH; expected=$sessionBoot observed=$outcomeBoot"
+}
+$elapsedPath = Join-Path $extractWin 'control/framework.elapsed'
+$elapsedOk = (Test-Path -LiteralPath $elapsedPath) -and ((Get-Item -LiteralPath $elapsedPath).Length -gt 0)
+if (-not $outcomeGeneration -or -not $outcomeWho -or -not $outcomeReason -or -not $elapsedOk) {
+    $recoveryReceipt = 'INCOMPLETE'
+} else {
+    $recoveryReceipt = 'STRICT'
+}
+$receipt = [ordered]@{
+    status = $recoveryReceipt
+    outcome = $outcomeText
+    who = $outcomeWho
+    reason = $outcomeReason
+    generation = $outcomeGeneration
+    outcome_boot = $outcomeBoot
+    session_boot = $sessionBoot
+    framework_elapsed_present = $elapsedOk
+}
+$receipt | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $Evidence 'recovery-receipt.json') -Encoding utf8
+Say "RECOVERY_RECEIPT=$recoveryReceipt WHO=$outcomeWho REASON=$outcomeReason ELAPSED=$elapsedOk"
+if ($recoveryReceipt -ne 'STRICT') {
+    Write-Warning 'RECOVERY_RECEIPT_INCOMPLETE; boot health is verified but strict generation/runtime evidence is not claimed'
+}
+
 $sfLog = Join-Path (Join-Path $Evidence 'extracted') "launches/$Token/sf-present.log"
 $sfJson = $null
 if (Test-Path -LiteralPath $sfLog) {
@@ -257,10 +303,15 @@ Set-Content -LiteralPath $frameOut -Value $frameText -Encoding utf8
 # --- clipboard summary ------------------------------------------------------
 $summary = @(
     "ONEIOS_AHB_LIVE_SESSION=$Token",
-    "RESULT=RECOVERY_OBSERVED; PHYSICAL_FPS_NOT_CLAIMED",
+    "RESULT=RECOVERY_OBSERVED_$recoveryReceipt; PHYSICAL_FPS_NOT_CLAIMED",
     "BOOT_BEFORE=$bootBefore",
     "SESSION_BOOT=$sessionBoot",
     "BOOT_AFTER=$newBoot",
+    "RECOVERY_RECEIPT=$recoveryReceipt",
+    "RECOVERY_WHO=$outcomeWho",
+    "RECOVERY_REASON=$outcomeReason",
+    "FRAMEWORK_ELAPSED_PRESENT=$elapsedOk",
+    "RECOVERY_RECEIPT_JSON=$(Join-Path $Evidence 'recovery-receipt.json')",
     "EVIDENCE=$Evidence",
     "ARCHIVE=$archive",
     "ARCHIVE_SHA256=$actualHash",
