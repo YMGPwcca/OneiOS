@@ -158,6 +158,16 @@ function Assert-Bundle {
     foreach ($w in $want) {
         if (-not ($conf | Where-Object { $_.Trim() -eq $w })) { Fail "session.conf does not pin $w" }
     }
+    foreach ($line in Get-Content -LiteralPath (Join-Path $Bundle 'MANIFEST.sha256')) {
+        if (-not $line.Trim()) { continue }
+        $m = [regex]::Match($line, '^([0-9a-fA-F]{64})\s+(.+)$')
+        if (-not $m.Success) { Fail "MANIFEST.sha256 has a malformed line: $line" }
+        $rel = $m.Groups[2].Value.Trim()
+        $fp = Join-Path $Bundle $rel
+        if (-not (Test-Path -LiteralPath $fp)) { Fail "MANIFEST.sha256 names a missing file: $rel" }
+        $h = (Get-FileHash -LiteralPath $fp -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($h -ne $m.Groups[1].Value.ToLowerInvariant()) { Fail "MANIFEST.sha256 hash mismatch: $rel" }
+    }
     [pscustomobject]@{ Tar = $tar.FullName; Sha256 = $actual; RuntimeJson = (Join-Path $Bundle 'runtime.json') }
 }
 
@@ -223,8 +233,9 @@ function Invoke-ReturnAndVerify {
         $b = Invoke-Adb @('shell', 'getprop', 'sys.boot_completed') -AllowFail
         if ($b.Code -eq 0 -and $b.Text.Trim() -eq '1') {
             $z = Invoke-Adb @('shell', 'getprop', 'init.svc.zygote') -AllowFail
-            if ($z.Code -eq 0 -and $z.Text.Trim() -eq 'running') {
-                Say 'return: rebooted into One UI (failsafe), framework running'
+            $s = Invoke-Adb @('shell', 'pidof', 'system_server') -AllowFail
+            if ($z.Code -eq 0 -and $z.Text.Trim() -eq 'running' -and $s.Code -eq 0 -and $s.Text.Trim()) {
+                Say 'return: rebooted into One UI (failsafe), framework and system_server running'
                 return 'reboot'
             }
         }
@@ -279,12 +290,25 @@ function Install-GpuAddon([string]$RuntimeDir) {
     & wsl.exe -d $WslDistro -- test -f $addon 2>$null
     if ($LASTEXITCODE -ne 0) { Fail 'the runtime package carries no kernel/gpuaddon (the GPU stack is not in this bundle)' }
     $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
-    $backup = "$WslRepo/out/sm8850-qual/addon-backup-$stamp"
-    $b = Invoke-OneiosTool @('phone', 'addon', '--backup', $backup) -AllowFail
-    Save-Evidence 'addon-backup.txt' $b.Text | Out-Null
+    # This runtime's oneios-tool has no `addon --backup` (it is newer than this pin); the files phone addon rewrites
+    # are copied aside here, so a failed install can be put back byte for byte.
+    $backup = "$Stage/rollback/addon-$stamp"
+    $bk = Invoke-Root "set -e; mkdir -p $backup; cd $Stage/image; for f in kernel.kc.gpuaddon overlay/userland/owner-trust.json manifest.json image.sha256 image.ids; do if [ -f `$f ]; then cp -p `$f $backup/`$(echo `$f | tr / _); echo kept `$f; else echo absent `$f; fi; done; echo BACKED_UP"
+    Save-Evidence 'addon-backup.txt' $bk | Out-Null
+    if ($bk -notmatch 'BACKED_UP') { Fail "backing up the add-on state failed: $bk" }
+    $script:AddonBackup = $backup
     $r = Invoke-OneiosTool @('phone', 'addon', $addon, '--cdhashes', $hashes)
     Save-Evidence 'addon.txt' $r.Text | Out-Null
-    Say "GPU add-on: staged from $addon (previous add-on, when there was one, in $backup)"
+    $script:AddonUpdated = $true
+    Say "GPU add-on: staged from $addon (previous add-on state in $backup)"
+}
+
+function Restore-GpuAddon {
+    if (-not $script:AddonBackup) { return }
+    $b = $script:AddonBackup
+    $r = Invoke-Root "set -e; cd $Stage/image; for f in kernel.kc.gpuaddon overlay/userland/owner-trust.json manifest.json image.sha256 image.ids; do n=`$(echo `$f | tr / _); if [ -f $b/`$n ]; then cp -p $b/`$n `$f; else rm -f `$f; fi; done; echo RESTORED"
+    Save-Evidence 'addon-restore.txt' $r | Out-Null
+    if ($r -notmatch 'RESTORED') { Say "add-on restore failed: $r" } else { Say 'GPU add-on state restored from the pre-change copy' }
 }
 
 function Update-KernelIfNeeded {
@@ -298,22 +322,22 @@ function Update-KernelIfNeeded {
     }
     if (-not $want) { Fail 'the runtime carries no kernel: refusing to boot the preserved image kernel (a mixed generation)' }
     $wantBid = if ($want -is [string]) { $null } else { $want.build_id }
-    $wantSha = if ($want -is [string]) { $null } else { $want.sha256 }
     if (-not $wantBid) { Fail 'the runtime manifest names no kernel build id: cannot check the image''s generation' }
     $phoneBid = (Invoke-Root "sed -n 's/^kernel_build_id=//p' $Stage/image.conf | tail -n 1").Trim()
-    $phoneSha = (Invoke-Root "sha256sum $Stage/image/kernel.kc | cut -d' ' -f1").Trim()
-    if ($wantBid -and $phoneBid -eq $wantBid) {
+    if ($phoneBid -eq $wantBid) {
         Say "kernel: the staged image already has $wantBid"
-        return
-    }
-    if (-not $wantSha) { Fail 'the runtime manifest names no kernel sha256: cannot update the image kernel' }
-    if ($phoneSha -eq $wantSha) {
-        Say "kernel: the staged kernel.kc is the runtime's ($wantSha)"
         return
     }
     $k = Join-Path $Bundle 'kernel'
     foreach ($f in 'kernel.kc', 'kernel.kc.hashes') {
         if (-not (Test-Path -LiteralPath (Join-Path $k $f))) { Fail "the bundle has no kernel/$f; refusing to switch on a mixed runtime/kernel generation" }
+    }
+    $recPath = Join-Path $k 'kernel.kc.build.json'
+    if (Test-Path -LiteralPath $recPath) {
+        $rec = Get-Content -LiteralPath $recPath -Raw | ConvertFrom-Json
+        if ($rec.build_id -and $rec.build_id -ne $wantBid) {
+            Fail "the bundle's kernel.kc is $($rec.build_id), the runtime expects ${wantBid}: rebuild the bundle"
+        }
     }
     $kb = Join-Path $Bundle 'kb'
     foreach ($f in 'reviewed.json', 'pairs.json', 'stubs.json', 'lead.json', 'user.json', 'profile.toml') {
@@ -360,8 +384,11 @@ function Measure-Log([string]$Path) {
     $gFrames = 0
     foreach ($m in $g) { $gFrames += [int]$m.Groups[1].Value }
     $seconds = [math]::Max(1, $k.Count * 10)
+    $sufficient = $k.Count -ge [math]::Max(1, [math]::Floor($n / 2))
     [pscustomobject]@{
+        ExpectedWindows = $n
         Windows = $k.Count
+        Sufficient = $sufficient
         Seconds = $seconds
         KmsFrames = $kShown
         KmsFps = [math]::Round($kShown / $seconds, 2)
@@ -429,6 +456,8 @@ if (-not $Execute) {
 
 $script:SwitchAttempted = $false
 $script:KernelUpdated = $false
+$script:AddonUpdated = $false
+$script:AddonBackup = ''
 try {
     if ($RollbackOnly) {
         $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds
@@ -483,8 +512,10 @@ try {
         $m = Measure-Log $logPath
         $m | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:Evidence 'measure.json') -Encoding utf8
         Say ("measure: KMS {0} frames in {1} s = {2} fps (replaced {3}); guest {4} frames = {5} fps" -f $m.KmsFrames, $m.Seconds, $m.KmsFps, $m.KmsReplaced, $m.GuestFrames, $m.GuestFps)
-
-        if ($m.KmsFps -lt 55) {
+        if (-not $m.Sufficient) {
+            Say ("measure: only {0} of {1} expected 10 s windows; the figure is not a sustained result" -f $m.Windows, $m.ExpectedWindows)
+        }
+        elseif ($m.KmsFps -lt 55) {
             Say "measure: below the 58-60 target; this is a result, not a reason to extend the session"
         }
     }
@@ -501,6 +532,10 @@ finally {
             Save-Evidence 'kernel-restore.txt' $r | Out-Null
         }
         catch { Say "kernel restore failed: $_" }
+    }
+    if ($Execute -and -not $RollbackOnly -and -not $script:SwitchAttempted -and $script:AddonUpdated) {
+        Say 'the session did not start: restoring the pre-change GPU add-on state'
+        try { Restore-GpuAddon } catch { Say "add-on restore failed: $_" }
     }
     if ($Execute -and -not $RollbackOnly) {
         $prevFile = Join-Path $script:Evidence 'conf-before.conf'
