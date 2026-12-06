@@ -700,6 +700,7 @@ impl Verify {
     /// unchecked chunk both check it.
     pub fn range(&self, file: &File, offset: u64, length: u64) -> Result<(), IoFailed> {
         thread_local! {
+            #[allow(clippy::missing_const_for_thread_local)]
             static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         }
         if length == 0 {

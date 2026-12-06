@@ -151,6 +151,7 @@ pub const OPEN_STEPS: [&str; 6] = [
 
 std::thread_local! {
     /// True on the warm-up thread so its background MediaCodec probe does not overwrite the main thread's OPEN_STEP.
+    #[allow(clippy::missing_const_for_thread_local)]
     static IGNORE_OPEN_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
