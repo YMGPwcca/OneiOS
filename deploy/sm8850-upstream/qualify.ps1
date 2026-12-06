@@ -315,6 +315,24 @@ function Update-KernelIfNeeded {
     foreach ($f in 'kernel.kc', 'kernel.kc.hashes') {
         if (-not (Test-Path -LiteralPath (Join-Path $k $f))) { Fail "the bundle has no kernel/$f; refusing to switch on a mixed runtime/kernel generation" }
     }
+    $kb = Join-Path $Bundle 'kb'
+    foreach ($f in 'reviewed.json', 'pairs.json', 'stubs.json', 'lead.json', 'user.json', 'profile.toml') {
+        if (-not (Test-Path -LiteralPath (Join-Path $kb $f))) { Fail "the bundle has no kb/$f" }
+    }
+    $hasCache = (Invoke-Root "test -f $Stage/kb/kernelcache.macho && echo yes")
+    if ($hasCache -notmatch 'yes') {
+        Fail "the phone has no $Stage/kb/kernelcache.macho: run the app's Update the kernel (or Serve prelink) once for 24A446, then run this transaction"
+    }
+    $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+    $kbIn = "$Stage/kb-incoming"
+    Invoke-Root "rm -rf $kbIn && mkdir -p $kbIn" | Out-Null
+    Get-ChildItem -LiteralPath $kb -File | ForEach-Object {
+        (Invoke-Adb @('push', $_.FullName, "$kbIn/$($_.Name)")).Text | Out-Null
+    }
+    $kbBackup = "$Stage/rollback/kb-$stamp"
+    $stageKb = Invoke-Root "set -e; mkdir -p $kbBackup; for f in $Stage/kb/*.json $Stage/kb/profile.toml; do [ -f `$f ] && cp -p `$f $kbBackup/ || true; done; cp -p $kbIn/* $Stage/kb/; chmod 0600 $Stage/kb/*.json $Stage/kb/profile.toml; chown 0:0 $Stage/kb/*.json $Stage/kb/profile.toml; echo STAGED"
+    Save-Evidence 'kb-stage.txt' $stageKb | Out-Null
+    if ($stageKb -notmatch 'STAGED') { Fail "staging the prelink inputs failed: $stageKb" }
     Say 'kernel: replacing the image kernel with the bundle''s (upstream finish kernel, old set kept in kernel.prev)'
     Invoke-Root "rm -rf $Stage/kernel-incoming && mkdir -p $Stage/kernel-incoming" | Out-Null
     Get-ChildItem -LiteralPath $k -File | ForEach-Object {

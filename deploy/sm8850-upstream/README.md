@@ -18,10 +18,10 @@ deploy/sm8850-upstream/build-bundle.sh 0.0.0-sm8850
 
 The runtime package is built from the checkout's commit; its `runtime.json` names the commit, session ABI 1 and the
 files. The guest image set and its Data volume are **not** rebuilt here: the phone's already-qualified 24A446 set is
-preserved. The transaction installs the integration branch's session scripts and, when the bundle carries a kernel,
-replaces the image's kernel through upstream's `finish kernel` (the old set stays in `$STAGE/kernel.prev`), so the
-runtime, kernel and Metal add-on are one generation. It refuses to switch if the runtime's kernel build id and the
-image's still disagree.
+preserved. The transaction installs the integration branch's session scripts, stages the bundle's prelink inputs into
+`$STAGE/kb` (the phone's Apple kernelcache stays its own), and, when the bundle carries a kernel, replaces the image's
+kernel through upstream's `finish kernel` (the old set stays in `$STAGE/kernel.prev`), so the runtime, kernel and
+Metal add-on are one generation. It refuses to switch if the runtime's kernel build id and the image's still disagree.
 
 If the bundle also carries a Metal add-on (`out/metal`), the package builder includes it; without it the runtime says
 so and the image composites on the CPU.

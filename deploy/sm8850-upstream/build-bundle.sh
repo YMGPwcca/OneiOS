@@ -45,6 +45,15 @@ for d in "$ROOT"/out/kernel/*/; do
     cp "$d"/*.json "$B/kernel/" 2>/dev/null || true
     break
 done
-( cd "$B" && sha256sum ./* ./bin/* ./scripts/* 2>/dev/null | sed 's| \./| |' | sort -k2 > MANIFEST.sha256 )
+# The prelink inputs the phone's `finish kernel` checks against the staged kernelcache. The JSONs are ours; Apple's
+# kernelcache stays the phone's own (fetched by the app's kernel update, never in a bundle).
+mkdir -p "$B/kb"
+cp "$ROOT/kernel/prelink/reviewed-24A446-v54.json" "$B/kb/reviewed.json"
+cp "$ROOT/kernel/prelink/pairs-24A446.json" "$B/kb/pairs.json"
+cp "$ROOT/kernel/prelink/stubs-24A446.json" "$B/kb/stubs.json"
+cp "$ROOT/kernel/prelink/lead/reviewed-lead-24A446-v54.json" "$B/kb/lead.json"
+cp "$ROOT/kernel/prelink/user/reviewed-user-24A446-v54.json" "$B/kb/user.json"
+cp "$ROOT/kernel/unixnu/profiles/os/ios-27.0.1-24A446/profile.toml" "$B/kb/profile.toml"
+( cd "$B" && find . -type f ! -name MANIFEST.sha256 -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sed 's| \./| |' > MANIFEST.sha256 )
 echo "bundle: $B"
 ls -la "$B" "$B/bin" "$B/scripts"
