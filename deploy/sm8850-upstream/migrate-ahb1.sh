@@ -25,13 +25,36 @@ fi
 trap 'rm -rf "$W"' EXIT
 fail() { echo "MIGRATION REFUSED: $*" >&2; exit 2; }
 is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }
+required_kb() { # <image_kb> <data_bytes>: image + rounded-up Data KiB + 2 GiB reserve
+    awk -v i="$1" -v b="$2" 'BEGIN {
+        if (i !~ /^[0-9]+$/ || b !~ /^[0-9]+$/) exit 1;
+        printf "%.0f\n", i + int((b + 1023) / 1024) + 2097152
+    }'
+}
+space_ok() { # <free_kb> <need_kb>: compare without shell integer overflow
+    awk -v f="$1" -v n="$2" 'BEGIN {
+        if (f !~ /^[0-9]+$/ || n !~ /^[0-9]+$/) exit 1;
+        if (f + 0 >= n + 0) exit 0;
+        exit 1
+    }'
+}
 OWNER=0
 [ -z "$T" ] || OWNER=$(id -u)
 root_dir() {
     [ -d "$1" ] && [ ! -L "$1" ] || return 1
     set -- $(stat -c '%u %a' "$1" 2>/dev/null)
+    [ $# -eq 2 ] || return 1
     [ "$1" = "$OWNER" ] || return 1
-    [ $((0$2 & 022)) -eq 0 ]
+    mode=$2
+    case "$mode" in
+        0[0-7][0-7][0-7]) mode=${mode#0} ;;
+        [0-7][0-7][0-7]) ;;
+        *) return 1 ;;
+    esac
+    group=${mode%?}; group=${group#?}
+    other=${mode#??}
+    case "$group$other" in *[2367]*) return 1 ;; esac
+    return 0
 }
 private_file() {
     [ -f "$1" ] && [ ! -L "$1" ] || return 1
@@ -138,9 +161,11 @@ admission() {
     sz=$(stat -c %s "$A/data/data.img")
     img_kb=$(du -sk "$A/image" 2>/dev/null | awk '{print $1}')
     is_uint "$img_kb" && [ "$img_kb" -gt 0 ] || fail "cannot size the AHB1 image set"
+    is_uint "$sz" || fail "cannot size the AHB1 Data store"
     free=$(free_kb); is_uint "$free" || fail "cannot read free space"
-    need=$(( img_kb + (sz / 1024) + 2097152 ))
-    [ "$free" -ge "$need" ] || fail "not enough free space: ${free} KiB, need ${need} KiB for the image and Data copies"
+    need=$(required_kb "$img_kb" "$sz") || fail "cannot calculate the required space"
+    is_uint "$need" || fail "cannot calculate the required space"
+    space_ok "$free" "$need" || fail "not enough free space: ${free} KiB, need ${need} KiB for the image and Data copies"
 }
 
 inventory() {

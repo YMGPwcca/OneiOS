@@ -55,13 +55,25 @@ if ($rtext -notmatch 'result=inplace' -or $rtext -notmatch 'outcome=inplace ' -o
 if ($rtext -match 'result=inplace inplace') { throw "receipt result still embeds the outcome: $rtext" }
 Write-Host 'ok 1: bundle admission -> migration -> kernelcache/kernel -> switch -> 60 FPS -> return receipt'
 
+# An inventory refusal happens before apply. The allocated token must not cause a rollback or a config restore.
+& wsl.exe -d archlinux -- bash -c "chmod 0770 /tmp/oneios-e2e/device/data/adb/oneios-m3q-framework" | Out-Null
+$invEvidence = Join-Path $temp 'evidence-inventory-failure'
+$inv = Run-Tx 'inventory failure before apply' @{ Execute = $true; EvidenceDir = $invEvidence }
+& wsl.exe -d archlinux -- bash -c "chmod 0700 /tmp/oneios-e2e/device/data/adb/oneios-m3q-framework" | Out-Null
+if ($inv.Code -eq 0) { throw 'inventory failure was reported as success' }
+if (Test-Path -LiteralPath (Join-Path $invEvidence 'conf-restore.txt')) { throw 'inventory failure restored unrelated session config' }
+if (Test-Path -LiteralPath (Join-Path $invEvidence 'migration-rollback.txt')) { throw 'inventory failure attempted rollback without a journal' }
+$invStage = & wsl.exe -d archlinux -- bash -c 'if [ -e /tmp/oneios-e2e/device/data/local/tmp/oneios/marker ]; then echo present; else echo absent; fi'
+if (($invStage | Select-Object -Last 1).Trim() -ne 'absent') { throw 'inventory failure changed the active stage' }
+Write-Host 'ok 2: inventory failure made no rollback or config change'
+
 # A failed receipt validation while the guest is still active must leave the stage untouched.
 & wsl.exe -d archlinux -- bash -c "echo badreceipt > /tmp/oneios-e2e/return-mode; echo running > /tmp/oneios-e2e/device/data/local/tmp/oneios/control/state" | Out-Null
 $bad = Run-Tx 'rollback with a bad receipt' @{ RollbackOnly = $true; Execute = $true; EvidenceDir = (Join-Path $temp 'evidence-bad') }
 if ($bad.Code -eq 0) { throw 'rollback succeeded after a failed receipt validation' }
 $stageMarker = & wsl.exe -d archlinux -- bash -c 'if [ -e /tmp/oneios-e2e/device/data/local/tmp/oneios/marker ]; then echo present; else echo absent; fi'
 if (($stageMarker | Select-Object -Last 1).Trim() -ne 'absent') { throw 'active stage was replaced after a bad receipt' }
-Write-Host 'ok 2: failed return receipt left the active stage in place'
+Write-Host 'ok 3: failed return receipt left the active stage in place'
 
 # A healthy returned device rolls the verified migration back.
 & wsl.exe -d archlinux -- bash -c "echo normal > /tmp/oneios-e2e/return-mode; echo returned > /tmp/oneios-e2e/device/data/local/tmp/oneios/control/state" | Out-Null
@@ -69,7 +81,7 @@ $rollback = Run-Tx 'health-verified rollback' @{ RollbackOnly = $true; Execute =
 if ($rollback.Code -ne 0) { throw "rollback failed: $($rollback.Text)" }
 $old = & wsl.exe -d archlinux -- bash -c 'cat /tmp/oneios-e2e/device/data/local/tmp/oneios/marker 2>/dev/null'
 if (($old | Select-Object -Last 1).Trim() -ne 'old stage') { throw 'previous stage was not restored' }
-Write-Host 'ok 3: health-verified rollback restored the previous stage'
+Write-Host 'ok 4: health-verified rollback restored the previous stage'
 
 # A failure after migration but before the switch must put the previous stage back.
 New-Item -ItemType File -Path \\wsl.localhost\archlinux\tmp\oneios-e2e\fail-finish -Force | Out-Null
@@ -78,7 +90,7 @@ Remove-Item -LiteralPath \\wsl.localhost\archlinux\tmp\oneios-e2e\fail-finish -F
 if ($pre.Code -eq 0) { throw 'pre-switch failure was reported as success' }
 $after = & wsl.exe -d archlinux -- bash -c 'cat /tmp/oneios-e2e/device/data/local/tmp/oneios/marker 2>/dev/null'
 if (($after | Select-Object -Last 1).Trim() -ne 'old stage') { throw 'pre-switch failure did not restore the previous stage' }
-Write-Host 'ok 4: pre-switch failure rolled the migration back'
+Write-Host 'ok 5: pre-switch failure rolled the migration back'
 
 Remove-Item -LiteralPath $temp -Recurse -Force
 Write-Host 'E2E_TRANSACTION_TEST=PASS'

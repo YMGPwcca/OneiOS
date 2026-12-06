@@ -4,6 +4,7 @@
 set -eu
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 MIG="$ROOT/deploy/sm8850-upstream/migrate-ahb1.sh"
+MIG_SH=${MIG_SH:-sh}
 [ -f "$MIG" ] || exit 2
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
@@ -36,13 +37,13 @@ printf 'old switch\n' > "$S/oneios_switch.sh"
 printf 'version=0.0.0-m3q.local\nformat=1\nsession_abi=1\n' > "$S/runtime.conf"
 
 export ONEIOS_TEST_ROOT="$T" ONEIOS_AHB1="$A" ONEIOS_STAGE="$S" ONEIOS_ALLOW_ANY_SWITCH=1
-sh "$MIG" inventory > "$D/inventory"
+"$MIG_SH" "$MIG" inventory > "$D/inventory"
 grep -q '^MIGRATION_INVENTORY=OK$' "$D/inventory"
 grep -q '^IMAGE_FILES=24$' "$D/inventory"
 grep -q '^DATA_CONSUMED=41e05a0e-7488-4005-a3a8-9dd7353d5b56 77c9fe9cc4d84f58b8cea2cbc601ab52$' "$D/inventory"
 echo "ok 1: actual-layout inventory admits image-relative lists and consumed Data"
 
-sh "$MIG" apply tok-1 > "$D/apply"
+"$MIG_SH" "$MIG" apply tok-1 > "$D/apply"
 grep -q '^MIGRATION=APPLIED token=tok-1$' "$D/apply"
 [ ! -f "$S/image.conf" ] || true
 [ -f "$S/image/manifest.json" ] || { echo "FAIL: image not published"; exit 1; }
@@ -55,25 +56,25 @@ grep -q ' kernel.kc$' "$S/image.ids" || { echo "FAIL: prefixed image.ids"; exit 
 if grep -q ' image/' "$S/image.ids" "$S/image.sha256"; then echo "FAIL: image/ prefix retained"; exit 1; fi
 echo "ok 2: apply copies image/Data privately, preserves the receipt and regenerates ids"
 
-sh "$MIG" verify > "$D/verify"
+"$MIG_SH" "$MIG" verify > "$D/verify"
 grep -q '^MIGRATION_VERIFY=OK$' "$D/verify"
 echo "ok 3: the published stage verifies"
 
-sh "$MIG" rollback tok-1 > "$D/rollback"
+"$MIG_SH" "$MIG" rollback tok-1 > "$D/rollback"
 grep -q '^MIGRATION=ROLLED_BACK token=tok-1$' "$D/rollback"
 [ -f "$S/oneios_switch.sh" ] || { echo "FAIL: previous stage not restored"; exit 1; }
 [ -f "$S.failed.tok-1/image/manifest.json" ] || { echo "FAIL: migrated stage not preserved"; exit 1; }
 [ -f "$A/image/os.img" ] || { echo "FAIL: AHB1 changed"; exit 1; }
 echo "ok 4: rollback restores the previous stage and keeps the migrated one"
 
-if ONEIOS_TEST_DROP_PUBLISH=1 sh "$MIG" apply tok-drop >"$D/drop" 2>&1; then echo "FAIL: incomplete publish admitted"; exit 1; fi
+if ONEIOS_TEST_DROP_PUBLISH=1 "$MIG_SH" "$MIG" apply tok-drop >"$D/drop" 2>&1; then echo "FAIL: incomplete publish admitted"; exit 1; fi
 grep -q 'previous stage was restored' "$D/drop" || { cat "$D/drop"; exit 1; }
 [ -f "$S/oneios_switch.sh" ] || { echo "FAIL: previous stage not restored after incomplete publish"; exit 1; }
 [ -f "$S.failed.tok-drop/image/os.img" ] || { echo "FAIL: incomplete stage not preserved"; exit 1; }
 echo "ok 5: an incomplete publish restores the previous stage"
 
 printf 'format=1\nversion=27.0.1\nbuild=24B156\n' > "$A/image.conf"
-if sh "$MIG" apply tok-2 >"$D/refuse" 2>&1; then echo "FAIL: wrong build admitted"; exit 1; fi
+if "$MIG_SH" "$MIG" apply tok-2 >"$D/refuse" 2>&1; then echo "FAIL: wrong build admitted"; exit 1; fi
 grep -q 'MIGRATION REFUSED' "$D/refuse"
 [ ! -e "$S.new.tok-2" ] || { echo "FAIL: refused apply left a new stage"; exit 1; }
 echo "ok 6: a non-24A446 image set is refused before mutation"

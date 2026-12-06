@@ -800,6 +800,7 @@ $script:AddonUpdated = $false
 $script:AddonBackup = ''
 $script:Migrated = $false
 $script:MigrationToken = ''
+$script:ConfigPushed = $false
 try {
     if ($RollbackOnly) {
         $list = Invoke-Adb @('shell', 'ls', '-d', '/data/local/tmp/oneios.migration.*') -AllowFail
@@ -878,6 +879,7 @@ try {
         Update-KernelIfNeeded
 
         Say 'pushing the qualification session config and the 180 s cap'
+        $script:ConfigPushed = $true
         $conf = Invoke-OneiosTool @('phone', 'conf', 'push', (ConvertTo-WslPath (Join-Path $Bundle 'session.conf')))
         Save-Evidence 'conf-push.txt' $conf.Text | Out-Null
         $maxLocal = Join-Path $Bundle 'session.max'
@@ -962,7 +964,7 @@ finally {
             $null = Invoke-ReturnAndVerify @retArgs
         } catch { $script:ReturnFailed = $true; Say "return failed: $_" }
     }
-    if ($Execute -and -not $RollbackOnly -and $script:SwitchAttempted -and -not $script:SwitchSucceeded -and -not $script:ReturnFailed -and $script:MigrationToken) {
+    if ($Execute -and -not $RollbackOnly -and $script:SwitchAttempted -and -not $script:SwitchSucceeded -and -not $script:ReturnFailed -and $script:Migrated) {
         Say 'the switch did not finish: rolling the migration back after the return (the migrated stage is preserved)'
         try { $null = Invoke-Migration rollback $script:MigrationToken; $script:Migrated = $false }
         catch { Say "migration rollback failed: $_" }
@@ -979,7 +981,7 @@ finally {
         Say 'the session did not start: restoring the pre-change GPU add-on state'
         try { Restore-GpuAddon } catch { Say "add-on restore failed: $_" }
     }
-    if ($Execute -and -not $RollbackOnly -and -not $script:SwitchAttempted) {
+    if ($Execute -and -not $RollbackOnly -and -not $script:SwitchAttempted -and $script:ConfigPushed) {
         $prevFile = Join-Path $script:Evidence 'conf-before.conf'
         if (Test-Path -LiteralPath $prevFile) {
             Say 'restoring the previous session config'
@@ -991,7 +993,7 @@ finally {
             Save-Evidence 'conf-restore.txt' $r.Text | Out-Null
         }
     }
-    if ($Execute -and -not $RollbackOnly -and -not $script:SwitchAttempted -and ($script:Migrated -or $script:MigrationToken)) {
+    if ($Execute -and -not $RollbackOnly -and -not $script:SwitchAttempted -and $script:Migrated) {
         Say 'the session did not start: rolling the migration back (the migrated stage is preserved when present)'
         try { $null = Invoke-Migration rollback $script:MigrationToken; $script:Migrated = $false }
         catch { Say "migration rollback failed: $_" }
