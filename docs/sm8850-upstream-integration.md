@@ -129,7 +129,7 @@ GitHub Actions is the remote check; it is not used for the local loop. Nothing h
 | Hosted kernel (Mach-O) | `out/kernel/current/xnu.macho` | 24,994,200 bytes, sha256 `6bf358852d3ac1f31527e98d9a05352e7421af81217cb7adb232a7a1fdacce6c`; 205 patches, source corecrypto only |
 | Prelinked collection | `out/kernel/24A446-24A446/kernel.kc` | 96,583,680 bytes, sha256 `5607483b8358b4435419f1c5cd48694d429aca6f06132499c8f521c122969376`; audit 0 failures, stubs 666 good / 0 bad |
 | Metal add-on (rt) | `out/metal-rt/NativeAdrenoMetal.gpuaddon` | 9,734,936 bytes, sha256 `8fb48ee6bb630f364e227f7413e49ba517c583d196149dddd3c4b4aa918786b8`; CDHashes `f4ab854faf872bc8436e704dddd6eea3e9c37052` (NativeAdrenoMetal), `0899c39a01047f9612365c02d0e493d944fbd93c` (libvulkan_freedreno.dylib) |
-| Qualification bundle | `out/sm8850-qual/bundle/` | `MANIFEST.sha256` sha256 `c8596c2a241ff15576f976b741d1fb2e1730073df3df16796321a227fddc5b3e` (21 files: runtime, kernel, kb inputs, scripts, tool, docs) |
+| Qualification bundle | `out/sm8850-qual/bundle/` | `MANIFEST.sha256` sha256 `72cdf4d6c56e2954984876fdb94ba36264794c51a27f4ea60d32ac22915eb856` (21 files: runtime, kernel, kb inputs, scripts, tool, docs; the transaction is `b90dff66`, the runtime `963c0072`) |
 
 Commands: `runtime/host-tests.sh` (local CI), `oneios-tool build kernel --profile 24A446 --out 24A446 --crypto
 original`, `METAL_RUNTIME=rt userland/metal/build.sh all`, `deploy/sm8850-upstream/build-bundle.sh 0.0.0-sm8850`.
