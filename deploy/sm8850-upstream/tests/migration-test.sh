@@ -55,10 +55,16 @@ grep -q '^MIGRATION=ROLLED_BACK token=tok-1$' "$D/rollback"
 [ -f "$A/image/os.img" ] || { echo "FAIL: AHB1 changed"; exit 1; }
 echo "ok 4: rollback restores the previous stage and keeps the migrated one"
 
+if ONEIOS_TEST_DROP_PUBLISH=1 sh "$MIG" apply tok-drop >"$D/drop" 2>&1; then echo "FAIL: incomplete publish admitted"; exit 1; fi
+grep -q 'previous stage was restored' "$D/drop" || { cat "$D/drop"; exit 1; }
+[ -f "$S/marker" ] || { echo "FAIL: previous stage not restored after incomplete publish"; exit 1; }
+[ -f "$S.failed.tok-drop/image/os.img" ] || { echo "FAIL: incomplete stage not preserved"; exit 1; }
+echo "ok 5: an incomplete publish restores the previous stage"
+
 printf 'format=1\nversion=27.0.1\nbuild=24B156\n' > "$A/image.conf"
 if sh "$MIG" apply tok-2 >"$D/refuse" 2>&1; then echo "FAIL: wrong build admitted"; exit 1; fi
 grep -q 'MIGRATION REFUSED' "$D/refuse"
 [ ! -e "$S.new.tok-2" ] || { echo "FAIL: refused apply left a new stage"; exit 1; }
-echo "ok 5: a non-24A446 image set is refused before mutation"
+echo "ok 6: a non-24A446 image set is refused before mutation"
 
 echo "MIGRATION_TEST=PASS"

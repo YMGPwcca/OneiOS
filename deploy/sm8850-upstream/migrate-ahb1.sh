@@ -141,6 +141,7 @@ apply() {
         fail "publishing the new stage failed; the previous stage is back"
     fi
     sync
+    if [ -n "$T" ] && [ "${ONEIOS_TEST_DROP_PUBLISH:-0}" = 1 ]; then rm -f "$S/image/manifest.json"; fi
     if [ ! -f "$S/image.conf" ] || [ ! -f "$S/data/data.img" ] || [ ! -f "$S/image/manifest.json" ]; then
         failed="$S.failed.$token"
         [ ! -e "$failed" ] || fail "published stage is incomplete and $failed exists (journal $J/journal)"
