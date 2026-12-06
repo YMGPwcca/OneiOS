@@ -114,7 +114,8 @@ helper because xnuhost is DRM master.
    driver-confirmed completions (a signalled fence or `DRM_EVENT_FLIP_COMPLETE`), plus replaced frames and stale or
    duplicate completion events, and reports the actual window duration and completion p50/p95/p99. Overdue
    retirements free buffers but are not completions. `qualify.ps1` computes sustained FPS only from confirmed
-   completions; queued/committed cadences are separate facts. This changes telemetry, not presentation behaviour.
+   completions; queued/committed cadences are separate facts, and `measure.json` records the boot id, pre-session
+   boot match, session token and UTC sample time. This changes telemetry, not presentation behaviour.
 
 ## 5. Validation
 
@@ -157,19 +158,19 @@ GitHub Actions is the remote check; it is not used for the local loop. Nothing h
 
 | Artifact | Path | Identity |
 |---|---|---|
-| Runtime package | `out/release/oneios-runtime-0.0.0-sm8850-arm64.tar.zst` | 23,451,738 bytes, sha256 `b5ffad97c0ff5689ef6e784badb20fb3a2117047bce4c9d9dcee749ed1fa56ce` |
-| Runtime manifest | `...runtime.json` | built from `805711b7aaba9a31ba33e89fe74a2439d60d362a`; kernel `xnu-12377.121.6-ios-27.0.1-24A446-c0c0483bfed1`, Metal `iPhone18,2 24A446`, image formats `[1]`, session ABI `1` |
+| Runtime package | `out/release/oneios-runtime-0.0.0-sm8850-arm64.tar.zst` | 23,451,713 bytes, sha256 `45b03f04542a075f7d00023cdb17b5ecfde2df8b6d5f2adfa1ebc0d9fae60ba5` |
+| Runtime manifest | `...runtime.json` | built from `175e61176f3c3fe7dc9971d7945237d834e7f77f`; kernel `xnu-12377.121.6-ios-27.0.1-24A446-c0c0483bfed1`, Metal `iPhone18,2 24A446`, image formats `[1]`, session ABI `1` |
 | Hosted kernel (Mach-O) | `out/kernel/current/xnu.macho` | 24,994,200 bytes, sha256 `6bf358852d3ac1f31527e98d9a05352e7421af81217cb7adb232a7a1fdacce6c`; 205 patches, source corecrypto only |
 | Prelinked collection | `out/kernel/24A446-24A446/kernel.kc` | 96,583,680 bytes, sha256 `5607483b8358b4435419f1c5cd48694d429aca6f06132499c8f521c122969376`; audit 0 failures, stubs 666 good / 0 bad |
 | Metal add-on (rt) | `out/metal-rt/NativeAdrenoMetal.gpuaddon` | 9,734,936 bytes, sha256 `8fb48ee6bb630f364e227f7413e49ba517c583d196149dddd3c4b4aa918786b8`; CDHashes `f4ab854faf872bc8436e704dddd6eea3e9c37052` (NativeAdrenoMetal), `0899c39a01047f9612365c02d0e493d944fbd93c` (libvulkan_freedreno.dylib) |
-| Qualification bundle | `out/sm8850-qual/bundle/` | `MANIFEST.sha256` sha256 `3e9db0765754e57d2c7d5d7eb74bf26359ea1d732a4ab9024022628bae00dcac` (23 files: runtime, kernel, kb inputs, migration helper, scripts, tool, docs; the transaction is `f6217b60`, the runtime `805711b7`) |
+| Qualification bundle | `out/sm8850-qual/bundle/` | `MANIFEST.sha256` sha256 `6188c199502ec7ae1d044ec40375c3d3999d9c346ce3f797020fa4c629b4bbdd` (23 files: runtime, kernel, kb inputs, migration helper, scripts, tool, docs; the transaction is `44ecd044`, the runtime `175e6117`) |
 
 Commands: `runtime/host-tests.sh` (local CI), `oneios-tool build kernel --profile 24A446 --out 24A446 --crypto
 original`, `METAL_RUNTIME=rt userland/metal/build.sh all`, `deploy/sm8850-upstream/build-bundle.sh 0.0.0-sm8850`.
 The package carries `kernel/xnu.macho`, `kernel/gpuaddon` and the built `oneios-tool`; the bundle adds the prelinked
 `kernel.kc`, the prelink inputs, the migration helper and the upstream app scripts. The built bundle is preserved
-outside the worktree at `/home/pwcca/projects/OneiOS/out/sm8850-upstream-qual-805711b7/` (bundle plus its
-`SHA256SUMS`; the runtime tar there is `b5ffad97…`, the kernel `5607483b…`, the add-on `8fb48ee6…`).
+outside the worktree at `/home/pwcca/projects/OneiOS/out/sm8850-upstream-qual-175e6117/` (bundle plus its
+`SHA256SUMS`; the runtime tar there is `45b03f04…`, the kernel `5607483b…`, the add-on `8fb48ee6…`).
 
 Remote verification: [pull request 11](https://github.com/YMGPwcca/OneiOS/pull/11) targets
 `integration/baseline-dec4` (the pinned December 4 tree) so the branch is mergeable and reviewable. GitHub Actions
