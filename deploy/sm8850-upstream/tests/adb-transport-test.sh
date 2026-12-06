@@ -32,4 +32,9 @@ out=$(sh "$ADAPTER" shell 'echo FORWARDED')
 [ "$out" = FORWARDED ] || { echo "FAIL: non-root shell not forwarded: $out"; exit 1; }
 echo "ok 3: non-root adb calls are forwarded unchanged"
 
+printf 'binary-payload\n' > "$D/local.bin"
+sh "$ADAPTER" push "$D/local.bin" /data/local/tmp/local.bin
+cmp -s "$D/local.bin" "$D/device/data/local/tmp/local.bin" || { echo "FAIL: push was not forwarded"; exit 1; }
+echo "ok 4: local push paths are forwarded through the adapter"
+
 echo "ADB_TRANSPORT_TEST=PASS"

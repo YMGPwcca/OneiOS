@@ -854,7 +854,8 @@ try {
         $m | Add-Member -NotePropertyName SessionToken -NotePropertyValue $sessionToken
         $m | Add-Member -NotePropertyName SampledUtc -NotePropertyValue (Get-Date).ToUniversalTime().ToString('o')
         $m | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:Evidence 'measure.json') -Encoding utf8
-        if (-not $m.BootMatched) { Say "measure: boot id '$($m.BootId)' does not match the pre-session boot '$($device.BootId)'; the measurement is not bound to this session" }
+        if (-not $m.BootMatched) { Fail "measure: boot id '$($m.BootId)' does not match the pre-session boot '$($device.BootId)'; the measurement is not bound to this session" }
+        if ($sessionToken -ne $script:SessionToken) { Fail "measure: the deadline token '$sessionToken' does not match the session token '$($script:SessionToken)'" }
         Say ("measure: {0} queued, {1} committed, {2} completed over {3} s = {4} completed FPS; replaced {5}, stale {6}, duplicate {7}, failed fences {8}; completion p50/p95/p99 {9}/{10}/{11} ms; guest {12} frames = {13} FPS" -f `
                 $m.Queued, $m.Committed, $m.Completed, $m.Seconds, $m.CompletedFps, $m.Replaced, $m.StaleEvents, $m.DuplicateEvents, $m.FailedFences,
                 $m.CompletionP50Ms, $m.CompletionP95Ms, $m.CompletionP99Ms, $m.GuestFrames, $m.GuestFps)

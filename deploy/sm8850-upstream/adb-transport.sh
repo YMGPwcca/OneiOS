@@ -18,6 +18,28 @@ verb=${1:-}
 [ $# -gt 0 ] && shift
 last=
 [ $# -gt 0 ] && eval "last=\${$#}"
+winpath() {
+    if [ "${ONEIOS_ADB_LOCAL_PATHS:-0}" = 1 ]; then printf '%s\n' "$1"; else wslpath -w "$1"; fi
+}
+
+case "$verb" in
+    push)
+        [ $# -eq 2 ] || { echo "adb-transport: push needs a local and a device path" >&2; exit 2; }
+        src=$(winpath "$1") || exit 127
+        exec "$ADB" $prefix push "$src" "$2"
+        ;;
+    pull)
+        [ $# -eq 2 ] || { echo "adb-transport: pull needs a device and a local path" >&2; exit 2; }
+        dst=$(winpath "$2") || exit 127
+        exec "$ADB" $prefix pull "$1" "$dst"
+        ;;
+    install)
+        [ $# -ge 1 ] || { echo "adb-transport: install needs an APK path" >&2; exit 2; }
+        apk=$(winpath "$1") || exit 127
+        shift
+        exec "$ADB" $prefix install "$apk" "$@"
+        ;;
+esac
 
 case "$verb" in
     shell)
