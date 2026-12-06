@@ -138,6 +138,13 @@ The package carries `kernel/xnu.macho`, `kernel/gpuaddon` and the built `oneios-
 `/home/pwcca/projects/OneiOS/out/sm8850-upstream-qual/` (bundle plus its `SHA256SUMS`; the runtime tar there is
 `f0c53531…`, the kernel `5607483b…`, the add-on `8fb48ee6…`).
 
+Remote verification: [pull request 11](https://github.com/YMGPwcca/OneiOS/pull/11) targets
+`integration/baseline-dec4` (the pinned December 4 tree) so the branch is mergeable and reviewable. GitHub Actions
+dispatched **no run** for the PR (opened, reopened and synchronize all checked), and a throwaway PR into the
+repository's default branch produced none either; the last run on the repository is 2026-11-19, although the
+repository reports Actions enabled. This is the fork's Actions execution state, not the branch's tree; the local CI
+above is the current evidence, and the remote run is expected when Actions executes on this repository again.
+
 ## 7. Rollback and preservation
 The branch is additive: `perf/sm8850-stable60` (`fed98c2d`), `r7/candidate-readiness` (`cd1d9c89`), the AHB1
 installation and the AHB2 package are untouched. The phone's qualified image set and its Data backup are preserved
