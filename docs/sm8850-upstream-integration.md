@@ -97,25 +97,41 @@ helper because xnuhost is DRM master.
    `config/session.max=180` makes `oneios_switch.sh` arm a deadline from kernel uptime before the framework stops,
    bind it to the boot id and session token, and have `--watch` return when it expires — whether or not a PC, adb or
    the guest is healthy. The switch also starts `--thermal-guard`, a separate root process outside xnuhost's
-   namespace and cgroup. It reads the verified junction/auxiliary sensors every second, requests the normal return
-   on the prior emergency envelope (90/95/95 C junction, 48/50/70 C battery/LRP/AP), and fails closed on lost,
-   stale or foreign-boot sensor data. It writes no clock, trip, governor or SELinux state and never changes the
-   deadline. The receipt (`control/deadline.receipt`) is written before the return starts and completed with
-   `inplace` or `failsafe`; the return keeps the previous session scripts under `$STAGE/rollback/`.
+   namespace and cgroup. It records the relevant zone identities once, then publishes a heartbeat bound to the
+   boot, session token, guard pid and process start time every second. The watcher fails closed on a missing,
+   stale, foreign or non-OK heartbeat, a changed sensor set, or a threshold crossing (prior envelope 90/95/95 °C
+   junction, 48/50/70 °C battery/LRP/AP). The guard writes no clock, trip, governor or SELinux state and never
+   changes the deadline. The receipt (`control/deadline.receipt`) is written before the return starts and completed
+   with `inplace` or `failsafe`; `qualify.ps1` validates every field against the pre-session boot and session token.
    An ordinary session without `session.max` keeps upstream's behaviour (no cap, no guard).
    The prior envelope is the fork's last physically qualified one; this is not a new SM8850 calibration, and
    changing it needs separate operator approval.
 6. **Migration from the installed AHB1 stage.** `migrate-ahb1.sh` inventories
-   `/data/adb/oneios-m3q-framework` read-only, copies its image files into a private new stage (not hard links, so
-   no later kernel or add-on write can reach AHB1), copies the APFS Data, verifies every `image.sha256` entry, and
-   atomically renames the previous `/data/local/tmp/oneios` aside. `rollback` restores that previous stage and keeps
-   the migrated one under `…failed.<token>`. AHB1 and its Data are never modified.
-7. **Measurement-only KMS instrumentation.** `runtime/xnuhost/src/display.rs` counts queued, committed and
-   driver-confirmed completions (a signalled fence or `DRM_EVENT_FLIP_COMPLETE`), plus replaced frames and stale or
-   duplicate completion events, and reports the actual window duration and completion p50/p95/p99. Overdue
-   retirements free buffers but are not completions. `qualify.ps1` computes sustained FPS only from confirmed
+   `/data/adb/oneios-m3q-framework` read-only, using the actual image-relative `image.sha256`/`image.ids` (24
+   files on this firmware), copies every image file and the Data privately (not hard links, so no later
+   kernel/add-on write can reach AHB1), preserves `data.consumed` byte for byte, regenerates `image.ids` from the
+   copied inodes, verifies every relative hash and the Data copy, and atomically renames the previous
+   `/data/local/tmp/oneios` aside. `rollback` restores that previous stage and keeps the migrated one under
+   `…failed.<token>`; `-RollbackOnly` requires one matching journal or an explicit `-MigrationToken`. AHB1 and its
+   Data are never modified, and a copied consumed Data volume is recorded as consumed, never rearmed or treated as
+   fresh.
+7. **Bundle metadata and kernel input.** The runtime package's exact
+   `oneios-runtime-<version>-arm64.runtime.json` is resolved from `MANIFEST.sha256`; no `runtime.json` alias or
+   fixed entry count is used. The bundle carries the decoded 24A446 kernelcache whose SHA-256
+   (`349c4692…`) is the input recorded by `kernel.kc.build.json`; the transaction admits it only through upstream
+   `oneios_root.sh kbinput`, which checks size and hash again, and `finish kernel` still runs `kc_check_inputs()`.
+8. **Measurement-only KMS instrumentation.** `runtime/xnuhost/src/display.rs` counts queued, committed and
+   driver-confirmed completions (a signalled fence or `DRM_EVENT_FLIP_COMPLETE`), plus replaced frames, stale and
+   duplicate events, and failed fence poll errors. A fence error/hangup frees the buffer but is never a completion.
+   It reports the actual window duration and completion p50/p95/p99. `qualify.ps1` takes a pre-window log snapshot,
+   measures only lines after the marked interactive interval start, and computes sustained FPS only from confirmed
    completions; queued/committed cadences are separate facts, and `measure.json` records the boot id, pre-session
-   boot match, session token and UTC sample time. This changes telemetry, not presentation behaviour.
+   boot match, session token, interval boundaries and UTC sample time. This changes telemetry, not presentation
+   behaviour.
+9. **Windows ADB transport.** The WSL oneios-tool runs `bin/adb-transport.sh`; a root-script stdin call is
+   converted to a pushed, hash-checked, root-owned 0500 script and executed in a separate root call, while every
+   other adb invocation is forwarded to native Windows adb unchanged. This preserves upstream command semantics and
+   avoids root stdin pipes across the WSL/Windows boundary.
 
 ## 5. Validation
 
@@ -125,32 +141,38 @@ Local, before any phone access:
 cargo test --manifest-path runtime/Cargo.toml -p xnuhost sm8850_qualification_session_is_drm_at_60_hz
 cargo test --manifest-path runtime/Cargo.toml -p xnuhost config::tests::session_mode
 cargo test --manifest-path runtime/Cargo.toml -p xnuhost config::tests::host_device
-cargo test --manifest-path runtime/Cargo.toml -p xnuhost --lib display::tests::queued_frames_do_not_become_completed_frames
+cargo test --manifest-path runtime/Cargo.toml -p xnuhost --lib display::tests::
 sh deploy/sm8850-upstream/tests/deadline-test.sh
 sh deploy/sm8850-upstream/tests/thermal-guard-test.sh
+sh deploy/sm8850-upstream/tests/thermal-heartbeat-test.sh
 sh deploy/sm8850-upstream/tests/watcher-recovery-test.sh
+sh deploy/sm8850-upstream/tests/adb-transport-test.sh
 sh deploy/sm8850-upstream/tests/migration-test.sh
 pwsh -File deploy/sm8850-upstream/qualify.ps1 -SelfTest
+pwsh -File deploy/sm8850-upstream/tests/bundle-fixture-test.ps1
 cargo test --manifest-path runtime/Cargo.toml -p oneios-phone host
 runtime/host-tests.sh            # the full local CI, when the machine has the NDK and the references
 kernel/tests/host.sh             # the hosted kernel's patch series, build record and generators
 ```
 
-Results on the WSL Arch machine, 2026-12-06 (WSL2 6.18, rustc 1.98.0, NDK 28.2.13676358):
+Results on the WSL Arch machine, 2026-12-07 (WSL2 6.18, rustc 1.98.0, NDK 28.2.13676358):
 
 | Check | Result |
 |---|---|
 | targeted config/host tests (above) | 3 + 4 passed |
-| KMS completion regression | `queued_frames_do_not_become_completed_frames` passed (600 queued, 0 completed) |
+| KMS completion regressions | `queued_frames_do_not_become_completed_frames` and `failed_fence_is_not_a_completed_frame` passed (26 display tests) |
 | deadline regression | absolute expiry after readiness, late watcher, stale boot/token, missing deadline, receipt: pass |
-| thermal guard regression | normal, 91 C emergency, lost battery sensor, foreign boot: pass |
+| thermal guard regression | normal bound heartbeat, 91 C emergency, lost battery sensor, foreign boot: pass |
+| thermal heartbeat regression | stale, foreign-token and missing heartbeat request the return; a valid heartbeat does not: pass |
 | watcher/return regression | expired ready guest + failed in-place return → reboot failsafe + `deadline-75` receipt: pass |
-| migration regression | inventory, private image/Data copies, verify, rollback, incomplete-publish restore, 24B156 refusal: pass |
+| migration regression | actual image-relative lists, private image/Data copies, consumed receipt, regenerated ids, verify, rollback, incomplete-publish restore, 24B156 refusal: pass |
+| ADB transport regression | stdin root script admitted/executed with stdout/stderr/status; changed script refused; ordinary calls forwarded: pass |
+| bundle contract regression | 23-entry layout refused without kernelcache; manifest-admitted `oneios-runtime-*.runtime.json` + receipt-bound kernelcache accepted (25 entries): pass |
 | `runtime/host-tests.sh` | workspace pass; lint pass; lint-android pass; port pass; net-script pass; links pass; package pass (39/39); boot skipped (QEMU=0); metal-amd skipped (opt-in) |
 | `kernel/tests/host.sh` | 22/22 (unchanged tree) |
 | host Metal build (`METAL_RUNTIME=rt`) | bundle and add-on built, 4K-signed, CDHashes `f4ab854f…`/`0899c39a…` |
 | hosted kernel build + prelink | 205 patches, source corecrypto only; audit 0 failures, stubs 666 good / 0 bad |
-| PowerShell transaction `-SelfTest` | measure parsing, WSL paths, exit-code propagation and timeout all pass |
+| PowerShell transaction `-SelfTest` | interval selection, failed fences, receipt validation, WSL paths, exit codes and timeouts pass |
 
 GitHub Actions is the remote check; it is not used for the local loop. Nothing here ran on a phone.
 
@@ -158,19 +180,21 @@ GitHub Actions is the remote check; it is not used for the local loop. Nothing h
 
 | Artifact | Path | Identity |
 |---|---|---|
-| Runtime package | `out/release/oneios-runtime-0.0.0-sm8850-arm64.tar.zst` | 23,451,713 bytes, sha256 `45b03f04542a075f7d00023cdb17b5ecfde2df8b6d5f2adfa1ebc0d9fae60ba5` |
-| Runtime manifest | `...runtime.json` | built from `175e61176f3c3fe7dc9971d7945237d834e7f77f`; kernel `xnu-12377.121.6-ios-27.0.1-24A446-c0c0483bfed1`, Metal `iPhone18,2 24A446`, image formats `[1]`, session ABI `1` |
+| Runtime package | `out/release/oneios-runtime-0.0.0-sm8850-arm64.tar.zst` | 23,458,741 bytes, sha256 `0ef6684858977458baacfe7248f3ec5550be96e5f91293dabecff0bde3d3ffec` |
+| Runtime manifest | `oneios-runtime-0.0.0-sm8850-arm64.runtime.json` | built from `21eb973e1314d907d20072c88ced96fb96ba5e30`; kernel `xnu-12377.121.6-ios-27.0.1-24A446-c0c0483bfed1`, Metal `iPhone18,2 24A446`, image formats `[1]`, session ABI `1` |
 | Hosted kernel (Mach-O) | `out/kernel/current/xnu.macho` | 24,994,200 bytes, sha256 `6bf358852d3ac1f31527e98d9a05352e7421af81217cb7adb232a7a1fdacce6c`; 205 patches, source corecrypto only |
 | Prelinked collection | `out/kernel/24A446-24A446/kernel.kc` | 96,583,680 bytes, sha256 `5607483b8358b4435419f1c5cd48694d429aca6f06132499c8f521c122969376`; audit 0 failures, stubs 666 good / 0 bad |
 | Metal add-on (rt) | `out/metal-rt/NativeAdrenoMetal.gpuaddon` | 9,734,936 bytes, sha256 `8fb48ee6bb630f364e227f7413e49ba517c583d196149dddd3c4b4aa918786b8`; CDHashes `f4ab854faf872bc8436e704dddd6eea3e9c37052` (NativeAdrenoMetal), `0899c39a01047f9612365c02d0e493d944fbd93c` (libvulkan_freedreno.dylib) |
-| Qualification bundle | `out/sm8850-qual/bundle/` | `MANIFEST.sha256` sha256 `6188c199502ec7ae1d044ec40375c3d3999d9c346ce3f797020fa4c629b4bbdd` (23 files: runtime, kernel, kb inputs, migration helper, scripts, tool, docs; the transaction is `44ecd044`, the runtime `175e6117`) |
+| Kernelcache input | `out/kernel-inputs/24A446/kernelcache.macho` | 78,135,296 bytes, sha256 `349c4692a6a85df0d396681f28d2d48dc04b95c6d60df0f94d84501e3d0c57e3`; exact `inputs.kernelcache.sha256` of `kernel.kc.build.json` |
+| Qualification bundle | `out/sm8850-qual/bundle/` | `MANIFEST.sha256` sha256 `ce00dccbfeb3f016b496b1ea8e86f9cf39588aa67af92760cd79b99dc14f4851` (26 files: runtime, kernel, kernelcache, kb inputs, migration helper, adapter, scripts, tool, docs; transaction `6f14f672`, migration `fae6fde9`, adapter `e35f4237`, runtime `21eb973e`) |
 
 Commands: `runtime/host-tests.sh` (local CI), `oneios-tool build kernel --profile 24A446 --out 24A446 --crypto
 original`, `METAL_RUNTIME=rt userland/metal/build.sh all`, `deploy/sm8850-upstream/build-bundle.sh 0.0.0-sm8850`.
 The package carries `kernel/xnu.macho`, `kernel/gpuaddon` and the built `oneios-tool`; the bundle adds the prelinked
 `kernel.kc`, the prelink inputs, the migration helper and the upstream app scripts. The built bundle is preserved
-outside the worktree at `/home/pwcca/projects/OneiOS/out/sm8850-upstream-qual-175e6117/` (bundle plus its
-`SHA256SUMS`; the runtime tar there is `45b03f04…`, the kernel `5607483b…`, the add-on `8fb48ee6…`).
+outside the worktree at `/home/pwcca/projects/OneiOS/out/sm8850-upstream-qual-21eb973e/` (bundle plus its
+`SHA256SUMS`; the runtime tar there is `0ef66848…`, the kernelcache `349c4692…`, the kernel `5607483b…`, the
+add-on `8fb48ee6…`).
 
 Remote verification: [pull request 11](https://github.com/YMGPwcca/OneiOS/pull/11) targets
 `integration/baseline-dec4` (the pinned December 4 tree) so the branch is mergeable and reviewable. GitHub Actions
