@@ -89,6 +89,7 @@ def main() -> int:
     if s.count(BASE_OWNER) < 2:
         raise SystemExit("switch owner pin/receipt count changed")
     s = s.replace(BASE_OWNER, owner)
+    s = s.replace("PERF_CANDIDATE_CPU=interactive-v1", "PERF_CANDIDATE_CPU=interactive-v2")
     if s.count("ONEIOS_STOCK_CPU_POLICY=interactive-v1") != 1:
         raise SystemExit("switch v1 selector count changed")
     s = s.replace("ONEIOS_STOCK_CPU_POLICY=interactive-v1", "ONEIOS_STOCK_CPU_POLICY=interactive-v2")
