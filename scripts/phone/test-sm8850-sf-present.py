@@ -189,5 +189,62 @@ class Collector(unittest.TestCase):
             self.assertIn("ahb_child_not_found", " ".join(parsed["unavailable"]))
 
 
+    def test_ahb2_generated_collector_prefers_child_and_records_candidates(self):
+        switch = ROOT / "out/release/sm8850-ahb-v2-20261207/AHB2/oneios_switch.sh"
+        if not switch.is_file():
+            self.skipTest("generated AHB2 payload is not present")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / "data/local/tmp/oneios"
+            control = stage / "control"
+            launch = stage / "launches" / self.TOKEN
+            proc = root / "proc/sys/kernel/random"
+            bindir = root / "bin"
+            for path in (control, launch, proc, bindir):
+                path.mkdir(parents=True)
+            (proc / "boot_id").write_text("b\n")
+            (root / "proc/uptime").write_text("1000.00 0.00\n")
+            (control / "boot").write_text("b\n")
+            (control / "watchdog.generation").write_text("g\n")
+            (control / "framework.launch").write_text(self.TOKEN + "\n")
+            (control / "framework.deadline").write_text("1100\n")
+            (control / "state").write_text("running\n")
+            fake = bindir / "dumpsys"
+            fake.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = SurfaceFlinger ] && [ \"$2\" = --list ]; then\n"
+                "  echo 'RequestedLayerState{OneiOS display#175 z=0}'\n"
+                "  echo 'RequestedLayerState{OneiOS write-only frame#7 z=0}'\n"
+                "  echo 'RequestedLayerState{unrelated z=0}'\n"
+                "else\n"
+                "  echo 16666666\n"
+                "  echo '100 200 300'\n"
+                "  echo '200 400 500'\n"
+                f"  printf 'returned\\n' > '{control / 'state'}'\n"
+                "fi\n"
+            )
+            fake.chmod(0o755)
+            env = os.environ.copy()
+            env.update({
+                "ONEIOS_TEST_ROOT": str(root),
+                "ONEIOS_TEST_FRAMEWORK": "1",
+                "TEST_ROOT": str(root),
+                "PATH": str(bindir) + os.pathsep + env.get("PATH", ""),
+            })
+            result = subprocess.run(
+                ["/bin/sh", str(switch), "--sf-present", self.TOKEN, "g"],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            out = (launch / "sf-present.log").read_text()
+            self.assertIn("selection=ahb_child", out)
+            self.assertIn("SF_LAYER_CANDIDATE RequestedLayerState{OneiOS write-only frame#7", out)
+            self.assertIn("SF_SUMMARY rows=2", out)
+            parsed = SF.classify(launch / "sf-present.log")
+            self.assertTrue(parsed["ahb_child_selected"])
+            self.assertFalse(parsed["parent_fallback"])
+            self.assertTrue(parsed["ahb_presentation_evidence"])
+
+
 if __name__ == "__main__":
     unittest.main()
