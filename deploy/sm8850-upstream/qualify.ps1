@@ -650,7 +650,7 @@ try {
         Set-Content -LiteralPath (Join-Path $script:Evidence 'workload.txt') -Value "mode=$workload`nwarmup=$WarmupSeconds`nmeasure=$MeasureSeconds`nstart=$(Get-Date -Format o)" -Encoding utf8
         Say "WARMUP: $WarmupSeconds s; iOS startup and cache initialization are excluded from the measurement"
         Start-Sleep -Seconds $WarmupSeconds
-        $cpu = Invoke-OneiosTool @('phone', 'cpu', '--trace', '5', '--out', (Join-Path $script:Evidence 'cpu.txt')) -AllowFail
+        $cpu = Invoke-OneiosTool @('phone', 'cpu', '--trace', '5', '--out', (ConvertTo-WslPath (Join-Path $script:Evidence 'cpu.txt'))) -AllowFail
         Save-Evidence 'cpu-tool.txt' $cpu.Text | Out-Null
         Say "MEASUREMENT WINDOW START ($(Get-Date -Format o)): $MeasureSeconds s of $workload"
         Start-Sleep -Seconds $MeasureSeconds
@@ -664,7 +664,16 @@ try {
         $sum = Invoke-OneiosTool @('phone', 'sums') -AllowFail
         Save-Evidence 'sums.txt' $sum.Text | Out-Null
         $m = Measure-Log $logPath
+        $bootNow = 'unknown'; $sessionToken = 'unknown'
+        try { $bootNow = (Invoke-Root 'cat /proc/sys/kernel/random/boot_id').Trim() } catch { }
+        try { $sessionToken = (Invoke-Root "sed -n 's/^token=//p' $Stage/control/deadline | head -n 1").Trim() } catch { }
+        if (-not $sessionToken) { $sessionToken = 'unknown' }
+        $m | Add-Member -NotePropertyName BootId -NotePropertyValue $bootNow
+        $m | Add-Member -NotePropertyName BootMatched -NotePropertyValue ($bootNow -eq $device.BootId)
+        $m | Add-Member -NotePropertyName SessionToken -NotePropertyValue $sessionToken
+        $m | Add-Member -NotePropertyName SampledUtc -NotePropertyValue (Get-Date).ToUniversalTime().ToString('o')
         $m | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:Evidence 'measure.json') -Encoding utf8
+        if (-not $m.BootMatched) { Say "measure: boot id '$($m.BootId)' does not match the pre-session boot '$($device.BootId)'; the measurement is not bound to this session" }
         Say ("measure: {0} queued, {1} committed, {2} completed over {3} s = {4} completed FPS; replaced {5}, stale {6}, duplicate {7}; completion p50/p95/p99 {8}/{9}/{10} ms; guest {11} frames = {12} FPS" -f `
                 $m.Queued, $m.Committed, $m.Completed, $m.Seconds, $m.CompletedFps, $m.Replaced, $m.StaleEvents, $m.DuplicateEvents,
                 $m.CompletionP50Ms, $m.CompletionP95Ms, $m.CompletionP99Ms, $m.GuestFrames, $m.GuestFps)
