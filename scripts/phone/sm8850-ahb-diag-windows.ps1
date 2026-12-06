@@ -70,6 +70,8 @@ $winPayloadWsl = ($winPayload -replace '^C:\\', '/mnt/c/' -replace '\\', '/')
 Wsl "rm -rf '$winPayloadWsl' && cp -a '$Payload' '$winPayloadWsl'"
 Wsl "cd '$winPayloadWsl' && sha256sum -c payload.sha256 >/dev/null"
 $local = @{}
+$localPayload = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $winPayload 'payload.sha256')).Hash.ToLower()
+Say "LOCAL_PAYLOAD_SHA256=$localPayload"
 foreach ($n in @('oneios-display','liboneios-display.so','oneios-display.dex','displayctl','bootstrap.sh')) {
     $local[$n] = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $winPayload $n)).Hash.ToLower()
     Say "LOCAL_${n}_SHA256=$($local[$n])"
@@ -107,7 +109,7 @@ Get-ChildItem -LiteralPath $winPayload -Recurse -File | ForEach-Object {
     $rel = $_.FullName.Substring($winPayload.Length + 1).Replace('\', '/')
     Require-Adb ("push -Z `"$($_.FullName)`" `"$remoteSrc/$rel`"") 120 ("push-" + $rel.Replace('/', '-')) | Out-Null
 }
-$boot = Require-Adb "shell -n -T `"su -c '/system/bin/sh $remoteSrc/bootstrap.sh'`"" 90 'root-bootstrap'
+$boot = Require-Adb "shell -n -T `"su -c '/system/bin/sh $remoteSrc/bootstrap.sh $localPayload'`"" 90 'root-bootstrap'
 $diag = ''
 foreach ($line in ($boot.Out -split "`r?`n")) {
     if ($line -match '^AHB_DIAG_DIR=(\S+)$') { $diag = $matches[1] }

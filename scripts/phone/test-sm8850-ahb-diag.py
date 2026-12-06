@@ -31,10 +31,12 @@ class AhbDiagnostic(unittest.TestCase):
         self.assertNotIn("--framework-session", text)
         self.assertIn("NO_FRAMEWORK_STOP=1", text)
         self.assertIn("NO_APFS_REARM=1", text)
+        self.assertIn("$localPayload", text)
 
     def test_bootstrap_copies_and_verifies_manifest(self):
         text = BOOTSTRAP.read_text()
         self.assertIn("payload.sha256", text)
+        self.assertIn("expected=${1:?expected payload.sha256 hash}", text)
         self.assertIn('cp -p "$src/payload.sha256" "$tmp/payload.sha256"', text)
         self.assertIn("sha256sum -c", text)
         self.assertIn("chmod 700", text)

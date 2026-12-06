@@ -5,16 +5,19 @@
 # operation is performed.
 set -eu
 src=$(cd "$(dirname "$0")" && pwd)
+expected=${1:?expected payload.sha256 hash}
 test "$(id -u)" = 0
 test "$(getenforce)" = Enforcing
 test -f "$src/payload.sha256"
+test "$(sha256sum "$src/payload.sha256" | cut -d' ' -f1)" = "$expected"
 tmp=$(mktemp -d /data/adb/oneios-ahb-diag.XXXXXXXX) || exit 2
 chmod 700 "$tmp"
 trap 'echo "AHB_DIAG_DIR=$tmp"' EXIT
 cp -p "$src/payload.sha256" "$tmp/payload.sha256"
 while read -r hash path; do
     case "$path" in ''|/*|*..*) exit 2 ;; esac
-    mkdir -p "$tmp/${path%/*}" 2>/dev/null || true
+    d=$(dirname "$path")
+    [ "$d" = . ] || mkdir -p "$tmp/$d" 2>/dev/null || true
     test -f "$src/$path" && test ! -L "$src/$path" || exit 2
     cp -p "$src/$path" "$tmp/$path"
 done < "$src/payload.sha256"
