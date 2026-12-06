@@ -104,21 +104,32 @@ cargo test --manifest-path runtime/Cargo.toml -p xnuhost config::tests::session_
 cargo test --manifest-path runtime/Cargo.toml -p xnuhost config::tests::host_device
 cargo test --manifest-path runtime/Cargo.toml -p oneios-phone host
 runtime/host-tests.sh            # the full local CI, when the machine has the NDK and the references
+kernel/tests/host.sh             # the hosted kernel's patch series, build record and generators
 ```
 
-The build and deployment artifacts, and their hashes, are in the qualification bundle directory recorded with the
-release of this branch. GitHub Actions is the remote check; it is not used for the local loop.
+Results on the WSL Arch machine, 2026-12-06 (WSL2 6.18, rustc 1.98.0, NDK 28.2.13676358):
+
+| Check | Result |
+|---|---|
+| targeted config/host tests (above) | 3 + 4 passed |
+| `runtime/host-tests.sh` | workspace pass; lint pass; lint-android pass; port pass; net-script pass; links pass; package pass (39/39); boot skipped (QEMU=0); metal-amd skipped (opt-in) |
+| `kernel/tests/host.sh` | 22/22 |
+| host Metal build (`METAL_RUNTIME=rt`) | bundle and add-on built, 4K-signed, CDHashes `f4ab854f…`/`0899c39a…` |
+| hosted kernel build + prelink | 205 patches, source corecrypto only; audit 0 failures, stubs 666 good / 0 bad |
+| PowerShell transaction `-SelfTest` | `Measure-Log` and WSL path conversion pass |
+
+GitHub Actions is the remote check; it is not used for the local loop. Nothing here ran on a phone.
 
 ## 6. Artifacts built for this branch (2026-12-06, WSL Arch)
 
 | Artifact | Path | Identity |
 |---|---|---|
-| Runtime package | `out/release/oneios-runtime-0.0.0-sm8850-arm64.tar.zst` | 23,449,747 bytes, sha256 `09d3508a625a5cc2d23b2754e438e967de5d6dea13f662314c9329b7667c50b1` |
-| Runtime manifest | `...runtime.json` | kernel `xnu-12377.121.6-ios-27.0.1-24A446-c0c0483bfed1`, Metal `iPhone18,2 24A446`, image formats `[1]`, session ABI `1` |
+| Runtime package | `out/release/oneios-runtime-0.0.0-sm8850-arm64.tar.zst` | 23,449,697 bytes, sha256 `f0c535319901e86296153c74738da7ed828327b0c21904a759864a51d06e3202` |
+| Runtime manifest | `...runtime.json` | built from `963c007245f7090fb433519754c944e04bda0259`; kernel `xnu-12377.121.6-ios-27.0.1-24A446-c0c0483bfed1`, Metal `iPhone18,2 24A446`, image formats `[1]`, session ABI `1` |
 | Hosted kernel (Mach-O) | `out/kernel/current/xnu.macho` | 24,994,200 bytes, sha256 `6bf358852d3ac1f31527e98d9a05352e7421af81217cb7adb232a7a1fdacce6c`; 205 patches, source corecrypto only |
 | Prelinked collection | `out/kernel/24A446-24A446/kernel.kc` | 96,583,680 bytes, sha256 `5607483b8358b4435419f1c5cd48694d429aca6f06132499c8f521c122969376`; audit 0 failures, stubs 666 good / 0 bad |
 | Metal add-on (rt) | `out/metal-rt/NativeAdrenoMetal.gpuaddon` | 9,734,936 bytes, sha256 `8fb48ee6bb630f364e227f7413e49ba517c583d196149dddd3c4b4aa918786b8`; CDHashes `f4ab854faf872bc8436e704dddd6eea3e9c37052` (NativeAdrenoMetal), `0899c39a01047f9612365c02d0e493d944fbd93c` (libvulkan_freedreno.dylib) |
-| Qualification bundle | `out/sm8850-qual/bundle/` | `MANIFEST.sha256` sha256 `cacf0654fcdf596860cf45ab9d370891693513e5755730ab3cd61d4853ce6b72` (15 files, the kernel included) |
+| Qualification bundle | `out/sm8850-qual/bundle/` | `MANIFEST.sha256` sha256 `c8596c2a241ff15576f976b741d1fb2e1730073df3df16796321a227fddc5b3e` (21 files: runtime, kernel, kb inputs, scripts, tool, docs) |
 
 Commands: `runtime/host-tests.sh` (local CI), `oneios-tool build kernel --profile 24A446 --out 24A446 --crypto
 original`, `METAL_RUNTIME=rt userland/metal/build.sh all`, `deploy/sm8850-upstream/build-bundle.sh 0.0.0-sm8850`.
