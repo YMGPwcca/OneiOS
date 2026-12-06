@@ -157,19 +157,19 @@ GitHub Actions is the remote check; it is not used for the local loop. Nothing h
 
 | Artifact | Path | Identity |
 |---|---|---|
-| Runtime package | `out/release/oneios-runtime-0.0.0-sm8850-arm64.tar.zst` | 23,451,761 bytes, sha256 `b2e8082e99c5da006bac8fdb468c59b8aab83c743f331fbab1bfce8129036971` |
-| Runtime manifest | `...runtime.json` | built from `4f25c61a602c5607f0668064733d7e9e70e73511`; kernel `xnu-12377.121.6-ios-27.0.1-24A446-c0c0483bfed1`, Metal `iPhone18,2 24A446`, image formats `[1]`, session ABI `1` |
+| Runtime package | `out/release/oneios-runtime-0.0.0-sm8850-arm64.tar.zst` | 23,451,789 bytes, sha256 `8ab833cb2f32c61ea14b1ad43e9696377b4577438a1b838de54a277a096b9c8d` |
+| Runtime manifest | `...runtime.json` | built from `238094b72aaae9129f87b77044b7896f034a873d`; kernel `xnu-12377.121.6-ios-27.0.1-24A446-c0c0483bfed1`, Metal `iPhone18,2 24A446`, image formats `[1]`, session ABI `1` |
 | Hosted kernel (Mach-O) | `out/kernel/current/xnu.macho` | 24,994,200 bytes, sha256 `6bf358852d3ac1f31527e98d9a05352e7421af81217cb7adb232a7a1fdacce6c`; 205 patches, source corecrypto only |
 | Prelinked collection | `out/kernel/24A446-24A446/kernel.kc` | 96,583,680 bytes, sha256 `5607483b8358b4435419f1c5cd48694d429aca6f06132499c8f521c122969376`; audit 0 failures, stubs 666 good / 0 bad |
 | Metal add-on (rt) | `out/metal-rt/NativeAdrenoMetal.gpuaddon` | 9,734,936 bytes, sha256 `8fb48ee6bb630f364e227f7413e49ba517c583d196149dddd3c4b4aa918786b8`; CDHashes `f4ab854faf872bc8436e704dddd6eea3e9c37052` (NativeAdrenoMetal), `0899c39a01047f9612365c02d0e493d944fbd93c` (libvulkan_freedreno.dylib) |
-| Qualification bundle | `out/sm8850-qual/bundle/` | `MANIFEST.sha256` sha256 `f09d523614d7a80424486f1a43a83e57331edb617b8eeb8075e550964d6d61ea` (23 files: runtime, kernel, kb inputs, migration helper, scripts, tool, docs; the transaction is `41cc6ff0`, the runtime `4f25c61a`) |
+| Qualification bundle | `out/sm8850-qual/bundle/` | `MANIFEST.sha256` sha256 `27b566fd27ac93dbcb3fcc1fad566924fb6aa891217df034571004d241f77acb` (23 files: runtime, kernel, kb inputs, migration helper, scripts, tool, docs; the transaction is `6ff8fb38`, the runtime `238094b7`) |
 
 Commands: `runtime/host-tests.sh` (local CI), `oneios-tool build kernel --profile 24A446 --out 24A446 --crypto
 original`, `METAL_RUNTIME=rt userland/metal/build.sh all`, `deploy/sm8850-upstream/build-bundle.sh 0.0.0-sm8850`.
 The package carries `kernel/xnu.macho`, `kernel/gpuaddon` and the built `oneios-tool`; the bundle adds the prelinked
 `kernel.kc`, the prelink inputs, the migration helper and the upstream app scripts. The built bundle is preserved
-outside the worktree at `/home/pwcca/projects/OneiOS/out/sm8850-upstream-qual-4f25c61a/` (bundle plus its
-`SHA256SUMS`; the runtime tar there is `b2e8082e…`, the kernel `5607483b…`, the add-on `8fb48ee6…`).
+outside the worktree at `/home/pwcca/projects/OneiOS/out/sm8850-upstream-qual-238094b7/` (bundle plus its
+`SHA256SUMS`; the runtime tar there is `8ab833cb…`, the kernel `5607483b…`, the add-on `8fb48ee6…`).
 
 Remote verification: [pull request 11](https://github.com/YMGPwcca/OneiOS/pull/11) targets
 `integration/baseline-dec4` (the pinned December 4 tree) so the branch is mergeable and reviewable. GitHub Actions
