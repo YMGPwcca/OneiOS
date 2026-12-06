@@ -144,3 +144,5 @@ installation and the AHB2 package are untouched. The phone's qualified image set
 by the transaction: it stages the runtime beside the existing image, refuses on an ABI/format disagreement, and
 returns (or reboots) before it changes the image or the Data volume. The app's kernel update keeps the previous
 `kernel-build/<build-id>/` and writes a receipt; the image switch is the only step that writes the guest's Data.
+
+Review: YMGPwcca/OneiOS pull request 11 (base integration/baseline-dec4, the pinned December 4 tree).
