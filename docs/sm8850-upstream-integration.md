@@ -13,10 +13,10 @@ integration record, not a new device claim.
 
 | Part | Revision | Source |
 |---|---|---|
-| OneiOS | `a172c3081ff33b58392313561361d8b65831b4d4` (2026-12-06, `upstream/main`) | branch `integration/sm8850-upstream` |
-| OneOS (the app) | `eccc7c93b310a25063d726cb7455b3d467e756ea` (upstream `oneios`) | branch `integration/sm8850-upstream`, this repo's `app` submodule |
+| OneiOS | `edd62b739d3477ccf6fa81e2971caf85661987e8` (2026-12-04, `upstream/main` then) | branch `integration/sm8850-upstream` |
+| OneOS (the app) | `eccc7c93b310a25063d726cb7455b3d467e756ea` (upstream `oneios`; the OneiOS commit's own app pin) | branch `integration/sm8850-upstream`, this repo's `app` submodule |
 | Guest image | iOS 27.0.1 **24A446**, iPhone18,2, `profiles/ios-27.0.1-iPhone18,2.toml` | the set already qualified on the phone; `oneios-tool build image` reproduces it from that profile |
-| Hosted kernel | `kernel-xnu-12377.121.6-ios-27.0.1-24A446-f0de0d88fa28`, sha256 `6038b0d0b9a0eca7076510c1b85422503e3a111578d89a4134052b3a15bb34de` | `kernel/release-kernel.txt` |
+| Hosted kernel, upstream reference | `kernel-xnu-12377.121.6-ios-27.0.1-24A446-f0de0d88fa28`, sha256 `6038b0d0b9a0eca7076510c1b85422503e3a111578d89a4134052b3a15bb34de` | `kernel/release-kernel.txt`; the build made here is in section 6 |
 | GPU host side | virglrenderer `7e17c8e814e963912fc1e4e737137a31b5efa027`, NativeAdreno `627836d507ef08037fff2f9b12e9274ba7b2a4f3`, NativeMetal `b0d6a07a3da3e23486593aff235904177e94a3ff` | `scripts/setup/get-references.sh` |
 | Metal translator | metal2vulkan `624bab3918de5b978e1101517abca2b4fa426565`, mesa-droidvm `cecc0e96d7193c72356a31abb0cc589e4fc0415e` | same |
 | Guest display | NativeMobileDisplay `ed08bd437b93772d4c41d74633af12446918f18a` | same |
@@ -26,28 +26,30 @@ The session contract is ABI 1 (`runtime/xnuhost/src/config.rs` rejects any other
 the same number (`runtime/package/test.sh`). The app's switch refuses a runtime or image set whose ABI/format does
 not agree with it (`oneios_switch.sh` `stage_checks`, `check_list`).
 
-## 2. Why `a172c308`
+## 2. Why `edd62b73` and not the newest upstream
 
 The documented S24 Ultra December 4 runtime (docs/gpu.md, "S24 Ultra frame pacing during the 24B156 upgrade") was
-identification `1e33e8fa99ff` **dirty**. `1e33e8fa` is an ancestor of `a172c308`, and the two commits that made the
-behaviour the dirty tree carried are ancestors too:
+identification `1e33e8fa99ff` **dirty**. `edd62b73` is the reproducible tip of that day: its history is `1e33e8fa`
+plus the two commits that made the dirty tree's behaviour, and it pins OneOS `eccc7c93` itself.
 
 | Commit | What it fixed in the documented build |
 |---|---|
-| `edd62b73` "Apply session CPU hold and account for frame gaps" | the merge of `cpu-ui-hold-ms` and `frame-gap-probe` into `GIVEN_KEYS`; the dirty build parsed them but the session file's values were dropped |
 | `f050f883` "cpu-ui-hold-ms keeps interactive cores warm between beats; frame-gap-probe attributes the 50 ms gap" | the two settings themselves |
+| `edd62b73` "Apply session CPU hold and account for frame gaps" | the merge of `cpu-ui-hold-ms` and `frame-gap-probe` into `GIVEN_KEYS`; the dirty build parsed them but the session file's values were dropped |
 
-So the dirty build's behaviour is reproducible from `a172c308` without carrying a working tree. The revision also
-contains the December 4 24B156 migration and the S24 Ultra frame-pacing evidence (`9d5564b8`, `c57018b2`,
-`ec2a3d2c`, `854a4252`, `6c645a3a`). What it has *after* December 4 is upstream's own work, not the fork's:
+The revision carries the December 4 24B156 migration and the S24 Ultra frame-pacing evidence (`9d5564b8`,
+`c57018b2`, `ec2a3d2c`, `854a4252`, `6c645a3a`). It deliberately does **not** carry what came after:
 
-- `e158f744` thermal: the opt-in clock step instead of crowding eight vCPUs onto `0x63`;
-- `ab2fb123` keystore KeyMint, `ca16b245` device identity, `23fdb122` cellular — unrelated to this port;
-- `a172c308` (PR #124) the codebase perf audit: lock-free MMIO/verify, GICv3 wake outside the lock, zero-copy
-  display/net/audio/video/SVM paths.
+- `e158f744` thermal clock step, `ab2fb123` keystore KeyMint, `ca16b245` device identity, `23fdb122` cellular,
+  `189548cc` sapd — unrelated to this port, and not in the documented session;
+- `a172c308` (PR #124, 2026-12-06) the codebase perf audit. It has no phone evidence, and it fails the branch's own
+  `runtime/host-tests.sh` lint lane: two `xh-core` unsafe blocks/impls have no safety comment (`core/src/fd.rs:314`,
+  `core/src/mmio.rs:84`), so `cargo clippy --target aarch64-linux-android -D warnings` fails. That is a source-level
+  regression in the newest tree, not a reason to adapt the port; the December 4 commit's only lint defect is two
+  over-long lines in `imageset.rs`, which this branch formats (`4d595bb4`).
 
-The last one has no phone evidence of its own. It is kept because it is upstream's coherent tree, not a fork layer;
-the qualification transaction's first boot is its first check on this phone.
+So the dirty build's behaviour is reproducible from `edd62b73` without a working tree, and the qualification
+transaction's first boot is the first test of exactly that tree on this phone.
 
 ## 3. What upstream already implements for SM8850
 
@@ -111,12 +113,12 @@ release of this branch. GitHub Actions is the remote check; it is not used for t
 
 | Artifact | Path | Identity |
 |---|---|---|
-| Runtime package | `out/release/oneios-runtime-0.0.0-sm8850-arm64.tar.zst` | 23,576,687 bytes, sha256 `a121cc5138ab7d6649711dfe6d4de07903ae13bc34c81d671fea322b43f4ba7f` |
-| Runtime manifest | `...runtime.json` | kernel `xnu-12377.121.6-ios-27.0.1-24A446-42cce04c9a2d`, Metal `iPhone18,2 24A446`, image formats `[1]`, session ABI `1` |
-| Hosted kernel (Mach-O) | `out/kernel/current/xnu.macho` | sha256 `16e8fcdd09ec075f6d5380092d765e0025c58c3ac4712b90dc728fcfd94f0f4c` |
-| Prelinked collection | `out/kernel/24A446-24A446/kernel.kc` | 96,583,680 bytes, sha256 `a91f2e2947d7dc67a36220316c0cd000a65db01a095e52c728f8509e224e1971`; audit 0 failures, stubs 666 good / 0 bad |
-| Metal add-on (rt) | `out/metal-rt/NativeAdrenoMetal.gpuaddon` | 9,735,272 bytes, sha256 `5bbedae46108e1e70fa79d1cdd4bd84b7651f6fef219c405af0cf6fef960779f`; CDHashes `857a72de97b835cc39601300a3e1249192147841` (NativeAdrenoMetal), `a37221286794321fd9ae5b048b9f97a90dfa1721` (libvulkan_freedreno.dylib) |
-| Qualification bundle | `out/sm8850-qual/bundle/` | `MANIFEST.sha256` sha256 `77292ee5b49c70d3c464b18a16288ba6a4682f1d302bc06936648ae36030157e` |
+| Runtime package | `out/release/oneios-runtime-0.0.0-sm8850-arm64.tar.zst` | 23,449,747 bytes, sha256 `09d3508a625a5cc2d23b2754e438e967de5d6dea13f662314c9329b7667c50b1` |
+| Runtime manifest | `...runtime.json` | kernel `xnu-12377.121.6-ios-27.0.1-24A446-c0c0483bfed1`, Metal `iPhone18,2 24A446`, image formats `[1]`, session ABI `1` |
+| Hosted kernel (Mach-O) | `out/kernel/current/xnu.macho` | 24,994,200 bytes, sha256 `6bf358852d3ac1f31527e98d9a05352e7421af81217cb7adb232a7a1fdacce6c`; 205 patches, source corecrypto only |
+| Prelinked collection | `out/kernel/24A446-24A446/kernel.kc` | 96,583,680 bytes, sha256 `5607483b8358b4435419f1c5cd48694d429aca6f06132499c8f521c122969376`; audit 0 failures, stubs 666 good / 0 bad |
+| Metal add-on (rt) | `out/metal-rt/NativeAdrenoMetal.gpuaddon` | 9,734,936 bytes, sha256 `8fb48ee6bb630f364e227f7413e49ba517c583d196149dddd3c4b4aa918786b8`; CDHashes `f4ab854faf872bc8436e704dddd6eea3e9c37052` (NativeAdrenoMetal), `0899c39a01047f9612365c02d0e493d944fbd93c` (libvulkan_freedreno.dylib) |
+| Qualification bundle | `out/sm8850-qual/bundle/` | `MANIFEST.sha256` sha256 `cacf0654fcdf596860cf45ab9d370891693513e5755730ab3cd61d4853ce6b72` (15 files, the kernel included) |
 
 Commands: `runtime/host-tests.sh` (local CI), `oneios-tool build kernel --profile 24A446 --out 24A446 --crypto
 original`, `METAL_RUNTIME=rt userland/metal/build.sh all`, `deploy/sm8850-upstream/build-bundle.sh 0.0.0-sm8850`.
