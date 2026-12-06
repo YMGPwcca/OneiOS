@@ -43,6 +43,8 @@ param(
     [switch]$Execute,
     [switch]$Swipes,
     [switch]$RollbackOnly,
+    [switch]$RetryPreflight,
+    [switch]$Retry,
     [switch]$SelfTest,
     [switch]$BundleSelfTest,
     [ValidateRange(60, 180)][int]$DeadlineSeconds = 180,
@@ -250,6 +252,101 @@ function Assert-AndroidHealthy {
     }
     $guest = (Invoke-Adb @('shell', 'pidof', 'xnuhost oneios-display OneiOSDisplay') -AllowFail).Text.Trim()
     if ($guest) { Fail "an iOS guest or display helper is still running ($guest)" }
+}
+
+function Get-RetryPreflight {
+    $ahb1 = '/data/adb/oneios-m3q-framework'
+    Assert-AndroidHealthy
+    $state = (Invoke-Root "cat $Stage/control/state 2>/dev/null").Trim()
+    if ($state -in @('starting', 'running', 'returning')) { Fail "the stage reports an open session ($state); return to One UI before retrying" }
+    $stageImage = (Invoke-Root "if [ -d '$Stage/image' ]; then echo yes; else echo no; fi").Trim()
+    if ($stageImage -ne 'no') { Fail "the active stage already holds an image set; this is not a rolled-back failed transaction" }
+    $stat = (Invoke-Root "stat -c '%u %a' '$ahb1'").Trim()
+    if ($stat -notmatch '^([0-9]+) ([0-7]{3,4})$') { Fail "cannot read the AHB1 owner and mode: '$stat'" }
+    $owner = $Matches[1]
+    $mode = $Matches[2]
+    if ($mode.Length -eq 4) {
+        if ($mode[0] -ne '0') { Fail "the AHB1 mode has unsupported special bits: $mode" }
+        $mode = $mode.Substring(1)
+    }
+    if ($owner -ne '0') { Fail "the AHB1 stage is not root-owned (uid $owner)" }
+    if ("$($mode.Substring(1, 1))$($mode.Substring(2, 1))" -match '[2367]') { Fail "the AHB1 stage is group/other-writable ($mode)" }
+    foreach ($rel in @('image.conf', 'image.sha256', 'image.ids', 'image/manifest.json', 'data/data.img', 'data.consumed')) {
+        $ok = (Invoke-Root "if [ -f '$ahb1/$rel' ] && [ ! -L '$ahb1/$rel' ]; then echo yes; fi").Trim()
+        if ($ok -ne 'yes') { Fail "the AHB1 stage lacks $rel or it is a link" }
+    }
+
+    $failed = @(((Invoke-Adb @('shell', 'ls', '-d', '/data/local/tmp/oneios.failed.*') -AllowFail).Text -split "`n") |
+        ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^/data/local/tmp/oneios\.failed\.[A-Za-z0-9._-]+$' })
+    $journalDirs = @(((Invoke-Adb @('shell', 'ls', '-d', '/data/local/tmp/oneios.migration.*') -AllowFail).Text -split "`n") |
+        ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^/data/local/tmp/oneios\.migration\.[A-Za-z0-9._-]+$' })
+    $journals = @()
+    foreach ($d in $journalDirs) {
+        try {
+            $text = (Invoke-Root "cat $d/journal").Trim()
+            $kv = @{}
+            foreach ($line in ($text -split "`n")) {
+                if ($line -match '^([a-z0-9_]+)=(.*)$') { $kv[$Matches[1]] = $Matches[2] }
+            }
+            if ($kv['stage'] -eq $Stage -and $kv['token']) {
+                $journals += [pscustomobject]@{ Dir = $d; Token = $kv['token']; Fields = $kv }
+            }
+        } catch { }
+    }
+    $token = $MigrationToken
+    if (-not $token) {
+        if ($journals.Count -eq 1) { $token = $journals[0].Token }
+        elseif ($failed.Count -eq 1) { $token = $failed[0] -replace '^/data/local/tmp/oneios\.failed\.', '' }
+        elseif ($journals.Count -eq 0 -and $failed.Count -eq 0) { $token = '' }
+        else { Fail 'multiple failed/journal copies match; pass -MigrationToken explicitly' }
+    }
+    if ($token -and $token -notmatch '^[A-Za-z0-9._-]+$') { Fail "MigrationToken is not a safe token: '$token'" }
+    $failedPath = if ($token) { "$Stage.failed.$token" } else { '' }
+    $journal = @($journals | Where-Object { $_.Token -eq $token }) | Select-Object -First 1
+    if ($failedPath -and ($failed -contains $failedPath)) {
+        if (-not $journal) { Fail "the failed copy $failedPath has no matching migration journal; refusing cleanup" }
+        if ($journal.Fields['token'] -ne $token -or $journal.Fields['stage'] -ne $Stage) { Fail "the failed copy's journal does not match this stage and token" }
+    }
+    elseif ($MigrationToken) { Fail "the explicit failed copy $failedPath is not on the phone" }
+
+    $imageKb = (Invoke-Root "du -sk '$ahb1/image' | awk '{print `$1}'").Trim()
+    $dataBytes = (Invoke-Root "stat -c %s '$ahb1/data/data.img'").Trim()
+    $free = (Invoke-Root "df -Pk /data/local/tmp | awk 'NR == 2 {print `$4}'").Trim()
+    foreach ($v in @(@{ n = 'image size'; v = $imageKb }, @{ n = 'Data size'; v = $dataBytes }, @{ n = 'free space'; v = $free })) {
+        if ($v.v -notmatch '^[0-9]+$') { Fail "cannot read the $($v.n): '$($v.v)'" }
+    }
+    $imageKb64 = [int64]$imageKb
+    $dataBytes64 = [int64]$dataBytes
+    $free64 = [int64]$free
+    $need64 = $imageKb64 + [int64][math]::Ceiling([double]$dataBytes64 / 1024.0) + 2097152
+    $failedKb = 0
+    if ($failedPath -and ($failed -contains $failedPath)) {
+        $failedKbText = (Invoke-Root "du -sk '$failedPath' | awk '{print `$1}'").Trim()
+        if ($failedKbText -notmatch '^[0-9]+$') { Fail "cannot read the failed copy size" }
+        $failedKb = [int64]$failedKbText
+    }
+    $cleanup = $free64 -lt $need64
+    $stateText = if ($state) { $state } else { 'none' }
+    $tokenText = if ($token) { $token } else { 'none' }
+    $failedText = if ($failedPath) { $failedPath } else { 'none' }
+    $journalText = if ($journal) { $journal.Dir } else { 'none' }
+    $summary = @(
+        "retry-preflight: stage=$Stage image=$stageImage state=$stateText",
+        "retry-preflight: ahb1=$ahb1 owner=$owner mode=$mode",
+        "retry-preflight: token=$tokenText failed=$failedText journal=$journalText",
+        "retry-preflight: failed_kb=$failedKb free_kb=$free64 need_kb=$need64",
+        "retry-preflight: cleanup_required=$([bool]$cleanup)"
+    ) -join "`n"
+    Save-Evidence 'retry-preflight.txt' $summary | Out-Null
+    Say $summary
+    if ($cleanup) {
+        if ($failedPath -and ($failed -contains $failedPath)) {
+            Say "retry-preflight: operator approval required before deleting the redundant failed copy $failedPath"
+        } else {
+            Fail "not enough free space for another migration (${free64} KiB free, ${need64} KiB needed); no failed copy to clean"
+        }
+    }
+    [pscustomobject]@{ CleanupRequired = [bool]$cleanup; FailedPath = $failedPath; FreeKb = $free64; NeedKb = $need64; Token = $token }
 }
 
 function Test-ActiveSession {
@@ -786,6 +883,17 @@ $prev = Invoke-OneiosTool @('phone', 'conf', 'show') -AllowFail
 Save-Evidence 'conf-before.txt' $prev.Text | Out-Null
 if ($prev.Code -eq 0 -and $prev.Text.Trim()) { Set-Content -LiteralPath (Join-Path $script:Evidence 'conf-before.conf') -Value $prev.Text -Encoding utf8 }
 
+if ($RetryPreflight -or $Retry) {
+    $rp = Get-RetryPreflight
+    if ($RetryPreflight) {
+        if ($rp.CleanupRequired) { exit 2 }
+        Say 'retry-preflight: READY for another transactional migration'
+        exit 0
+    }
+    if ($rp.CleanupRequired) { Fail 'retry refused: remove only the named redundant failed copy after operator approval, then repeat' }
+    $Execute = $true
+    Say 'retry: preflight passed; starting the transactional retry'
+}
 if (-not $Execute) {
     Say 'dry run: bundle verified, device identity checked, nothing changed.'
     Say 'the AHB1 inventory, admission, staging and switch run only with -Execute.'
