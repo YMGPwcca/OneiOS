@@ -44,7 +44,13 @@ expect() { # <file> <text>
 rm -f "$CTL/thermal.fault" "$CTL/thermal.fault.tmp" "$T/data/local/tmp/oneios/session/return.request"
 run_guard 1
 [ ! -e "$CTL/thermal.fault" ] || { echo "FAIL: normal sample faulted"; cat "$CTL/thermal.fault"; exit 1; }
-echo "ok 1: normal junction/auxiliary sample does not fault"
+HB="$CTL/thermal.guard.heartbeat"
+[ -f "$HB" ] && [ ! -L "$HB" ] || { echo "FAIL: no guard heartbeat"; exit 1; }
+[ "$(stat -c '%u:%a' "$HB")" = "$(id -u):600" ] || { echo "FAIL: heartbeat trust"; exit 1; }
+set -- $(cat "$HB")
+[ $# -eq 14 ] && [ "$1" = v1 ] && [ "$2" = boot-a ] && [ "$3" = tok-1 ] && [ "$8" = OK ] ||
+    { echo "FAIL: heartbeat format: $*"; exit 1; }
+echo "ok 1: normal junction/auxiliary sample publishes a bound heartbeat"
 
 # 2. Emergency CPU junction: fault + the normal return request.
 printf '91000\n' > "$T/sys/class/thermal/thermal_zone0/temp"
@@ -58,7 +64,7 @@ printf '50000\n' > "$T/sys/class/thermal/thermal_zone0/temp"
 rm -f "$T/sys/class/power_supply/battery/temp"
 rm -f "$CTL/thermal.fault"
 run_guard 1
-expect "$CTL/thermal.fault" 'reason=sensor_stale'
+expect "$CTL/thermal.fault" 'reason=sensor_identity'
 echo "ok 3: missing battery sensor fails closed"
 
 # 4. Another boot's token: fail closed before any threshold.

@@ -1447,3 +1447,32 @@ fn queued_frames_do_not_become_completed_frames() {
     c.flipped_commit(0, 10, 0, None);
     assert!(!c.accept_flip_event(9));
 }
+
+/// A fence error/hangup is not a presentation completion. It frees the buffer and is counted separately.
+#[test]
+fn failed_fence_is_not_a_completed_frame() {
+    let full = (0, 0, 64, 64);
+    let mut c = Chain::new(3, 64, 64);
+    c.damage(full);
+    let (b, _) = c.begin().expect("a free buffer");
+    assert_eq!(c.written(b), Some(b));
+    c.queue_ready(b);
+    let b = c.begin_submit().expect("the mailbox is submittable");
+    let seq = c.next_flip_seq();
+    c.finish_submit_ok(b, seq, 0, None);
+    assert_eq!(c.committed, 1);
+    assert!(c.retire_up_to_seq_failed(seq).is_some());
+    assert_eq!(c.completed, 0);
+    assert_eq!(c.fence_errors, 1);
+
+    c.damage(full);
+    let (b, _) = c.begin().expect("a free buffer");
+    let _ = c.written(b);
+    c.queue_ready(b);
+    let b = c.begin_submit().expect("the mailbox is submittable");
+    let seq = c.next_flip_seq();
+    c.finish_submit_ok(b, seq, 0, None);
+    assert!(c.retire_up_to_seq(seq).is_some());
+    assert_eq!(c.completed, 1);
+    assert_eq!(c.fence_errors, 1);
+}

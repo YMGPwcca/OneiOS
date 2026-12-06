@@ -287,6 +287,8 @@ struct Chain {
     /// Completion events that did not belong to the oldest in-flight commit (stale) or to any commit (duplicate).
     stale_events: u64,
     duplicate_events: u64,
+    /// Fence poll error/hangup events. They free the buffer but never count as presentation completions.
+    fence_errors: u64,
 }
 
 impl Chain {
@@ -310,6 +312,7 @@ impl Chain {
             completed: 0,
             stale_events: 0,
             duplicate_events: 0,
+            fence_errors: 0,
         }
     }
 
@@ -523,6 +526,17 @@ impl Chain {
                 self.completed += 1;
             }
             done
+        } else {
+            None
+        }
+    }
+
+    /// A fence error/hangup frees the buffer but is not a completion.
+    fn retire_up_to_seq_failed(&mut self, seq: u64) -> Option<InFlight> {
+        let oldest_seq = self.inflight[0].as_ref()?.seq;
+        if oldest_seq <= seq {
+            self.fence_errors += 1;
+            self.retire_oldest()
         } else {
             None
         }
@@ -3577,7 +3591,7 @@ fn drm_note(drm: &mut Drm) {
         let window_s = ((t - drm.last_note_us).max(1) as f64) / 1e6;
         logi!(
             "display: 10 s: KMS {} queued, {} committed, {} completed, {} replaced before completion, {} stale, {} \
-             duplicate events, {} copies waited for a buffer, {} late (> {} ms), {} flipped later over {:.1} s; by \
+             duplicate events, {} failed fences, {} copies waited for a buffer, {} late (> {} ms), {} flipped later over {:.1} s; by \
              {}{}{}",
             drm.chain.queued,
             drm.chain.committed,
@@ -3585,6 +3599,7 @@ fn drm_note(drm: &mut Drm) {
             drm.chain.replaced,
             drm.chain.stale_events,
             drm.chain.duplicate_events,
+            drm.chain.fence_errors,
             drm.waited,
             drm.late,
             FLIP_WAIT_MS,
@@ -3610,8 +3625,9 @@ fn drm_note(drm: &mut Drm) {
             drm.chain.completed,
             drm.chain.stale_events,
             drm.chain.duplicate_events,
+            drm.chain.fence_errors,
             drm.last_note_us,
-        ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, t);
+        ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, t);
         drm.commit_hist = crate::perf::Hist::default();
         drm.flip_hist = crate::perf::Hist::default();
         drm.interval_hist = crate::perf::Hist::default();
@@ -3718,12 +3734,16 @@ fn drm_events_main() {
                 event_seq = kms::flip_completed_seq(&buf[..got as usize]);
             }
         }
-        let mut fence_seq: Option<u64> = None;
+        let mut fence_ok: Option<u64> = None;
+        let mut fence_failed: Option<u64> = None;
         if uses_fences {
             for (i, entry) in polled_fences.iter().enumerate() {
                 if let Some((seq, _)) = entry {
-                    if p[2 + i].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
-                        fence_seq = Some(fence_seq.map_or(*seq, |prev| prev.max(*seq)));
+                    let r = p[2 + i].revents;
+                    if r & libc::POLLIN != 0 {
+                        fence_ok = Some(fence_ok.map_or(*seq, |prev| prev.max(*seq)));
+                    } else if r & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                        fence_failed = Some(fence_failed.map_or(*seq, |prev| prev.max(*seq)));
                     }
                 }
             }
@@ -3740,9 +3760,19 @@ fn drm_events_main() {
             let still_fences = drm.present == Present::Atomic && drm.atomic.is_some_and(|t| t.uses_fence());
             let still_events = drm.present == Present::Flip || (drm.present == Present::Atomic && !still_fences);
             if still_fences {
-                if let Some(seq) = fence_seq {
+                if let Some(seq) = fence_ok {
                     while let Some(inf) = drm.chain.retire_up_to_seq(seq) {
                         drm_record_retire(&mut drm, inf.since_us, now);
+                        retired = true;
+                    }
+                    if !retired && drm.chain.pending_busy {
+                        drm.chain.pending_busy = false;
+                        drm.chain.busy_since_us = 0;
+                        retired = true;
+                    }
+                }
+                if let Some(seq) = fence_failed {
+                    while drm.chain.retire_up_to_seq_failed(seq).is_some() {
                         retired = true;
                     }
                     if !retired && drm.chain.pending_busy {

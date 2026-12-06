@@ -34,6 +34,8 @@ cp "$ROOT/deploy/sm8850-upstream/session.max" "$B/"
 cp "$ROOT/deploy/sm8850-upstream/migrate-ahb1.sh" "$B/"
 cp "$ROOT/deploy/sm8850-upstream/qualify.ps1" "$B/"
 cp "$ROOT/deploy/sm8850-upstream/README.md" "$B/"
+cp "$ROOT/deploy/sm8850-upstream/adb-transport.sh" "$B/bin/adb-transport.sh"
+chmod 0755 "$B/bin/adb-transport.sh"
 # The upstream session scripts the transaction installs into $STAGE (with a rollback copy of the old ones).
 cp "$ROOT/app/app-android/app/src/full/assets/root/oneios_root.sh" "$B/scripts/oneios_root.sh"
 cp "$ROOT/app/switcher/assets/oneios_switch.sh" "$B/scripts/oneios_switch.sh"
@@ -47,8 +49,8 @@ for d in "$ROOT"/out/kernel/*/; do
     cp "$d"/*.json "$B/kernel/" 2>/dev/null || true
     break
 done
-# The prelink inputs the phone's `finish kernel` checks against the staged kernelcache. The JSONs are ours; Apple's
-# kernelcache stays the phone's own (fetched by the app's kernel update, never in a bundle).
+# The prelink inputs the phone's `finish kernel` checks against the staged kernelcache. The JSONs are ours; the
+# decoded Apple kernelcache is copied only when it is the exact input recorded by the built kernel's receipt.
 mkdir -p "$B/kb"
 cp "$ROOT/kernel/prelink/reviewed-24A446-v54.json" "$B/kb/reviewed.json"
 cp "$ROOT/kernel/prelink/pairs-24A446.json" "$B/kb/pairs.json"
@@ -56,6 +58,16 @@ cp "$ROOT/kernel/prelink/stubs-24A446.json" "$B/kb/stubs.json"
 cp "$ROOT/kernel/prelink/lead/reviewed-lead-24A446-v54.json" "$B/kb/lead.json"
 cp "$ROOT/kernel/prelink/user/reviewed-user-24A446-v54.json" "$B/kb/user.json"
 cp "$ROOT/kernel/unixnu/profiles/os/ios-27.0.1-24A446/profile.toml" "$B/kb/profile.toml"
+REC="$B/kernel/kernel.kc.build.json"
+[ -f "$REC" ] || { echo "bundle: no kernel.kc.build.json: cannot admit a kernelcache input" >&2; exit 1; }
+KCPATH=$(sed -n '/"kernelcache": {/,/}/p' "$REC" | sed -n 's/.*"path": "\([^"]*\)".*/\1/p' | head -n 1)
+KCSHA=$(sed -n '/"kernelcache": {/,/}/p' "$REC" | sed -n 's/.*"sha256": "\([0-9a-f]*\)".*/\1/p' | head -n 1)
+[ -n "$KCPATH" ] && [ -n "$KCSHA" ] && [ -f "$KCPATH" ] && [ ! -L "$KCPATH" ] ||
+    { echo "bundle: the kernel build receipt's kernelcache is missing or unsafe: ${KCPATH:-none}" >&2; exit 1; }
+[ "$(sha256sum "$KCPATH" | cut -d' ' -f1)" = "$KCSHA" ] ||
+    { echo "bundle: the kernelcache no longer matches the kernel build receipt" >&2; exit 1; }
+cp "$KCPATH" "$B/kb/kernelcache.macho"
+printf '%s\n' "$KCSHA" > "$B/kb/kernelcache.sha256"
 ( cd "$B" && find . -type f ! -name MANIFEST.sha256 -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sed 's| \./| |' > MANIFEST.sha256 )
 echo "bundle: $B"
 ls -la "$B" "$B/bin" "$B/scripts"

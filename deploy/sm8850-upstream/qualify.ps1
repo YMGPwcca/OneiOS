@@ -16,8 +16,9 @@
   claim about the panel.
 
 .PARAMETER Bundle
-  Directory built by deploy/sm8850-upstream/build-bundle.sh (runtime tar.zst, .sha256, runtime.json,
-  bin/oneios-tool-linux-x86_64, session.conf, MANIFEST.sha256).
+  Directory built by deploy/sm8850-upstream/build-bundle.sh (runtime tar.zst, .sha256,
+  oneios-runtime-*.runtime.json, bin/oneios-tool-linux-x86_64, bin/adb-transport.sh, session.conf,
+  kb/kernelcache.macho, MANIFEST.sha256).
 
 .PARAMETER Serial
   The phone's adb serial (Windows-native adb).
@@ -41,10 +42,12 @@ param(
     [switch]$Swipes,
     [switch]$RollbackOnly,
     [switch]$SelfTest,
+    [switch]$BundleSelfTest,
     [ValidateRange(60, 180)][int]$DeadlineSeconds = 180,
     [ValidateRange(20, 120)][int]$WarmupSeconds = 45,
     [ValidateRange(20, 120)][int]$MeasureSeconds = 60,
-    [string]$EvidenceDir = ''
+    [string]$EvidenceDir = '',
+    [string]$MigrationToken = ''
 )
 
 Set-StrictMode -Version Latest
@@ -53,6 +56,8 @@ $AppPackage = 'com.fahadali.oneos'
 $Stage = '/data/local/tmp/oneios'
 $script:Adb = $null
 $script:WslAdb = $null
+$script:WslTransport = $null
+$script:WslTmp = $null
 $script:WslTool = $null
 $script:Evidence = $null
 $script:ReturnDone = $false
@@ -120,7 +125,7 @@ function Get-Prop([string]$Name) {
 
 function Invoke-OneiosTool {
     param([string[]]$ToolArgs, [switch]$AllowFail, [int]$TimeoutSeconds = 300)
-    $r = Invoke-Bounded 'wsl.exe' (@('-d', $WslDistro, '--', 'env', "ADB=$script:WslAdb", "ANDROID_SERIAL=$Serial", $script:WslTool) + $ToolArgs) $TimeoutSeconds
+    $r = Invoke-Bounded 'wsl.exe' (@('-d', $WslDistro, '--', 'env', "ADB=$script:WslTransport", "ONEIOS_WINDOWS_ADB=$script:WslAdb", "ONEIOS_ADB_TMP=$script:WslTmp", "ANDROID_SERIAL=$Serial", $script:WslTool) + $ToolArgs) $TimeoutSeconds
     if ($r.Code -ne 0 -and -not $AllowFail) {
         Fail "oneios-tool $($ToolArgs -join ' ') failed ($($r.Code)): $($r.Text)"
     }
@@ -158,14 +163,40 @@ function Assert-Device {
 function Assert-Bundle {
     Say 'verifying the bundle'
     if (-not (Test-Path -LiteralPath $Bundle)) { Fail "bundle not found: $Bundle" }
-    $tar = Get-ChildItem -LiteralPath $Bundle -Filter 'oneios-runtime-*.tar.zst' | Select-Object -First 1
-    if (-not $tar) { Fail 'the bundle has no oneios-runtime-*.tar.zst' }
-    $sha = Get-ChildItem -LiteralPath $Bundle -Filter 'oneios-runtime-*.tar.zst.sha256' | Select-Object -First 1
-    if (-not $sha) { Fail 'the bundle has no runtime .sha256' }
-    $expected = ((Get-Content -LiteralPath $sha.FullName -Raw) -split '\s+')[0].ToLowerInvariant()
-    $actual = (Get-FileHash -LiteralPath $tar.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    $manifestPath = Join-Path $Bundle 'MANIFEST.sha256'
+    if (-not (Test-Path -LiteralPath $manifestPath)) { Fail 'the bundle has no MANIFEST.sha256' }
+    $entries = @()
+    $seen = @{}
+    foreach ($line in Get-Content -LiteralPath $manifestPath) {
+        if (-not $line.Trim()) { continue }
+        $m = [regex]::Match($line, '^([0-9a-fA-F]{64})  (.+)$')
+        if (-not $m.Success) { Fail "MANIFEST.sha256 has a malformed line: $line" }
+        $rel = $m.Groups[2].Value.Trim()
+        if ($seen.ContainsKey($rel)) { Fail "MANIFEST.sha256 names $rel twice" }
+        $seen[$rel] = $true
+        $fp = Join-Path $Bundle $rel
+        if (-not (Test-Path -LiteralPath $fp -PathType Leaf)) { Fail "MANIFEST.sha256 names a missing file: $rel" }
+        $h = (Get-FileHash -LiteralPath $fp -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($h -ne $m.Groups[1].Value.ToLowerInvariant()) { Fail "MANIFEST.sha256 hash mismatch: $rel" }
+        $entries += $rel
+    }
+    if ($entries.Count -lt 1) { Fail 'MANIFEST.sha256 is empty' }
+    $runtimeJsons = @($entries | Where-Object { $_ -match '(^|/)oneios-runtime-[^/]*\.runtime\.json$' })
+    if ($runtimeJsons.Count -ne 1) {
+        Fail "MANIFEST.sha256 must admit exactly one oneios-runtime-*.runtime.json (found $($runtimeJsons.Count))"
+    }
+    $runtimeJson = Join-Path $Bundle $runtimeJsons[0]
+    $manifest = Get-Content -LiteralPath $runtimeJson -Raw | ConvertFrom-Json
+    if (-not $manifest.session_abi -or [int]$manifest.session_abi -ne 1) { Fail "the runtime manifest's session_abi is not 1" }
+    $runtimeTars = @($entries | Where-Object { $_ -match '(^|/)oneios-runtime-[^/]*\.tar\.zst$' })
+    if ($runtimeTars.Count -ne 1) { Fail "MANIFEST.sha256 must admit exactly one runtime tar.zst" }
+    $tar = Join-Path $Bundle $runtimeTars[0]
+    $shaPath = "$tar.sha256"
+    if (-not (Test-Path -LiteralPath $shaPath)) { Fail 'the manifest-admitted runtime tar has no .sha256 beside it' }
+    $expected = ((Get-Content -LiteralPath $shaPath -Raw) -split '\s+')[0].ToLowerInvariant()
+    $actual = (Get-FileHash -LiteralPath $tar -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($expected -ne $actual) { Fail "runtime sha256 mismatch: .sha256 says $expected, file is $actual" }
-    foreach ($f in 'runtime.json', 'session.conf', 'session.max', 'migrate-ahb1.sh', 'MANIFEST.sha256') {
+    foreach ($f in 'session.conf', 'session.max', 'migrate-ahb1.sh', 'bin/adb-transport.sh') {
         if (-not (Test-Path -LiteralPath (Join-Path $Bundle $f))) { Fail "the bundle has no $f" }
     }
     $max = (Get-Content -LiteralPath (Join-Path $Bundle 'session.max') -Raw).Trim()
@@ -174,21 +205,30 @@ function Assert-Bundle {
         Fail 'the bundle has no bin/oneios-tool-linux-x86_64'
     }
     $conf = @(Get-Content -LiteralPath (Join-Path $Bundle 'session.conf') | Where-Object { $_ -match '^\s*[a-z-]+=' })
-    $want = @('session-mode=takeover', 'display=drm', 'hz=60')
-    foreach ($w in $want) {
+    foreach ($w in @('session-mode=takeover', 'display=drm', 'hz=60')) {
         if (-not ($conf | Where-Object { $_.Trim() -eq $w })) { Fail "session.conf does not pin $w" }
     }
-    foreach ($line in Get-Content -LiteralPath (Join-Path $Bundle 'MANIFEST.sha256')) {
-        if (-not $line.Trim()) { continue }
-        $m = [regex]::Match($line, '^([0-9a-fA-F]{64})\s+(.+)$')
-        if (-not $m.Success) { Fail "MANIFEST.sha256 has a malformed line: $line" }
-        $rel = $m.Groups[2].Value.Trim()
-        $fp = Join-Path $Bundle $rel
-        if (-not (Test-Path -LiteralPath $fp)) { Fail "MANIFEST.sha256 names a missing file: $rel" }
-        $h = (Get-FileHash -LiteralPath $fp -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($h -ne $m.Groups[1].Value.ToLowerInvariant()) { Fail "MANIFEST.sha256 hash mismatch: $rel" }
+    $kc = Join-Path $Bundle 'kb/kernelcache.macho'
+    $kcSha = Join-Path $Bundle 'kb/kernelcache.sha256'
+    if (-not (Test-Path -LiteralPath $kc) -or -not (Test-Path -LiteralPath $kcSha)) {
+        Fail 'the bundle has no manifest-admitted kb/kernelcache.macho + kernelcache.sha256'
     }
-    [pscustomobject]@{ Tar = $tar.FullName; Sha256 = $actual; RuntimeJson = (Join-Path $Bundle 'runtime.json') }
+    $kcWant = (Get-Content -LiteralPath $kcSha -Raw).Trim().ToLowerInvariant()
+    $kcGot = (Get-FileHash -LiteralPath $kc -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($kcWant -ne $kcGot) { Fail "kb/kernelcache.macho is not its recorded kernelcache.sha256 ($kcGot vs $kcWant)" }
+    $buildJson = Join-Path $Bundle 'kernel/kernel.kc.build.json'
+    if (-not (Test-Path -LiteralPath $buildJson)) { Fail 'the bundle has no kernel/kernel.kc.build.json' }
+    $build = Get-Content -LiteralPath $buildJson -Raw | ConvertFrom-Json
+    if ($build.inputs.kernelcache.sha256 -ne $kcGot) {
+        Fail "the bundle kernel was not built from kb/kernelcache.macho ($($build.inputs.kernelcache.sha256) vs $kcGot)"
+    }
+    [pscustomobject]@{
+        Tar = $tar
+        Sha256 = $actual
+        RuntimeJson = $runtimeJson
+        Manifest = $manifest
+        Entries = $entries.Count
+    }
 }
 
 function Get-AppVersionCode {
@@ -244,12 +284,49 @@ function Stop-Swipes {
     Say 'interaction: swipes stopped'
 }
 
+function Test-ReceiptText([string]$Text, [string]$Boot, [string]$Token, [int]$MaxSeconds) {
+    if (-not $Boot -or -not $Token) { return 'the expected boot/token is missing' }
+    $fields = @{}
+    foreach ($line in ($Text -split "`n")) {
+        if ($line -notmatch '^([a-z_]+)=(.*)$') { continue }
+        if ($fields.ContainsKey($Matches[1])) { return "the receipt repeats $($Matches[1])" }
+        $fields[$Matches[1]] = $Matches[2]
+    }
+    foreach ($k in 'boot','token','start','max','end','reason','watcher_pid','watcher_birth','xnuhost_pid','xnuhost_birth','result') {
+        if (-not $fields.ContainsKey($k)) { return "the receipt lacks $k" }
+    }
+    if ($fields['boot'] -ne $Boot) { return "the receipt names boot $($fields['boot']), not $Boot" }
+    if ($fields['token'] -ne $Token) { return "the receipt names token $($fields['token']), not $Token" }
+    if ($fields['result'] -notin @('inplace','failsafe')) { return "the receipt result is '$($fields['result'])'" }
+    if ($fields['reason'] -notmatch '^[A-Za-z0-9._:-]+') { return 'the receipt reason is empty or malformed' }
+    foreach ($k in 'start','max','end','watcher_pid','watcher_birth') {
+        if ($fields[$k] -notmatch '^[0-9]+$') { return "the receipt $k is not numeric" }
+    }
+    if ([int]$fields['max'] -ne $MaxSeconds) { return "the receipt max is $($fields['max']), not $MaxSeconds" }
+    if ([long]$fields['end'] -lt [long]$fields['start']) { return 'the receipt end precedes its start' }
+    if ([long]$fields['watcher_pid'] -le 1 -or [long]$fields['watcher_birth'] -le 0) { return 'the receipt watcher identity is invalid' }
+    if ($fields['xnuhost_pid'] -notmatch '^([0-9]+|unknown)$' -or $fields['xnuhost_birth'] -notmatch '^([0-9]+|unknown)$') {
+        return 'the receipt xnuhost identity is malformed'
+    }
+    return $null
+}
+
+function Assert-RecoveryReceipt([string]$Boot, [string]$Token, [int]$MaxSeconds) {
+    $text = ''
+    try { $text = Invoke-Root "cat $Stage/control/deadline.receipt" } catch { Fail "the recovery receipt is unreadable: $_" }
+    Save-Evidence 'deadline-receipt.txt' $text | Out-Null
+    $why = Test-ReceiptText $text $Boot $Token $MaxSeconds
+    if ($why) { Fail "the recovery receipt is invalid: $why" }
+    Say "return: receipt validated (boot $Boot, token $Token, watcher identity present)"
+}
+
 function Invoke-ReturnAndVerify {
-    param([int]$TimeoutSeconds = 180)
+    param([int]$TimeoutSeconds = 180, [string]$ExpectedBoot = '', [string]$ExpectedToken = '')
     Say 'return: asking for the in-place return'
     $r = Invoke-OneiosTool @('phone', 'return', '--timeout', "$TimeoutSeconds", '--note', 'sm8850-upstream-qualification') -AllowFail
     Save-Evidence 'return.txt' $r.Text | Out-Null
     if ($r.Code -eq 0) {
+        if ($ExpectedToken) { Assert-RecoveryReceipt $ExpectedBoot $ExpectedToken $TimeoutSeconds }
         Say 'return: One UI restored in place'
         return 'in-place'
     }
@@ -262,6 +339,7 @@ function Invoke-ReturnAndVerify {
             $z = Invoke-Adb @('shell', 'getprop', 'init.svc.zygote') -AllowFail
             $s = Invoke-Adb @('shell', 'pidof', 'system_server') -AllowFail
             if ($z.Code -eq 0 -and $z.Text.Trim() -eq 'running' -and $s.Code -eq 0 -and $s.Text.Trim()) {
+                if ($ExpectedToken) { Assert-RecoveryReceipt $ExpectedBoot $ExpectedToken $TimeoutSeconds }
                 Say 'return: rebooted into One UI (failsafe), framework and system_server running'
                 return 'reboot'
             }
@@ -351,8 +429,45 @@ function Restore-GpuAddon {
     if ($r -notmatch 'RESTORED') { Say "add-on restore failed: $r" } else { Say 'GPU add-on state restored from the pre-change copy' }
 }
 
+function Install-Kernelcache {
+    $kc = Join-Path $Bundle 'kb/kernelcache.macho'
+    $kcShaFile = Join-Path $Bundle 'kb/kernelcache.sha256'
+    if (-not (Test-Path -LiteralPath $kc) -or -not (Test-Path -LiteralPath $kcShaFile)) {
+        Fail 'the bundle has no kb/kernelcache.macho + kernelcache.sha256'
+    }
+    $sha = (Get-Content -LiteralPath $kcShaFile -Raw).Trim().ToLowerInvariant()
+    $got = (Get-FileHash -LiteralPath $kc -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($sha -ne $got) { Fail "the bundle kernelcache is not its recorded hash ($got vs $sha)" }
+    $size = (Get-Item -LiteralPath $kc).Length
+    $state = Invoke-Root "if [ -L $Stage/kb/kernelcache.macho ]; then echo SYMLINK; elif [ -f $Stage/kb/kernelcache.macho ]; then stat -c '%u:%a:%h:%s' $Stage/kb/kernelcache.macho; echo SHA:$(sha256sum $Stage/kb/kernelcache.macho | cut -d' ' -f1); echo REC:$(cat $Stage/kb/kernelcache.sha256 2>/dev/null); fi"
+    Save-Evidence 'kernelcache-before.txt' $state | Out-Null
+    if ($state -match 'SYMLINK') { Fail "$Stage/kb/kernelcache.macho is a symlink" }
+    if ($state -match 'SHA:([0-9a-f]{64})') {
+        $phoneSha = $Matches[1]
+        if ($phoneSha -ne $sha) { Fail "the phone's kernelcache is $phoneSha, not the bundle's $sha; refusing to replace an unverified input" }
+        if ($state -notmatch '^0:600:1:') { Fail "the phone's kernelcache is not root-owned 0600 single-link: $state" }
+        if ($state -notmatch "REC:$sha") { Fail "the phone's kernelcache receipt does not match its bytes" }
+        Say "kernelcache: the phone already has the receipt-bound $sha"
+        return
+    }
+    $tmp = "/data/local/tmp/oneios-kc.$([guid]::NewGuid().ToString('N')).macho"
+    (Invoke-Adb @('push', $kc, $tmp) -TimeoutSeconds 300).Text | Out-Null
+    $pushed = (Invoke-Root "sha256sum $tmp | cut -d' ' -f1").Trim().ToLowerInvariant()
+    if ($pushed -ne $sha) { Fail "the pushed kernelcache is $pushed, not $sha" }
+    $r = Invoke-Root "sh $Stage/bin/oneios_root.sh kbinput kernelcache.macho $size $sha < $tmp" 900
+    Save-Evidence 'kernelcache-admission.txt' $r | Out-Null
+    Invoke-Root "rm -f $tmp" | Out-Null
+    if ($r -notmatch '@@OK kbinput kernelcache.macho') { Fail "upstream kernelcache admission failed: $r" }
+    $after = Invoke-Root "set -e; [ -f $Stage/kb/kernelcache.macho ] && [ ! -L $Stage/kb/kernelcache.macho ]; stat -c '%u:%a:%h:%s' $Stage/kb/kernelcache.macho; sha256sum $Stage/kb/kernelcache.macho | cut -d' ' -f1; cat $Stage/kb/kernelcache.sha256"
+    Save-Evidence 'kernelcache-after.txt' $after | Out-Null
+    if ($after -notmatch "^0:600:1:$size") { Fail "the admitted kernelcache has the wrong ownership/size: $after" }
+    if ($after -notmatch $sha) { Fail "the admitted kernelcache does not hash to ${sha}: $after" }
+    Say "kernelcache: admitted $sha through oneios_root.sh kbinput"
+}
+
 function Update-KernelIfNeeded {
-    $manifest = Get-Content -LiteralPath (Join-Path $Bundle 'runtime.json') -Raw | ConvertFrom-Json
+    $manifest = $script:RuntimeManifest
+    if (-not $manifest) { Fail 'the runtime manifest was not admitted' }
     $want = $null
     if ($manifest.PSObject.Properties.Name -contains 'kernels' -and $manifest.kernels.Count -gt 0) {
         $want = $manifest.kernels[0]
@@ -369,28 +484,18 @@ function Update-KernelIfNeeded {
         return
     }
     $k = Join-Path $Bundle 'kernel'
-    foreach ($f in 'kernel.kc', 'kernel.kc.hashes') {
+    foreach ($f in 'kernel.kc', 'kernel.kc.hashes', 'kernel.kc.build.json') {
         if (-not (Test-Path -LiteralPath (Join-Path $k $f))) { Fail "the bundle has no kernel/$f; refusing to switch on a mixed runtime/kernel generation" }
     }
-    $recPath = Join-Path $k 'kernel.kc.build.json'
-    if (Test-Path -LiteralPath $recPath) {
-        $rec = Get-Content -LiteralPath $recPath -Raw | ConvertFrom-Json
-        if ($rec.build_id -and $rec.build_id -ne $wantBid) {
-            Fail "the bundle's kernel.kc is $($rec.build_id), the runtime expects ${wantBid}: rebuild the bundle"
-        }
-    }
+    Install-Kernelcache
     $kb = Join-Path $Bundle 'kb'
     foreach ($f in 'reviewed.json', 'pairs.json', 'stubs.json', 'lead.json', 'user.json', 'profile.toml') {
         if (-not (Test-Path -LiteralPath (Join-Path $kb $f))) { Fail "the bundle has no kb/$f" }
     }
-    $hasCache = (Invoke-Root "test -f $Stage/kb/kernelcache.macho && echo yes")
-    if ($hasCache -notmatch 'yes') {
-        Fail "the phone has no $Stage/kb/kernelcache.macho: run the app's Update the kernel (or Serve prelink) once for 24A446, then run this transaction"
-    }
     $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
     $kbIn = "$Stage/kb-incoming"
     Invoke-Root "rm -rf $kbIn && mkdir -p $kbIn" | Out-Null
-    Get-ChildItem -LiteralPath $kb -File | ForEach-Object {
+    Get-ChildItem -LiteralPath $kb -File | Where-Object { $_.Name -ne 'kernelcache.macho' -and $_.Name -ne 'kernelcache.sha256' } | ForEach-Object {
         (Invoke-Adb @('push', $_.FullName, "$kbIn/$($_.Name)")).Text | Out-Null
     }
     $kbBackup = "$Stage/rollback/kb-$stamp"
@@ -404,7 +509,7 @@ function Update-KernelIfNeeded {
     }
     Invoke-Root "rm -rf $Stage/make-kernel/out && mkdir -p $Stage/make-kernel/out && cp -p $Stage/kernel-incoming/* $Stage/make-kernel/out/" | Out-Null
     $kcSha = (Invoke-Root "sha256sum $Stage/make-kernel/out/kernel.kc | cut -d' ' -f1").Trim()
-    $r = Invoke-Root "cd $Stage && sh bin/oneios_root.sh finish kernel $kcSha $wantBid"
+    $r = Invoke-Root "cd $Stage && sh bin/oneios_root.sh finish kernel $kcSha $wantBid" 900
     Save-Evidence 'kernel-update.txt' $r | Out-Null
     if ($r -notmatch '@@OK finish kernel') { Fail "the kernel update failed: $r" }
     $after = (Invoke-Root "sed -n 's/^kernel_build_id=//p' $Stage/image.conf | tail -n 1").Trim()
@@ -457,14 +562,21 @@ function Show-Summary([string]$Result) {
     Say 'summary copied to the Windows clipboard'
 }
 
-function Measure-Log([string]$Path) {
-    $lines = Get-Content -LiteralPath $Path -ErrorAction Stop
-    $kms = [regex]::Matches(($lines -join "`n"), 'display: 10 s: KMS (\d+) queued, (\d+) committed, (\d+) completed, (\d+) replaced before completion, (\d+) stale, (\d+) duplicate events,[^\n]*?over ([0-9.]+) s')
+function Measure-Log([string]$Path, [int]$StartLine = -1, [int]$EndLine = -1) {
+    $all = @(Get-Content -LiteralPath $Path -ErrorAction Stop)
+    if ($StartLine -ge 0) {
+        if ($EndLine -le $StartLine -or $EndLine -gt $all.Count) { Fail "measurement interval [$StartLine,$EndLine) is outside the log's $($all.Count) lines" }
+        $lines = @($all[$StartLine..($EndLine - 1)])
+        # The first display/frame line after the marker covers part of the pre-marker time: drop it.
+        if ($lines.Count -gt 1) { $lines = @($lines[1..($lines.Count - 1)]) } else { $lines = @() }
+    }
+    else { $lines = $all }
+    $kms = [regex]::Matches(($lines -join "`n"), 'display: 10 s: KMS (\d+) queued, (\d+) committed, (\d+) completed, (\d+) replaced before completion, (\d+) stale, (\d+) duplicate events, (\d+) failed fences,[^\n]*?over ([0-9.]+) s')
     $guest = [regex]::Matches(($lines -join "`n"), 'frame: 10 s: (\d+) guest frames \(([0-9.]+)/s\)')
-    $n = [math]::Max(1, [math]::Floor($MeasureSeconds / 10))
-    $k = @($kms | Select-Object -Last $n)
-    $g = @($guest | Select-Object -Last $n)
-    $queued = 0; $committed = 0; $completed = 0; $replaced = 0; $stale = 0; $duplicate = 0; $seconds = 0.0
+    $n = if ($StartLine -ge 0) { [math]::Max(1, [math]::Floor($MeasureSeconds / 10) - 1) } else { [math]::Max(1, [math]::Floor($MeasureSeconds / 10)) }
+    $k = @($kms)
+    $g = @($guest)
+    $queued = 0; $committed = 0; $completed = 0; $replaced = 0; $stale = 0; $duplicate = 0; $fenceErrors = 0; $seconds = 0.0
     foreach ($m in $k) {
         $queued += [int]$m.Groups[1].Value
         $committed += [int]$m.Groups[2].Value
@@ -472,7 +584,8 @@ function Measure-Log([string]$Path) {
         $replaced += [int]$m.Groups[4].Value
         $stale += [int]$m.Groups[5].Value
         $duplicate += [int]$m.Groups[6].Value
-        $seconds += [double]::Parse($m.Groups[7].Value, [Globalization.CultureInfo]::InvariantCulture)
+        $fenceErrors += [int]$m.Groups[7].Value
+        $seconds += [double]::Parse($m.Groups[8].Value, [Globalization.CultureInfo]::InvariantCulture)
     }
     $gFrames = 0
     foreach ($m in $g) { $gFrames += [int]$m.Groups[1].Value }
@@ -490,6 +603,8 @@ function Measure-Log([string]$Path) {
         ExpectedWindows = $n
         Windows = $k.Count
         Sufficient = $sufficient
+        IntervalStartLine = $StartLine
+        IntervalEndLine = $EndLine
         Seconds = [math]::Round($seconds, 1)
         Queued = $queued
         Committed = $committed
@@ -497,6 +612,7 @@ function Measure-Log([string]$Path) {
         Replaced = $replaced
         StaleEvents = $stale
         DuplicateEvents = $duplicate
+        FailedFences = $fenceErrors
         CompletedFps = [math]::Round($completed / $seconds, 2)
         QueuedFps = [math]::Round($queued / $seconds, 2)
         CommittedFps = [math]::Round($committed / $seconds, 2)
@@ -515,9 +631,9 @@ if ($SelfTest) {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $log = Join-Path $dir 'xnuhost.log'
     @(
-        'display: 10 s: KMS 600 queued, 600 committed, 600 completed, 2 replaced before completion, 0 stale, 0 duplicate events, 0 copies waited for a buffer, 0 late (> 50 ms), 0 flipped later over 10.0 s; by atomic; interval p50/p95/p99 8.3/8.5/8.9 ms',
+        'display: 10 s: KMS 600 queued, 600 committed, 600 completed, 2 replaced before completion, 0 stale, 0 duplicate events, 0 failed fences, 0 copies waited for a buffer, 0 late (> 50 ms), 0 flipped later over 10.0 s; by atomic; interval p50/p95/p99 8.3/8.5/8.9 ms',
         'frame: 10 s: 300 guest frames (30.0/s), 280 of them under 0.5 s apart; ms p50/p95/max: interval 8.4/9.0/12.0',
-        'display: 10 s: KMS 600 queued, 600 committed, 600 completed, 0 replaced before completion, 0 stale, 0 duplicate events, 0 copies waited for a buffer, 0 late (> 50 ms), 0 flipped later over 10.0 s; by atomic; interval p50/p95/p99 8.3/8.5/8.9 ms',
+        'display: 10 s: KMS 600 queued, 600 committed, 600 completed, 0 replaced before completion, 0 stale, 0 duplicate events, 0 failed fences, 0 copies waited for a buffer, 0 late (> 50 ms), 0 flipped later over 10.0 s; by atomic; interval p50/p95/p99 8.3/8.5/8.9 ms',
         'frame: 10 s: 300 guest frames (30.0/s), 280 of them under 0.5 s apart; ms p50/p95/max: interval 8.4/9.0/12.0'
     ) | Set-Content -LiteralPath $log
     $m = Measure-Log $log
@@ -526,10 +642,23 @@ if ($SelfTest) {
         $m.CompletionP99Ms -lt 8.8) {
         Fail "self-test: measure $($m | ConvertTo-Json -Compress)"
     }
-    Set-Content -LiteralPath $log -Value 'display: 10 s: KMS 600 queued, 600 committed, 0 completed, 0 replaced before completion, 0 stale, 0 duplicate events, 0 copies waited for a buffer, 0 late (> 50 ms), 0 flipped later over 10.0 s; by atomic'
+    $mi = Measure-Log $log 0 4
+    if ($mi.Windows -ne 1 -or $mi.Completed -ne 600) {
+        Fail "self-test: marked interval did not select exactly the post-marker window: $($mi | ConvertTo-Json -Compress)"
+    }
+    Set-Content -LiteralPath $log -Value 'display: 10 s: KMS 600 queued, 600 committed, 0 completed, 0 replaced before completion, 0 stale, 0 duplicate events, 5 failed fences, 0 copies waited for a buffer, 0 late (> 50 ms), 0 flipped later over 10.0 s; by atomic'
     $z = Measure-Log $log
-    if ($z.Completed -ne 0 -or $z.CompletedFps -ne 0 -or $z.Queued -ne 600) {
-        Fail "self-test: 600 queued frames became completed frames: $($z | ConvertTo-Json -Compress)"
+    if ($z.Completed -ne 0 -or $z.CompletedFps -ne 0 -or $z.Queued -ne 600 -or $z.FailedFences -ne 5) {
+        Fail "self-test: queued/failed frames became completed frames: $($z | ConvertTo-Json -Compress)"
+    }
+    $receipt = "boot=11111111-2222-3333-4444-555555555555`ntoken=123.456`nstart=100`nmax=180`nend=160`nreason=deadline-75`nwatcher_pid=42`nwatcher_birth=7`nxnuhost_pid=unknown`nxnuhost_birth=unknown`nresult=inplace"
+    if (Test-ReceiptText $receipt '11111111-2222-3333-4444-555555555555' '123.456' 180) { Fail 'self-test: valid receipt refused' }
+    if (-not (Test-ReceiptText $receipt 'other' '123.456' 180)) { Fail 'self-test: foreign receipt accepted' }
+    if (-not (Test-ReceiptText ($receipt -replace 'result=inplace','result=guess') '11111111-2222-3333-4444-555555555555' '123.456' 180)) {
+        Fail 'self-test: unknown receipt result accepted'
+    }
+    if (-not (Test-ReceiptText ($receipt -replace 'watcher_birth=7','watcher_birth=unknown') '11111111-2222-3333-4444-555555555555' '123.456' 180)) {
+        Fail 'self-test: invalid watcher identity accepted'
     }
     if ((ConvertTo-WslPath 'C:\Users\x\bundle') -ne '/mnt/c/Users/x/bundle') { Fail 'self-test: drive path' }
     if ((ConvertTo-WslPath '\\wsl.localhost\archlinux\home\pwcca\x') -ne '/home/pwcca/x') { Fail 'self-test: UNC path' }
@@ -543,21 +672,35 @@ if ($SelfTest) {
     exit 0
 }
 
+if ($BundleSelfTest) {
+    if (-not $Bundle) { Fail '-BundleSelfTest needs -Bundle' }
+    $b = Assert-Bundle
+    Say "bundle self-test: $($b.Entries) manifest entries; metadata $([IO.Path]::GetFileName($b.RuntimeJson))"
+    exit 0
+}
+
 if (-not $Bundle -or -not $Serial) { Fail '-Bundle and -Serial are required (or use -SelfTest)' }
 
 $script:Adb = Resolve-Adb
 if ($WslTool) { $script:WslTool = $WslTool } else { $script:WslTool = (ConvertTo-WslPath (Join-Path $Bundle 'bin/oneios-tool-linux-x86_64')) }
 $script:WslAdb = ConvertTo-WslPath $script:Adb
+$script:WslTransport = ConvertTo-WslPath (Join-Path $Bundle 'bin/adb-transport.sh')
+$tmpWin = Join-Path $env:TEMP 'oneios-adb-transport'
+New-Item -ItemType Directory -Force -Path $tmpWin | Out-Null
+$script:WslTmp = ConvertTo-WslPath $tmpWin
 $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 if (-not $EvidenceDir) { $EvidenceDir = Join-Path $Bundle "evidence/$stamp" }
 $script:Evidence = $EvidenceDir
 New-Item -ItemType Directory -Force -Path $script:Evidence | Out-Null
 
 $b = Assert-Bundle
+$script:RuntimeManifest = $b.Manifest
 $device = Assert-Device
+$script:ExpectedBoot = $device.BootId
+$script:SessionToken = ''
 Save-Evidence 'device.txt' (($device | Format-List | Out-String)) | Out-Null
 Save-Evidence 'bundle.txt' (($b | Format-List | Out-String)) | Out-Null
-& wsl.exe -d $WslDistro -- bash -c "chmod +x '$script:WslTool'" 2>&1 | Out-Null
+& wsl.exe -d $WslDistro -- bash -c "chmod +x '$script:WslTool' '$script:WslTransport'" 2>&1 | Out-Null
 
 $status = Invoke-OneiosTool @('phone', 'status') -AllowFail
 Save-Evidence 'status-before.txt' $status.Text | Out-Null
@@ -581,17 +724,46 @@ $script:Migrated = $false
 $script:MigrationToken = ''
 try {
     if ($RollbackOnly) {
-        try { $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds } catch { $script:ReturnFailed = $true; Say "return not needed or failed: $_" }
         $list = Invoke-Adb @('shell', 'ls', '-d', '/data/local/tmp/oneios-migration.*') -AllowFail
-        $first = (($list.Text -split "`n") | Where-Object { $_ -match '/oneios-migration\.' } | Select-Object -First 1)
-        if ($first) {
-            $script:MigrationDir = $first.Trim()
-            $script:MigrationToken = ($script:MigrationDir -replace '^.*/oneios-migration\.', '')
+        $dirs = @(($list.Text -split "`n") | Where-Object { $_ -match '^/data/local/tmp/oneios-migration\.[A-Za-z0-9._-]+$' } | ForEach-Object { $_.Trim() })
+        if ($MigrationToken) {
+            if ($MigrationToken -notmatch '^[A-Za-z0-9._-]+$') { Fail "MigrationToken is not a safe token: '$MigrationToken'" }
+            $wanted = "/data/local/tmp/oneios-migration.$MigrationToken"
+            if ($dirs -notcontains $wanted) { Fail "the explicit migration journal $wanted is not on the phone" }
+            $dirs = @($wanted)
+        }
+        $journals = @()
+        foreach ($d in $dirs) {
+            $j = ''
+            try { $j = Invoke-Root "cat $d/journal" } catch { continue }
+            $kv = @{}
+            foreach ($line in ($j -split "`n")) { if ($line -match '^([a-z_]+)=(.*)$') { $kv[$Matches[1]] = $Matches[2] } }
+            if ($kv['stage'] -eq $Stage -and $kv['ahb1'] -eq '/data/adb/oneios-m3q-framework' -and $kv['token']) {
+                $journals += [pscustomobject]@{ Dir = $d; Token = $kv['token']; Journal = $kv }
+            }
+        }
+        if ($journals.Count -gt 1) {
+            Fail "multiple migration journals match this stage ($(($journals | ForEach-Object { $_.Token }) -join ', ')); pass -MigrationToken"
+        }
+        if ($journals.Count -eq 1) {
+            $script:MigrationDir = $journals[0].Dir
+            $script:MigrationToken = $journals[0].Token
+            Save-Evidence 'migration-journal.txt' (($journals[0].Journal.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join "`n") | Out-Null
+            $sessionTok = ''
+            try { $sessionTok = (Invoke-Root "cat $Stage/control/keys/session").Trim() } catch { }
+            try {
+                if ($sessionTok) { $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds -ExpectedBoot $script:ExpectedBoot -ExpectedToken $sessionTok }
+                else { $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds }
+            } catch { $script:ReturnFailed = $true; Say "return not needed or failed: $_" }
             $null = Invoke-Migration rollback $script:MigrationToken
             Say 'full rollback: the previous stage is back; the migrated stage is preserved beside it'
         }
-        else { Say 'no migration journal on the device: only the return was performed' }
+        else {
+            Say 'no matching migration journal on the device: only the return was attempted'
+            try { $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds } catch { $script:ReturnFailed = $true; Say "return not needed or failed: $_" }
+        }
         Show-Summary 'rollback complete'
+        if ($script:ReturnFailed) { exit 1 }
         exit 0
     }
     else {
@@ -644,6 +816,9 @@ try {
         Save-Evidence 'switch.txt' $sw.Text | Out-Null
         if ($sw.Text -notmatch '@@OK') { Fail "the switch did not report @@OK: $($sw.Text)" }
         $script:SwitchSucceeded = $true
+        $script:SessionToken = (Invoke-Root "cat $Stage/control/keys/session").Trim()
+        if ($script:SessionToken -notmatch '^[A-Za-z0-9._:-]+$') { Fail "the session token is missing or malformed: '$($script:SessionToken)'" }
+        Save-Evidence 'session-token.txt' $script:SessionToken | Out-Null
 
         if ($Swipes) { Start-Swipes }
         $workload = if ($Swipes) { 'automated evdev swipes (unqualified touch injection)' } else { 'operator interaction: repeated scrolling and gestures during the marked window' }
@@ -652,7 +827,12 @@ try {
         Start-Sleep -Seconds $WarmupSeconds
         $cpu = Invoke-OneiosTool @('phone', 'cpu', '--trace', '5', '--out', (ConvertTo-WslPath (Join-Path $script:Evidence 'cpu.txt'))) -AllowFail
         Save-Evidence 'cpu-tool.txt' $cpu.Text | Out-Null
-        Say "MEASUREMENT WINDOW START ($(Get-Date -Format o)): $MeasureSeconds s of $workload"
+        $preLog = Join-Path $script:Evidence 'xnuhost-pre.log'
+        $pre = Invoke-OneiosTool @('phone', 'log', '--save', (ConvertTo-WslPath $preLog))
+        Save-Evidence 'log-marker-start.txt' $pre.Text | Out-Null
+        if (-not (Test-Path -LiteralPath $preLog)) { Fail 'the pre-measurement log snapshot is missing' }
+        $startLines = @(Get-Content -LiteralPath $preLog).Count
+        Say "MEASUREMENT WINDOW START ($(Get-Date -Format o)): $MeasureSeconds s of $workload (log line $startLines)"
         Start-Sleep -Seconds $MeasureSeconds
         Say "MEASUREMENT WINDOW END ($(Get-Date -Format o))"
         Add-Content -LiteralPath (Join-Path $script:Evidence 'workload.txt') -Value "end=$(Get-Date -Format o)"
@@ -663,7 +843,8 @@ try {
 
         $sum = Invoke-OneiosTool @('phone', 'sums') -AllowFail
         Save-Evidence 'sums.txt' $sum.Text | Out-Null
-        $m = Measure-Log $logPath
+        $endLines = @(Get-Content -LiteralPath $logPath).Count
+        $m = Measure-Log $logPath $startLines $endLines
         $bootNow = 'unknown'; $sessionToken = 'unknown'
         try { $bootNow = (Invoke-Root 'cat /proc/sys/kernel/random/boot_id').Trim() } catch { }
         try { $sessionToken = (Invoke-Root "sed -n 's/^token=//p' $Stage/control/deadline | head -n 1").Trim() } catch { }
@@ -674,8 +855,8 @@ try {
         $m | Add-Member -NotePropertyName SampledUtc -NotePropertyValue (Get-Date).ToUniversalTime().ToString('o')
         $m | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:Evidence 'measure.json') -Encoding utf8
         if (-not $m.BootMatched) { Say "measure: boot id '$($m.BootId)' does not match the pre-session boot '$($device.BootId)'; the measurement is not bound to this session" }
-        Say ("measure: {0} queued, {1} committed, {2} completed over {3} s = {4} completed FPS; replaced {5}, stale {6}, duplicate {7}; completion p50/p95/p99 {8}/{9}/{10} ms; guest {11} frames = {12} FPS" -f `
-                $m.Queued, $m.Committed, $m.Completed, $m.Seconds, $m.CompletedFps, $m.Replaced, $m.StaleEvents, $m.DuplicateEvents,
+        Say ("measure: {0} queued, {1} committed, {2} completed over {3} s = {4} completed FPS; replaced {5}, stale {6}, duplicate {7}, failed fences {8}; completion p50/p95/p99 {9}/{10}/{11} ms; guest {12} frames = {13} FPS" -f `
+                $m.Queued, $m.Committed, $m.Completed, $m.Seconds, $m.CompletedFps, $m.Replaced, $m.StaleEvents, $m.DuplicateEvents, $m.FailedFences,
                 $m.CompletionP50Ms, $m.CompletionP95Ms, $m.CompletionP99Ms, $m.GuestFrames, $m.GuestFps)
         if (-not $m.Sufficient) {
             Say ("measure: only {0} of {1} expected 10 s windows ({2} s); not sustained evidence" -f $m.Windows, $m.ExpectedWindows, $m.Seconds)
@@ -688,10 +869,19 @@ try {
 finally {
     if ($Execute -and $script:SwitchAttempted) {
         if ($Swipes) { Stop-Swipes }
-        try { $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds } catch { $script:ReturnFailed = $true; Say "return failed: $_" }
+        try {
+            $retArgs = @{ TimeoutSeconds = $DeadlineSeconds }
+            if ($script:SessionToken) { $retArgs['ExpectedBoot'] = $script:ExpectedBoot; $retArgs['ExpectedToken'] = $script:SessionToken }
+            $null = Invoke-ReturnAndVerify @retArgs
+        } catch { $script:ReturnFailed = $true; Say "return failed: $_" }
     }
-    if ($Execute -and -not $RollbackOnly -and $script:SwitchAttempted -and -not $script:SwitchSucceeded -and -not $script:ReturnFailed -and $script:Migrated) {
+    if ($Execute -and -not $RollbackOnly -and $script:SwitchAttempted -and -not $script:SwitchSucceeded -and -not $script:ReturnFailed -and $script:MigrationToken) {
         Say 'the switch did not finish: rolling the migration back after the return (the migrated stage is preserved)'
+        try { $null = Invoke-Migration rollback $script:MigrationToken; $script:Migrated = $false }
+        catch { Say "migration rollback failed: $_" }
+    }
+    if ($Execute -and -not $RollbackOnly -and -not $script:SwitchAttempted -and ($script:Migrated -or $script:MigrationToken)) {
+        Say 'the session did not start: rolling the migration back (the migrated stage is preserved when present)'
         try { $null = Invoke-Migration rollback $script:MigrationToken; $script:Migrated = $false }
         catch { Say "migration rollback failed: $_" }
     }

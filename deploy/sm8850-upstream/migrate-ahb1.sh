@@ -4,8 +4,8 @@
 #   migrate-ahb1.sh apply <token>
 #   migrate-ahb1.sh rollback <token>
 #   migrate-ahb1.sh verify
-# The AHB1 stage is never modified: its image files are hard-linked (same filesystem), its Data is copied, and the
-# previous /data/local/tmp/oneios is renamed aside. The journal names every path, so a partial publish is recoverable.
+# AHB1 is never modified. The image set and Data are copied privately, image.ids is regenerated from the copies, and
+# the consumed-Data receipt is preserved byte for byte. The journal names every path, so a partial publish recovers.
 # Tests set ONEIOS_TEST_ROOT to a fixture (no root, no props); production requires root and the exact device.
 set -u
 umask 077
@@ -16,6 +16,13 @@ A="${ONEIOS_AHB1:-$T/data/adb/oneios-m3q-framework}"
 S="${ONEIOS_STAGE:-$T/data/local/tmp/oneios}"
 TOKEN=${2:-}
 J="$S.migration.$TOKEN"
+if [ -n "$T" ]; then
+    W=$(mktemp -d "$T/mig.XXXXXX") || { echo "MIGRATION REFUSED: no work directory" >&2; exit 2; }
+else
+    W="/data/local/tmp/oneios-mig.$$"
+    rm -rf "$W" && mkdir -m 700 "$W" || { echo "MIGRATION REFUSED: no private work directory" >&2; exit 2; }
+fi
+trap 'rm -rf "$W"' EXIT
 fail() { echo "MIGRATION REFUSED: $*" >&2; exit 2; }
 is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }
 OWNER=0
@@ -26,10 +33,59 @@ root_dir() {
     [ "$1" = "$OWNER" ] || return 1
     [ $((0$2 & 022)) -eq 0 ]
 }
+private_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    set -- $(stat -c '%u %a %h' "$1" 2>/dev/null)
+    [ "$1" = "$OWNER" ] && [ "$2" = 600 ] && [ "$3" = 1 ]
+}
 hash_of() { sha256sum "$1" | cut -d' ' -f1; }
 boot_id() { cat "$T/proc/sys/kernel/random/boot_id" 2>/dev/null; }
 uptime_s() { read -r up _ < "$T/proc/uptime" 2>/dev/null; echo "${up%%.*}"; }
 free_kb() { df -Pk "$(dirname "$S")" 2>/dev/null | awk 'NR==2 {print $4}'; }
+
+# The actual AHB1 lists name files relative to image/ (the upstream check_list contract). Older fixtures may carry
+# the image/ prefix; normalize both forms into a scratch copy and refuse anything else.
+norm_sha() {
+    awk 'NF == 2 && length($1) == 64 && $1 ~ /^[0-9a-f]+$/ {
+        n=$2; sub(/^image\//, "", n);
+        if (n == "" || n ~ /^\// || n ~ /(^|\/)\.\.(\/|$)/ || n ~ /[^A-Za-z0-9._+\/-]/) bad=1;
+        else print $1 "  " n;
+    } !(NF == 2 && length($1) == 64 && $1 ~ /^[0-9a-f]+$/) { bad=1 } END { exit bad }' "$1"
+}
+norm_ids() {
+    awk 'NF == 2 {
+        n=$2; sub(/^image\//, "", n);
+        if (n == "" || n ~ /^\// || n ~ /(^|\/)\.\.(\/|$)/ || n ~ /[^A-Za-z0-9._+\/-]/) bad=1;
+        else print $1 " " n;
+    } !(NF == 2 && $1 ~ /^[0-9]+:[0-9]+:[0-9]+:[0-9]+$/) { bad=1 } END { exit bad }' "$1"
+}
+check_lists() { # <image.sha256> <image.ids>
+    awk '{print $2}' "$1" | sort > "$W/sha.names"
+    awk '{print $2}' "$2" | sort > "$W/ids.names"
+    cmp -s "$W/sha.names" "$W/ids.names" || fail "image.sha256 and image.ids name different files"
+    [ "$(sort "$W/sha.names" | uniq -d | head -n 1)" = "" ] || fail "duplicate image name"
+    [ "$(sort "$W/ids.names" | uniq -d | head -n 1)" = "" ] || fail "duplicate image.ids name"
+}
+verify_image() { # <stage> <normalized sha file>
+    d=$1 sums=$2
+    [ -f "$d/image/manifest.json" ] && [ ! -L "$d/image/manifest.json" ] || fail "$d has no image/manifest.json"
+    ( cd "$d/image" && sha256sum -c "$sums" >/dev/null 2>&1 ) || fail "$d image does not verify against image.sha256"
+    while read -r identity name; do
+        f="$d/image/$name"
+        [ -f "$f" ] && [ ! -L "$f" ] || fail "$d/image/$name is missing or a link"
+        [ "$(stat -c '%d:%i:%s:%Y' "$f")" = "$identity" ] || fail "$d/image/$name changed since image.ids was written"
+    done < "$d/image.ids"
+}
+receipt_fields() { # <file> <uuid-var> <token-var>
+    f=$1
+    private_file "$f" || fail "data.consumed is not a root-owned 0600 single-link file"
+    read -r ru rh rest < "$f"
+    [ -n "$ru" ] && [ -n "$rh" ] && [ -z "$rest" ] || fail "data.consumed is not '<id> <value>'"
+    case "$ru" in ????????-????-????-????-????????????) ;; *) fail "data.consumed id is not a UUID" ;; esac
+    case "$rh" in *[!0-9a-fA-F]*) fail "data.consumed value is not hexadecimal" ;; esac
+    [ ${#rh} -ge 32 ] && [ ${#rh} -le 64 ] || fail "data.consumed value length"
+    eval "$2=\$ru"; eval "$3=\$rh"
+}
 
 admission() {
     if [ -n "$T" ]; then
@@ -46,12 +102,13 @@ admission() {
         pidof xnuhost oneios-display OneiOSDisplay >/dev/null 2>&1 && fail "a guest or display helper is running"
         [ -s "$S/control/state" ] && case "$(cat "$S/control/state")" in starting|running|returning) fail "a session is open" ;; esac
     fi
-    root_dir "$A" || fail "AHB1 stage is not root-owned without group or other write: $A"
+    root_dir "$A" || fail "AHB1 stage is not root-owned without group/other write: $A"
     [ ! -L "$A" ] || fail "AHB1 stage is a symlink"
-    for f in image.conf image.sha256 image.ids image/manifest.json data/data.img data/unique-chip-id; do
+    for f in image.conf image.sha256 image.ids image/manifest.json data/data.img data/unique-chip-id data.consumed; do
         [ -f "$A/$f" ] && [ ! -L "$A/$f" ] || fail "AHB1 lacks $f"
     done
-    root_dir "$A/image" || fail "AHB1 image directory is not root-owned without group or other write"
+    root_dir "$A/image" || fail "AHB1 image directory is not root-owned without group/other write"
+    root_dir "$A/data" || fail "AHB1 data directory is not root-owned without group/other write"
     grep -qx 'format=1' "$A/image.conf" && grep -qx 'build=24A446' "$A/image.conf" ||
         fail "AHB1 image.conf is not format 1 / 24A446"
     if [ -z "$T" ] && [ "${ONEIOS_ALLOW_ANY_SWITCH:-0}" != 1 ]; then
@@ -59,21 +116,26 @@ admission() {
         [ "$h" = 9f226c302acbe16ae9193144c85701833793cc6375e720cdd292f495a206ab94 ] ||
             fail "AHB1 switch is not the installed 9f226c30 build (got ${h:-none})"
     fi
-    # Image identities and the small sidecar hashes, as the AHB1 kernel upgrade does.
+    norm_sha "$A/image.sha256" > "$W/image.sha256" || fail "AHB1 image.sha256 is malformed"
+    norm_ids "$A/image.ids" > "$W/image.ids" || fail "AHB1 image.ids is malformed"
+    check_lists "$W/image.sha256" "$W/image.ids"
     while read -r identity name; do
-        case "$name" in ''|/*|*..*|*[!A-Za-z0-9._/+-]*) fail "unsafe image identity path '$name'" ;; esac
         f="$A/image/$name"
         [ -f "$f" ] && [ ! -L "$f" ] || fail "AHB1 image file missing: $name"
         [ "$(realpath "$f" 2>/dev/null)" = "$f" ] || fail "AHB1 image path resolves outside: $name"
         [ "$(stat -c '%d:%i:%s:%Y' "$f")" = "$identity" ] || fail "AHB1 image identity changed: $name"
-    done < "$A/image.ids"
-    for name in kernel.kc kernel.kc.hashes manifest.json kernel.kc.gpuaddon; do
-        grep -q "  image/$name\$" "$A/image.sha256" || continue
-        expected=$(awk -v n="image/$name" '$2==n {print $1}' "$A/image.sha256")
-        [ "$expected" = "$(hash_of "$A/image/$name")" ] || fail "AHB1 $name hash mismatch"
-    done
-    sz=$(stat -c %s "$A/data/data.img" 2>/dev/null)
-    is_uint "$sz" && [ "$sz" -gt 0 ] && [ "$sz" -le 17179869184 ] || fail "AHB1 Data size '$sz' is not a 16 GiB-or-less store"
+    done < "$W/image.ids"
+    ( cd "$A/image" && sha256sum -c "$W/image.sha256" >/dev/null 2>&1 ) || fail "AHB1 image does not verify against image.sha256"
+    receipt_fields "$A/data.consumed" UUID VALUE
+    private_file "$A/data/data.img" || fail "AHB1 Data is not a root-owned 0600 single-link file"
+    private_file "$A/data/unique-chip-id" || fail "AHB1 unique-chip-id is not a root-owned 0600 single-link file"
+    if [ -z "$T" ]; then
+        [ "$(stat -c %s "$A/data/data.img")" = 8589934592 ] || fail "AHB1 Data is not the 8 GiB one-shot store"
+    else
+        [ "$(stat -c %s "$A/data/data.img")" -gt 0 ] || fail "AHB1 fixture Data is empty"
+    fi
+    [ "$(stat -c %s "$A/data/unique-chip-id")" = 8 ] || fail "AHB1 unique-chip-id is not 8 bytes"
+    sz=$(stat -c %s "$A/data/data.img")
     img_kb=$(du -sk "$A/image" 2>/dev/null | awk '{print $1}')
     is_uint "$img_kb" && [ "$img_kb" -gt 0 ] || fail "cannot size the AHB1 image set"
     free=$(free_kb); is_uint "$free" || fail "cannot read free space"
@@ -89,9 +151,10 @@ inventory() {
     echo "BOOT=$(boot_id)"
     echo "UPTIME=$(uptime_s)"
     echo "IMAGE_CONF=$(tr '\n' ' ' < "$A/image.conf")"
+    echo "IMAGE_FILES=$(wc -l < "$W/image.ids")"
     echo "DATA_BYTES=$(stat -c %s "$A/data/data.img")"
-    echo "DATA_SHA256=$(sha256sum "$A/data/data.img" | cut -d' ' -f1)"
-    echo "IMAGE_FILES=$(wc -l < "$A/image.ids")"
+    echo "DATA_SHA256=$(hash_of "$A/data/data.img")"
+    echo "DATA_CONSUMED=$(cat "$A/data.consumed")"
     echo "FREE_KB=$(free_kb)"
     [ ! -d "$S" ] || echo "EXISTING_STAGE=$(stat -c '%u:%a' "$S")"
 }
@@ -106,22 +169,31 @@ apply() {
     J="$S.migration.$token"
     mkdir -m 700 "$NEW" "$NEW/image" "$NEW/data" "$J" || fail "cannot create the new stage"
     root_dir "$NEW" && root_dir "$NEW/image" && root_dir "$NEW/data" || fail "new stage is not private"
-    # Image: private copies. Hard links would share inodes with AHB1, and a later kernel/add-on write through the
-    # new stage could then change the preserved installation.
+    # Private image copies; hard links would share inodes and let a later kernel/add-on write reach AHB1.
     while read -r identity name; do
         mkdir -p "$(dirname "$NEW/image/$name")" || fail "mkdir image/$name"
         cp -a "$A/image/$name" "$NEW/image/$name" || fail "copy image/$name"
         [ "$(stat -c '%s' "$NEW/image/$name")" = "$(printf '%s' "$identity" | cut -d: -f3)" ] ||
             fail "copied image size changed: $name"
-    done < "$A/image.ids"
-    for f in image.conf image.sha256 image.ids; do cp -p "$A/$f" "$NEW/$f" || fail "copy $f"; done
+    done < "$W/image.ids"
+    cp -p "$A/image.conf" "$NEW/image.conf" || fail "copy image.conf"
+    cp "$W/image.sha256" "$NEW/image.sha256" && chmod 0600 "$NEW/image.sha256" || fail "write image.sha256"
     cp "$A/data/data.img" "$NEW/data/data.img" || fail "copy data.img"
     cp -p "$A/data/unique-chip-id" "$NEW/data/unique-chip-id" || fail "copy unique-chip-id"
-    chmod 0600 "$NEW/data/data.img" "$NEW/data/unique-chip-id"
+    cp -p "$A/data.consumed" "$NEW/data.consumed" || fail "copy data.consumed"
+    chmod 0600 "$NEW/data/data.img" "$NEW/data/unique-chip-id" "$NEW/data.consumed"
     [ "$(stat -c %s "$NEW/data/data.img")" = "$(stat -c %s "$A/data/data.img")" ] || fail "Data copy size changed"
     [ "$(hash_of "$NEW/data/data.img")" = "$(hash_of "$A/data/data.img")" ] || fail "Data copy hash changed"
-    # Admission of the published set before it exists: every listed image file hashes.
-    ( cd "$NEW" && sha256sum -c image.sha256 >/dev/null 2>&1 ) || fail "new image set does not verify"
+    cmp -s "$NEW/data/unique-chip-id" "$A/data/unique-chip-id" || fail "unique-chip-id copy changed"
+    cmp -s "$NEW/data.consumed" "$A/data.consumed" || fail "consumed-Data receipt changed"
+    # Regenerate the identity list from the private copies: destination inodes and mtimes differ from AHB1.
+    : > "$NEW/image.ids" && chmod 0600 "$NEW/image.ids" || fail "write image.ids"
+    while read -r identity name; do
+        f="$NEW/image/$name"
+        printf '%s %s\n' "$(stat -c '%d:%i:%s:%Y' "$f")" "$name" >> "$NEW/image.ids" || fail "record image.ids"
+    done < "$W/image.ids"
+    verify_image "$NEW" "$NEW/image.sha256"
+    receipt_fields "$NEW/data.consumed" UUID VALUE
     {
         echo "token=$token"
         echo "boot=$(boot_id)"
@@ -130,7 +202,10 @@ apply() {
         echo "stage=$S"
         echo "new=$NEW"
         echo "old=$OLD"
+        echo "image_files=$(wc -l < "$NEW/image.ids")"
         echo "data_sha256=$(hash_of "$NEW/data/data.img")"
+        echo "data_receipt_sha256=$(hash_of "$NEW/data.consumed")"
+        echo "data_status=consumed-copy-not-rearmed"
         echo "image_sha256=$(hash_of "$NEW/image.sha256")"
     } > "$J/journal" || fail "cannot write the journal"
     chmod 0600 "$J/journal"
@@ -142,7 +217,7 @@ apply() {
     fi
     sync
     if [ -n "$T" ] && [ "${ONEIOS_TEST_DROP_PUBLISH:-0}" = 1 ]; then rm -f "$S/image/manifest.json"; fi
-    if [ ! -f "$S/image.conf" ] || [ ! -f "$S/data/data.img" ] || [ ! -f "$S/image/manifest.json" ]; then
+    if [ ! -f "$S/image.conf" ] || [ ! -f "$S/data/data.img" ] || [ ! -f "$S/data.consumed" ] || [ ! -f "$S/image/manifest.json" ]; then
         failed="$S.failed.$token"
         [ ! -e "$failed" ] || fail "published stage is incomplete and $failed exists (journal $J/journal)"
         mv "$S" "$failed" 2>/dev/null || fail "published stage is incomplete and cannot be set aside (journal $J/journal)"
@@ -180,12 +255,16 @@ rollback() {
 
 verify() {
     admission
-    for f in image.conf image.sha256 image.ids image/manifest.json data/data.img data/unique-chip-id; do
+    for f in image.conf image.sha256 image.ids image/manifest.json data/data.img data/unique-chip-id data.consumed; do
         [ -f "$S/$f" ] && [ ! -L "$S/$f" ] || fail "stage lacks $f"
     done
-    ( cd "$S" && sha256sum -c image.sha256 >/dev/null 2>&1 ) || fail "stage image set does not verify"
-    grep -qx 'format=1' "$S/image.conf" && grep -qx 'build=24A446' "$S/image.conf" || fail "stage image.conf"
-    [ "$(stat -c %s "$S/data/data.img")" -gt 0 ] || fail "stage Data is empty"
+    verify_image "$S" "$S/image.sha256"
+    if [ -z "$T" ]; then
+        [ "$(stat -c %s "$S/data/data.img")" = 8589934592 ] || fail "stage Data is not 8 GiB"
+    else
+        [ "$(stat -c %s "$S/data/data.img")" -gt 0 ] || fail "fixture Data is empty"
+    fi
+    receipt_fields "$S/data.consumed" UUID VALUE
     echo "MIGRATION_VERIFY=OK"
 }
 
