@@ -573,6 +573,7 @@ if (-not $Execute) {
 }
 
 $script:SwitchAttempted = $false
+$script:SwitchSucceeded = $false
 $script:KernelUpdated = $false
 $script:AddonUpdated = $false
 $script:AddonBackup = ''
@@ -642,6 +643,7 @@ try {
         $sw = Invoke-OneiosTool @('phone', 'switch', '--version-code', "$code")
         Save-Evidence 'switch.txt' $sw.Text | Out-Null
         if ($sw.Text -notmatch '@@OK') { Fail "the switch did not report @@OK: $($sw.Text)" }
+        $script:SwitchSucceeded = $true
 
         if ($Swipes) { Start-Swipes }
         $workload = if ($Swipes) { 'automated evdev swipes (unqualified touch injection)' } else { 'operator interaction: repeated scrolling and gestures during the marked window' }
@@ -679,8 +681,8 @@ finally {
         if ($Swipes) { Stop-Swipes }
         try { $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds } catch { $script:ReturnFailed = $true; Say "return failed: $_" }
     }
-    if ($Execute -and -not $RollbackOnly -and -not $script:SwitchAttempted -and $script:Migrated) {
-        Say 'the session did not start: rolling the migration back (the migrated stage is preserved)'
+    if ($Execute -and -not $RollbackOnly -and $script:SwitchAttempted -and -not $script:SwitchSucceeded -and -not $script:ReturnFailed -and $script:Migrated) {
+        Say 'the switch did not finish: rolling the migration back after the return (the migrated stage is preserved)'
         try { $null = Invoke-Migration rollback $script:MigrationToken; $script:Migrated = $false }
         catch { Say "migration rollback failed: $_" }
     }

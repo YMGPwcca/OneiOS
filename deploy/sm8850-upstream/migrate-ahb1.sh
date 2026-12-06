@@ -141,8 +141,16 @@ apply() {
         fail "publishing the new stage failed; the previous stage is back"
     fi
     sync
-    [ -f "$S/image.conf" ] && [ -f "$S/data/data.img" ] && [ -f "$S/image/manifest.json" ] ||
-        fail "published stage is incomplete (journal $J/journal)"
+    if [ ! -f "$S/image.conf" ] || [ ! -f "$S/data/data.img" ] || [ ! -f "$S/image/manifest.json" ]; then
+        failed="$S.failed.$token"
+        [ ! -e "$failed" ] || fail "published stage is incomplete and $failed exists (journal $J/journal)"
+        mv "$S" "$failed" 2>/dev/null || fail "published stage is incomplete and cannot be set aside (journal $J/journal)"
+        if [ -e "$OLD" ]; then
+            mv "$OLD" "$S" || fail "published stage is incomplete; the previous stage is at $OLD"
+            fail "published stage is incomplete; the previous stage was restored and the new one is at $failed"
+        fi
+        fail "published stage is incomplete; no previous stage to restore (new stage at $failed)"
+    fi
     echo "MIGRATION=APPLIED token=$token"
     echo "MIGRATION_JOURNAL=$J/journal"
     [ ! -e "$OLD" ] || echo "PREVIOUS_STAGE=$OLD"
