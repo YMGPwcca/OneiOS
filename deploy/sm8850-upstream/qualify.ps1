@@ -35,6 +35,8 @@
 param(
     [string]$Bundle,
     [string]$Serial = 'R5GL64LZ9HA',
+    [string]$AdbPath = '',
+    [string]$AdbPrefix = '',
     [string]$WslDistro = 'archlinux',
     [string]$WslRepo = '/home/pwcca/projects/oneios-upstream',
     [string]$WslTool = '',
@@ -55,10 +57,10 @@ $ErrorActionPreference = 'Stop'
 $AppPackage = 'com.fahadali.oneos'
 $Stage = '/data/local/tmp/oneios'
 $script:Adb = $null
+$script:AdbPrefixArgs = @()
 $script:WslAdb = $null
 $script:WslTransport = $null
 $script:WslTmp = $null
-$script:WslTool = $null
 $script:Evidence = $null
 $script:ReturnDone = $false
 $script:ReturnFailed = $false
@@ -107,7 +109,7 @@ function Invoke-Bounded {
 
 function Invoke-Adb {
     param([string[]]$AdbArgs, [int]$TimeoutSeconds = 90, [switch]$AllowFail)
-    $r = Invoke-Bounded $script:Adb (@('-s', $Serial) + $AdbArgs) $TimeoutSeconds
+    $r = Invoke-Bounded $script:Adb ($script:AdbPrefixArgs + @('-s', $Serial) + $AdbArgs) $TimeoutSeconds
     if ($r.Code -ne 0 -and -not $AllowFail) {
         Fail "adb $($AdbArgs -join ' ') failed ($($r.Code)): $($r.Text)"
     }
@@ -239,6 +241,25 @@ function Assert-Bundle {
     }
 }
 
+function Assert-AndroidHealthy {
+    $boot = (Invoke-Adb @('shell', 'getprop', 'sys.boot_completed')).Text.Trim()
+    $zygote = (Invoke-Adb @('shell', 'getprop', 'init.svc.zygote')).Text.Trim()
+    $server = (Invoke-Adb @('shell', 'pidof', 'system_server') -AllowFail).Text.Trim()
+    if ($boot -ne '1' -or $zygote -ne 'running' -or -not $server) {
+        Fail "Android is not healthy (boot_completed='$boot', zygote='$zygote', system_server='$server')"
+    }
+    $guest = (Invoke-Adb @('shell', 'pidof', 'xnuhost oneios-display OneiOSDisplay') -AllowFail).Text.Trim()
+    if ($guest) { Fail "an iOS guest or display helper is still running ($guest)" }
+}
+
+function Test-ActiveSession {
+    $state = ''
+    try { $state = (Invoke-Root "cat $Stage/control/state 2>/dev/null").Trim() } catch { }
+    if ($state -in @('starting','running','returning')) { return $true }
+    $guest = (Invoke-Adb @('shell', 'pidof', 'xnuhost oneios-display OneiOSDisplay') -AllowFail).Text.Trim()
+    return [bool]$guest
+}
+
 function Get-AppVersionCode {
     $d = (Invoke-Adb @('shell', "dumpsys package $AppPackage")).Text
     $m = [regex]::Match($d, 'versionCode=(\d+)')
@@ -296,16 +317,19 @@ function Test-ReceiptText([string]$Text, [string]$Boot, [string]$Token, [int]$Ma
     if (-not $Boot -or -not $Token) { return 'the expected boot/token is missing' }
     $fields = @{}
     foreach ($line in ($Text -split "`n")) {
-        if ($line -notmatch '^([a-z_]+)=(.*)$') { continue }
+        if ($line -notmatch '^([a-z0-9_]+)=(.*)$') { continue }
         if ($fields.ContainsKey($Matches[1])) { return "the receipt repeats $($Matches[1])" }
         $fields[$Matches[1]] = $Matches[2]
     }
-    foreach ($k in 'boot','token','start','max','end','reason','watcher_pid','watcher_birth','xnuhost_pid','xnuhost_birth','result') {
+    foreach ($k in 'boot','token','start','max','end','reason','watcher_pid','watcher_birth','xnuhost_pid','xnuhost_birth','result','outcome') {
         if (-not $fields.ContainsKey($k)) { return "the receipt lacks $k" }
     }
     if ($fields['boot'] -ne $Boot) { return "the receipt names boot $($fields['boot']), not $Boot" }
     if ($fields['token'] -ne $Token) { return "the receipt names token $($fields['token']), not $Token" }
     if ($fields['result'] -notin @('inplace','failsafe')) { return "the receipt result is '$($fields['result'])'" }
+    if ($fields['outcome'] -notmatch ('^' + [regex]::Escape($fields['result']) + '( |$)')) {
+        return "the receipt outcome '$($fields['outcome'])' is not a $($fields['result']) outcome"
+    }
     if ($fields['reason'] -notmatch '^[A-Za-z0-9._:-]+') { return 'the receipt reason is empty or malformed' }
     foreach ($k in 'start','max','end','watcher_pid','watcher_birth') {
         if ($fields[$k] -notmatch '^[0-9]+$') { return "the receipt $k is not numeric" }
@@ -414,7 +438,15 @@ function Install-GpuAddon([string]$RuntimeDir) {
     $addon = "$RuntimeDir/kernel/gpuaddon"
     $hashes = "$addon.cdhashes"
     & wsl.exe -d $WslDistro -- test -f $addon 2>$null
-    if ($LASTEXITCODE -ne 0) { Fail 'the runtime package carries no kernel/gpuaddon (the GPU stack is not in this bundle)' }
+    if ($LASTEXITCODE -ne 0) {
+        $addonWin = Join-Path $Bundle 'kernel/gpuaddon'
+        $hashesWin = "$addonWin.cdhashes"
+        if (-not (Test-Path -LiteralPath $addonWin)) {
+            Fail 'neither the runtime package nor the bundle carries kernel/gpuaddon'
+        }
+        $addon = ConvertTo-WslPath $addonWin
+        $hashes = ConvertTo-WslPath $hashesWin
+    }
     $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
     # This runtime's oneios-tool has no `addon --backup` (it is newer than this pin); the files phone addon rewrites
     # are copied aside here, so a failed install can be put back byte for byte.
@@ -447,14 +479,15 @@ function Install-Kernelcache {
     $got = (Get-FileHash -LiteralPath $kc -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($sha -ne $got) { Fail "the bundle kernelcache is not its recorded hash ($got vs $sha)" }
     $size = (Get-Item -LiteralPath $kc).Length
-    $state = Invoke-Root "if [ -L $Stage/kb/kernelcache.macho ]; then echo SYMLINK; elif [ -f $Stage/kb/kernelcache.macho ]; then stat -c '%u:%a:%h:%s' $Stage/kb/kernelcache.macho; echo SHA:$(sha256sum $Stage/kb/kernelcache.macho | cut -d' ' -f1); echo REC:$(cat $Stage/kb/kernelcache.sha256 2>/dev/null); fi"
+    $state = Invoke-Root "if [ -L $Stage/kb/kernelcache.macho ]; then echo SYMLINK; elif [ -f $Stage/kb/kernelcache.macho ]; then stat -c '%u:%a:%h:%s' $Stage/kb/kernelcache.macho; fi"
     Save-Evidence 'kernelcache-before.txt' $state | Out-Null
     if ($state -match 'SYMLINK') { Fail "$Stage/kb/kernelcache.macho is a symlink" }
-    if ($state -match 'SHA:([0-9a-f]{64})') {
-        $phoneSha = $Matches[1]
-        if ($phoneSha -ne $sha) { Fail "the phone's kernelcache is $phoneSha, not the bundle's $sha; refusing to replace an unverified input" }
+    if ($state -match '^[0-9]+:[0-9]+:[0-9]+:[0-9]+$') {
+        $phoneSha = (Invoke-Root "sha256sum $Stage/kb/kernelcache.macho 2>/dev/null | cut -d' ' -f1").Trim().ToLowerInvariant()
+        $phoneRec = (Invoke-Root "cat $Stage/kb/kernelcache.sha256 2>/dev/null").Trim().ToLowerInvariant()
+        if ($phoneSha -ne $sha) { Fail "the phone's kernelcache is ${phoneSha}, not the bundle's $sha; refusing to replace an unverified input" }
         if ($state -notmatch '^0:600:1:') { Fail "the phone's kernelcache is not root-owned 0600 single-link: $state" }
-        if ($state -notmatch "REC:$sha") { Fail "the phone's kernelcache receipt does not match its bytes" }
+        if ($phoneRec -ne $sha) { Fail "the phone's kernelcache receipt does not match its bytes" }
         Say "kernelcache: the phone already has the receipt-bound $sha"
         return
     }
@@ -471,6 +504,37 @@ function Install-Kernelcache {
     if ($after -notmatch "^0:600:1:$size") { Fail "the admitted kernelcache has the wrong ownership/size: $after" }
     if ($after -notmatch $sha) { Fail "the admitted kernelcache does not hash to ${sha}: $after" }
     Say "kernelcache: admitted $sha through oneios_root.sh kbinput"
+}
+
+function Push-RootFiles([string]$LocalDir, [string[]]$Names, [string]$RootIncoming) {
+    $token = [guid]::NewGuid().ToString('N')
+    $shellIn = "/data/local/tmp/oneios-incoming.$token"
+    $r = (Invoke-Adb @('shell', "rm -rf $shellIn && mkdir -m 755 $shellIn")).Text
+    $want = @{}
+    foreach ($n in $Names) {
+        $src = Join-Path $LocalDir $n
+        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { Fail "missing local file $src" }
+        $want[$n] = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLowerInvariant()
+        (Invoke-Adb @('push', $src, "$shellIn/$n")).Text | Out-Null
+    }
+    $prep = Invoke-Root "set -e; rm -rf $RootIncoming; mkdir -m 700 $RootIncoming; for f in $($Names -join ' '); do cp $shellIn/`$f $RootIncoming/`$f; chmod 600 $RootIncoming/`$f; chown 0:0 $RootIncoming/`$f; done; sha256sum $RootIncoming/*; rm -rf $shellIn"
+    Save-Evidence "incoming-$([IO.Path]::GetFileName($RootIncoming)).txt" $prep | Out-Null
+    $got = @{}
+    foreach ($line in ($prep -split "`n")) {
+        if ($line -match '^([0-9a-f]{64})  (.+)$') {
+            $got[[IO.Path]::GetFileName($Matches[2])] = $Matches[1]
+        }
+    }
+    foreach ($n in $Names) {
+        if (-not $got.ContainsKey($n) -or $got[$n] -ne $want[$n]) {
+            Fail "incoming $RootIncoming/$n is not the bundle's ${n} (got $($got[$n]), want $($want[$n]))"
+        }
+    }
+    $RootIncoming
+}
+
+function Remove-RootIncoming([string]$Path) {
+    try { Invoke-Root "rm -rf $Path" | Out-Null } catch { }
 }
 
 function Update-KernelIfNeeded {
@@ -497,25 +561,22 @@ function Update-KernelIfNeeded {
     }
     Install-Kernelcache
     $kb = Join-Path $Bundle 'kb'
-    foreach ($f in 'reviewed.json', 'pairs.json', 'stubs.json', 'lead.json', 'user.json', 'profile.toml') {
+    $kbNames = @('reviewed.json', 'pairs.json', 'stubs.json', 'lead.json', 'user.json', 'profile.toml')
+    foreach ($f in $kbNames) {
         if (-not (Test-Path -LiteralPath (Join-Path $kb $f))) { Fail "the bundle has no kb/$f" }
     }
     $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
-    $kbIn = "$Stage/kb-incoming"
-    Invoke-Root "rm -rf $kbIn && mkdir -p $kbIn" | Out-Null
-    Get-ChildItem -LiteralPath $kb -File | Where-Object { $_.Name -ne 'kernelcache.macho' -and $_.Name -ne 'kernelcache.sha256' } | ForEach-Object {
-        (Invoke-Adb @('push', $_.FullName, "$kbIn/$($_.Name)")).Text | Out-Null
-    }
+    $kbIn = Push-RootFiles $kb $kbNames "$Stage/.kb-incoming.$stamp"
     $kbBackup = "$Stage/rollback/kb-$stamp"
     $stageKb = Invoke-Root "set -e; mkdir -p $kbBackup; for f in $Stage/kb/*.json $Stage/kb/profile.toml; do [ -f `$f ] && cp -p `$f $kbBackup/ || true; done; cp -p $kbIn/* $Stage/kb/; chmod 0600 $Stage/kb/*.json $Stage/kb/profile.toml; chown 0:0 $Stage/kb/*.json $Stage/kb/profile.toml; echo STAGED"
     Save-Evidence 'kb-stage.txt' $stageKb | Out-Null
     if ($stageKb -notmatch 'STAGED') { Fail "staging the prelink inputs failed: $stageKb" }
+    Remove-RootIncoming $kbIn
     Say 'kernel: replacing the image kernel with the bundle''s (upstream finish kernel, old set kept in kernel.prev)'
-    Invoke-Root "rm -rf $Stage/kernel-incoming && mkdir -p $Stage/kernel-incoming" | Out-Null
-    Get-ChildItem -LiteralPath $k -File | ForEach-Object {
-        (Invoke-Adb @('push', $_.FullName, "$Stage/kernel-incoming/$($_.Name)")).Text | Out-Null
-    }
-    Invoke-Root "rm -rf $Stage/make-kernel/out && mkdir -p $Stage/make-kernel/out && cp -p $Stage/kernel-incoming/* $Stage/make-kernel/out/" | Out-Null
+    $kNames = @(Get-ChildItem -LiteralPath $k -File | ForEach-Object Name)
+    $kIn = Push-RootFiles $k $kNames "$Stage/.kernel-incoming.$stamp"
+    Invoke-Root "set -e; rm -rf $Stage/make-kernel/out && mkdir -p $Stage/make-kernel/out && cp -p $kIn/* $Stage/make-kernel/out/" | Out-Null
+    Remove-RootIncoming $kIn
     $kcSha = (Invoke-Root "sha256sum $Stage/make-kernel/out/kernel.kc | cut -d' ' -f1").Trim()
     $r = Invoke-Root "cd $Stage && sh bin/oneios_root.sh finish kernel $kcSha $wantBid" 900
     Save-Evidence 'kernel-update.txt' $r | Out-Null
@@ -659,11 +720,14 @@ if ($SelfTest) {
     if ($z.Completed -ne 0 -or $z.CompletedFps -ne 0 -or $z.Queued -ne 600 -or $z.FailedFences -ne 5) {
         Fail "self-test: queued/failed frames became completed frames: $($z | ConvertTo-Json -Compress)"
     }
-    $receipt = "boot=11111111-2222-3333-4444-555555555555`ntoken=123.456`nstart=100`nmax=180`nend=160`nreason=deadline-75`nwatcher_pid=42`nwatcher_birth=7`nxnuhost_pid=unknown`nxnuhost_birth=unknown`nresult=inplace"
+    $receipt = "boot=11111111-2222-3333-4444-555555555555`ntoken=123.456`nstart=100`nmax=180`nend=160`nreason=deadline-75`nwatcher_pid=42`nwatcher_birth=7`nxnuhost_pid=unknown`nxnuhost_birth=unknown`nresult=inplace`noutcome=inplace 160 11111111"
     if (Test-ReceiptText $receipt '11111111-2222-3333-4444-555555555555' '123.456' 180) { Fail 'self-test: valid receipt refused' }
     if (-not (Test-ReceiptText $receipt 'other' '123.456' 180)) { Fail 'self-test: foreign receipt accepted' }
     if (-not (Test-ReceiptText ($receipt -replace 'result=inplace','result=guess') '11111111-2222-3333-4444-555555555555' '123.456' 180)) {
         Fail 'self-test: unknown receipt result accepted'
+    }
+    if (-not (Test-ReceiptText ($receipt -replace 'outcome=inplace 160 11111111','outcome=failsafe 160') '11111111-2222-3333-4444-555555555555' '123.456' 180)) {
+        Fail 'self-test: mismatched result/outcome accepted'
     }
     if (-not (Test-ReceiptText ($receipt -replace 'watcher_birth=7','watcher_birth=unknown') '11111111-2222-3333-4444-555555555555' '123.456' 180)) {
         Fail 'self-test: invalid watcher identity accepted'
@@ -689,9 +753,15 @@ if ($BundleSelfTest) {
 
 if (-not $Bundle -or -not $Serial) { Fail '-Bundle and -Serial are required (or use -SelfTest)' }
 
-$script:Adb = Resolve-Adb
+if ($AdbPath) {
+    $script:Adb = $AdbPath
+    $script:AdbPrefixArgs = if ($AdbPrefix) { @($AdbPrefix -split '\s+') } else { @() }
+    $script:WslAdb = '/bin/true'
+} else {
+    $script:Adb = Resolve-Adb
+    $script:WslAdb = ConvertTo-WslPath $script:Adb
+}
 if ($WslTool) { $script:WslTool = $WslTool } else { $script:WslTool = (ConvertTo-WslPath (Join-Path $Bundle 'bin/oneios-tool-linux-x86_64')) }
-$script:WslAdb = ConvertTo-WslPath $script:Adb
 $script:WslTransport = ConvertTo-WslPath (Join-Path $Bundle 'bin/adb-transport.sh')
 $tmpWin = Join-Path $env:TEMP 'oneios-adb-transport'
 New-Item -ItemType Directory -Force -Path $tmpWin | Out-Null
@@ -732,11 +802,11 @@ $script:Migrated = $false
 $script:MigrationToken = ''
 try {
     if ($RollbackOnly) {
-        $list = Invoke-Adb @('shell', 'ls', '-d', '/data/local/tmp/oneios-migration.*') -AllowFail
-        $dirs = @(($list.Text -split "`n") | Where-Object { $_ -match '^/data/local/tmp/oneios-migration\.[A-Za-z0-9._-]+$' } | ForEach-Object { $_.Trim() })
+        $list = Invoke-Adb @('shell', 'ls', '-d', '/data/local/tmp/oneios.migration.*') -AllowFail
+        $dirs = @(($list.Text -split "`n") | Where-Object { $_ -match '^/data/local/tmp/oneios\.migration\.[A-Za-z0-9._-]+$' } | ForEach-Object { $_.Trim() })
         if ($MigrationToken) {
             if ($MigrationToken -notmatch '^[A-Za-z0-9._-]+$') { Fail "MigrationToken is not a safe token: '$MigrationToken'" }
-            $wanted = "/data/local/tmp/oneios-migration.$MigrationToken"
+            $wanted = "/data/local/tmp/oneios.migration.$MigrationToken"
             if ($dirs -notcontains $wanted) { Fail "the explicit migration journal $wanted is not on the phone" }
             $dirs = @($wanted)
         }
@@ -745,7 +815,7 @@ try {
             $j = ''
             try { $j = Invoke-Root "cat $d/journal" } catch { continue }
             $kv = @{}
-            foreach ($line in ($j -split "`n")) { if ($line -match '^([a-z_]+)=(.*)$') { $kv[$Matches[1]] = $Matches[2] } }
+            foreach ($line in ($j -split "`n")) { if ($line -match '^([a-z0-9_]+)=(.*)$') { $kv[$Matches[1]] = $Matches[2] } }
             if ($kv['stage'] -eq $Stage -and $kv['ahb1'] -eq '/data/adb/oneios-m3q-framework' -and $kv['token']) {
                 $journals += [pscustomobject]@{ Dir = $d; Token = $kv['token']; Journal = $kv }
             }
@@ -753,22 +823,30 @@ try {
         if ($journals.Count -gt 1) {
             Fail "multiple migration journals match this stage ($(($journals | ForEach-Object { $_.Token }) -join ', ')); pass -MigrationToken"
         }
-        if ($journals.Count -eq 1) {
-            $script:MigrationDir = $journals[0].Dir
-            $script:MigrationToken = $journals[0].Token
-            Save-Evidence 'migration-journal.txt' (($journals[0].Journal.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join "`n") | Out-Null
+        $active = Test-ActiveSession
+        if ($active) {
             $sessionTok = ''
             try { $sessionTok = (Invoke-Root "cat $Stage/control/keys/session").Trim() } catch { }
+            if (-not $sessionTok) { Fail 'the active session has no token; leaving the stage in place' }
             try {
-                if ($sessionTok) { $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds -ExpectedBoot $script:ExpectedBoot -ExpectedToken $sessionTok }
-                else { $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds }
-            } catch { $script:ReturnFailed = $true; Say "return not needed or failed: $_" }
+                $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds -ExpectedBoot $script:ExpectedBoot -ExpectedToken $sessionTok
+            }
+            catch { Fail "rollback aborted: the active session did not verify its return: $_" }
+        }
+        Assert-AndroidHealthy
+        if ($journals.Count -eq 1) {
+            $script:MigrationToken = $journals[0].Token
+            $script:MigrationDir = "/data/local/tmp/oneios-migration.$($script:MigrationToken)"
+            $local = Join-Path $Bundle 'migrate-ahb1.sh'
+            $want = (Get-FileHash -LiteralPath $local -Algorithm SHA256).Hash.ToLowerInvariant()
+            $got = (Invoke-Root "sha256sum $script:MigrationDir/migrate-ahb1.sh | cut -d' ' -f1").Trim().ToLowerInvariant()
+            if ($want -ne $got) { Fail "the rollback helper is not the bundle's ($got vs $want)" }
+            Save-Evidence 'migration-journal.txt' (($journals[0].Journal.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join "`n") | Out-Null
             $null = Invoke-Migration rollback $script:MigrationToken
             Say 'full rollback: the previous stage is back; the migrated stage is preserved beside it'
         }
         else {
-            Say 'no matching migration journal on the device: only the return was attempted'
-            try { $null = Invoke-ReturnAndVerify -TimeoutSeconds $DeadlineSeconds } catch { $script:ReturnFailed = $true; Say "return not needed or failed: $_" }
+            Say 'no matching migration journal on the device: no stage was moved'
         }
         Show-Summary 'rollback complete'
         if ($script:ReturnFailed) { exit 1 }
@@ -889,12 +967,7 @@ finally {
         try { $null = Invoke-Migration rollback $script:MigrationToken; $script:Migrated = $false }
         catch { Say "migration rollback failed: $_" }
     }
-    if ($Execute -and -not $RollbackOnly -and -not $script:SwitchAttempted -and ($script:Migrated -or $script:MigrationToken)) {
-        Say 'the session did not start: rolling the migration back (the migrated stage is preserved when present)'
-        try { $null = Invoke-Migration rollback $script:MigrationToken; $script:Migrated = $false }
-        catch { Say "migration rollback failed: $_" }
-    }
-    if ($Execute -and -not $RollbackOnly -and -not $script:Migrated -and -not $script:SwitchAttempted -and $script:KernelUpdated) {
+    if ($Execute -and -not $RollbackOnly -and -not $script:SwitchAttempted -and $script:KernelUpdated) {
         Say 'the session did not start: restoring the kernel set the update set aside'
         try {
             $r = Invoke-Root "cd $Stage && sh bin/oneios_root.sh restore kernel"
@@ -902,11 +975,11 @@ finally {
         }
         catch { Say "kernel restore failed: $_" }
     }
-    if ($Execute -and -not $RollbackOnly -and -not $script:Migrated -and -not $script:SwitchAttempted -and $script:AddonUpdated) {
+    if ($Execute -and -not $RollbackOnly -and -not $script:SwitchAttempted -and $script:AddonUpdated) {
         Say 'the session did not start: restoring the pre-change GPU add-on state'
         try { Restore-GpuAddon } catch { Say "add-on restore failed: $_" }
     }
-    if ($Execute -and -not $RollbackOnly -and -not $script:Migrated -and -not $script:SwitchAttempted) {
+    if ($Execute -and -not $RollbackOnly -and -not $script:SwitchAttempted) {
         $prevFile = Join-Path $script:Evidence 'conf-before.conf'
         if (Test-Path -LiteralPath $prevFile) {
             Say 'restoring the previous session config'
@@ -917,6 +990,11 @@ finally {
             $r = Invoke-OneiosTool @('phone', 'conf', 'clear') -AllowFail
             Save-Evidence 'conf-restore.txt' $r.Text | Out-Null
         }
+    }
+    if ($Execute -and -not $RollbackOnly -and -not $script:SwitchAttempted -and ($script:Migrated -or $script:MigrationToken)) {
+        Say 'the session did not start: rolling the migration back (the migrated stage is preserved when present)'
+        try { $null = Invoke-Migration rollback $script:MigrationToken; $script:Migrated = $false }
+        catch { Say "migration rollback failed: $_" }
     }
     if ($Execute) { Show-Summary 'finished (see evidence and measure.json)' }
 }

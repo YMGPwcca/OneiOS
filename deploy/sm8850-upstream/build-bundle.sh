@@ -49,6 +49,14 @@ for d in "$ROOT"/out/kernel/*/; do
     cp "$d"/*.json "$B/kernel/" 2>/dev/null || true
     break
 done
+# The existing Metal add-on is carried as a bundle input when the runtime package has no kernel/gpuaddon. It is
+# copied byte for byte; the transaction still backs up the image's add-on before installing it.
+if [ -f "$ROOT/out/metal-rt/NativeAdrenoMetal.gpuaddon" ]; then
+    mkdir -p "$B/kernel"
+    cp "$ROOT/out/metal-rt/NativeAdrenoMetal.gpuaddon" "$B/kernel/gpuaddon"
+    [ ! -f "$ROOT/out/metal-rt/NativeAdrenoMetal.gpuaddon.cdhashes" ] ||
+        cp "$ROOT/out/metal-rt/NativeAdrenoMetal.gpuaddon.cdhashes" "$B/kernel/gpuaddon.cdhashes"
+fi
 # The prelink inputs the phone's `finish kernel` checks against the staged kernelcache. The JSONs are ours; the
 # decoded Apple kernelcache is copied only when it is the exact input recorded by the built kernel's receipt.
 mkdir -p "$B/kb"
