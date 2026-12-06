@@ -134,7 +134,9 @@ GitHub Actions is the remote check; it is not used for the local loop. Nothing h
 Commands: `runtime/host-tests.sh` (local CI), `oneios-tool build kernel --profile 24A446 --out 24A446 --crypto
 original`, `METAL_RUNTIME=rt userland/metal/build.sh all`, `deploy/sm8850-upstream/build-bundle.sh 0.0.0-sm8850`.
 The package carries `kernel/xnu.macho`, `kernel/gpuaddon` and the built `oneios-tool`; the bundle adds the prelinked
-`kernel.kc` and the upstream app scripts.
+`kernel.kc`, the prelink inputs and the upstream app scripts. The built bundle is preserved outside the worktree at
+`/home/pwcca/projects/OneiOS/out/sm8850-upstream-qual/` (bundle plus its `SHA256SUMS`; the runtime tar there is
+`f0c53531…`, the kernel `5607483b…`, the add-on `8fb48ee6…`).
 
 ## 7. Rollback and preservation
 The branch is additive: `perf/sm8850-stable60` (`fed98c2d`), `r7/candidate-readiness` (`cd1d9c89`), the AHB1
