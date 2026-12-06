@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Build the SM8850 / Galaxy S26 Ultra qualification bundle from this checkout (WSL Arch).
+#   deploy/sm8850-upstream/build-bundle.sh [VERSION]
+# Inputs it uses when present:
+#   out/metal                 userland/metal/build.sh's add-on  -> METAL_DIR (the GPU stack in the package)
+#   out/kernel/current        xnu.macho + its build record     -> KERNEL_DIR (the runtime's kernel)
+#   app/... upstream scripts  -> bundle/scripts (installed by qualify.ps1, with a backup)
+# Writes out/sm8850-qual/bundle/: the runtime package, its runtime.json, the Linux oneios-tool the
+# transaction drives, the session scripts and config, and a manifest of every file's SHA-256.
+set -euo pipefail
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+cd "$ROOT"
+VERSION=${1:-0.0.0-sm8850}
+export CARGO_TERM_COLOR=never
+export NDK=${NDK:-$HOME/Android/Sdk/ndk/28.2.13676358}
+
+if [ -d "$ROOT/out/metal-rt" ]; then export METAL_DIR=$ROOT/out/metal-rt REQUIRE_METAL=1
+elif [ -d "$ROOT/out/metal" ]; then export METAL_DIR=$ROOT/out/metal REQUIRE_METAL=1; fi
+if [ -e "$ROOT/out/kernel/current/xnu.macho" ]; then export KERNEL_DIR=$ROOT/out/kernel/current REQUIRE_KERNEL=1; fi
+
+cargo build --release --manifest-path tools/oneios-tool/Cargo.toml
+TOOL=$ROOT/tools/oneios-tool/target/release/oneios-tool
+"$TOOL" build package "$VERSION"
+
+B=$ROOT/out/sm8850-qual/bundle
+rm -rf "$B"
+mkdir -p "$B/bin" "$B/scripts"
+cp "$ROOT/out/release/oneios-runtime-$VERSION-arm64.tar.zst" "$B/"
+cp "$ROOT/out/release/oneios-runtime-$VERSION-arm64.tar.zst.sha256" "$B/"
+cp "$ROOT/out/release/oneios-runtime-$VERSION-arm64.runtime.json" "$B/"
+cp "$TOOL" "$B/bin/oneios-tool-linux-x86_64"
+cp "$ROOT/deploy/sm8850-upstream/session.conf" "$B/"
+cp "$ROOT/deploy/sm8850-upstream/qualify.ps1" "$B/"
+cp "$ROOT/deploy/sm8850-upstream/README.md" "$B/"
+# The upstream session scripts the transaction installs into $STAGE (with a rollback copy of the old ones).
+cp "$ROOT/app/app-android/app/src/full/assets/root/oneios_root.sh" "$B/scripts/oneios_root.sh"
+cp "$ROOT/app/switcher/assets/oneios_switch.sh" "$B/scripts/oneios_switch.sh"
+cp "$ROOT/app/switcher/assets/oneios_return.sh" "$B/scripts/oneios_return.sh"
+# A kernel.kc built here, when the bundle carries one, for the image's kernel update.
+for d in "$ROOT"/out/kernel/*/; do
+    [ -f "$d/kernel.kc" ] || continue
+    [ -f "$d/kernel.kc.hashes" ] || continue
+    mkdir -p "$B/kernel"
+    cp "$d/kernel.kc" "$d/kernel.kc.hashes" "$B/kernel/"
+    cp "$d"/*.json "$B/kernel/" 2>/dev/null || true
+    break
+done
+( cd "$B" && sha256sum ./* ./bin/* ./scripts/* 2>/dev/null | sed 's| \./| |' | sort -k2 > MANIFEST.sha256 )
+echo "bundle: $B"
+ls -la "$B" "$B/bin" "$B/scripts"

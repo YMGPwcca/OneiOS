@@ -107,8 +107,23 @@ runtime/host-tests.sh            # the full local CI, when the machine has the N
 The build and deployment artifacts, and their hashes, are in the qualification bundle directory recorded with the
 release of this branch. GitHub Actions is the remote check; it is not used for the local loop.
 
-## 6. Rollback and preservation
+## 6. Artifacts built for this branch (2026-12-06, WSL Arch)
 
+| Artifact | Path | Identity |
+|---|---|---|
+| Runtime package | `out/release/oneios-runtime-0.0.0-sm8850-arm64.tar.zst` | 23,576,687 bytes, sha256 `a121cc5138ab7d6649711dfe6d4de07903ae13bc34c81d671fea322b43f4ba7f` |
+| Runtime manifest | `...runtime.json` | kernel `xnu-12377.121.6-ios-27.0.1-24A446-42cce04c9a2d`, Metal `iPhone18,2 24A446`, image formats `[1]`, session ABI `1` |
+| Hosted kernel (Mach-O) | `out/kernel/current/xnu.macho` | sha256 `16e8fcdd09ec075f6d5380092d765e0025c58c3ac4712b90dc728fcfd94f0f4c` |
+| Prelinked collection | `out/kernel/24A446-24A446/kernel.kc` | 96,583,680 bytes, sha256 `a91f2e2947d7dc67a36220316c0cd000a65db01a095e52c728f8509e224e1971`; audit 0 failures, stubs 666 good / 0 bad |
+| Metal add-on (rt) | `out/metal-rt/NativeAdrenoMetal.gpuaddon` | 9,735,272 bytes, sha256 `5bbedae46108e1e70fa79d1cdd4bd84b7651f6fef219c405af0cf6fef960779f`; CDHashes `857a72de97b835cc39601300a3e1249192147841` (NativeAdrenoMetal), `a37221286794321fd9ae5b048b9f97a90dfa1721` (libvulkan_freedreno.dylib) |
+| Qualification bundle | `out/sm8850-qual/bundle/` | `MANIFEST.sha256` sha256 `77292ee5b49c70d3c464b18a16288ba6a4682f1d302bc06936648ae36030157e` |
+
+Commands: `runtime/host-tests.sh` (local CI), `oneios-tool build kernel --profile 24A446 --out 24A446 --crypto
+original`, `METAL_RUNTIME=rt userland/metal/build.sh all`, `deploy/sm8850-upstream/build-bundle.sh 0.0.0-sm8850`.
+The package carries `kernel/xnu.macho`, `kernel/gpuaddon` and the built `oneios-tool`; the bundle adds the prelinked
+`kernel.kc` and the upstream app scripts.
+
+## 7. Rollback and preservation
 The branch is additive: `perf/sm8850-stable60` (`fed98c2d`), `r7/candidate-readiness` (`cd1d9c89`), the AHB1
 installation and the AHB2 package are untouched. The phone's qualified image set and its Data backup are preserved
 by the transaction: it stages the runtime beside the existing image, refuses on an ABI/format disagreement, and
