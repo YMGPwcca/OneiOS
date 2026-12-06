@@ -28,15 +28,34 @@ def classify(path):
     summaries = []
     unavailable = []
     raw_rows = 0
+    selections = []
+    selected_layers = []
+    layer_candidates = []
+    child_matches = []
+    parent_matches = []
     for line in lines:
         if line.startswith("SF_PROBE "):
             probes += 1
+            fields = dict(re.findall(r"([A-Za-z_]+)=([^\s]+)", line))
+            if "selection" in fields:
+                selections.append(fields["selection"])
+            if "child_matches" in fields:
+                child_matches.append(int(fields["child_matches"]))
+            if "parent_matches" in fields:
+                parent_matches.append(int(fields["parent_matches"]))
         elif line.startswith("SF_BEGIN "):
             begins += 1
+            match = re.search(r"\blayer=(.+)$", line)
+            if match:
+                selected_layers.append(match.group(1))
         elif line.startswith("SF_END "):
             ends += 1
         elif line.startswith("SF_UNAVAILABLE "):
             unavailable.append(line[len("SF_UNAVAILABLE "):])
+        elif line.startswith("SF_LAYER_CANDIDATE "):
+            candidate = line[len("SF_LAYER_CANDIDATE "):].strip()
+            if candidate and candidate not in layer_candidates:
+                layer_candidates.append(candidate)
         elif line.startswith("SF_SUMMARY "):
             match = SUMMARY.match(line)
             if match:
@@ -53,6 +72,9 @@ def classify(path):
     unique_actual = sum(item["unique_actual"] for item in summaries)
     repeated_actual = sum(item["repeated_actual"] for item in summaries)
     complete = probes > 0 and begins == ends and bool(summaries)
+    ahb_child_selected = "ahb_child" in selections or any(
+        layer.startswith("OneiOS write-only frame") for layer in selected_layers)
+    parent_fallback = "parent_fallback" in selections
     return {
         "source": str(path),
         "collector_present": "SF_COLLECT_BEGIN" in text,
@@ -70,6 +92,14 @@ def classify(path):
         "repeated_frames": None,
         "repeated_frames_claim": False,
         "unavailable": unavailable,
+        "layer_selections": sorted(set(selections)),
+        "selected_layers": selected_layers,
+        "layer_candidates": layer_candidates,
+        "ahb_child_matches": max(child_matches) if child_matches else None,
+        "parent_matches": max(parent_matches) if parent_matches else None,
+        "ahb_child_selected": ahb_child_selected,
+        "parent_fallback": parent_fallback,
+        "ahb_presentation_evidence": complete and valid_actual > 0 and ahb_child_selected,
         "available": complete and valid_actual > 0,
         "physical_fps": None,
         "physical_fps_claim": False,

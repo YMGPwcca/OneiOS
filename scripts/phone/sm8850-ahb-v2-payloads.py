@@ -8,8 +8,11 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
+import subprocess
 from pathlib import Path
+from sm8850_sf_collector_patch import patch_switch
 
 ROOT = Path(os.environ["ONEIOS_REPO"]) if "ONEIOS_REPO" in os.environ else Path(__file__).resolve().parents[2]
 BASE_XNU = "3900edb147dea8e4082b61fdf6093f250a213d5288b5c4c0744783b47f7d5960"
@@ -90,6 +93,15 @@ def main() -> int:
         raise SystemExit("switch owner pin/receipt count changed")
     s = s.replace(BASE_OWNER, owner)
     s = s.replace("PERF_CANDIDATE_CPU=interactive-v1", "PERF_CANDIDATE_CPU=interactive-v2")
+    s = patch_switch(s)
+    repo_revision = subprocess.check_output(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    oneos_revision = subprocess.check_output(
+        ["git", "-C", str(ROOT / "app"), "rev-parse", "HEAD"], text=True).strip()
+    s = re.sub(r"PERF_CANDIDATE_ONEIOS=[0-9a-f]+",
+               f"PERF_CANDIDATE_ONEIOS={repo_revision}", s, count=1)
+    s = re.sub(r"PERF_CANDIDATE_ONEOS=[0-9a-f]+",
+               f"PERF_CANDIDATE_ONEOS={oneos_revision}", s, count=1)
     if s.count("ONEIOS_STOCK_CPU_POLICY=interactive-v1") != 1:
         raise SystemExit("switch v1 selector count changed")
     s = s.replace("ONEIOS_STOCK_CPU_POLICY=interactive-v1", "ONEIOS_STOCK_CPU_POLICY=interactive-v2")

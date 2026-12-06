@@ -24,7 +24,7 @@ R6 = ROOT / "out/release/oneios-runtime-0.0.0-r6-arm64.tar.zst"
 EFF_SWITCH = "72a02122adca76832c158184ba04d31442e311b4ec83eabd4086cef50d444990"
 XNU = "3900edb147dea8e4082b61fdf6093f250a213d5288b5c4c0744783b47f7d5960"
 OWNER1 = "76badbcf38ec6178c39018b937851009d5d775fefe7633a65d2e657d74144a35"
-OWNER2 = "baaca6ffb8e5d126c603306adda57b17a7a4b12c38c3df32fa665feed1438898"
+OWNER2 = "b4910aeaabb97e605bee1cfbb0f6045d11825170d318e4affac9eb7158676a5a"
 DISPLAY = "a237b983c3de31e93ee854a7dda2fd38176fb0f74a5998f96ffeb1deee6259f6"
 OLD_DEX = "5a6d169ead908afbf98874b5b6ae4932c1c820c5bead0216533490057eddb479"
 DEX = "bbb19542194a7f4cd245c1ea29b2857055d4d3f1758c0756c2fc83d11176d61e"
@@ -217,6 +217,12 @@ class RealAdmission(unittest.TestCase):
         self.assertEqual(d["owner_old"], OWNER1)
         self.assertEqual(d["owner_new"], OWNER2)
         self.assertIn("PERF_CANDIDATE_CPU=interactive-v2", (AHB2/"oneios_switch.sh").read_text())
+        collector = (AHB2/"oneios_switch.sh").read_text()
+        self.assertIn("BEGIN SF_AHB_LAYER_SELECTION", collector)
+        self.assertIn("SF_LAYER_CANDIDATE", collector)
+        self.assertIn("selection=%s", collector)
+        owner = (AHB2/"native/oneios-stock-session").read_bytes()
+        self.assertIn(b"STOCK_CPU_POLICY=interactive-v2", owner)
         self.assertIn("PERF_CANDIDATE_ONEIOS=", (AHB1/"oneios_switch.sh").read_text())
         self.assertIn("PERF_CANDIDATE_ONEOS=", (AHB1/"oneios_switch.sh").read_text())
         self.assertEqual(d["display_old"], DISPLAY)

@@ -125,6 +125,10 @@ class Collector(unittest.TestCase):
             self.assertIn("exact_matches=1", out)
             self.assertIn("SF_SUMMARY rows=2", out)
             self.assertIn("unique_actual=2", out)
+            parsed = SF.classify(launch / "sf-present.log")
+            self.assertTrue(parsed["ahb_child_selected"])
+            self.assertFalse(parsed["parent_fallback"])
+            self.assertTrue(parsed["ahb_presentation_evidence"])
 
     def test_actual_switch_mode_writes_raw_rows_and_records_unavailable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -176,6 +180,13 @@ class Collector(unittest.TestCase):
             self.assertIn("SF_SUMMARY rows=2", out)
             self.assertIn("unique_actual=2", out)
             self.assertIn("SF_COLLECT_END", out)
+            self.assertIn("selection=parent_fallback", out)
+            self.assertIn("SF_LAYER_CANDIDATE RequestedLayerState{OneiOS display", out)
+            parsed = SF.classify(launch / "sf-present.log")
+            self.assertFalse(parsed["ahb_child_selected"])
+            self.assertTrue(parsed["parent_fallback"])
+            self.assertFalse(parsed["ahb_presentation_evidence"])
+            self.assertIn("ahb_child_not_found", " ".join(parsed["unavailable"]))
 
 
 if __name__ == "__main__":

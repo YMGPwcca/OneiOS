@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from sm8850_sf_collector_patch import patch_switch
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTROL = Path("/mnt/c/Users/Pwcca/Documents/oneios-physical-control")
@@ -36,7 +37,7 @@ PACKAGE = ROOT / "out/release/oneios-runtime-0.0.0-r6-arm64.tar.zst"
 PACKAGE_SHA = "d35394bb5630b4948ec68f6ee5485d6a7d254488382646774970ca0201142d04"
 BASE_SWITCH_SHA = "d0a0455bcb0c8bfe313011bd224d4e1ad5b4b6e3172ab474abb2fd61eb585644"
 BASE_RETURN_SHA = "34917de6f7a1186dc3aa7ffff8a032e296ca5d667137e29b192bff51000b2094"
-CORRECTED_SWITCH_SHA = "ad671233714551261ab81ad402279f76cc66ca587677422a1c32cc11190b601e"
+CORRECTED_SWITCH_SHA = "0ab389c390cd079108b6c69ee4c49f39671f8ffc6c429c60a58b1b4cb99255fe"
 CORRECTED_RETURN_SHA = "b41568494187379611195ef3042d7abcdd6dbf9d6952d454d8cdc75acc5d5b22"
 CONTROL_SIX = {
     "xnuhost": "aa338c9dad2384fb488626507f247c53b947c457623d9a4e4f172952682588c1",
@@ -265,35 +266,11 @@ def apply_efficiency_bootstrap(text: str) -> str:
 
 
 def apply_efficiency_collector(text: str) -> str:
-    """Teach the EFF collector about the AHB child layer.
-
-    The AHB helper posts an ASurfaceControl child named "OneiOS write-only frame";
-    SurfaceFlinger lists that child separately from the parent "OneiOS display"
-    layer. Prefer the child because its latency rows describe the buffers the
-    EFF path actually posts. The CPU-only candidate keeps its reviewed collector
-    bytes unchanged.
-    """
-    old_names = r"""        sf_names=$(printf '%s\n' "$sf_list" | sed -E 's/^RequestedLayerState\{(OneiOS display( ?\(BLAST\))?(#[0-9]+)?) z=-?[0-9]+\}$/\1/')"""
-    new_names = r"""        sf_names=$(printf '%s\n' "$sf_list" | sed -E 's/^RequestedLayerState\{(OneiOS (display( ?\(BLAST\))?|write-only frame)(#[0-9]+)?) z=-?[0-9]+\}$/\1/')"""
-    old_select = r"""        sf_layer=$(printf '%s\n' "$sf_names" | grep -E '^OneiOS display ?\(BLAST\)(#[0-9]+)?$')
-        sf_count=$(printf '%s\n' "$sf_layer" | grep -c .)
-        if [ "$sf_count" = 0 ]; then
-            sf_layer=$(printf '%s\n' "$sf_names" | grep -E '^OneiOS display(#[0-9]+)?$')
-            sf_count=$(printf '%s\n' "$sf_layer" | grep -c .)
-        fi"""
-    new_select = r"""        sf_layer=$(printf '%s\n' "$sf_names" | grep -E '^OneiOS write-only frame(#[0-9]+)?$')
-        sf_count=$(printf '%s\n' "$sf_layer" | grep -c .)
-        if [ "$sf_count" = 0 ]; then
-            sf_layer=$(printf '%s\n' "$sf_names" | grep -E '^OneiOS display ?\(BLAST\)(#[0-9]+)?$')
-            sf_count=$(printf '%s\n' "$sf_layer" | grep -c .)
-        fi
-        if [ "$sf_count" = 0 ]; then
-            sf_layer=$(printf '%s\n' "$sf_names" | grep -E '^OneiOS display(#[0-9]+)?$')
-            sf_count=$(printf '%s\n' "$sf_layer" | grep -c .)
-        fi"""
-    if old_names not in text or old_select not in text:
-        raise SystemExit("efficiency collector anchor is not unique")
-    return text.replace(old_names, new_names, 1).replace(old_select, new_select, 1)
+    """Prefer the AHB buffer-bearing child and record raw layer evidence."""
+    try:
+        return patch_switch(text)
+    except ValueError as error:
+        raise SystemExit(f"efficiency collector patch failed: {error}") from error
 
 
 def corrected_a(out: Path, r6, cpu_candidate: bool = False,
