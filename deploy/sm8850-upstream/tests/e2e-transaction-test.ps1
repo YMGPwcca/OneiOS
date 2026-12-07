@@ -54,6 +54,49 @@ if ($rtext -notmatch 'result=inplace' -or $rtext -notmatch 'outcome=inplace ' -o
 }
 if ($rtext -match 'result=inplace inplace') { throw "receipt result still embeds the outcome: $rtext" }
 Write-Host 'ok 1: bundle admission -> migration -> kernelcache/kernel -> switch -> 60 FPS -> return receipt'
+$mainClass = Get-Content -LiteralPath (Join-Path $evidence 'attempt-classification.txt') -Raw
+if ($mainClass -notmatch 'recovery=PHYSICAL_INPLACE_RETURN_PASS') { throw "main recovery was not classified: $mainClass" }
+
+# Resume on the existing stage, with an asynchronous switch that leaves the previous returned generation visible.
+$migrationToken = ((Get-Content -LiteralPath (Join-Path $evidence 'migration-apply.txt') | Select-String 'MIGRATION=APPLIED token=').Line -replace '.*token=', '').Trim()
+if (-not $migrationToken) { throw 'migration token was not recorded' }
+& wsl.exe -d archlinux -- bash -c "mkdir -p /tmp/oneios-e2e/device/data/local/tmp/oneios/runtime/bin; cp /tmp/oneios-e2e/bundle/kernel/gpuaddon /tmp/oneios-e2e/device/data/local/tmp/oneios/image/kernel.kc.gpuaddon; cp /tmp/oneios-e2e/repo/out/sm8850-qual/runtime/bin/xnuhost /tmp/oneios-e2e/device/data/local/tmp/oneios/runtime/bin/xnuhost; printf '#!/system/bin/sh\necho PREFLIGHT OK\n' > /tmp/oneios-e2e/device/data/local/tmp/oneios/oneios_switch.sh; chmod 700 /tmp/oneios-e2e/device/data/local/tmp/oneios/oneios_switch.sh; printf 'reason=emergency\ndetail=old generation\n' > /tmp/oneios-e2e/device/data/local/tmp/oneios/control/thermal.fault; printf 'thermal: emergency old generation\n' > /tmp/oneios-e2e/device/data/local/tmp/oneios/session/return.request; printf 'async-resume\n' > /tmp/oneios-e2e/switch-mode" | Out-Null
+$resumeEvidence = Join-Path $temp 'evidence-resume'
+$asyncScript = @'
+#!/bin/bash
+while [ ! -f /tmp/oneios-e2e/switch-trigger ]; do sleep 0.2; done
+sleep 3
+S=/tmp/oneios-e2e/device/data/local/tmp/oneios
+B=$(sed -n 's/^boot=//p' "$S/control/deadline")
+U=$(cut -d. -f1 /proc/uptime)
+T="async.$U"
+rm -f "$S/control/deadline.receipt" "$S/control/thermal.fault" "$S/session/return.request"
+printf 'boot=%s\ntoken=%s\nstart=%s\nmax=180\n' "$B" "$T" "$U" > "$S/control/deadline"
+printf '%s\n' "$T" > "$S/control/keys/session"
+printf 'running\n' > "$S/control/state"
+printf '4242\n' > "$S/control/watcher.pid"
+printf 'e2e\n' > "$S/control/mntns"
+printf '123\n' > "$S/control/xnuhost.pid"
+: > "$S/session/ready"
+printf 'display: 10 s: KMS 1 queued, 1 committed, 1 completed, 0 replaced before completion, 0 stale, 0 duplicate events, 0 failed fences, 0 copies waited for a buffer, 0 late (> 50 ms), 0 flipped later over 10.0 s; by atomic; interval p50/p95/p99 8.3/8.5/8.9 ms\n' > "$S/session/xnuhost.log"
+'@
+$asyncPath = '\\wsl.localhost\archlinux\tmp\oneios-e2e-async.sh'
+Set-Content -LiteralPath $asyncPath -Value $asyncScript -Encoding utf8NoBOM
+& wsl.exe -d archlinux -- bash -c 'rm -f /tmp/oneios-e2e/switch-trigger' | Out-Null
+$watcher = Start-Process -FilePath 'wsl.exe' -ArgumentList '-d','archlinux','--','bash','/tmp/oneios-e2e-async.sh' -PassThru -WindowStyle Hidden
+Start-Sleep -Seconds 1
+$resume = Run-Tx 'resume with asynchronous generation' @{ Resume = $true; Execute = $true; MigrationToken = $migrationToken; EvidenceDir = $resumeEvidence }
+Stop-Process -Id $watcher.Id -Force -ErrorAction SilentlyContinue
+& wsl.exe -d archlinux -- bash -c "rm -f /tmp/oneios-e2e/switch-mode" | Out-Null
+if ($resume.Code -ne 0) { throw "resume failed: $($resume.Text)" }
+foreach ($forbidden in 'migration-apply.txt', 'stage.txt', 'addon.txt', 'kernel-update.txt', 'session-max.txt') {
+    if (Test-Path -LiteralPath (Join-Path $resumeEvidence $forbidden)) { throw "resume invoked $forbidden" }
+}
+$life = Get-Content -LiteralPath (Join-Path $resumeEvidence 'lifecycle.txt') -Raw
+if ($life -match 'phase=RETURNED') { throw 'resume accepted the previous returned generation' }
+if ($life -notmatch 'DISPLAY_PRESENTING') { throw "resume did not reach presentation: $life" }
+Write-Host 'ok 2: resume ignored the previous generation and did not migrate, stage, update or clean up'
+
 
 # An inventory refusal happens before apply. The allocated token must not cause a rollback or a config restore.
 & wsl.exe -d archlinux -- bash -c "chmod 0770 /tmp/oneios-e2e/device/data/adb/oneios-m3q-framework" | Out-Null
@@ -105,6 +148,8 @@ if ($thermalReceipt -notmatch 'reason=thermal-emergency' -or $thermalReceipt -no
     throw "thermal receipt is not canonical: $thermalReceipt"
 }
 Write-Host 'ok 6: thermal abort before guest start was classified and its receipt reason preserved'
+$thermalClass = Get-Content -LiteralPath (Join-Path $thermalEvidence 'attempt-classification.txt') -Raw
+if ($thermalClass -notmatch 'recovery=RECOVERY_NOT_VERIFIED') { throw "thermal abort claimed recovery: $thermalClass" }
 
 Remove-Item -LiteralPath $temp -Recurse -Force
 Write-Host 'E2E_TRANSACTION_TEST=PASS'

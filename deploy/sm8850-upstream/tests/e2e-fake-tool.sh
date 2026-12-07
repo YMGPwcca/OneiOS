@@ -26,6 +26,12 @@ case "$cmd" in
     addon) echo "@@OK addon" ;;
     image-check) echo "image: manifest.json and staged files agree" ;;
     switch)
+        if [ "$(cat /tmp/oneios-e2e/switch-mode 2>/dev/null)" = async-resume ]; then
+            # The acknowledgement is asynchronous: a pre-started watcher creates the next generation.
+            : > /tmp/oneios-e2e/switch-trigger
+            echo "@@OK switch"
+            exit 0
+        fi
         mkdir -p "$ST/control/keys" "$ST/session" "$ST/config"
         printf 'e2e.token\n' > "$ST/control/keys/session"
         printf 'boot=%s\ntoken=e2e.token\nstart=%s\nmax=180\n' "$BOOT" "$UPT" > "$ST/control/deadline"
@@ -42,7 +48,7 @@ case "$cmd" in
         printf 'e2e\n' > "$ST/control/mntns"
         printf '123\n' > "$ST/control/xnuhost.pid"
         : > "$ST/session/ready"
-        : > "$ST/session/xnuhost.log"
+        printf 'display: 10 s: KMS 1 queued, 1 committed, 1 completed, 0 replaced before completion, 0 stale, 0 duplicate events, 0 failed fences, 0 copies waited for a buffer, 0 late (> 50 ms), 0 flipped later over 10.0 s; by atomic; interval p50/p95/p99 8.3/8.5/8.9 ms\n' > "$ST/session/xnuhost.log"
         [ -f /tmp/oneios-e2e/return-mode ] || printf 'normal\n' > /tmp/oneios-e2e/return-mode
         echo "@@OK switch" ;;
     cpu)
@@ -92,6 +98,7 @@ EOF
         printf 'inplace %s %s\n' "$(date +%s)" "$BOOT" > "$ST/return.outcome"
         printf 'result=inplace\noutcome=%s\n' "$(cat "$ST/return.outcome")" >> "$ST/control/deadline.receipt"
         printf 'returned\n' > "$ST/control/state"
+        : > "$ST/control/keys/session"
         rm -f "$ST/session/ready" "$ST/control/xnuhost.pid"
         echo "One UI restored in place" ;;
     *) echo "fake oneios-tool: unsupported $cmd $*" >&2; exit 2 ;;

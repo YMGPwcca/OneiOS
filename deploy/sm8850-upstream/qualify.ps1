@@ -67,6 +67,8 @@ $script:WslTmp = $null
 $script:Evidence = $null
 $script:ReturnDone = $false
 $script:ReturnFailed = $false
+$script:RecoveryVerified = $false
+$script:GuestStarted = $false
 
 function Say([string]$m) { Write-Host "[sm8850] $m" }
 function Fail([string]$m) { throw "[sm8850] $m" }
@@ -441,6 +443,13 @@ function Test-ReceiptText([string]$Text, [string]$Boot, [string]$Token, [int]$Ma
     return $null
 }
 
+function Get-RecoveryClassification([bool]$Verified, [bool]$GuestStarted, [bool]$HealthOk, [string]$Result, [string]$BootNow, [string]$ExpectedBoot) {
+    if (-not $Verified -or -not $GuestStarted -or -not $HealthOk) { return 'RECOVERY_NOT_VERIFIED' }
+    if ($Result -eq 'inplace' -and $BootNow -eq $ExpectedBoot) { return 'PHYSICAL_INPLACE_RETURN_PASS' }
+    if ($Result -eq 'failsafe' -and $BootNow -and $BootNow -ne $ExpectedBoot) { return 'PHYSICAL_REBOOT_RETURN_PASS' }
+    return 'RECOVERY_NOT_VERIFIED'
+}
+
 function Assert-RecoveryHealthy([string]$ExpectedBoot = '') {
     $bootDone = (Invoke-Adb @('shell', 'getprop', 'sys.boot_completed')).Text.Trim()
     $zygote = (Invoke-Adb @('shell', 'getprop', 'init.svc.zygote')).Text.Trim()
@@ -456,7 +465,7 @@ function Assert-RecoveryHealthy([string]$ExpectedBoot = '') {
     if ($selinux -ne 'Enforcing') { Fail "SELinux is '$selinux', not Enforcing" }
     if ($ExpectedBoot -and $boot -ne $ExpectedBoot) { Fail "the boot id changed to '$boot', expected '$ExpectedBoot'" }
     if ($guest) { Fail "a guest or display helper is still running ($guest)" }
-    Save-Evidence 'recovery-health.txt' "boot=$boot selinux=$selinux boot_completed=$bootDone zygote=$zygote zygote_secondary=${zygote2:-absent} system_server=$server guest=none" | Out-Null
+    Save-Evidence 'recovery-health.txt' "boot=$boot selinux=$selinux boot_completed=$bootDone zygote=$zygote zygote_secondary=$(if ($zygote2) { $zygote2 } else { 'absent' }) system_server=$server guest=none" | Out-Null
 }
 
 function Assert-RecoveryReceipt([string]$Boot, [string]$Token, [int]$MaxSeconds) {
@@ -479,6 +488,7 @@ function Invoke-ReturnAndVerify {
         if (-not $ExpectedToken) { Fail 'a recovery receipt exists but no session token was captured' }
         Assert-RecoveryReceipt $ExpectedBoot $ExpectedToken $TimeoutSeconds
         Assert-RecoveryHealthy $ExpectedBoot
+        $script:RecoveryVerified = $true
         Say "return: receipt and Android health verified (state $state); One UI is back"
         return 'in-place'
     }
@@ -498,6 +508,7 @@ function Invoke-ReturnAndVerify {
             if (-not $ExpectedToken) { Fail 'the return produced a receipt but no session token was captured' }
             Assert-RecoveryReceipt $ExpectedBoot $ExpectedToken $TimeoutSeconds
             Assert-RecoveryHealthy $ExpectedBoot
+            $script:RecoveryVerified = $true
             Say 'return: One UI restored in place with a verified receipt'
             return 'in-place'
         }
@@ -512,6 +523,7 @@ function Invoke-ReturnAndVerify {
             if (-not $ExpectedToken) { Fail 'a recovery receipt exists but no session token was captured' }
             Assert-RecoveryReceipt $ExpectedBoot $ExpectedToken $TimeoutSeconds
             Assert-RecoveryHealthy $ExpectedBoot
+            $script:RecoveryVerified = $true
             Say "return: recovery receipt and Android health verified (state $state)"
             return 'in-place'
         }
@@ -529,7 +541,10 @@ function Invoke-ReturnAndVerify {
                 } else {
                     Fail 'One UI booted but there is no recovery receipt; no recovery is claimed'
                 }
-                Assert-RecoveryHealthy $ExpectedBoot
+                $newBoot = (Invoke-Root 'cat /proc/sys/kernel/random/boot_id').Trim()
+                if (-not $newBoot -or $newBoot -eq $ExpectedBoot) { Fail "the reboot fallback did not change the boot id ('$newBoot')" }
+                Assert-RecoveryHealthy ''
+                $script:RecoveryVerified = $true
                 Say 'return: rebooted into One UI (failsafe) with Android health verified'
                 return 'reboot'
             }
@@ -918,6 +933,7 @@ printf 'TOKEN='; sed -n 's/^token=//p' "$S/control/deadline" 2>/dev/null | head 
 printf 'KEYS='; cat "$S/control/keys/session" 2>/dev/null; echo
 printf 'START='; sed -n 's/^start=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
 printf 'MAX='; sed -n 's/^max=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
+printf 'BOOT='; cat /proc/sys/kernel/random/boot_id 2>/dev/null; echo
 printf 'UPTIME='; cut -d' ' -f1 /proc/uptime 2>/dev/null; echo
 printf 'STOPPED='; if [ -e "$S/control/stopped" ]; then echo yes; else echo no; fi
 printf 'XNUHOST='; cat "$S/control/xnuhost.pid" 2>/dev/null; echo
@@ -926,10 +942,16 @@ printf 'RECEIPT='; if [ -e "$S/control/deadline.receipt" ]; then echo yes; else 
 printf 'REASON='; sed -n 's/^reason=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
 printf 'RESULT='; sed -n 's/^result=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
 printf 'OUTCOME='; sed -n 's/^outcome=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
+printf 'RTOKEN='; sed -n 's/^token=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
+printf 'RSTART='; sed -n 's/^start=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
+printf 'RBOOT='; sed -n 's/^boot=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
 printf 'THERMAL='; sed -n 's/^reason=//p' "$S/control/thermal.fault" 2>/dev/null | head -n 1; echo
 printf 'THERMAL_DETAIL='; sed -n 's/^detail=//p' "$S/control/thermal.fault" 2>/dev/null | head -n 1; echo
+printf 'TTOKEN='; sed -n 's/^token=//p' "$S/control/thermal.fault" 2>/dev/null | head -n 1; echo
+printf 'TBOOT='; sed -n 's/^boot=//p' "$S/control/thermal.fault" 2>/dev/null | head -n 1; echo
 printf 'REQUEST='; head -c 200 "$S/session/return.request" 2>/dev/null | tr '\n' ' '; echo
 printf 'LOGREADY='; tail -c 8192 "$S/session/xnuhost.log" 2>/dev/null | grep -c 'guest ready: first frame'; echo
+printf 'KMS='; tail -c 65536 "$S/session/xnuhost.log" 2>/dev/null | sed -n 's/.*KMS [0-9][0-9]* queued, [0-9][0-9]* committed, \([0-9][0-9]*\) completed.*/\1/p' | tail -n 1; echo
 printf 'DISPLAYLOG='; grep -c -e 'first frame posted' -e 'layer up' "$S/control/display.log" 2>/dev/null; echo
 printf 'DISPLAYPID='; cat "$S/control/display.pid" 2>/dev/null; echo
 '@
@@ -941,7 +963,7 @@ printf 'DISPLAYPID='; cat "$S/control/display.pid" 2>/dev/null; echo
     $kv
 }
 
-function Wait-SessionStartup([int]$Warmup, [int]$Measure, [bool]$DisplayDrm) {
+function Wait-SessionStartup([int]$Warmup, [int]$Measure, [bool]$DisplayDrm, [string]$PreviousToken, [long]$PreviousStart) {
     $phases = @('SWITCH_ACCEPTED')
     $phase = 'SWITCH_ACCEPTED'
     $accepted = Get-Date
@@ -950,61 +972,69 @@ function Wait-SessionStartup([int]$Warmup, [int]$Measure, [bool]$DisplayDrm) {
     $max = 0
     $early = ''
     $last = ''
+    $newGeneration = $false
     $log = Join-Path $script:Evidence 'lifecycle.txt'
     while (((Get-Date) - $accepted).TotalSeconds -lt 90) {
-        $s = Get-SessionSnapshot
+        try { $s = Get-SessionSnapshot } catch {
+            Add-Content -LiteralPath $log -Value "t=$([math]::Round(((Get-Date) - $accepted).TotalSeconds, 1)) snapshot_error=$($_.Exception.Message)"
+            Start-Sleep -Seconds 1
+            continue
+        }
         $state = [string]$s['STATE']
         $uptime = 0
         if ($s['UPTIME'] -match '^[0-9]+') { $uptime = [int64]$Matches[0] }
-        if (-not $token -and $s['TOKEN'] -match '^[A-Za-z0-9._-]+$') { $token = $s['TOKEN'] }
-        if (-not $token -and $s['KEYS'] -match '^[A-Za-z0-9._-]+$') { $token = $s['KEYS'] }
+        if ($s['TOKEN'] -match '^[A-Za-z0-9._-]+$') { $token = $s['TOKEN'] }
+        elseif (-not $token -and $s['KEYS'] -match '^[A-Za-z0-9._-]+$') { $token = $s['KEYS'] }
         if ($s['START'] -match '^[0-9]+$') { $start = [int64]$s['START'] }
         if ($s['MAX'] -match '^[0-9]+$') { $max = [int64]$s['MAX'] }
+        $bootNow = [string]$s['BOOT']
+        if ($token -and $start -gt 0 -and $bootNow -eq $script:ExpectedBoot -and ($token -ne $PreviousToken -or $start -ne $PreviousStart)) { $newGeneration = $true }
         $line = "t=$([math]::Round(((Get-Date) - $accepted).TotalSeconds, 1)) phase=$phase state=$state token=$token uptime=$uptime start=$start max=$max stopped=$($s['STOPPED']) ready=$($s['READY']) receipt=$($s['RECEIPT']) thermal=$($s['THERMAL']) request=$($s['REQUEST'])"
         if ($line -ne $last) { Add-Content -LiteralPath $log -Value $line; $last = $line }
-        if ($state -in @('returning', 'returned') -or $s['RECEIPT'] -eq 'yes') {
+        if ($newGeneration -and ($state -in @('returning', 'returned') -or $s['RECEIPT'] -eq 'yes') -and $s['RTOKEN'] -eq $token -and $s['RSTART'] -eq "$start") {
             $phase = 'RETURNED'; $phases += $phase; $early = 'RETURNED'
             break
         }
-        if ($s['THERMAL']) {
+        if ($newGeneration -and $s['THERMAL'] -and $s['TTOKEN'] -eq $token) {
             $phase = 'THERMAL_FAULT'; $phases += $phase
             $early = if (-not $s['XNUHOST'] -and $s['READY'] -ne 'yes') { 'THERMAL_ABORT_BEFORE_GUEST_START' } else { 'THERMAL_ABORT' }
             break
         }
-        if ($s['REQUEST'] -match '^(thermal|deadline):') {
+        if ($newGeneration -and $s['REQUEST'] -match '^(thermal|deadline):') {
             $phase = 'RETURN_REQUESTED'; $phases += $phase
             $early = if (-not $s['XNUHOST'] -and $s['READY'] -ne 'yes') { 'THERMAL_ABORT_BEFORE_GUEST_START' } else { 'EARLY_RETURN' }
             break
         }
-        if ($state -eq 'failed') { $phase = 'STARTUP_REFUSED'; $phases += $phase; $early = 'STARTUP_REFUSED'; break }
-        if ($token -and $start -gt 0 -and $max -gt 0 -and $uptime -ge ($start + $max)) {
+        if ($state -eq 'failed' -and $newGeneration) { $phase = 'STARTUP_REFUSED'; $phases += $phase; $early = 'STARTUP_REFUSED'; break }
+        if ($newGeneration -and $token -and $start -gt 0 -and $max -gt 0 -and $uptime -ge ($start + $max)) {
             $phase = 'DEADLINE_EXPIRED'; $phases += $phase; $early = 'DEADLINE_EXPIRED'; break
         }
-        if ($token -and $start -gt 0 -and $max -gt 0 -and $phase -eq 'SWITCH_ACCEPTED') {
+        if ($newGeneration -and $token -and $start -gt 0 -and $max -gt 0 -and $phase -eq 'SWITCH_ACCEPTED') {
             $phase = 'SESSION_ARMED'; $phases += $phase
         }
-        if ($s['STOPPED'] -eq 'yes' -and $phase -in @('SWITCH_ACCEPTED', 'SESSION_ARMED')) {
+        if ($newGeneration -and $s['STOPPED'] -eq 'yes' -and $phase -in @('SWITCH_ACCEPTED', 'SESSION_ARMED')) {
             $phase = 'FRAMEWORK_STOPPED'; $phases += $phase
         }
-        if ($s['XNUHOST'] -and $phase -in @('SWITCH_ACCEPTED', 'SESSION_ARMED', 'FRAMEWORK_STOPPED')) {
+        if ($newGeneration -and $s['XNUHOST'] -and $phase -in @('SWITCH_ACCEPTED', 'SESSION_ARMED', 'FRAMEWORK_STOPPED')) {
             $phase = 'GUEST_STARTED'; $phases += $phase
         }
-        if (($s['READY'] -eq 'yes' -or [int]$s['LOGREADY'] -gt 0) -and $phase -in @('GUEST_STARTED', 'FRAMEWORK_STOPPED', 'SESSION_ARMED', 'SWITCH_ACCEPTED')) {
+        if ($newGeneration -and ($s['READY'] -eq 'yes' -or [int]$s['LOGREADY'] -gt 0) -and $phase -in @('GUEST_STARTED', 'FRAMEWORK_STOPPED', 'SESSION_ARMED', 'SWITCH_ACCEPTED')) {
             $phase = 'GUEST_READY'; $phases += $phase
         }
-        if ($phase -eq 'GUEST_READY' -and ($DisplayDrm -or [int]$s['DISPLAYLOG'] -gt 0)) {
+        if ($phase -eq 'GUEST_READY' -and [int]$s['KMS'] -gt 0) {
             $phase = 'DISPLAY_PRESENTING'; $phases += $phase
             break
         }
         Start-Sleep -Seconds 1
     }
-    if ($phase -ne 'DISPLAY_PRESENTING' -and -not $early) { $early = 'STARTUP_TIMEOUT' }
+    if ($phase -ne 'DISPLAY_PRESENTING' -and -not $early) { $early = if ($newGeneration) { 'STARTUP_TIMEOUT' } else { 'STALE_GENERATION_NOT_ACCEPTED' } }
     if ($early) { $script:AttemptClassification = $early }
     $now = 0
     try { $now = [int64]((Invoke-Root 'cut -d" " -f1 /proc/uptime').Trim().Split('.')[0]) } catch { }
     $remaining = if ($start -gt 0 -and $max -gt 0 -and $now -gt 0) { ($start + $max) - $now } else { -1 }
     $insufficient = ($phase -eq 'DISPLAY_PRESENTING' -and ($remaining -lt ($Warmup + $Measure + 2)))
     $phases += if ($phase -eq 'DISPLAY_PRESENTING') { 'MEASURING' } else { 'ABORTED' }
+    if ($phase -in @('GUEST_STARTED', 'GUEST_READY', 'DISPLAY_PRESENTING')) { $script:GuestStarted = $true }
     $text = ($phases -join "`n") + "`n" + "early=$early token=$token remaining_s=$remaining warmup=$Warmup measure=$Measure insufficient=$insufficient`n"
     Add-Content -LiteralPath $log -Value $text
     [pscustomobject]@{ Phase = $phase; Phases = $phases; Early = $early; Token = $token; Start = $start; Max = $max; Remaining = $remaining; Insufficient = $insufficient }
@@ -1036,6 +1066,12 @@ if ($SelfTest) {
     if ($z.Completed -ne 0 -or $z.CompletedFps -ne 0 -or $z.Queued -ne 600 -or $z.FailedFences -ne 5) {
         Fail "self-test: queued/failed frames became completed frames: $($z | ConvertTo-Json -Compress)"
     }
+    if ((Get-RecoveryClassification $true $true $true 'inplace' '11111111' '11111111') -ne 'PHYSICAL_INPLACE_RETURN_PASS') { Fail 'self-test: valid in-place recovery not classified' }
+    if ((Get-RecoveryClassification $true $true $true 'inplace' '22222222' '11111111') -ne 'RECOVERY_NOT_VERIFIED') { Fail 'self-test: in-place recovery with a changed boot accepted' }
+    if ((Get-RecoveryClassification $true $true $true 'failsafe' '22222222' '11111111') -ne 'PHYSICAL_REBOOT_RETURN_PASS') { Fail 'self-test: valid reboot recovery not classified' }
+    if ((Get-RecoveryClassification $true $true $true 'failsafe' '11111111' '11111111') -ne 'RECOVERY_NOT_VERIFIED') { Fail 'self-test: reboot recovery with the same boot accepted' }
+    if ((Get-RecoveryClassification $false $true $true 'inplace' '11111111' '11111111') -ne 'RECOVERY_NOT_VERIFIED') { Fail 'self-test: unverified recovery accepted' }
+    if ((Get-RecoveryClassification $true $false $true 'inplace' '11111111' '11111111') -ne 'RECOVERY_NOT_VERIFIED') { Fail 'self-test: recovery before guest start accepted' }
     $receipt = "boot=11111111-2222-3333-4444-555555555555`ntoken=123.456`nstart=100`nmax=180`nend=160`nreason=deadline-75`nwatcher_pid=42`nwatcher_birth=7`nxnuhost_pid=unknown`nxnuhost_birth=unknown`nresult=inplace`noutcome=inplace 160 11111111"
     if (Test-ReceiptText $receipt '11111111-2222-3333-4444-555555555555' '123.456' 180) { Fail 'self-test: valid receipt refused' }
     if (-not (Test-ReceiptText $receipt 'other' '123.456' 180)) { Fail 'self-test: foreign receipt accepted' }
@@ -1126,12 +1162,14 @@ $script:KernelUpdated = $false
 $script:AddonUpdated = $false
 $script:AddonBackup = ''
 $script:Migrated = $false
-$script:MigrationToken = ''
+$script:MigrationToken = if ($Resume) { $MigrationToken } else { '' }
 $script:ConfigPushed = $false
 $script:QualificationFailure = ''
 $script:DisplayDrm = $false
 $script:AttemptClassification = ''
 $script:RecoveryClassification = ''
+$script:RecoveryVerified = $false
+$script:GuestStarted = $false
 try {
     if ($RollbackOnly) {
         $list = Invoke-Adb @('shell', 'ls', '-d', '/data/local/tmp/oneios.migration.*') -AllowFail
@@ -1243,13 +1281,16 @@ try {
 
         $code = Get-AppVersionCode
         Say "switching (deadline $DeadlineSeconds s, warmup $WarmupSeconds s, measure $MeasureSeconds s)"
+        $previous = Get-SessionSnapshot
+        $previousToken = [string]$previous['TOKEN']
+        $previousStart = if ($previous['START'] -match '^[0-9]+$') { [int64]$previous['START'] } else { 0 }
         $script:SwitchAttempted = $true
         $sw = Invoke-OneiosTool @('phone', 'switch', '--version-code', "$code")
         Save-Evidence 'switch.txt' $sw.Text | Out-Null
         if ($sw.Text -notmatch '@@OK') { Fail "the switch did not report @@OK: $($sw.Text)" }
         $script:SwitchSucceeded = $true
         $script:DisplayDrm = $shown.Text -match 'display=drm'
-        $life = Wait-SessionStartup -Warmup $WarmupSeconds -Measure $MeasureSeconds -DisplayDrm $script:DisplayDrm
+        $life = Wait-SessionStartup -Warmup $WarmupSeconds -Measure $MeasureSeconds -DisplayDrm $script:DisplayDrm -PreviousToken $previousToken -PreviousStart $previousStart
         $script:SessionToken = $life.Token
         if ($script:SessionToken -notmatch '^[A-Za-z0-9._:-]+$') { $script:QualificationFailure = 'SESSION_IDENTITY_MISSING'; Fail "no durable session identity was recorded (phase $($life.Phase), early $($life.Early))" }
         Save-Evidence 'session-token.txt' $script:SessionToken | Out-Null
@@ -1353,12 +1394,16 @@ finally {
         try { $null = Invoke-Migration rollback $script:MigrationToken; $script:Migrated = $false }
         catch { Say "migration rollback failed: $_" }
     }
-    if ($Execute -and $script:AttemptClassification) {
+    if ($Execute -and $script:SwitchAttempted) {
         $receiptText = ''
         try { $receiptText = (Invoke-Root "cat $Stage/control/deadline.receipt 2>/dev/null").Trim() } catch { }
         $result = ''
         if ($receiptText -match '(?m)^result=(inplace|failsafe)$') { $result = $Matches[1] }
-        $script:RecoveryClassification = if ($result -eq 'inplace') { 'PHYSICAL_INPLACE_RETURN_PASS' } elseif ($result -eq 'failsafe') { 'PHYSICAL_REBOOT_RETURN_PASS' } else { 'RECOVERY_NOT_VERIFIED' }
+        $bootNow = ''
+        try { $bootNow = (Invoke-Root 'cat /proc/sys/kernel/random/boot_id').Trim() } catch { }
+        $healthFile = Join-Path $script:Evidence 'recovery-health.txt'
+        $healthOk = (Test-Path -LiteralPath $healthFile) -and ((Get-Content -LiteralPath $healthFile -Raw) -match 'selinux=Enforcing' -and (Get-Content -LiteralPath $healthFile -Raw) -match 'boot_completed=1' -and (Get-Content -LiteralPath $healthFile -Raw) -match 'guest=none')
+        $script:RecoveryClassification = Get-RecoveryClassification $script:RecoveryVerified $script:GuestStarted $healthOk $result $bootNow $script:ExpectedBoot
         Save-Evidence 'attempt-classification.txt' "attempt=$($script:AttemptClassification)`nrecovery=$($script:RecoveryClassification)`nreceipt_result=$result" | Out-Null
     }
     if ($Execute) { Show-Summary 'finished (see evidence and measure.json)' }
