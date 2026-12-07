@@ -90,7 +90,7 @@ claim needs a camera; KMS completion is software-confirmed presentation.
 
 ## Still unqualified
 
-- Watchdog hand-off (`/dev/watchdog` held by `system_server`; magic close `EBUSY`) and the in-place return.
+- Normal full-duration recovery and sustained interactive FPS. The physical thermal-abort return after guest boot is verified below.
 - The emergency thermal thresholds are the prior envelope, not a new SM8850 calibration; changing them needs separate
   operator approval.
 - Automated evdev swipe injection is unqualified; the default workload is operator interaction.
@@ -102,3 +102,7 @@ For a bounded SM-S948B/m3q/SM8850 takeover, the switch snapshots One UI's clock 
 The recovery wrapper waits for both result and outcome of the matching receipt, plus final Android health. An intermediate healthy framework with state `returning` is pending, not a recovery failure. A pre-guest verified return is recorded separately from full-session qualification.
 
 Local targeted tests: `mksh app/switcher/tests/stock-clocks-test.sh` and `pwsh -NoProfile -File deploy/sm8850-upstream/tests/recovery-poll-test.ps1` (no phone). Do not rebuild or recopy the image merely to refresh these scripts.
+
+### Physical stock-clock result (2026-12-07)
+
+Session `27060.1796650492` on SM-S948B: stock CPU/GPU ceilings were retained through takeover, all eight vCPUs started, the guest reported ready and logged two 1440x3120 VirtIO-GPU scanouts. The independent guard returned at CPU 91.1 C (zone 27, `cpu-1-1-1`), with GPU/DDR 62.9 C. xnuhost exited 0 and the matched receipt verified in-place recovery, unchanged boot ID and healthy One UI. No confirmed KMS measurement window or sustained FPS was obtained. The CPU-cap helper read an empty state during the starting-to-running transition and exited; the transition now publishes by atomic rename. The next bounded qualification uses a fixed CPU ceiling at 80% of the admitted stock maximum, rounded down to an advertised frequency, refusing a missing OPP table or a floor above the target. GPU limits and emergency thresholds are unchanged. The 80% choice is a diagnostic boot-headroom experiment, not a calibrated thermal or performance optimum. Native artifacts and Data are not replaced.
