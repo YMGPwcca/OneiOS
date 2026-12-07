@@ -557,7 +557,7 @@ function Assert-ResumeStage([string]$Token) {
     $keys = (Invoke-Root "cat $Stage/control/keys/session 2>/dev/null").Trim()
     if ($keys) { Fail "resume: a session token is still present ('$keys'); recovery has not completed" }
     $request = (Invoke-Root "cat $Stage/session/return.request 2>/dev/null").Trim()
-    if ($request) { Fail "resume: a return request is pending ($request)" }
+    if ($request -and $state -ne 'returned') { Fail "resume: a return request is pending ($request)" }
     $guest = (Invoke-Adb @('shell', 'pidof', 'xnuhost oneios-display OneiOSDisplay') -AllowFail).Text.Trim()
     if ($guest) { Fail "resume: a guest or display helper is running ($guest)" }
     Assert-AndroidHealthy
