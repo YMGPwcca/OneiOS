@@ -1117,6 +1117,127 @@ function Measure-Log([string]$Path, [int]$StartLine = -1, [int]$EndLine = -1, [d
     }
 }
 
+
+function Get-SessionSnapshot {
+    $cmd = @'
+S=__STAGE__
+printf 'STATE='; cat "$S/control/state" 2>/dev/null; echo
+printf 'TOKEN='; sed -n 's/^token=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
+printf 'KEYS='; cat "$S/control/keys/session" 2>/dev/null; echo
+printf 'START='; sed -n 's/^start=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
+printf 'DBOOT='; sed -n 's/^boot=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
+printf 'MAX='; sed -n 's/^max=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
+printf 'BOOT='; cat /proc/sys/kernel/random/boot_id 2>/dev/null; echo
+printf 'UPTIME='; cut -d' ' -f1 /proc/uptime 2>/dev/null; echo
+printf 'STOPPED='; if [ -e "$S/control/stopped" ]; then echo yes; else echo no; fi
+printf 'XNUHOST='; cat "$S/control/xnuhost.pid" 2>/dev/null; echo
+printf 'READY='; if [ -e "$S/session/ready" ]; then echo yes; else echo no; fi
+printf 'RECEIPT='; if [ -e "$S/control/deadline.receipt" ]; then echo yes; else echo no; fi
+printf 'REASON='; sed -n 's/^reason=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
+printf 'RESULT='; sed -n 's/^result=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
+printf 'OUTCOME='; sed -n 's/^outcome=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
+printf 'RTOKEN='; sed -n 's/^token=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
+printf 'RSTART='; sed -n 's/^start=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
+printf 'RBOOT='; sed -n 's/^boot=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
+printf 'THERMAL='; sed -n 's/^reason=//p' "$S/control/thermal.fault" 2>/dev/null | head -n 1; echo
+printf 'THERMAL_DETAIL='; sed -n 's/^detail=//p' "$S/control/thermal.fault" 2>/dev/null | head -n 1; echo
+printf 'TTOKEN='; sed -n 's/^token=//p' "$S/control/thermal.fault" 2>/dev/null | head -n 1; echo
+printf 'TBOOT='; sed -n 's/^boot=//p' "$S/control/thermal.fault" 2>/dev/null | head -n 1; echo
+printf 'REQUEST='; head -c 200 "$S/session/return.request" 2>/dev/null | tr '\n' ' '; echo
+printf 'LOGREADY='; tail -c 8192 "$S/session/xnuhost.log" 2>/dev/null | grep -c 'guest ready: first frame'; echo
+printf 'KMS='; tail -c 65536 "$S/session/xnuhost.log" 2>/dev/null | sed -n 's/.*KMS [0-9][0-9]* queued, [0-9][0-9]* committed, \([0-9][0-9]*\) completed.*/\1/p' | tail -n 1; echo
+printf 'DISPLAYLOG='; grep -c -e 'first frame posted' -e 'layer up' "$S/control/display.log" 2>/dev/null; echo
+printf 'DISPLAYPID='; cat "$S/control/display.pid" 2>/dev/null; echo
+'@
+    $text = Invoke-Root $cmd.Replace('__STAGE__', $Stage)
+    $kv = @{}
+    foreach ($line in ($text -split "`n")) {
+        if ($line -match '^([A-Z_]+)=(.*)$') { $kv[$Matches[1]] = $Matches[2] }
+    }
+    $kv
+}
+
+function Wait-SessionStartup([int]$Warmup, [int]$Measure, [bool]$DisplayDrm, [string]$PreviousToken, [long]$PreviousStart) {
+    $phases = @('SWITCH_ACCEPTED')
+    $phase = 'SWITCH_ACCEPTED'
+    $accepted = Get-Date
+    $token = ''
+    $start = 0
+    $max = 0
+    $early = ''
+    $last = ''
+    $newGeneration = $false
+    $log = Join-Path $script:Evidence 'lifecycle.txt'
+    while (((Get-Date) - $accepted).TotalSeconds -lt 90) {
+        try { $s = Get-SessionSnapshot } catch {
+            Add-Content -LiteralPath $log -Value "t=$([math]::Round(((Get-Date) - $accepted).TotalSeconds, 1)) snapshot_error=$($_.Exception.Message)"
+            Start-Sleep -Seconds 1
+            continue
+        }
+        $state = [string]$s['STATE']
+        $uptime = 0
+        if ($s['UPTIME'] -match '^[0-9]+') { $uptime = [int64]$Matches[0] }
+        $bootNow = [string]$s['BOOT']
+        if ($s['TOKEN'] -match '^[A-Za-z0-9._-]+$' -and $s['TOKEN'] -ne $PreviousToken -and
+            $s['START'] -match '^[0-9]+$' -and [int64]$s['START'] -gt 0 -and [int64]$s['START'] -le $uptime -and
+            $s['MAX'] -eq '180' -and $s['DBOOT'] -eq $script:ExpectedBoot -and $bootNow -eq $script:ExpectedBoot) {
+            if ($newGeneration -and ($token -ne $s['TOKEN'] -or $start -ne [int64]$s['START'])) { Fail 'session generation changed during startup' }
+            $token = $s['TOKEN']; $start = [int64]$s['START']; $max = [int64]$s['MAX']
+            $newGeneration = $true
+            $script:SessionToken = $token
+        }
+        $line = "t=$([math]::Round(((Get-Date) - $accepted).TotalSeconds, 1)) phase=$phase state=$state token=$token uptime=$uptime start=$start max=$max stopped=$($s['STOPPED']) ready=$($s['READY']) receipt=$($s['RECEIPT']) thermal=$($s['THERMAL']) request=$($s['REQUEST'])"
+        if ($line -ne $last) { Add-Content -LiteralPath $log -Value $line; $last = $line }
+        if ($newGeneration -and $s['THERMAL'] -and $s['TTOKEN'] -eq $token -and $s['TBOOT'] -eq $script:ExpectedBoot) {
+            $phase = 'THERMAL_FAULT'; $phases += $phase
+            $early = if (-not $s['XNUHOST'] -and $s['READY'] -ne 'yes') { 'THERMAL_ABORT_BEFORE_GUEST_START' } else { 'THERMAL_ABORT' }
+            break
+        }
+        if ($newGeneration -and $state -eq 'returned' -and $s['RTOKEN'] -eq $token -and $s['RSTART'] -eq "$start" -and $s['RBOOT'] -eq $script:ExpectedBoot -and $s['RESULT'] -and $s['OUTCOME']) {
+            $phase = 'RETURNED'; $phases += $phase; $early = 'RETURNED'
+            break
+        }
+        if ($newGeneration -and $s['REQUEST'] -match '^(thermal|deadline):') {
+            $phase = 'RETURN_REQUESTED'; $phases += $phase
+            $early = if ($s['REQUEST'] -match '^thermal:' -and -not $s['XNUHOST'] -and $s['READY'] -ne 'yes') { 'THERMAL_ABORT_BEFORE_GUEST_START' } else { 'EARLY_RETURN' }
+            break
+        }
+        if ($state -eq 'failed' -and $newGeneration) { $phase = 'STARTUP_REFUSED'; $phases += $phase; $early = 'STARTUP_REFUSED'; break }
+        if ($newGeneration -and $token -and $start -gt 0 -and $max -gt 0 -and $uptime -ge ($start + $max)) {
+            $phase = 'DEADLINE_EXPIRED'; $phases += $phase; $early = 'DEADLINE_EXPIRED'; break
+        }
+        if ($newGeneration -and $token -and $start -gt 0 -and $max -gt 0 -and $phase -eq 'SWITCH_ACCEPTED') {
+            $phase = 'SESSION_ARMED'; $phases += $phase
+        }
+        if ($newGeneration -and $s['STOPPED'] -eq 'yes' -and $phase -in @('SWITCH_ACCEPTED', 'SESSION_ARMED')) {
+            $phase = 'FRAMEWORK_STOPPED'; $phases += $phase
+        }
+        if ($newGeneration -and $s['XNUHOST'] -and $phase -in @('SWITCH_ACCEPTED', 'SESSION_ARMED', 'FRAMEWORK_STOPPED')) {
+            $phase = 'GUEST_STARTED'; $phases += $phase; $script:GuestStarted = $true
+        }
+        if ($newGeneration -and ($s['READY'] -eq 'yes' -or [int]$s['LOGREADY'] -gt 0) -and $phase -in @('GUEST_STARTED', 'FRAMEWORK_STOPPED', 'SESSION_ARMED', 'SWITCH_ACCEPTED')) {
+            $phase = 'GUEST_READY'; $phases += $phase
+        }
+        if ($phase -eq 'GUEST_READY' -and [int]$s['KMS'] -gt 0) {
+            $phase = 'DISPLAY_PRESENTING'; $phases += $phase
+            break
+        }
+        Start-Sleep -Seconds 1
+    }
+    if ($phase -ne 'DISPLAY_PRESENTING' -and -not $early) { $early = if ($newGeneration) { 'STARTUP_TIMEOUT' } else { 'STALE_GENERATION_NOT_ACCEPTED' } }
+    if ($early) { $script:AttemptClassification = $early }
+    $now = 0
+    try { $now = [int64]((Invoke-Root 'cut -d" " -f1 /proc/uptime').Trim().Split('.')[0]) } catch { }
+    $remaining = if ($start -gt 0 -and $max -gt 0 -and $now -gt 0) { ($start + $max) - $now } else { -1 }
+    $insufficient = ($phase -eq 'DISPLAY_PRESENTING' -and ($remaining -lt ($Warmup + $Measure + 2)))
+    $phases += if ($phase -eq 'DISPLAY_PRESENTING') { 'MEASURING' } else { 'ABORTED' }
+    if ($phase -in @('GUEST_STARTED', 'GUEST_READY', 'DISPLAY_PRESENTING')) { $script:GuestStarted = $true }
+    $text = ($phases -join "`n") + "`n" + "early=$early token=$token remaining_s=$remaining warmup=$Warmup measure=$Measure insufficient=$insufficient`n"
+    Add-Content -LiteralPath $log -Value $text
+    [pscustomobject]@{ Phase = $phase; Phases = $phases; Early = $early; Token = $token; Start = $start; Max = $max; Remaining = $remaining; Insufficient = $insufficient }
+}
+
+# ---------------------------------------------------------------------------------------------------------
 if ($SelfTest) {
     $dir = Join-Path ([IO.Path]::GetTempPath()) ("oneios-selftest-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
