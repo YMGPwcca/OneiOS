@@ -46,6 +46,7 @@ param(
     [switch]$RetryPreflight,
     [switch]$Retry,
     [switch]$Resume,
+    [switch]$AlignRuntimeAddon,
     [switch]$SelfTest,
     [switch]$BundleSelfTest,
     [ValidateRange(60, 180)][int]$DeadlineSeconds = 180,
@@ -589,7 +590,83 @@ function Invoke-ReturnAndVerify {
     Fail 'return: timed out waiting for a complete current-generation receipt and verified Android health; no recovery PASS is claimed'
 }
 
-function Assert-ResumeStage([string]$Token) {
+# A package either has the full upstream boot-addon pair or is a legacy
+# qualification package. A partial pair is never admitted.
+function Get-PackagedRuntimeAddon {
+    $prop = $script:RuntimeManifest.PSObject.Properties['files']
+    if (-not $prop) { return $false }
+    $files = @($prop.Value)
+    $pair = @($files | Where-Object { $_.path -in @('kernel/gpuaddon','kernel/gpuaddon.cdhashes') })
+    if ($pair.Count -eq 0) { return $false }
+    if ($pair.Count -ne 2 -or @($pair | Select-Object -ExpandProperty path -Unique).Count -ne 2) {
+        Fail 'runtime manifest: incomplete boot-addon pair'
+    }
+    if (@($files | Where-Object { $_.path -in @('kernel/24A446/gpuaddon','kernel/24A446/gpuaddon.cdhashes') }).Count) {
+        Fail 'runtime manifest: ambiguous 24A446 boot-addon selection'
+    }
+    foreach ($entry in $pair) {
+        $p = Join-Path $Bundle $entry.path
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { Fail "missing standalone package input $($entry.path)" }
+        if ((Get-FileHash -LiteralPath $p).Hash.ToLowerInvariant() -ne $entry.sha256 -or (Get-Item -LiteralPath $p).Length -ne [int64]$entry.size) {
+            Fail "runtime manifest: standalone $($entry.path) differs from packaged input"
+        }
+    }
+    return $true
+}
+
+function Assert-RuntimeAddon {
+    if (-not (Get-PackagedRuntimeAddon)) { Fail 'the runtime package does not contain the upstream addon pair' }
+    foreach ($name in 'kernel/gpuaddon','kernel/gpuaddon.cdhashes') {
+        $want = (Get-FileHash -LiteralPath (Join-Path $Bundle $name)).Hash.ToLowerInvariant()
+        $got = (Invoke-Root "sha256sum $Stage/runtime/$name | cut -d' ' -f1").Trim()
+        if ($got -ne $want) { Fail "staged runtime addon $name differs from the admitted bundle" }
+    }
+    $r = Invoke-Root "set -e; test ! -e $Stage/runtime/kernel/24A446/gpuaddon; test ! -L $Stage/runtime/kernel/24A446/gpuaddon; test ! -e $Stage/runtime/kernel/24A446/gpuaddon.cdhashes; test ! -L $Stage/runtime/kernel/24A446/gpuaddon.cdhashes; echo DEFAULT_PAIR_OK"
+    if ($r -notmatch 'DEFAULT_PAIR_OK') { Fail 'an unexpected build-specific addon would shadow the packaged pair' }
+}
+
+# Only use the upstream remove operation after the runtime pair has been
+# verified. A hardlink backup retains the old image-side inode for rollback.
+function Enable-RuntimeAddon {
+    Assert-RuntimeAddon
+    if (Test-ActiveSession) { Fail 'cannot align the addon during a session' }
+    $present = (Invoke-Root "if [ -e $Stage/image/kernel.kc.gpuaddon ] || [ -L $Stage/image/kernel.kc.gpuaddon ]; then echo yes; else echo no; fi").Trim()
+    if ($present -eq 'yes') {
+        $backup = "$Stage/rollback/runtime-addon-$([guid]::NewGuid().ToString('N'))"
+        $cmd = @'
+set -e
+umask 077
+S=__STAGE__
+B=__BACKUP__
+test -f "$S/image/kernel.kc.gpuaddon"
+test ! -L "$S/image/kernel.kc.gpuaddon"
+mkdir -p "$S/rollback"
+mkdir "$B"
+chmod 0700 "$B"
+ln "$S/image/kernel.kc.gpuaddon" "$B/kernel.kc.gpuaddon"
+cp -p "$S/image.sha256" "$S/image.ids" "$B/"
+echo BACKED_UP
+'@
+        $bk = Invoke-Root $cmd.Replace('__STAGE__',$Stage).Replace('__BACKUP__',$backup)
+        if ($bk -notmatch 'BACKED_UP') { Fail 'could not preserve the image override and its stage records' }
+        Save-Evidence 'runtime-addon-backup.txt' $backup | Out-Null
+        try {
+            $r = Invoke-OneiosTool @('phone','addon','--remove')
+            Save-Evidence 'runtime-addon-remove.txt' $r.Text | Out-Null
+            $ok = Invoke-Root "set -e; test ! -e $Stage/image/kernel.kc.gpuaddon; test ! -L $Stage/image/kernel.kc.gpuaddon; echo NO_OVERRIDE"
+            if ($ok -notmatch 'NO_OVERRIDE') { Fail 'image-side addon still shadows the runtime pair' }
+        } catch {
+            $restore = Invoke-Root "set -e; if [ ! -e $Stage/image/kernel.kc.gpuaddon ]; then ln $backup/kernel.kc.gpuaddon $Stage/image/kernel.kc.gpuaddon; fi; cp -p $backup/image.sha256 $backup/image.ids $Stage/; sync; echo RESTORED"
+            Save-Evidence 'runtime-addon-restore.txt' $restore | Out-Null
+            throw
+        }
+    } elseif ($present -ne 'no') { Fail "unexpected image override state: $present" }
+    $check = Invoke-OneiosTool @('phone','image-check')
+    Save-Evidence 'runtime-addon-image-check.txt' $check.Text | Out-Null
+    Say 'runtime addon: verified packaged pair; no image-side override; upstream loader selects it'
+}
+
+function Assert-ResumeStage([string]$Token, [switch]$LegacyAddon) {
     if (-not $Token) { Fail '-Resume requires -MigrationToken' }
     if ($Token -notmatch '^[A-Za-z0-9._-]+$') { Fail "MigrationToken is not a safe token: '$Token'" }
     $journalDir = "/data/local/tmp/oneios.migration.$Token"
@@ -627,9 +704,15 @@ function Assert-ResumeStage([string]$Token) {
     $checks = @(
         @{ Remote = "$Stage/image/kernel.kc"; Local = (Join-Path $Bundle 'kernel/kernel.kc'); What = 'kernel.kc' },
         @{ Remote = "$Stage/image/kernel.kc.hashes"; Local = (Join-Path $Bundle 'kernel/kernel.kc.hashes'); What = 'kernel.kc.hashes' },
-        @{ Remote = "$Stage/image/kernel.kc.gpuaddon"; Local = (Join-Path $Bundle 'kernel/gpuaddon'); What = 'Metal add-on' },
         @{ Remote = "$Stage/kb/kernelcache.macho"; Local = (Join-Path $Bundle 'kb/kernelcache.macho'); What = 'Apple kernelcache' }
     )
+    if ($LegacyAddon -or -not (Get-PackagedRuntimeAddon)) {
+        $checks += @{ Remote = "$Stage/image/kernel.kc.gpuaddon"; Local = (Join-Path $Bundle 'kernel/gpuaddon'); What = 'legacy Metal add-on' }
+    } else {
+        Assert-RuntimeAddon
+        $override = Invoke-Root "set -e; test ! -e $Stage/image/kernel.kc.gpuaddon; test ! -L $Stage/image/kernel.kc.gpuaddon; echo NO_OVERRIDE"
+        if ($override -notmatch 'NO_OVERRIDE') { Fail 'resume: remove the shadowing image override through -AlignRuntimeAddon first' }
+    }
     foreach ($c in $checks) {
         $want = (Get-FileHash -LiteralPath $c.Local -Algorithm SHA256).Hash.ToLowerInvariant()
         $got = (Invoke-Root "sha256sum $($c.Remote) 2>/dev/null | cut -d' ' -f1").Trim().ToLowerInvariant()
@@ -644,7 +727,7 @@ function Assert-ResumeStage([string]$Token) {
     $pre = Invoke-Root "ONEIOS_ACK_EXPERIMENTAL=1 sh $Stage/oneios_switch.sh --check"
     Save-Evidence 'resume-root-preflight.txt' $pre | Out-Null
     if ($pre -notmatch 'PREFLIGHT OK') { Fail "resume: upstream root preflight refused: $pre" }
-    Say "resume: migration $Token, runtime/kernel/Metal/kernelcache/image and data receipt verified; no migration, image copy, add-on or kernel update"
+    Say "resume: migration $Token, runtime/kernel/Metal/kernelcache/image and data receipt verified"
 }
 
 function Install-SessionScripts {
@@ -702,6 +785,10 @@ echo "@@OK session scripts"
 }
 
 function Install-GpuAddon([string]$RuntimeDir) {
+    if (Get-PackagedRuntimeAddon) {
+        Enable-RuntimeAddon
+        return
+    }
     $addon = "$RuntimeDir/kernel/gpuaddon"
     $hashes = "$addon.cdhashes"
     & wsl.exe -d $WslDistro -- test -f $addon 2>$null
@@ -1144,6 +1231,9 @@ if ($BundleSelfTest) {
 }
 
 if (-not $Bundle -or -not $Serial) { Fail '-Bundle and -Serial are required (or use -SelfTest)' }
+if ($AlignRuntimeAddon -and (-not $Resume -or -not $Execute -or $RollbackOnly -or $Retry -or $RetryPreflight -or $AdbPath)) {
+    Fail '-AlignRuntimeAddon requires -Resume -Execute with the real ADB transport, and performs no switch'
+}
 
 if ($AdbPath) {
     $script:Adb = $AdbPath
@@ -1264,6 +1354,42 @@ try {
     }
     else {
         if ($Resume) {
+            if ($AlignRuntimeAddon) {
+                if (-not (Get-PackagedRuntimeAddon)) { Fail 'alignment requires a repacked upstream runtime bundle' }
+                Assert-ResumeStage $MigrationToken -LegacyAddon
+                # The current observed sidecar is preserved byte for byte.
+                $before = (Invoke-Root "sha256sum $Stage/image/kernel.kc.trustcache | cut -d' ' -f1").Trim()
+                if ($before -notmatch '^[0-9a-f]{64}$') { Fail 'cannot identify the existing trustcache' }
+                $runtimeDir = ConvertTo-WslPath (Join-Path (Split-Path -Parent $Bundle) 'runtime')
+                $manifestLocal = Join-Path (Split-Path -Parent $Bundle) 'runtime/runtime.json'
+                if ((Get-FileHash -LiteralPath $manifestLocal).Hash -ne (Get-FileHash -LiteralPath $b.RuntimeJson).Hash) {
+                    Fail 'alignment: prepared runtime directory does not match the package manifest'
+                }
+                # Verify all prepared files before invoking the normal upstream
+                # stage runtime API. No runtime-asis and no image/Data copy.
+                $total = 0L
+                foreach ($f in $b.Manifest.files) {
+                    $fp = Join-Path (Split-Path -Parent $Bundle) "runtime/$($f.path)"
+                    if ((Get-FileHash -LiteralPath $fp).Hash.ToLowerInvariant() -ne $f.sha256 -or (Get-Item -LiteralPath $fp).Length -ne [int64]$f.size) {
+                        Fail "alignment: prepared runtime file differs: $($f.path)"
+                    }
+                    $total += [int64]$f.size
+                }
+                $free = (Invoke-Root "df -Pk $Stage | tail -n 1 | awk '{print `$4}'").Trim()
+                if ($free -notmatch '^[0-9]+$' -or [int64]$free -lt ([math]::Ceiling(3 * $total / 1024) + 262144)) {
+                    Fail "alignment: insufficient space for upstream runtime staging (free $free KiB, runtime $total bytes)"
+                }
+                $st = Invoke-OneiosTool @('phone','stage','runtime',$runtimeDir) -TimeoutSeconds 600
+                Save-Evidence 'runtime-addon-stage.txt' $st.Text | Out-Null
+                if ($st.Text -notmatch '@@OK finish runtime') { Fail 'runtime stage did not publish its finish receipt' }
+                Enable-RuntimeAddon
+                $after = (Invoke-Root "sha256sum $Stage/image/kernel.kc.trustcache | cut -d' ' -f1").Trim()
+                if ($after -ne $before) { Fail 'alignment: kernel trustcache changed unexpectedly' }
+                Assert-ResumeStage $MigrationToken
+                Save-Evidence 'runtime-addon-alignment.txt' "RUNTIME_ADDON_ALIGNMENT=PASS`nTRUSTCACHE_UNCHANGED=$after`nMIGRATION=NONE`nDATA_REARM=NONE`nSWITCH=NONE" | Out-Null
+                Say 'RUNTIME_ADDON_ALIGNMENT=PASS; no switch was requested'
+                exit 0
+            }
             Assert-ResumeStage $MigrationToken
             $script:MigrationToken = $MigrationToken
             Install-SessionScripts
