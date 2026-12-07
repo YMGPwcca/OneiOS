@@ -985,22 +985,68 @@ function Show-Summary([string]$Result) {
     Say 'summary copied to the Windows clipboard'
 }
 
-function Measure-Log([string]$Path, [int]$StartLine = -1, [int]$EndLine = -1) {
+# Snapshot complete lines on the device, before the expensive log transfer.
+# The marker records the log's inode and the session/boot identity.
+function Get-MeasurementMark {
+    $cmd = @'
+set -e
+S=__STAGE__
+L="$S/session/xnuhost.log"
+test "$(cat "$S/control/state")" = running
+test -f "$L"
+test ! -L "$L"
+# phone log chooses the newer of the OneOS and Treble paths. Refuse a
+# competing path instead of applying these line markers to another log.
+if [ -e "$S/logs/xnuhost.log" ] || [ -L "$S/logs/xnuhost.log" ]; then
+    test ! -L "$S/logs/xnuhost.log"
+    test "$(stat -c %Y "$S/logs/xnuhost.log")" -le "$(stat -c %Y "$L")"
+fi
+printf 'BOOT=%s\n' "$(cat /proc/sys/kernel/random/boot_id)"
+printf 'TOKEN=%s\n' "$(sed -n 's/^token=//p' "$S/control/deadline")"
+printf 'INODE=%s\n' "$(stat -c '%d:%i' "$L")"
+printf 'LINES=%s\n' "$(wc -l < "$L" | tr -d '[:space:]')"
+printf 'UPTIME=%s\n' "$(cut -d' ' -f1 /proc/uptime)"
+'@
+    $raw = Invoke-Root $cmd.Replace('__STAGE__',$Stage) 5
+    $f = @{}
+    foreach ($line in ($raw -split '\n')) {
+        if ($line -match '^([A-Z]+)=(.*)$') { $f[$Matches[1]] = $Matches[2].Trim() }
+    }
+    if ($f['BOOT'] -ne $script:ExpectedBoot -or $f['TOKEN'] -ne $script:SessionToken -or
+        $f['INODE'] -notmatch '^[0-9]+:[0-9]+$' -or $f['LINES'] -notmatch '^[0-9]+$' -or
+        $f['UPTIME'] -notmatch '^[0-9]+(?:\.[0-9]+)?$') {
+        Fail "invalid measurement mark: $raw"
+    }
+    [pscustomobject]@{
+        Boot = $f['BOOT']; Token = $f['TOKEN']; Inode = $f['INODE']
+        Lines = [int]$f['LINES']
+        Uptime = [double]::Parse($f['UPTIME'], [Globalization.CultureInfo]::InvariantCulture)
+    }
+}
+
+function Measure-Log([string]$Path, [int]$StartLine = -1, [int]$EndLine = -1, [double]$WallSeconds = 0) {
     $all = @(Get-Content -LiteralPath $Path -ErrorAction Stop)
     if ($StartLine -ge 0) {
-        if ($EndLine -le $StartLine -or $EndLine -gt $all.Count) { Fail "measurement interval [$StartLine,$EndLine) is outside the log's $($all.Count) lines" }
-        $lines = @($all[$StartLine..($EndLine - 1)])
-        # The first display/frame line after the marker covers part of the pre-marker time: drop it.
-        if ($lines.Count -gt 1) { $lines = @($lines[1..($lines.Count - 1)]) } else { $lines = @() }
+        if ($EndLine -lt $StartLine -or $EndLine -gt $all.Count) { Fail "measurement interval [$StartLine,$EndLine) is outside the log's $($all.Count) lines" }
+        $lines = if ($EndLine -gt $StartLine) { @($all[$StartLine..($EndLine - 1)]) } else { @() }
     }
     else { $lines = $all }
-    $kms = [regex]::Matches(($lines -join "`n"), 'display: 10 s: KMS (\d+) queued, (\d+) committed, (\d+) completed, (\d+) replaced before completion, (\d+) stale, (\d+) duplicate events, (\d+) failed fences,[^\n]*?over ([0-9.]+) s')
-    $guest = [regex]::Matches(($lines -join "`n"), 'frame: 10 s: (\d+) guest frames \(([0-9.]+)/s\)')
+    $kr = 'display: 10 s: KMS (\d+) queued, (\d+) committed, (\d+) completed, (\d+) replaced before completion, (\d+) stale, (\d+) duplicate events, (\d+) failed fences,[^\n]*?over ([0-9.]+) s[^\n]*'
+    $gr = 'frame: 10 s: (\d+) guest frames \(([0-9.]+)/s\)'
+    $k = @([regex]::Matches(($lines -join "`n"), $kr))
+    $g = @([regex]::Matches(($lines -join "`n"), $gr))
+    # Each stream has its own reporting boundaries. The first row of each
+    # may include activity before the mark, regardless of intervening logs.
+    if ($StartLine -ge 0) {
+        $k = @($k | Select-Object -Skip 1)
+        $g = @($g | Select-Object -Skip 1)
+    }
     $n = if ($StartLine -ge 0) { [math]::Max(1, [math]::Floor($MeasureSeconds / 10) - 1) } else { [math]::Max(1, [math]::Floor($MeasureSeconds / 10)) }
-    $k = @($kms)
-    $g = @($guest)
     $queued = 0; $committed = 0; $completed = 0; $replaced = 0; $stale = 0; $duplicate = 0; $fenceErrors = 0; $seconds = 0.0
+    $validRows = $true
     foreach ($m in $k) {
+        $dt = [double]::Parse($m.Groups[8].Value, [Globalization.CultureInfo]::InvariantCulture)
+        if ($dt -le 0) { $validRows = $false }
         $queued += [int]$m.Groups[1].Value
         $committed += [int]$m.Groups[2].Value
         $completed += [int]$m.Groups[3].Value
@@ -1008,16 +1054,34 @@ function Measure-Log([string]$Path, [int]$StartLine = -1, [int]$EndLine = -1) {
         $stale += [int]$m.Groups[5].Value
         $duplicate += [int]$m.Groups[6].Value
         $fenceErrors += [int]$m.Groups[7].Value
-        $seconds += [double]::Parse($m.Groups[8].Value, [Globalization.CultureInfo]::InvariantCulture)
+        $seconds += $dt
     }
-    $gFrames = 0
-    foreach ($m in $g) { $gFrames += [int]$m.Groups[1].Value }
-    if ($seconds -le 0) { $seconds = 1 }
-    $sufficient = $k.Count -ge [math]::Max(1, [math]::Ceiling($n * 0.8))
-    $arr = @($lines)
+    # Guest frame windows need not coincide with KMS windows. Estimate their
+    # own durations using the rate already emitted by xnuhost, not KMS time.
+    $gFrames = 0; $gSeconds = 0.0; $validGuest = $true
+    foreach ($m in $g) {
+        $frames = [int]$m.Groups[1].Value
+        $rate = [double]::Parse($m.Groups[2].Value, [Globalization.CultureInfo]::InvariantCulture)
+        $gFrames += $frames
+        if ($rate -gt 0) { $gSeconds += $frames / $rate } else { $validGuest = $false }
+    }
+    $boundOk = $validRows -and $seconds -gt 0
+    $coverage = $null
+    if ($StartLine -ge 0 -and $WallSeconds -gt 0) {
+        $coverage = [math]::Round($seconds / $WallSeconds, 3)
+        # The device prints durations rounded to tenths. Allow only a small
+        # accumulated rounding tolerance, not extra seconds of log transfer.
+        $boundOk = $boundOk -and $seconds -le ($WallSeconds + 0.1 * $k.Count + 0.25)
+        $validGuest = $validGuest -and $gSeconds -le ($WallSeconds + 0.2 * $g.Count + 0.5)
+    }
+    $sufficient = $boundOk -and $k.Count -ge [math]::Max(1, [math]::Ceiling($n * 0.8))
+    if ($StartLine -ge 0) {
+        $sufficient = $sufficient -and $WallSeconds -gt 0 -and $coverage -ge 0.8 -and
+            $WallSeconds -ge ($MeasureSeconds - 0.5) -and $WallSeconds -le ($MeasureSeconds + 2)
+    }
     $p50 = $null; $p95 = $null; $p99 = $null
-    for ($i = $arr.Count - 1; $i -ge 0; $i--) {
-        if ($arr[$i] -match 'interval p50/p95/p99 ([0-9.]+)/([0-9.]+)/([0-9.]+) ms') {
+    for ($i = $k.Count - 1; $i -ge 0; $i--) {
+        if ($k[$i].Value -match 'interval p50/p95/p99 ([0-9.]+)/([0-9.]+)/([0-9.]+) ms') {
             $p50 = [double]$Matches[1]; $p95 = [double]$Matches[2]; $p99 = [double]$Matches[3]
             break
         }
@@ -1028,6 +1092,9 @@ function Measure-Log([string]$Path, [int]$StartLine = -1, [int]$EndLine = -1) {
         Sufficient = $sufficient
         IntervalStartLine = $StartLine
         IntervalEndLine = $EndLine
+        WallSeconds = if ($WallSeconds -gt 0) { [math]::Round($WallSeconds, 3) } else { $null }
+        Coverage = $coverage
+        BoundsValid = $boundOk
         Seconds = [math]::Round($seconds, 1)
         Queued = $queued
         Committed = $committed
@@ -1036,138 +1103,20 @@ function Measure-Log([string]$Path, [int]$StartLine = -1, [int]$EndLine = -1) {
         StaleEvents = $stale
         DuplicateEvents = $duplicate
         FailedFences = $fenceErrors
-        CompletedFps = [math]::Round($completed / $seconds, 2)
-        QueuedFps = [math]::Round($queued / $seconds, 2)
-        CommittedFps = [math]::Round($committed / $seconds, 2)
+        CompletedFps = if ($boundOk) { [math]::Round($completed / $seconds, 2) } else { $null }
+        QueuedFps = if ($boundOk) { [math]::Round($queued / $seconds, 2) } else { $null }
+        CommittedFps = if ($boundOk) { [math]::Round($committed / $seconds, 2) } else { $null }
         CompletionP50Ms = $p50
         CompletionP95Ms = $p95
         CompletionP99Ms = $p99
+        IntervalPercentilesScope = 'last selected KMS reporting row; not aggregate or flip latency'
         GuestFrames = $gFrames
-        GuestFps = [math]::Round($gFrames / $seconds, 2)
+        GuestSecondsEstimate = [math]::Round($gSeconds, 2)
+        GuestFps = if ($validGuest -and $gSeconds -gt 0) { [math]::Round($gFrames / $gSeconds, 2) } else { $null }
         LastKms = if ($k.Count) { ($k[-1].Value) } else { '' }
     }
 }
 
-function Get-SessionSnapshot {
-    $cmd = @'
-S=__STAGE__
-printf 'STATE='; cat "$S/control/state" 2>/dev/null; echo
-printf 'TOKEN='; sed -n 's/^token=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
-printf 'KEYS='; cat "$S/control/keys/session" 2>/dev/null; echo
-printf 'START='; sed -n 's/^start=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
-printf 'DBOOT='; sed -n 's/^boot=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
-printf 'MAX='; sed -n 's/^max=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
-printf 'BOOT='; cat /proc/sys/kernel/random/boot_id 2>/dev/null; echo
-printf 'UPTIME='; cut -d' ' -f1 /proc/uptime 2>/dev/null; echo
-printf 'STOPPED='; if [ -e "$S/control/stopped" ]; then echo yes; else echo no; fi
-printf 'XNUHOST='; cat "$S/control/xnuhost.pid" 2>/dev/null; echo
-printf 'READY='; if [ -e "$S/session/ready" ]; then echo yes; else echo no; fi
-printf 'RECEIPT='; if [ -e "$S/control/deadline.receipt" ]; then echo yes; else echo no; fi
-printf 'REASON='; sed -n 's/^reason=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
-printf 'RESULT='; sed -n 's/^result=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
-printf 'OUTCOME='; sed -n 's/^outcome=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
-printf 'RTOKEN='; sed -n 's/^token=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
-printf 'RSTART='; sed -n 's/^start=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
-printf 'RBOOT='; sed -n 's/^boot=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
-printf 'THERMAL='; sed -n 's/^reason=//p' "$S/control/thermal.fault" 2>/dev/null | head -n 1; echo
-printf 'THERMAL_DETAIL='; sed -n 's/^detail=//p' "$S/control/thermal.fault" 2>/dev/null | head -n 1; echo
-printf 'TTOKEN='; sed -n 's/^token=//p' "$S/control/thermal.fault" 2>/dev/null | head -n 1; echo
-printf 'TBOOT='; sed -n 's/^boot=//p' "$S/control/thermal.fault" 2>/dev/null | head -n 1; echo
-printf 'REQUEST='; head -c 200 "$S/session/return.request" 2>/dev/null | tr '\n' ' '; echo
-printf 'LOGREADY='; tail -c 8192 "$S/session/xnuhost.log" 2>/dev/null | grep -c 'guest ready: first frame'; echo
-printf 'KMS='; tail -c 65536 "$S/session/xnuhost.log" 2>/dev/null | sed -n 's/.*KMS [0-9][0-9]* queued, [0-9][0-9]* committed, \([0-9][0-9]*\) completed.*/\1/p' | tail -n 1; echo
-printf 'DISPLAYLOG='; grep -c -e 'first frame posted' -e 'layer up' "$S/control/display.log" 2>/dev/null; echo
-printf 'DISPLAYPID='; cat "$S/control/display.pid" 2>/dev/null; echo
-'@
-    $text = Invoke-Root $cmd.Replace('__STAGE__', $Stage)
-    $kv = @{}
-    foreach ($line in ($text -split "`n")) {
-        if ($line -match '^([A-Z_]+)=(.*)$') { $kv[$Matches[1]] = $Matches[2] }
-    }
-    $kv
-}
-
-function Wait-SessionStartup([int]$Warmup, [int]$Measure, [bool]$DisplayDrm, [string]$PreviousToken, [long]$PreviousStart) {
-    $phases = @('SWITCH_ACCEPTED')
-    $phase = 'SWITCH_ACCEPTED'
-    $accepted = Get-Date
-    $token = ''
-    $start = 0
-    $max = 0
-    $early = ''
-    $last = ''
-    $newGeneration = $false
-    $log = Join-Path $script:Evidence 'lifecycle.txt'
-    while (((Get-Date) - $accepted).TotalSeconds -lt 90) {
-        try { $s = Get-SessionSnapshot } catch {
-            Add-Content -LiteralPath $log -Value "t=$([math]::Round(((Get-Date) - $accepted).TotalSeconds, 1)) snapshot_error=$($_.Exception.Message)"
-            Start-Sleep -Seconds 1
-            continue
-        }
-        $state = [string]$s['STATE']
-        $uptime = 0
-        if ($s['UPTIME'] -match '^[0-9]+') { $uptime = [int64]$Matches[0] }
-        $bootNow = [string]$s['BOOT']
-        if ($s['TOKEN'] -match '^[A-Za-z0-9._-]+$' -and $s['TOKEN'] -ne $PreviousToken -and
-            $s['START'] -match '^[0-9]+$' -and [int64]$s['START'] -gt 0 -and [int64]$s['START'] -le $uptime -and
-            $s['MAX'] -eq '180' -and $s['DBOOT'] -eq $script:ExpectedBoot -and $bootNow -eq $script:ExpectedBoot) {
-            if ($newGeneration -and ($token -ne $s['TOKEN'] -or $start -ne [int64]$s['START'])) { Fail 'session generation changed during startup' }
-            $token = $s['TOKEN']; $start = [int64]$s['START']; $max = [int64]$s['MAX']
-            $newGeneration = $true
-            $script:SessionToken = $token
-        }
-        $line = "t=$([math]::Round(((Get-Date) - $accepted).TotalSeconds, 1)) phase=$phase state=$state token=$token uptime=$uptime start=$start max=$max stopped=$($s['STOPPED']) ready=$($s['READY']) receipt=$($s['RECEIPT']) thermal=$($s['THERMAL']) request=$($s['REQUEST'])"
-        if ($line -ne $last) { Add-Content -LiteralPath $log -Value $line; $last = $line }
-        if ($newGeneration -and $s['THERMAL'] -and $s['TTOKEN'] -eq $token -and $s['TBOOT'] -eq $script:ExpectedBoot) {
-            $phase = 'THERMAL_FAULT'; $phases += $phase
-            $early = if (-not $s['XNUHOST'] -and $s['READY'] -ne 'yes') { 'THERMAL_ABORT_BEFORE_GUEST_START' } else { 'THERMAL_ABORT' }
-            break
-        }
-        if ($newGeneration -and $state -eq 'returned' -and $s['RTOKEN'] -eq $token -and $s['RSTART'] -eq "$start" -and $s['RBOOT'] -eq $script:ExpectedBoot -and $s['RESULT'] -and $s['OUTCOME']) {
-            $phase = 'RETURNED'; $phases += $phase; $early = 'RETURNED'
-            break
-        }
-        if ($newGeneration -and $s['REQUEST'] -match '^(thermal|deadline):') {
-            $phase = 'RETURN_REQUESTED'; $phases += $phase
-            $early = if ($s['REQUEST'] -match '^thermal:' -and -not $s['XNUHOST'] -and $s['READY'] -ne 'yes') { 'THERMAL_ABORT_BEFORE_GUEST_START' } else { 'EARLY_RETURN' }
-            break
-        }
-        if ($state -eq 'failed' -and $newGeneration) { $phase = 'STARTUP_REFUSED'; $phases += $phase; $early = 'STARTUP_REFUSED'; break }
-        if ($newGeneration -and $token -and $start -gt 0 -and $max -gt 0 -and $uptime -ge ($start + $max)) {
-            $phase = 'DEADLINE_EXPIRED'; $phases += $phase; $early = 'DEADLINE_EXPIRED'; break
-        }
-        if ($newGeneration -and $token -and $start -gt 0 -and $max -gt 0 -and $phase -eq 'SWITCH_ACCEPTED') {
-            $phase = 'SESSION_ARMED'; $phases += $phase
-        }
-        if ($newGeneration -and $s['STOPPED'] -eq 'yes' -and $phase -in @('SWITCH_ACCEPTED', 'SESSION_ARMED')) {
-            $phase = 'FRAMEWORK_STOPPED'; $phases += $phase
-        }
-        if ($newGeneration -and $s['XNUHOST'] -and $phase -in @('SWITCH_ACCEPTED', 'SESSION_ARMED', 'FRAMEWORK_STOPPED')) {
-            $phase = 'GUEST_STARTED'; $phases += $phase; $script:GuestStarted = $true
-        }
-        if ($newGeneration -and ($s['READY'] -eq 'yes' -or [int]$s['LOGREADY'] -gt 0) -and $phase -in @('GUEST_STARTED', 'FRAMEWORK_STOPPED', 'SESSION_ARMED', 'SWITCH_ACCEPTED')) {
-            $phase = 'GUEST_READY'; $phases += $phase
-        }
-        if ($phase -eq 'GUEST_READY' -and [int]$s['KMS'] -gt 0) {
-            $phase = 'DISPLAY_PRESENTING'; $phases += $phase
-            break
-        }
-        Start-Sleep -Seconds 1
-    }
-    if ($phase -ne 'DISPLAY_PRESENTING' -and -not $early) { $early = if ($newGeneration) { 'STARTUP_TIMEOUT' } else { 'STALE_GENERATION_NOT_ACCEPTED' } }
-    if ($early) { $script:AttemptClassification = $early }
-    $now = 0
-    try { $now = [int64]((Invoke-Root 'cut -d" " -f1 /proc/uptime').Trim().Split('.')[0]) } catch { }
-    $remaining = if ($start -gt 0 -and $max -gt 0 -and $now -gt 0) { ($start + $max) - $now } else { -1 }
-    $insufficient = ($phase -eq 'DISPLAY_PRESENTING' -and ($remaining -lt ($Warmup + $Measure + 2)))
-    $phases += if ($phase -eq 'DISPLAY_PRESENTING') { 'MEASURING' } else { 'ABORTED' }
-    if ($phase -in @('GUEST_STARTED', 'GUEST_READY', 'DISPLAY_PRESENTING')) { $script:GuestStarted = $true }
-    $text = ($phases -join "`n") + "`n" + "early=$early token=$token remaining_s=$remaining warmup=$Warmup measure=$Measure insufficient=$insufficient`n"
-    Add-Content -LiteralPath $log -Value $text
-    [pscustomobject]@{ Phase = $phase; Phases = $phases; Early = $early; Token = $token; Start = $start; Max = $max; Remaining = $remaining; Insufficient = $insufficient }
-}
-
-# ---------------------------------------------------------------------------------------------------------
 if ($SelfTest) {
     $dir = Join-Path ([IO.Path]::GetTempPath()) ("oneios-selftest-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -1184,10 +1133,20 @@ if ($SelfTest) {
         $m.CompletionP99Ms -lt 8.8) {
         Fail "self-test: measure $($m | ConvertTo-Json -Compress)"
     }
-    $mi = Measure-Log $log 0 4
-    if ($mi.Windows -ne 1 -or $mi.Completed -ne 600) {
+    $mi = Measure-Log $log 0 4 20
+    if ($mi.Windows -ne 1 -or $mi.Completed -ne 600 -or $mi.Sufficient -or $mi.Coverage -ne 0.5 -or $mi.GuestFrames -ne 300 -or $mi.GuestFps -ne 30) {
         Fail "self-test: marked interval did not select exactly the post-marker window: $($mi | ConvertTo-Json -Compress)"
     }
+    # Physical regression: intervening unrelated rows must not cause the
+    # first KMS window to count, and rows after the end marker are excluded.
+    $kmsLine = 'display: 10 s: KMS 600 queued, 600 committed, 600 completed, 0 replaced before completion, 0 stale, 0 duplicate events, 0 failed fences, 0 copies waited for a buffer, 0 late (> 50 ms), 0 flipped later over 10.0 s; by atomic; interval p50/p95/p99 16.7/17.0/18.0 ms'
+    @('pre', 'unrelated', $kmsLine, 'frame: 10 s: 300 guest frames (30.0/s)', $kmsLine, 'frame: 10 s: 300 guest frames (30.0/s)', $kmsLine, $kmsLine) | Set-Content -LiteralPath $log
+    $bounded = Measure-Log $log 1 6 20
+    if ($bounded.Windows -ne 1 -or $bounded.Completed -ne 600 -or $bounded.CompletedFps -ne 60 -or $bounded.Sufficient -or $bounded.GuestFrames -ne 300) { Fail 'self-test: marker selected a boundary or post-window row' }
+    $excess = Measure-Log $log 1 8 20
+    if ($excess.BoundsValid -or $excess.Sufficient -or $null -ne $excess.CompletedFps) { Fail 'self-test: over-duration telemetry accepted' }
+    $empty = Measure-Log $log 1 1 20
+    if ($empty.Sufficient -or $empty.Seconds -ne 0 -or $null -ne $empty.CompletedFps) { Fail 'self-test: no telemetry treated as zero FPS' }
     Set-Content -LiteralPath $log -Value 'display: 10 s: KMS 600 queued, 600 committed, 0 completed, 0 replaced before completion, 0 stale, 0 duplicate events, 5 failed fences, 0 copies waited for a buffer, 0 late (> 50 ms), 0 flipped later over 10.0 s; by atomic'
     $z = Measure-Log $log
     if ($z.Completed -ne 0 -or $z.CompletedFps -ne 0 -or $z.Queued -ne 600 -or $z.FailedFences -ne 5) {
@@ -1477,24 +1436,29 @@ try {
         Start-Sleep -Seconds $WarmupSeconds
         $cpu = Invoke-OneiosTool @('phone', 'cpu', '--trace', '5', '--out', (ConvertTo-WslPath (Join-Path $script:Evidence 'cpu.txt'))) -AllowFail
         Save-Evidence 'cpu-tool.txt' $cpu.Text | Out-Null
-        $preLog = Join-Path $script:Evidence 'xnuhost-pre.log'
-        $pre = Invoke-OneiosTool @('phone', 'log', '--save', (ConvertTo-WslPath $preLog))
-        Save-Evidence 'log-marker-start.txt' $pre.Text | Out-Null
-        if (-not (Test-Path -LiteralPath $preLog)) { Fail 'the pre-measurement log snapshot is missing' }
-        $startLines = @(Get-Content -LiteralPath $preLog).Count
+        $begin = Get-MeasurementMark
+        $begin | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:Evidence 'log-marker-start.json') -Encoding utf8
+        $startLines = $begin.Lines
         Say "MEASUREMENT WINDOW START ($(Get-Date -Format o)): $MeasureSeconds s of $workload (log line $startLines)"
         Start-Sleep -Seconds $MeasureSeconds
+        $finish = Get-MeasurementMark
         Say "MEASUREMENT WINDOW END ($(Get-Date -Format o))"
+        if ($finish.Inode -ne $begin.Inode -or $finish.Lines -lt $begin.Lines -or $finish.Uptime -le $begin.Uptime) {
+            Fail 'measurement log changed identity or went backwards'
+        }
+        $finish | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:Evidence 'log-marker-end.json') -Encoding utf8
         Add-Content -LiteralPath (Join-Path $script:Evidence 'workload.txt') -Value "end=$(Get-Date -Format o)"
         $logPath = Join-Path $script:Evidence 'xnuhost.log'
         $log = Invoke-OneiosTool @('phone', 'log', '--save', (ConvertTo-WslPath $logPath))
         Save-Evidence 'log-save.txt' $log.Text | Out-Null
         if ($Swipes) { Stop-Swipes }
 
-        $sum = Invoke-OneiosTool @('phone', 'sums') -AllowFail
-        Save-Evidence 'sums.txt' $sum.Text | Out-Null
-        $endLines = @(Get-Content -LiteralPath $logPath).Count
-        $m = Measure-Log $logPath $startLines $endLines
+        # phone sums intentionally refuses an active session. Do not spend
+        # the bounded interactive session on an unavailable operation.
+        $afterCopy = Get-MeasurementMark
+        if ($afterCopy.Inode -ne $finish.Inode -or $afterCopy.Lines -lt $finish.Lines) { Fail 'measurement log was replaced or truncated during collection' }
+        $endLines = $finish.Lines
+        $m = Measure-Log $logPath $startLines $endLines ($finish.Uptime - $begin.Uptime)
         $bootNow = 'unknown'; $sessionToken = 'unknown'
         try { $bootNow = (Invoke-Root 'cat /proc/sys/kernel/random/boot_id').Trim() } catch { }
         try { $sessionToken = (Invoke-Root "sed -n 's/^token=//p' $Stage/control/deadline | head -n 1").Trim() } catch { }
@@ -1506,13 +1470,13 @@ try {
         $m | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:Evidence 'measure.json') -Encoding utf8
         if (-not $m.BootMatched) { Fail "measure: boot id '$($m.BootId)' does not match the pre-session boot '$($device.BootId)'; the measurement is not bound to this session" }
         if ($sessionToken -ne $script:SessionToken) { Fail "measure: the deadline token '$sessionToken' does not match the session token '$($script:SessionToken)'" }
-        Say ("measure: {0} queued, {1} committed, {2} completed over {3} s = {4} completed FPS; replaced {5}, stale {6}, duplicate {7}, failed fences {8}; completion p50/p95/p99 {9}/{10}/{11} ms; guest {12} frames = {13} FPS" -f `
+        Say ("measure: {0} queued, {1} committed, {2} completed over {3} s = {4} completed FPS; replaced {5}, stale {6}, duplicate {7}, failed fences {8}; last-window interval p50/p95/p99 {9}/{10}/{11} ms; guest {12} frames = {13} FPS" -f `
                 $m.Queued, $m.Committed, $m.Completed, $m.Seconds, $m.CompletedFps, $m.Replaced, $m.StaleEvents, $m.DuplicateEvents, $m.FailedFences,
                 $m.CompletionP50Ms, $m.CompletionP95Ms, $m.CompletionP99Ms, $m.GuestFrames, $m.GuestFps)
         if (-not $m.Sufficient) {
-            Say ("measure: only {0} of {1} expected 10 s windows ({2} s); not sustained evidence" -f $m.Windows, $m.ExpectedWindows, $m.Seconds)
+            Say ("measure: {0}/{1} expected windows, {2}/{3} s coverage={4}, bounds_valid={5}; not sustained evidence" -f $m.Windows, $m.ExpectedWindows, $m.Seconds, $m.WallSeconds, $m.Coverage, $m.BoundsValid)
         }
-        elseif ($m.CompletedFps -lt 55) {
+        elseif ($m.CompletedFps -lt 58) {
             Say 'measure: below the 58-60 target; this is a result, not a reason to extend the session'
         }
     }

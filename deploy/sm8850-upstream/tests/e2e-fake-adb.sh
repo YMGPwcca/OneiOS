@@ -56,6 +56,22 @@ if [ "$verb" = shell ]; then
             cmd=$(printf '%s' "$b64" | base64 -d) || exit 2
             ;;
     esac
+    # Model a live reporting stream between the two production marker reads.
+    # The real phone appends these independently of a host log transfer.
+    case "$cmd" in
+        *'LINES=%s\n'*'UPTIME=%s\n'*)
+            S="$DEV/data/local/tmp/oneios"
+            tok=$(sed -n 's/^token=//p' "$S/control/deadline")
+            prev=$(cat /tmp/oneios-e2e/measurement-mark 2>/dev/null)
+            if [ "$prev" = "$tok" ]; then
+                printf '%s.done\n' "$tok" > /tmp/oneios-e2e/measurement-mark
+                for i in 1 2; do
+                    printf 'display: 10 s: KMS 600 queued, 600 committed, 600 completed, 0 replaced before completion, 0 stale, 0 duplicate events, 0 failed fences, 0 copies waited for a buffer, 0 late (> 50 ms), 0 flipped later over 10.0 s; by atomic; interval p50/p95/p99 16.7/17.0/18.0 ms\n' >> "$S/session/xnuhost.log"
+                done
+            elif [ "$prev" != "$tok.done" ]; then
+                printf '%s\n' "$tok" > /tmp/oneios-e2e/measurement-mark
+            fi ;;
+    esac
     # The two upstream root operations that would require a real Android root tool are modeled here. Everything
     # else (migration, installer, hashes) executes the production shell script in the fake /data.
     case "$cmd" in
