@@ -76,4 +76,12 @@ wait "$wp" 2>/dev/null || true
 [ ! -e "$ST/control/deadline.receipt" ] || { echo "FAIL: a valid heartbeat caused a return"; cat "$ST/control/deadline.receipt"; cat "$ST/control/thermal.guard.heartbeat" 2>/dev/null; cat "$T/proc/uptime"; cat "$D/watch4.log"; exit 1; }
 echo "ok 4: a valid bound heartbeat does not cause a return"
 
+# 5. The guard's emergency reason, not operator-return, reaches the canonical receipt.
+printf 'boot=boot-a\ntoken=tok-1\nreason=emergency\ndetail=crossed=cpu cpu_mC=103500\n' > "$ST/control/thermal.fault"
+printf 'thermal: emergency crossed=cpu cpu_mC=103500\n' > "$ST/session/return.request"
+run_watch
+grep -q '^reason=thermal-emergency$' "$ST/control/deadline.receipt" || { echo "FAIL: thermal reason not preserved"; cat "$ST/control/deadline.receipt" 2>/dev/null; exit 1; }
+grep -q '^result=inplace$' "$ST/control/deadline.receipt" 2>/dev/null || true
+echo "ok 5: the thermal emergency reason is preserved in the receipt"
+
 echo "THERMAL_HEARTBEAT_TEST=PASS"

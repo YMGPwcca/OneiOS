@@ -92,5 +92,19 @@ $after = & wsl.exe -d archlinux -- bash -c 'cat /tmp/oneios-e2e/device/data/loca
 if (($after | Select-Object -Last 1).Trim() -ne 'old stage') { throw 'pre-switch failure did not restore the previous stage' }
 Write-Host 'ok 5: pre-switch failure rolled the migration back'
 
+# A thermal emergency before the guest starts must not warm up or measure, and must preserve its real reason.
+& wsl.exe -d archlinux -- bash -c "printf 'thermal-early\n' > /tmp/oneios-e2e/switch-mode" | Out-Null
+$thermalEvidence = Join-Path $temp 'evidence-thermal'
+$thermal = Run-Tx 'thermal emergency before guest start' @{ Execute = $true; EvidenceDir = $thermalEvidence }
+& wsl.exe -d archlinux -- bash -c "rm -f /tmp/oneios-e2e/switch-mode" | Out-Null
+if ($thermal.Code -eq 0) { throw 'thermal abort was reported as success' }
+if ($thermal.Text -match 'WARMUP:') { throw 'thermal abort started warmup' }
+if ($thermal.Text -notmatch 'THERMAL_ABORT_BEFORE_GUEST_START') { throw "thermal classification missing: $($thermal.Text)" }
+$thermalReceipt = (& wsl.exe -d archlinux -- bash -c 'cat /tmp/oneios-e2e/device/data/local/tmp/oneios/control/deadline.receipt') -join "`n"
+if ($thermalReceipt -notmatch 'reason=thermal-emergency' -or $thermalReceipt -notmatch 'result=inplace') {
+    throw "thermal receipt is not canonical: $thermalReceipt"
+}
+Write-Host 'ok 6: thermal abort before guest start was classified and its receipt reason preserved'
+
 Remove-Item -LiteralPath $temp -Recurse -Force
 Write-Host 'E2E_TRANSACTION_TEST=PASS'

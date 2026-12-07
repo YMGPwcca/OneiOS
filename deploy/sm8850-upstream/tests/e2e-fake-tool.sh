@@ -29,6 +29,14 @@ case "$cmd" in
         mkdir -p "$ST/control/keys" "$ST/session" "$ST/config"
         printf 'e2e.token\n' > "$ST/control/keys/session"
         printf 'boot=%s\ntoken=e2e.token\nstart=%s\nmax=180\n' "$BOOT" "$UPT" > "$ST/control/deadline"
+        if [ "$(cat /tmp/oneios-e2e/switch-mode 2>/dev/null)" = thermal-early ]; then
+            printf 'starting\n' > "$ST/control/state"
+            printf 'boot=%s\ntoken=e2e.token\nuptime=%s\nreason=emergency\ndetail=crossed=cpu cpu_mC=103500 gpu_mC=53200 ddr_mC=55200 bat_dC=332 lrp_dC=351 ap_dC=400\n' "$BOOT" "$UPT" > "$ST/control/thermal.fault"
+            printf 'thermal: emergency crossed=cpu cpu_mC=103500 gpu_mC=53200 ddr_mC=55200 bat_dC=332 lrp_dC=351 ap_dC=400\n' > "$ST/session/return.request"
+            : > "$ST/session/xnuhost.log"
+            echo "@@OK switch"
+            exit 0
+        fi
         printf 'running\n' > "$ST/control/state"
         printf '4242\n' > "$ST/control/watcher.pid"
         printf 'e2e\n' > "$ST/control/mntns"
@@ -54,17 +62,26 @@ case "$cmd" in
     return)
         tok=$(cat "$ST/control/keys/session" 2>/dev/null || echo e2e.token)
         if [ -f "$ST/control/deadline.receipt" ]; then :; else
+            if [ "$(cat /tmp/oneios-e2e/switch-mode 2>/dev/null)" = thermal-early ]; then
+                reason=thermal-emergency
+                xpid=unknown
+                xbirth=unknown
+            else
+                reason=operator-return
+                xpid=123
+                xbirth=66
+            fi
             cat > "$ST/control/deadline.receipt" <<EOF
 boot=$BOOT
 token=$tok
 start=$((UPT-10))
 max=180
 end=$UPT
-reason=operator-return
+reason=$reason
 watcher_pid=4242
 watcher_birth=55
-xnuhost_pid=123
-xnuhost_birth=66
+xnuhost_pid=$xpid
+xnuhost_birth=$xbirth
 EOF
         fi
         if [ "$(cat /tmp/oneios-e2e/return-mode 2>/dev/null)" = badreceipt ]; then

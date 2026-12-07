@@ -45,6 +45,7 @@ param(
     [switch]$RollbackOnly,
     [switch]$RetryPreflight,
     [switch]$Retry,
+    [switch]$Resume,
     [switch]$SelfTest,
     [switch]$BundleSelfTest,
     [ValidateRange(60, 180)][int]$DeadlineSeconds = 180,
@@ -440,6 +441,24 @@ function Test-ReceiptText([string]$Text, [string]$Boot, [string]$Token, [int]$Ma
     return $null
 }
 
+function Assert-RecoveryHealthy([string]$ExpectedBoot = '') {
+    $bootDone = (Invoke-Adb @('shell', 'getprop', 'sys.boot_completed')).Text.Trim()
+    $zygote = (Invoke-Adb @('shell', 'getprop', 'init.svc.zygote')).Text.Trim()
+    $zygote2 = (Invoke-Adb @('shell', 'getprop', 'init.svc.zygote_secondary') -AllowFail).Text.Trim()
+    $server = (Invoke-Adb @('shell', 'pidof', 'system_server') -AllowFail).Text.Trim()
+    $selinux = (Invoke-Root 'getenforce').Trim()
+    $boot = (Invoke-Root 'cat /proc/sys/kernel/random/boot_id').Trim()
+    $guest = (Invoke-Adb @('shell', 'pidof', 'xnuhost oneios-display OneiOSDisplay') -AllowFail).Text.Trim()
+    if ($bootDone -ne '1' -or $zygote -ne 'running' -or -not $server) {
+        Fail "One UI is not healthy (boot_completed='$bootDone', zygote='$zygote', system_server='$server')"
+    }
+    if ($zygote2 -and $zygote2 -ne 'running') { Fail "One UI's secondary zygote is '$zygote2'" }
+    if ($selinux -ne 'Enforcing') { Fail "SELinux is '$selinux', not Enforcing" }
+    if ($ExpectedBoot -and $boot -ne $ExpectedBoot) { Fail "the boot id changed to '$boot', expected '$ExpectedBoot'" }
+    if ($guest) { Fail "a guest or display helper is still running ($guest)" }
+    Save-Evidence 'recovery-health.txt' "boot=$boot selinux=$selinux boot_completed=$bootDone zygote=$zygote zygote_secondary=${zygote2:-absent} system_server=$server guest=none" | Out-Null
+}
+
 function Assert-RecoveryReceipt([string]$Boot, [string]$Token, [int]$MaxSeconds) {
     $text = ''
     try { $text = Invoke-Root "cat $Stage/control/deadline.receipt" } catch { Fail "the recovery receipt is unreadable: $_" }
@@ -451,30 +470,130 @@ function Assert-RecoveryReceipt([string]$Boot, [string]$Token, [int]$MaxSeconds)
 
 function Invoke-ReturnAndVerify {
     param([int]$TimeoutSeconds = 180, [string]$ExpectedBoot = '', [string]$ExpectedToken = '')
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $state = ''
+    $receipt = ''
+    try { $state = (Invoke-Root "cat $Stage/control/state 2>/dev/null").Trim() } catch { }
+    try { $receipt = (Invoke-Root "cat $Stage/control/deadline.receipt 2>/dev/null").Trim() } catch { }
+    if ($receipt -and $state -in @('returning', 'returned')) {
+        if (-not $ExpectedToken) { Fail 'a recovery receipt exists but no session token was captured' }
+        Assert-RecoveryReceipt $ExpectedBoot $ExpectedToken $TimeoutSeconds
+        Assert-RecoveryHealthy $ExpectedBoot
+        Say "return: receipt and Android health verified (state $state); One UI is back"
+        return 'in-place'
+    }
     Say 'return: asking for the in-place return'
     $r = Invoke-OneiosTool @('phone', 'return', '--timeout', "$TimeoutSeconds", '--note', 'sm8850-upstream-qualification') -AllowFail
     Save-Evidence 'return.txt' $r.Text | Out-Null
-    if ($r.Code -eq 0) {
-        if ($ExpectedToken) { Assert-RecoveryReceipt $ExpectedBoot $ExpectedToken $TimeoutSeconds }
-        Say 'return: One UI restored in place'
-        return 'in-place'
+    $noSession = $r.Text -match 'no session is open: nothing to return from'
+    if ($noSession) { Say 'return: no session is open; this is not recovery evidence, waiting for the watcher receipt or a boot fallback' }
+    if ($r.Code -eq 0 -and -not $noSession) {
+        $until = (Get-Date).AddSeconds([math]::Min(20, $TimeoutSeconds))
+        while ((Get-Date) -lt $until) {
+            try { $receipt = (Invoke-Root "cat $Stage/control/deadline.receipt 2>/dev/null").Trim() } catch { $receipt = '' }
+            if ($receipt -match '(?m)^result=') { break }
+            Start-Sleep -Seconds 1
+        }
+        if ($receipt -match '(?m)^result=') {
+            if (-not $ExpectedToken) { Fail 'the return produced a receipt but no session token was captured' }
+            Assert-RecoveryReceipt $ExpectedBoot $ExpectedToken $TimeoutSeconds
+            Assert-RecoveryHealthy $ExpectedBoot
+            Say 'return: One UI restored in place with a verified receipt'
+            return 'in-place'
+        }
+        Fail 'the return command exited 0 but produced no recovery receipt; no recovery is claimed'
     }
-    Say 'return: the in-place return failed; waiting for the failsafe reboot into One UI'
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    Say 'return: waiting for the watcher receipt or the failsafe reboot'
     while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Seconds 5
+        Start-Sleep -Seconds 2
+        try { $state = (Invoke-Root "cat $Stage/control/state 2>/dev/null").Trim() } catch { $state = '' }
+        try { $receipt = (Invoke-Root "cat $Stage/control/deadline.receipt 2>/dev/null").Trim() } catch { $receipt = '' }
+        if ($receipt -match '(?m)^result=') {
+            if (-not $ExpectedToken) { Fail 'a recovery receipt exists but no session token was captured' }
+            Assert-RecoveryReceipt $ExpectedBoot $ExpectedToken $TimeoutSeconds
+            Assert-RecoveryHealthy $ExpectedBoot
+            Say "return: recovery receipt and Android health verified (state $state)"
+            return 'in-place'
+        }
+        if ($state -eq 'returned') {
+            Fail 'the session returned without a canonical recovery receipt; no recovery is claimed'
+        }
         $b = Invoke-Adb @('shell', 'getprop', 'sys.boot_completed') -AllowFail
         if ($b.Code -eq 0 -and $b.Text.Trim() -eq '1') {
             $z = Invoke-Adb @('shell', 'getprop', 'init.svc.zygote') -AllowFail
             $s = Invoke-Adb @('shell', 'pidof', 'system_server') -AllowFail
             if ($z.Code -eq 0 -and $z.Text.Trim() -eq 'running' -and $s.Code -eq 0 -and $s.Text.Trim()) {
-                if ($ExpectedToken) { Assert-RecoveryReceipt $ExpectedBoot $ExpectedToken $TimeoutSeconds }
-                Say 'return: rebooted into One UI (failsafe), framework and system_server running'
+                if ($receipt -match '(?m)^result=') {
+                    if (-not $ExpectedToken) { Fail 'a reboot recovery receipt exists but no session token was captured' }
+                    Assert-RecoveryReceipt $ExpectedBoot $ExpectedToken $TimeoutSeconds
+                } else {
+                    Fail 'One UI booted but there is no recovery receipt; no recovery is claimed'
+                }
+                Assert-RecoveryHealthy $ExpectedBoot
+                Say 'return: rebooted into One UI (failsafe) with Android health verified'
                 return 'reboot'
             }
         }
     }
-    Fail 'return: neither the in-place return nor the reboot failsafe reached One UI; use Power + Volume Down, then restore the previous config'
+    Fail 'return: no verified receipt, no in-place return and no reboot fallback; do not claim recovery'
+}
+
+function Assert-ResumeStage([string]$Token) {
+    if (-not $Token) { Fail '-Resume requires -MigrationToken' }
+    if ($Token -notmatch '^[A-Za-z0-9._-]+$') { Fail "MigrationToken is not a safe token: '$Token'" }
+    $journalDir = "/data/local/tmp/oneios.migration.$Token"
+    $journalText = ''
+    try { $journalText = (Invoke-Root "cat $journalDir/journal").Trim() } catch { Fail "resume: no migration journal $journalDir/journal" }
+    $kv = @{}
+    foreach ($line in ($journalText -split "`n")) { if ($line -match '^([a-z0-9_]+)=(.*)$') { $kv[$Matches[1]] = $Matches[2] } }
+    if ($kv['token'] -ne $Token -or $kv['stage'] -ne $Stage -or $kv['ahb1'] -ne '/data/adb/oneios-m3q-framework') {
+        Fail 'resume: the migration journal does not name this stage, AHB1 and token'
+    }
+    $old = "/data/local/tmp/oneios.pre-migration.$Token"
+    $ok = (Invoke-Root "if [ -d '$old' ] && [ -d '$Stage/image' ] && [ -d '/data/adb/oneios-m3q-framework' ]; then echo yes; fi").Trim()
+    if ($ok -ne 'yes') { Fail "resume: the migrated stage, previous stage backup or AHB1 is missing" }
+    $state = (Invoke-Root "cat $Stage/control/state 2>/dev/null").Trim()
+    if ($state -in @('starting', 'running', 'returning')) { Fail "resume: a switch is active or pending (state '$state')" }
+    $keys = (Invoke-Root "cat $Stage/control/keys/session 2>/dev/null").Trim()
+    if ($keys) { Fail "resume: a session token is still present ('$keys'); recovery has not completed" }
+    $request = (Invoke-Root "cat $Stage/session/return.request 2>/dev/null").Trim()
+    if ($request) { Fail "resume: a return request is pending ($request)" }
+    $guest = (Invoke-Adb @('shell', 'pidof', 'xnuhost oneios-display OneiOSDisplay') -AllowFail).Text.Trim()
+    if ($guest) { Fail "resume: a guest or display helper is running ($guest)" }
+    Assert-AndroidHealthy
+
+    $consumed = (Invoke-Root "cat $Stage/data.consumed").Trim()
+    $ahb1Consumed = (Invoke-Root "cat /data/adb/oneios-m3q-framework/data.consumed").Trim()
+    if ($consumed -ne $ahb1Consumed) { Fail 'resume: the copied data.consumed receipt differs from AHB1' }
+    if ($consumed -notmatch '^[0-9a-fA-F-]{36} [0-9a-fA-F]{32,64}$') { Fail 'resume: data.consumed is malformed' }
+    $dataBytes = (Invoke-Root "stat -c %s $Stage/data/data.img").Trim()
+    if ($dataBytes -ne '8589934592') { Fail "resume: the Data copy is $dataBytes bytes, not the preserved 8 GiB store" }
+    $status = Invoke-OneiosTool @('phone', 'status') -AllowFail
+    Save-Evidence 'resume-status.txt' $status.Text | Out-Null
+    $imageCheck = Invoke-OneiosTool @('phone', 'image-check')
+    Save-Evidence 'resume-image-check.txt' $imageCheck.Text | Out-Null
+
+    $checks = @(
+        @{ Remote = "$Stage/image/kernel.kc"; Local = (Join-Path $Bundle 'kernel/kernel.kc'); What = 'kernel.kc' },
+        @{ Remote = "$Stage/image/kernel.kc.hashes"; Local = (Join-Path $Bundle 'kernel/kernel.kc.hashes'); What = 'kernel.kc.hashes' },
+        @{ Remote = "$Stage/image/kernel.kc.gpuaddon"; Local = (Join-Path $Bundle 'kernel/gpuaddon'); What = 'Metal add-on' },
+        @{ Remote = "$Stage/kb/kernelcache.macho"; Local = (Join-Path $Bundle 'kb/kernelcache.macho'); What = 'Apple kernelcache' }
+    )
+    foreach ($c in $checks) {
+        $want = (Get-FileHash -LiteralPath $c.Local -Algorithm SHA256).Hash.ToLowerInvariant()
+        $got = (Invoke-Root "sha256sum $($c.Remote) 2>/dev/null | cut -d' ' -f1").Trim().ToLowerInvariant()
+        if ($got -ne $want) { Fail "resume: $($c.What) is $got, not the bundle's $want" }
+    }
+    $runtimeHash = (Invoke-Bounded 'wsl.exe' @('-d', $WslDistro, '--', 'sha256sum', "$WslRepo/out/sm8850-qual/runtime/bin/xnuhost") 60).Text
+    if ($runtimeHash -notmatch '^([0-9a-f]{64})') { Fail 'resume: the staged runtime copy is not available in WSL' }
+    $wantRuntime = $Matches[1]
+    $gotRuntime = (Invoke-Root "sha256sum $Stage/runtime/bin/xnuhost 2>/dev/null | cut -d' ' -f1").Trim().ToLowerInvariant()
+    if ($gotRuntime -ne $wantRuntime) { Fail "resume: runtime/bin/xnuhost is $gotRuntime, not the preserved $wantRuntime" }
+
+    $pre = Invoke-Root "ONEIOS_ACK_EXPERIMENTAL=1 sh $Stage/oneios_switch.sh --check"
+    Save-Evidence 'resume-root-preflight.txt' $pre | Out-Null
+    if ($pre -notmatch 'PREFLIGHT OK') { Fail "resume: upstream root preflight refused: $pre" }
+    Say "resume: migration $Token, runtime/kernel/Metal/kernelcache/image and data receipt verified; no migration, image copy, add-on or kernel update"
 }
 
 function Install-SessionScripts {
@@ -791,6 +910,106 @@ function Measure-Log([string]$Path, [int]$StartLine = -1, [int]$EndLine = -1) {
     }
 }
 
+function Get-SessionSnapshot {
+    $cmd = @'
+S=__STAGE__
+printf 'STATE='; cat "$S/control/state" 2>/dev/null; echo
+printf 'TOKEN='; sed -n 's/^token=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
+printf 'KEYS='; cat "$S/control/keys/session" 2>/dev/null; echo
+printf 'START='; sed -n 's/^start=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
+printf 'MAX='; sed -n 's/^max=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
+printf 'UPTIME='; cut -d' ' -f1 /proc/uptime 2>/dev/null; echo
+printf 'STOPPED='; if [ -e "$S/control/stopped" ]; then echo yes; else echo no; fi
+printf 'XNUHOST='; cat "$S/control/xnuhost.pid" 2>/dev/null; echo
+printf 'READY='; if [ -e "$S/session/ready" ]; then echo yes; else echo no; fi
+printf 'RECEIPT='; if [ -e "$S/control/deadline.receipt" ]; then echo yes; else echo no; fi
+printf 'REASON='; sed -n 's/^reason=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
+printf 'RESULT='; sed -n 's/^result=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
+printf 'OUTCOME='; sed -n 's/^outcome=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
+printf 'THERMAL='; sed -n 's/^reason=//p' "$S/control/thermal.fault" 2>/dev/null | head -n 1; echo
+printf 'THERMAL_DETAIL='; sed -n 's/^detail=//p' "$S/control/thermal.fault" 2>/dev/null | head -n 1; echo
+printf 'REQUEST='; head -c 200 "$S/session/return.request" 2>/dev/null | tr '\n' ' '; echo
+printf 'LOGREADY='; tail -c 8192 "$S/session/xnuhost.log" 2>/dev/null | grep -c 'guest ready: first frame'; echo
+printf 'DISPLAYLOG='; grep -c -e 'first frame posted' -e 'layer up' "$S/control/display.log" 2>/dev/null; echo
+printf 'DISPLAYPID='; cat "$S/control/display.pid" 2>/dev/null; echo
+'@
+    $text = Invoke-Root $cmd.Replace('__STAGE__', $Stage)
+    $kv = @{}
+    foreach ($line in ($text -split "`n")) {
+        if ($line -match '^([A-Z_]+)=(.*)$') { $kv[$Matches[1]] = $Matches[2] }
+    }
+    $kv
+}
+
+function Wait-SessionStartup([int]$Warmup, [int]$Measure, [bool]$DisplayDrm) {
+    $phases = @('SWITCH_ACCEPTED')
+    $phase = 'SWITCH_ACCEPTED'
+    $accepted = Get-Date
+    $token = ''
+    $start = 0
+    $max = 0
+    $early = ''
+    $last = ''
+    $log = Join-Path $script:Evidence 'lifecycle.txt'
+    while (((Get-Date) - $accepted).TotalSeconds -lt 90) {
+        $s = Get-SessionSnapshot
+        $state = [string]$s['STATE']
+        $uptime = 0
+        if ($s['UPTIME'] -match '^[0-9]+') { $uptime = [int64]$Matches[0] }
+        if (-not $token -and $s['TOKEN'] -match '^[A-Za-z0-9._-]+$') { $token = $s['TOKEN'] }
+        if (-not $token -and $s['KEYS'] -match '^[A-Za-z0-9._-]+$') { $token = $s['KEYS'] }
+        if ($s['START'] -match '^[0-9]+$') { $start = [int64]$s['START'] }
+        if ($s['MAX'] -match '^[0-9]+$') { $max = [int64]$s['MAX'] }
+        $line = "t=$([math]::Round(((Get-Date) - $accepted).TotalSeconds, 1)) phase=$phase state=$state token=$token uptime=$uptime start=$start max=$max stopped=$($s['STOPPED']) ready=$($s['READY']) receipt=$($s['RECEIPT']) thermal=$($s['THERMAL']) request=$($s['REQUEST'])"
+        if ($line -ne $last) { Add-Content -LiteralPath $log -Value $line; $last = $line }
+        if ($state -in @('returning', 'returned') -or $s['RECEIPT'] -eq 'yes') {
+            $phase = 'RETURNED'; $phases += $phase; $early = 'RETURNED'
+            break
+        }
+        if ($s['THERMAL']) {
+            $phase = 'THERMAL_FAULT'; $phases += $phase
+            $early = if (-not $s['XNUHOST'] -and $s['READY'] -ne 'yes') { 'THERMAL_ABORT_BEFORE_GUEST_START' } else { 'THERMAL_ABORT' }
+            break
+        }
+        if ($s['REQUEST'] -match '^(thermal|deadline):') {
+            $phase = 'RETURN_REQUESTED'; $phases += $phase
+            $early = if (-not $s['XNUHOST'] -and $s['READY'] -ne 'yes') { 'THERMAL_ABORT_BEFORE_GUEST_START' } else { 'EARLY_RETURN' }
+            break
+        }
+        if ($state -eq 'failed') { $phase = 'STARTUP_REFUSED'; $phases += $phase; $early = 'STARTUP_REFUSED'; break }
+        if ($token -and $start -gt 0 -and $max -gt 0 -and $uptime -ge ($start + $max)) {
+            $phase = 'DEADLINE_EXPIRED'; $phases += $phase; $early = 'DEADLINE_EXPIRED'; break
+        }
+        if ($token -and $start -gt 0 -and $max -gt 0 -and $phase -eq 'SWITCH_ACCEPTED') {
+            $phase = 'SESSION_ARMED'; $phases += $phase
+        }
+        if ($s['STOPPED'] -eq 'yes' -and $phase -in @('SWITCH_ACCEPTED', 'SESSION_ARMED')) {
+            $phase = 'FRAMEWORK_STOPPED'; $phases += $phase
+        }
+        if ($s['XNUHOST'] -and $phase -in @('SWITCH_ACCEPTED', 'SESSION_ARMED', 'FRAMEWORK_STOPPED')) {
+            $phase = 'GUEST_STARTED'; $phases += $phase
+        }
+        if (($s['READY'] -eq 'yes' -or [int]$s['LOGREADY'] -gt 0) -and $phase -in @('GUEST_STARTED', 'FRAMEWORK_STOPPED', 'SESSION_ARMED', 'SWITCH_ACCEPTED')) {
+            $phase = 'GUEST_READY'; $phases += $phase
+        }
+        if ($phase -eq 'GUEST_READY' -and ($DisplayDrm -or [int]$s['DISPLAYLOG'] -gt 0)) {
+            $phase = 'DISPLAY_PRESENTING'; $phases += $phase
+            break
+        }
+        Start-Sleep -Seconds 1
+    }
+    if ($phase -ne 'DISPLAY_PRESENTING' -and -not $early) { $early = 'STARTUP_TIMEOUT' }
+    if ($early) { $script:AttemptClassification = $early }
+    $now = 0
+    try { $now = [int64]((Invoke-Root 'cut -d" " -f1 /proc/uptime').Trim().Split('.')[0]) } catch { }
+    $remaining = if ($start -gt 0 -and $max -gt 0 -and $now -gt 0) { ($start + $max) - $now } else { -1 }
+    $insufficient = ($phase -eq 'DISPLAY_PRESENTING' -and ($remaining -lt ($Warmup + $Measure + 2)))
+    $phases += if ($phase -eq 'DISPLAY_PRESENTING') { 'MEASURING' } else { 'ABORTED' }
+    $text = ($phases -join "`n") + "`n" + "early=$early token=$token remaining_s=$remaining warmup=$Warmup measure=$Measure insufficient=$insufficient`n"
+    Add-Content -LiteralPath $log -Value $text
+    [pscustomobject]@{ Phase = $phase; Phases = $phases; Early = $early; Token = $token; Start = $start; Max = $max; Remaining = $remaining; Insufficient = $insufficient }
+}
+
 # ---------------------------------------------------------------------------------------------------------
 if ($SelfTest) {
     $dir = Join-Path ([IO.Path]::GetTempPath()) ("oneios-selftest-" + [guid]::NewGuid().ToString('N'))
@@ -909,6 +1128,10 @@ $script:AddonBackup = ''
 $script:Migrated = $false
 $script:MigrationToken = ''
 $script:ConfigPushed = $false
+$script:QualificationFailure = ''
+$script:DisplayDrm = $false
+$script:AttemptClassification = ''
+$script:RecoveryClassification = ''
 try {
     if ($RollbackOnly) {
         $list = Invoke-Adb @('shell', 'ls', '-d', '/data/local/tmp/oneios.migration.*') -AllowFail
@@ -962,6 +1185,18 @@ try {
         exit 0
     }
     else {
+        if ($Resume) {
+            Assert-ResumeStage $MigrationToken
+            $script:MigrationToken = $MigrationToken
+            Install-SessionScripts
+            $shown = Invoke-OneiosTool @('phone', 'conf', 'show')
+            Save-Evidence 'conf-effective.txt' $shown.Text | Out-Null
+            foreach ($want in 'session-mode=takeover', 'display=drm', 'hz=60') {
+                if (-not $shown.Text.Contains($want)) { Fail "resume: the existing effective session config does not contain $want" }
+            }
+            Say 'resume: corrected session scripts installed; migration, image copy, add-on and kernel were not run'
+        }
+        else {
         Say 'unpacking the runtime in WSL'
         $runtimeDir = "$WslRepo/out/sm8850-qual/runtime"
         $tarWsl = ConvertTo-WslPath $b.Tar
@@ -1001,6 +1236,7 @@ try {
         foreach ($want in 'session-mode=takeover', 'display=drm', 'hz=60') {
             if (-not $shown.Text.Contains($want)) { Fail "the effective session config does not contain $want" }
         }
+        }
 
         $check = Invoke-OneiosTool @('phone', 'image-check')
         Save-Evidence 'image-check.txt' $check.Text | Out-Null
@@ -1012,9 +1248,20 @@ try {
         Save-Evidence 'switch.txt' $sw.Text | Out-Null
         if ($sw.Text -notmatch '@@OK') { Fail "the switch did not report @@OK: $($sw.Text)" }
         $script:SwitchSucceeded = $true
-        $script:SessionToken = (Invoke-Root "cat $Stage/control/keys/session").Trim()
-        if ($script:SessionToken -notmatch '^[A-Za-z0-9._:-]+$') { Fail "the session token is missing or malformed: '$($script:SessionToken)'" }
+        $script:DisplayDrm = $shown.Text -match 'display=drm'
+        $life = Wait-SessionStartup -Warmup $WarmupSeconds -Measure $MeasureSeconds -DisplayDrm $script:DisplayDrm
+        $script:SessionToken = $life.Token
+        if ($script:SessionToken -notmatch '^[A-Za-z0-9._:-]+$') { $script:QualificationFailure = 'SESSION_IDENTITY_MISSING'; Fail "no durable session identity was recorded (phase $($life.Phase), early $($life.Early))" }
         Save-Evidence 'session-token.txt' $script:SessionToken | Out-Null
+        if ($life.Phase -ne 'DISPLAY_PRESENTING') {
+            $script:QualificationFailure = if ($life.Early) { $life.Early } else { 'STARTUP_NOT_PRESENTING' }
+            Fail "session startup did not reach confirmed presentation (phase $($life.Phase), early $($life.Early), remaining $($life.Remaining)s); no warmup or measurement was started"
+        }
+        if ($life.Insufficient) {
+            $script:QualificationFailure = 'INSUFFICIENT_QUALIFICATION_TIME'
+            Fail "insufficient qualification time: $($life.Remaining)s remain, warmup+measurement need $($WarmupSeconds + $MeasureSeconds + 2)s; the deadline is not extended"
+        }
+        Say "lifecycle: $($life.Phases -join ' -> '); token $($life.Token); remaining $($life.Remaining)s"
 
         if ($Swipes) { Start-Swipes }
         $workload = if ($Swipes) { 'automated evdev swipes (unqualified touch injection)' } else { 'operator interaction: repeated scrolling and gestures during the marked window' }
@@ -1106,12 +1353,21 @@ finally {
         try { $null = Invoke-Migration rollback $script:MigrationToken; $script:Migrated = $false }
         catch { Say "migration rollback failed: $_" }
     }
+    if ($Execute -and $script:AttemptClassification) {
+        $receiptText = ''
+        try { $receiptText = (Invoke-Root "cat $Stage/control/deadline.receipt 2>/dev/null").Trim() } catch { }
+        $result = ''
+        if ($receiptText -match '(?m)^result=(inplace|failsafe)$') { $result = $Matches[1] }
+        $script:RecoveryClassification = if ($result -eq 'inplace') { 'PHYSICAL_INPLACE_RETURN_PASS' } elseif ($result -eq 'failsafe') { 'PHYSICAL_REBOOT_RETURN_PASS' } else { 'RECOVERY_NOT_VERIFIED' }
+        Save-Evidence 'attempt-classification.txt' "attempt=$($script:AttemptClassification)`nrecovery=$($script:RecoveryClassification)`nreceipt_result=$result" | Out-Null
+    }
     if ($Execute) { Show-Summary 'finished (see evidence and measure.json)' }
 }
 
 Say "evidence: $script:Evidence"
 Say 'done. Completed KMS frames are software-confirmed presentation completions; a photon-level claim needs a camera capture.'
-if ($Execute -and $script:ReturnFailed) {
-    Say 'recovery did not complete; the exit code is nonzero even though evidence was collected'
+if ($Execute -and ($script:ReturnFailed -or $script:QualificationFailure)) {
+    if ($script:QualificationFailure) { Say "qualification failed: $($script:QualificationFailure)" }
+    Say 'recovery did not complete or the session did not qualify; the exit code is nonzero even though evidence was collected'
     exit 1
 }

@@ -50,12 +50,17 @@ HB="$CTL/thermal.guard.heartbeat"
 set -- $(cat "$HB")
 [ $# -eq 14 ] && [ "$1" = v1 ] && [ "$2" = boot-a ] && [ "$3" = tok-1 ] && [ "$8" = OK ] ||
     { echo "FAIL: heartbeat format: $*"; exit 1; }
-echo "ok 1: normal junction/auxiliary sample publishes a bound heartbeat"
+MAX="$CTL/thermal.guard.max"
+[ -f "$MAX" ] || { echo "FAIL: no max-sensor diagnostic"; exit 1; }
+grep -q 'cpu zone=0 type=cpu-0-0 raw=50000 identity=' "$MAX" || { echo "FAIL: CPU max diagnostic"; cat "$MAX"; exit 1; }
+grep -q 'uptime=100' "$MAX" || { echo "FAIL: max diagnostic timestamp"; cat "$MAX"; exit 1; }
+echo "ok 1: normal junction/auxiliary sample publishes a bound heartbeat and max-sensor diagnostics"
 
 # 2. Emergency CPU junction: fault + the normal return request.
 printf '91000\n' > "$T/sys/class/thermal/thermal_zone0/temp"
 run_guard 1
 expect "$CTL/thermal.fault" 'reason=emergency'
+expect "$CTL/thermal.fault" 'diagnostic='
 expect "$T/data/local/tmp/oneios/session/return.request" 'thermal: emergency'
 echo "ok 2: 91 C CPU junction faults and requests the return"
 
