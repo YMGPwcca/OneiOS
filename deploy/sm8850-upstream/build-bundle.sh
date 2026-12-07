@@ -14,13 +14,30 @@ VERSION=${1:-0.0.0-sm8850}
 export CARGO_TERM_COLOR=never
 export NDK=${NDK:-$HOME/Android/Sdk/ndk/28.2.13676358}
 
-if [ -d "$ROOT/out/metal-rt" ]; then export METAL_DIR=$ROOT/out/metal-rt REQUIRE_METAL=1
-elif [ -d "$ROOT/out/metal" ]; then export METAL_DIR=$ROOT/out/metal REQUIRE_METAL=1; fi
-if [ -e "$ROOT/out/kernel/current/xnu.macho" ]; then export KERNEL_DIR=$ROOT/out/kernel/current REQUIRE_KERNEL=1; fi
+# Match upstream release packaging: the boot addon and its own CDHash list
+# must travel in the runtime, not only as a separate qualification input.
+if [ -d "$ROOT/out/metal-rt" ]; then export METAL_DIR=$ROOT/out/metal-rt
+elif [ -d "$ROOT/out/metal" ]; then export METAL_DIR=$ROOT/out/metal
+else echo "bundle: missing Metal build output" >&2; exit 1; fi
+export REQUIRE_METAL=1 METAL_BOOT_ADDON=1
+export KERNEL_DIR="$ROOT/out/kernel/current" REQUIRE_KERNEL=1
+test -f "$KERNEL_DIR/xnu.macho"
+test -s "$METAL_DIR/NativeAdrenoMetal.gpuaddon"
+test -s "$METAL_DIR/NativeAdrenoMetal.gpuaddon.cdhashes"
+test "$(cat "$METAL_DIR/NativeAdrenoMetal.bundle/oneios-target")" = 'iPhone18,2 24A446'
 
 cargo build --release --manifest-path tools/oneios-tool/Cargo.toml
 TOOL=$ROOT/tools/oneios-tool/target/release/oneios-tool
 "$TOOL" build package "$VERSION"
+
+# Verify the actual archive before replacing the old qualification bundle.
+# Copy the package's own pair, never a second independently selected output.
+PACKED=$(mktemp -d)
+trap 'rm -rf "$PACKED"' EXIT
+tar --zstd -xf "$ROOT/out/release/oneios-runtime-$VERSION-arm64.tar.zst" -C "$PACKED" kernel/gpuaddon kernel/gpuaddon.cdhashes
+cmp "$METAL_DIR/NativeAdrenoMetal.gpuaddon" "$PACKED/kernel/gpuaddon"
+cmp "$METAL_DIR/NativeAdrenoMetal.gpuaddon.cdhashes" "$PACKED/kernel/gpuaddon.cdhashes"
+echo "bundle: upstream runtime boot-addon pair verified"
 
 B=$ROOT/out/sm8850-qual/bundle
 rm -rf "$B"
@@ -49,14 +66,11 @@ for d in "$ROOT"/out/kernel/*/; do
     cp "$d"/*.json "$B/kernel/" 2>/dev/null || true
     break
 done
-# The existing Metal add-on is carried as a bundle input when the runtime package has no kernel/gpuaddon. It is
-# copied byte for byte; the transaction still backs up the image's add-on before installing it.
-if [ -f "$ROOT/out/metal-rt/NativeAdrenoMetal.gpuaddon" ]; then
-    mkdir -p "$B/kernel"
-    cp "$ROOT/out/metal-rt/NativeAdrenoMetal.gpuaddon" "$B/kernel/gpuaddon"
-    [ ! -f "$ROOT/out/metal-rt/NativeAdrenoMetal.gpuaddon.cdhashes" ] ||
-        cp "$ROOT/out/metal-rt/NativeAdrenoMetal.gpuaddon.cdhashes" "$B/kernel/gpuaddon.cdhashes"
-fi
+# The standalone copy is only a byte-identical qualification input, not a
+# substitute for the packaged runtime boot addon.
+mkdir -p "$B/kernel"
+cp "$PACKED/kernel/gpuaddon" "$PACKED/kernel/gpuaddon.cdhashes" "$B/kernel/"
+cp "$ROOT/deploy/sm8850-upstream/audit-graphics.py" "$B/"
 # The prelink inputs the phone's `finish kernel` checks against the staged kernelcache. The JSONs are ours; the
 # decoded Apple kernelcache is copied only when it is the exact input recorded by the built kernel's receipt.
 mkdir -p "$B/kb"
