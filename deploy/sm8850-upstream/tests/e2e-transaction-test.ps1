@@ -150,6 +150,8 @@ if ($thermalReceipt -notmatch 'reason=thermal-emergency' -or $thermalReceipt -no
 Write-Host 'ok 6: thermal abort before guest start was classified and its receipt reason preserved'
 $thermalClass = Get-Content -LiteralPath (Join-Path $thermalEvidence 'attempt-classification.txt') -Raw
 if ($thermalClass -notmatch 'recovery=RECOVERY_NOT_VERIFIED') { throw "thermal abort claimed recovery: $thermalClass" }
+if ($thermalClass -notmatch 'receipt_verified=True' -or $thermalClass -notmatch 'preguest_recovery=verified-inplace') { throw "delayed pre-guest recovery was not verified: $thermalClass" }
+if (Test-Path -LiteralPath (Join-Path $thermalEvidence 'return.txt')) { throw 'thermal watcher request was overwritten by an operator return' }
 
 Remove-Item -LiteralPath $temp -Recurse -Force
 Write-Host 'E2E_TRANSACTION_TEST=PASS'

@@ -46,7 +46,7 @@ case "$1" in
   ro.soc.model) echo SM8850 ;;
   ro.build.fingerprint) echo 'samsung/m3qxxx/m3q:17/CP2A.260605.016/S948BXXS4BZIG_OXM4BZIG:user/release-keys' ;;
   sys.boot_completed) echo 1 ;;
-  init.svc.zygote) echo running ;;
+  init.svc.zygote|init.svc.zygote_secondary|init.svc.zygote_next) echo running ;;
   *) echo '' ;;
 esac
 EOF

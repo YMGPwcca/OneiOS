@@ -94,3 +94,11 @@ claim needs a camera; KMS completion is software-confirmed presentation.
 - The emergency thermal thresholds are the prior envelope, not a new SM8850 calibration; changing them needs separate
   operator approval.
 - Automated evdev swipe injection is unqualified; the default workload is operator interaction.
+
+## SM8850 stock-clock resume baseline
+
+For a bounded SM-S948B/m3q/SM8850 takeover, the switch snapshots One UI's clock limits and retains them rather than releasing Samsung's CPU limit or selecting hardware tops. The CPU cap uses the saved policy maxima; cap writes cannot relax a tighter live limit. Recovery restores the saved baseline. No native artifact, governor, thermal threshold or deadline changes. This is a conservative boot baseline, not a sustained FPS qualification. Kernel/vendor interactions and physical recovery still require device evidence.
+
+The recovery wrapper waits for both result and outcome of the matching receipt, plus final Android health. An intermediate healthy framework with state `returning` is pending, not a recovery failure. A pre-guest verified return is recorded separately from full-session qualification.
+
+Local targeted tests: `mksh app/switcher/tests/stock-clocks-test.sh` and `pwsh -NoProfile -File deploy/sm8850-upstream/tests/recovery-poll-test.ps1` (no phone). Do not rebuild or recopy the image merely to refresh these scripts.

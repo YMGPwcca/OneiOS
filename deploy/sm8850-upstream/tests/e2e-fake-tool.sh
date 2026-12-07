@@ -40,6 +40,28 @@ case "$cmd" in
             printf 'boot=%s\ntoken=e2e.token\nuptime=%s\nreason=emergency\ndetail=crossed=cpu cpu_mC=103500 gpu_mC=53200 ddr_mC=55200 bat_dC=332 lrp_dC=351 ap_dC=400\n' "$BOOT" "$UPT" > "$ST/control/thermal.fault"
             printf 'thermal: emergency crossed=cpu cpu_mC=103500 gpu_mC=53200 ddr_mC=55200 bat_dC=332 lrp_dC=351 ap_dC=400\n' > "$ST/session/return.request"
             : > "$ST/session/xnuhost.log"
+            (
+                sleep 2
+                printf 'returning\n' > "$ST/control/state"
+                cat > "$ST/control/deadline.receipt.tmp" <<EOF
+boot=$BOOT
+token=e2e.token
+start=$UPT
+max=180
+end=$((UPT+2))
+reason=thermal-emergency
+watcher_pid=4242
+watcher_birth=55
+xnuhost_pid=unknown
+xnuhost_birth=unknown
+EOF
+                mv "$ST/control/deadline.receipt.tmp" "$ST/control/deadline.receipt"
+                sleep 4
+                printf 'inplace %s %s\n' "$(date +%s)" "$BOOT" > "$ST/return.outcome"
+                printf 'result=inplace\noutcome=%s\n' "$(cat "$ST/return.outcome")" >> "$ST/control/deadline.receipt"
+                : > "$ST/control/keys/session"
+                printf 'returned\n' > "$ST/control/state"
+            ) </dev/null >/dev/null 2>&1 &
             echo "@@OK switch"
             exit 0
         fi

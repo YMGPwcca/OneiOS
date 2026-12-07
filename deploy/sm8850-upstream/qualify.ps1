@@ -477,80 +477,116 @@ function Assert-RecoveryReceipt([string]$Boot, [string]$Token, [int]$MaxSeconds)
     Say "return: receipt validated (boot $Boot, token $Token, watcher identity present)"
 }
 
+# One bounded read-only probe. A receipt is written in two phases: its
+# identity/reason when return starts, then result/outcome when return finishes.
+# Android may already report boot_completed=1 while the USB re-arm and final
+# receipt publication are still in progress.
+function Get-RecoverySnapshot([int]$TimeoutSeconds = 5) {
+    $cmd = @'
+S=__STAGE__
+printf 'STATE='; cat "$S/control/state" 2>/dev/null; echo
+printf 'BOOT='; cat /proc/sys/kernel/random/boot_id; echo
+printf 'TOKEN='; sed -n 's/^token=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
+printf 'DBOOT='; sed -n 's/^boot=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
+printf 'REQUEST='; if [ -e "$S/session/return.request" ]; then echo yes; else echo no; fi
+printf 'BOOT_COMPLETED='; getprop sys.boot_completed
+printf 'ZYGOTE='; getprop init.svc.zygote
+printf 'ZYGOTE_SECONDARY='; getprop init.svc.zygote_secondary
+printf 'ZYGOTE_NEXT='; getprop init.svc.zygote_next
+printf 'SYSTEM_SERVER='; pidof system_server || true; echo
+printf 'SELINUX='; getenforce
+printf 'GUEST='; pidof xnuhost oneios-display OneiOSDisplay; rc=$?; echo
+printf 'GUEST_STATUS=%s\n' "$rc"
+echo '@@RECEIPT@@'
+cat "$S/control/deadline.receipt" 2>/dev/null || true
+'@
+    $text = Invoke-Root $cmd.Replace('__STAGE__', $Stage) $TimeoutSeconds
+    $parts = $text -split '(?m)^@@RECEIPT@@[ \t]*\n?', 2
+    if ($parts.Count -ne 2) { Fail 'recovery probe did not produce its receipt boundary' }
+    $fields = @{}
+    foreach ($line in ($parts[0] -split "`n")) {
+        if ($line -match '^([A-Z_]+)=(.*)$') { $fields[$Matches[1]] = $Matches[2].Trim() }
+    }
+    [pscustomobject]@{ Fields = $fields; Receipt = $parts[1].Trim() }
+}
+
+function Get-RecoveryDecision($Snapshot, [string]$ExpectedBoot, [string]$ExpectedToken, [int]$MaxSeconds) {
+    $f = $Snapshot.Fields
+    $receipt = $Snapshot.Receipt
+    # Ignore a previous generation's receipt; a partial current receipt is
+    # pending, even if system_server and zygote are already running.
+    if (-not $ExpectedBoot -or -not $ExpectedToken) { return 'pending' }
+    $r = @{}
+    foreach ($line in ($receipt -split "`n")) {
+        if ($line -match '^([a-z0-9_]+)=(.*)$') { $r[$Matches[1]] = $Matches[2] }
+    }
+    if ($r['boot'] -ne $ExpectedBoot -or $r['token'] -ne $ExpectedToken -or
+        -not $r.ContainsKey('result') -or -not $r.ContainsKey('outcome')) { return 'pending' }
+    $why = Test-ReceiptText $receipt $ExpectedBoot $ExpectedToken $MaxSeconds
+    if ($why) { Fail "the recovery receipt is invalid: $why" }
+    if ($r['result'] -eq 'inplace') {
+        if ($f['BOOT'] -ne $ExpectedBoot -or $f['STATE'] -ne 'returned') { return 'pending' }
+    } elseif ($r['result'] -eq 'failsafe') {
+        if (-not $f['BOOT'] -or $f['BOOT'] -eq $ExpectedBoot) { return 'pending' }
+    }
+    if ($f['BOOT_COMPLETED'] -ne '1' -or $f['ZYGOTE'] -ne 'running' -or
+        $f['SYSTEM_SERVER'] -notmatch '^[0-9]+(?: [0-9]+)*$' -or $f['SELINUX'] -ne 'Enforcing' -or
+        $f['GUEST'] -or $f['GUEST_STATUS'] -ne '1') { return 'pending' }
+    foreach ($key in 'ZYGOTE_SECONDARY','ZYGOTE_NEXT') {
+        if ($f[$key] -and $f[$key] -ne 'running') { return 'pending' }
+    }
+    return [string]$r['result']
+}
+
 function Invoke-ReturnAndVerify {
     param([int]$TimeoutSeconds = 180, [string]$ExpectedBoot = '', [string]$ExpectedToken = '')
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    $state = ''
-    $receipt = ''
-    try { $state = (Invoke-Root "cat $Stage/control/state 2>/dev/null").Trim() } catch { }
-    try { $receipt = (Invoke-Root "cat $Stage/control/deadline.receipt 2>/dev/null").Trim() } catch { }
-    if ($receipt -and $state -in @('returning', 'returned')) {
-        if (-not $ExpectedToken) { Fail 'a recovery receipt exists but no session token was captured' }
-        Assert-RecoveryReceipt $ExpectedBoot $ExpectedToken $TimeoutSeconds
-        Assert-RecoveryHealthy $ExpectedBoot
-        $script:RecoveryVerified = $true
-        Say "return: receipt and Android health verified (state $state); One UI is back"
-        return 'in-place'
-    }
-    Say 'return: asking for the in-place return'
-    $r = Invoke-OneiosTool @('phone', 'return', '--timeout', "$TimeoutSeconds", '--note', 'sm8850-upstream-qualification') -AllowFail
-    Save-Evidence 'return.txt' $r.Text | Out-Null
-    $noSession = $r.Text -match 'no session is open: nothing to return from'
-    if ($noSession) { Say 'return: no session is open; this is not recovery evidence, waiting for the watcher receipt or a boot fallback' }
-    if ($r.Code -eq 0 -and -not $noSession) {
-        $until = (Get-Date).AddSeconds([math]::Min(20, $TimeoutSeconds))
-        while ((Get-Date) -lt $until) {
-            try { $receipt = (Invoke-Root "cat $Stage/control/deadline.receipt 2>/dev/null").Trim() } catch { $receipt = '' }
-            if ($receipt -match '(?m)^result=') { break }
-            Start-Sleep -Seconds 1
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $asked = $false
+    $pendingReported = $false
+    $last = $null
+    Say 'return: waiting for the current generation receipt and completed Android recovery'
+    while ($timer.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+        $left = [int][math]::Floor($TimeoutSeconds - $timer.Elapsed.TotalSeconds)
+        if ($left -lt 1) { break }
+        try { $last = Get-RecoverySnapshot ([math]::Min(5, $left)) }
+        catch {
+            Add-Content -LiteralPath (Join-Path $script:Evidence 'recovery-poll.txt') -Value "probe error: $_"
+            Start-Sleep -Milliseconds 500
+            continue
         }
-        if ($receipt -match '(?m)^result=') {
-            if (-not $ExpectedToken) { Fail 'the return produced a receipt but no session token was captured' }
-            Assert-RecoveryReceipt $ExpectedBoot $ExpectedToken $TimeoutSeconds
-            Assert-RecoveryHealthy $ExpectedBoot
+        $f = $last.Fields
+        $decision = Get-RecoveryDecision $last $ExpectedBoot $ExpectedToken 180
+        Add-Content -LiteralPath (Join-Path $script:Evidence 'recovery-poll.txt') -Value "state=$($f['STATE']) boot=$($f['BOOT']) token=$($f['TOKEN']) health=$($f['BOOT_COMPLETED']) zygote=$($f['ZYGOTE']) decision=$decision"
+        if ($decision -in @('inplace','failsafe')) {
+            Save-Evidence 'deadline-receipt.txt' $last.Receipt | Out-Null
+            Save-Evidence 'recovery-health.txt' "boot=$($f['BOOT']) selinux=$($f['SELINUX']) boot_completed=$($f['BOOT_COMPLETED']) zygote=$($f['ZYGOTE']) zygote_secondary=$($f['ZYGOTE_SECONDARY']) zygote_next=$($f['ZYGOTE_NEXT']) system_server=$($f['SYSTEM_SERVER']) guest=none" | Out-Null
             $script:RecoveryVerified = $true
-            Say 'return: One UI restored in place with a verified receipt'
-            return 'in-place'
+            $script:ReturnDone = $true
+            Say "return: $decision receipt and Android health verified"
+            if ($decision -eq 'inplace') { return 'in-place' }
+            return 'reboot'
         }
-        Fail 'the return command exited 0 but produced no recovery receipt; no recovery is claimed'
+        # A watcher/thermal/deadline return already in progress owns the
+        # request. Do not replace it with an operator request or race it.
+        if (-not $asked -and $f['STATE'] -in @('starting','running') -and $f['REQUEST'] -eq 'no' -and
+            $ExpectedToken -and $f['TOKEN'] -eq $ExpectedToken -and $f['DBOOT'] -eq $ExpectedBoot -and $f['BOOT'] -eq $ExpectedBoot) {
+            $left = [int][math]::Floor($TimeoutSeconds - $timer.Elapsed.TotalSeconds)
+            if ($left -lt 2) { break }
+            $asked = $true
+            $call = [math]::Min(20, $left)
+            Say 'return: asking the active session to return; completion will be verified independently'
+            $r = Invoke-OneiosTool @('phone', 'return', '--timeout', "$call", '--note', 'sm8850-upstream-qualification') -AllowFail -TimeoutSeconds $call
+            Save-Evidence 'return.txt' $r.Text | Out-Null
+            if ($r.Text -match 'no session is open: nothing to return from') { Say 'return: no open session reported; still waiting for matching receipt' }
+        }
+        elseif (-not $pendingReported -and ($f['STATE'] -eq 'returning' -or $f['REQUEST'] -eq 'yes')) {
+            Say 'return: device-side return is pending; waiting for final receipt (not a recovery failure)'
+            $pendingReported = $true
+        }
+        Start-Sleep -Milliseconds 500
     }
-    Say 'return: waiting for the watcher receipt or the failsafe reboot'
-    while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Seconds 2
-        try { $state = (Invoke-Root "cat $Stage/control/state 2>/dev/null").Trim() } catch { $state = '' }
-        try { $receipt = (Invoke-Root "cat $Stage/control/deadline.receipt 2>/dev/null").Trim() } catch { $receipt = '' }
-        if ($receipt -match '(?m)^result=') {
-            if (-not $ExpectedToken) { Fail 'a recovery receipt exists but no session token was captured' }
-            Assert-RecoveryReceipt $ExpectedBoot $ExpectedToken $TimeoutSeconds
-            Assert-RecoveryHealthy $ExpectedBoot
-            $script:RecoveryVerified = $true
-            Say "return: recovery receipt and Android health verified (state $state)"
-            return 'in-place'
-        }
-        if ($state -eq 'returned') {
-            Fail 'the session returned without a canonical recovery receipt; no recovery is claimed'
-        }
-        $b = Invoke-Adb @('shell', 'getprop', 'sys.boot_completed') -AllowFail
-        if ($b.Code -eq 0 -and $b.Text.Trim() -eq '1') {
-            $z = Invoke-Adb @('shell', 'getprop', 'init.svc.zygote') -AllowFail
-            $s = Invoke-Adb @('shell', 'pidof', 'system_server') -AllowFail
-            if ($z.Code -eq 0 -and $z.Text.Trim() -eq 'running' -and $s.Code -eq 0 -and $s.Text.Trim()) {
-                if ($receipt -match '(?m)^result=') {
-                    if (-not $ExpectedToken) { Fail 'a reboot recovery receipt exists but no session token was captured' }
-                    Assert-RecoveryReceipt $ExpectedBoot $ExpectedToken $TimeoutSeconds
-                } else {
-                    Fail 'One UI booted but there is no recovery receipt; no recovery is claimed'
-                }
-                $newBoot = (Invoke-Root 'cat /proc/sys/kernel/random/boot_id').Trim()
-                if (-not $newBoot -or $newBoot -eq $ExpectedBoot) { Fail "the reboot fallback did not change the boot id ('$newBoot')" }
-                Assert-RecoveryHealthy ''
-                $script:RecoveryVerified = $true
-                Say 'return: rebooted into One UI (failsafe) with Android health verified'
-                return 'reboot'
-            }
-        }
-    }
-    Fail 'return: no verified receipt, no in-place return and no reboot fallback; do not claim recovery'
+    if ($last) { Save-Evidence 'deadline-receipt-partial.txt' $last.Receipt | Out-Null }
+    Fail 'return: timed out waiting for a complete current-generation receipt and verified Android health; no recovery PASS is claimed'
 }
 
 function Assert-ResumeStage([string]$Token) {
@@ -932,6 +968,7 @@ printf 'STATE='; cat "$S/control/state" 2>/dev/null; echo
 printf 'TOKEN='; sed -n 's/^token=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
 printf 'KEYS='; cat "$S/control/keys/session" 2>/dev/null; echo
 printf 'START='; sed -n 's/^start=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
+printf 'DBOOT='; sed -n 's/^boot=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
 printf 'MAX='; sed -n 's/^max=//p' "$S/control/deadline" 2>/dev/null | head -n 1; echo
 printf 'BOOT='; cat /proc/sys/kernel/random/boot_id 2>/dev/null; echo
 printf 'UPTIME='; cut -d' ' -f1 /proc/uptime 2>/dev/null; echo
@@ -983,26 +1020,29 @@ function Wait-SessionStartup([int]$Warmup, [int]$Measure, [bool]$DisplayDrm, [st
         $state = [string]$s['STATE']
         $uptime = 0
         if ($s['UPTIME'] -match '^[0-9]+') { $uptime = [int64]$Matches[0] }
-        if ($s['TOKEN'] -match '^[A-Za-z0-9._-]+$') { $token = $s['TOKEN'] }
-        elseif (-not $token -and $s['KEYS'] -match '^[A-Za-z0-9._-]+$') { $token = $s['KEYS'] }
-        if ($s['START'] -match '^[0-9]+$') { $start = [int64]$s['START'] }
-        if ($s['MAX'] -match '^[0-9]+$') { $max = [int64]$s['MAX'] }
         $bootNow = [string]$s['BOOT']
-        if ($token -and $start -gt 0 -and $bootNow -eq $script:ExpectedBoot -and ($token -ne $PreviousToken -or $start -ne $PreviousStart)) { $newGeneration = $true }
+        if ($s['TOKEN'] -match '^[A-Za-z0-9._-]+$' -and $s['TOKEN'] -ne $PreviousToken -and
+            $s['START'] -match '^[0-9]+$' -and [int64]$s['START'] -gt 0 -and [int64]$s['START'] -le $uptime -and
+            $s['MAX'] -eq '180' -and $s['DBOOT'] -eq $script:ExpectedBoot -and $bootNow -eq $script:ExpectedBoot) {
+            if ($newGeneration -and ($token -ne $s['TOKEN'] -or $start -ne [int64]$s['START'])) { Fail 'session generation changed during startup' }
+            $token = $s['TOKEN']; $start = [int64]$s['START']; $max = [int64]$s['MAX']
+            $newGeneration = $true
+            $script:SessionToken = $token
+        }
         $line = "t=$([math]::Round(((Get-Date) - $accepted).TotalSeconds, 1)) phase=$phase state=$state token=$token uptime=$uptime start=$start max=$max stopped=$($s['STOPPED']) ready=$($s['READY']) receipt=$($s['RECEIPT']) thermal=$($s['THERMAL']) request=$($s['REQUEST'])"
         if ($line -ne $last) { Add-Content -LiteralPath $log -Value $line; $last = $line }
-        if ($newGeneration -and ($state -in @('returning', 'returned') -or $s['RECEIPT'] -eq 'yes') -and $s['RTOKEN'] -eq $token -and $s['RSTART'] -eq "$start") {
-            $phase = 'RETURNED'; $phases += $phase; $early = 'RETURNED'
-            break
-        }
-        if ($newGeneration -and $s['THERMAL'] -and $s['TTOKEN'] -eq $token) {
+        if ($newGeneration -and $s['THERMAL'] -and $s['TTOKEN'] -eq $token -and $s['TBOOT'] -eq $script:ExpectedBoot) {
             $phase = 'THERMAL_FAULT'; $phases += $phase
             $early = if (-not $s['XNUHOST'] -and $s['READY'] -ne 'yes') { 'THERMAL_ABORT_BEFORE_GUEST_START' } else { 'THERMAL_ABORT' }
             break
         }
+        if ($newGeneration -and $state -eq 'returned' -and $s['RTOKEN'] -eq $token -and $s['RSTART'] -eq "$start" -and $s['RBOOT'] -eq $script:ExpectedBoot -and $s['RESULT'] -and $s['OUTCOME']) {
+            $phase = 'RETURNED'; $phases += $phase; $early = 'RETURNED'
+            break
+        }
         if ($newGeneration -and $s['REQUEST'] -match '^(thermal|deadline):') {
             $phase = 'RETURN_REQUESTED'; $phases += $phase
-            $early = if (-not $s['XNUHOST'] -and $s['READY'] -ne 'yes') { 'THERMAL_ABORT_BEFORE_GUEST_START' } else { 'EARLY_RETURN' }
+            $early = if ($s['REQUEST'] -match '^thermal:' -and -not $s['XNUHOST'] -and $s['READY'] -ne 'yes') { 'THERMAL_ABORT_BEFORE_GUEST_START' } else { 'EARLY_RETURN' }
             break
         }
         if ($state -eq 'failed' -and $newGeneration) { $phase = 'STARTUP_REFUSED'; $phases += $phase; $early = 'STARTUP_REFUSED'; break }
@@ -1016,7 +1056,7 @@ function Wait-SessionStartup([int]$Warmup, [int]$Measure, [bool]$DisplayDrm, [st
             $phase = 'FRAMEWORK_STOPPED'; $phases += $phase
         }
         if ($newGeneration -and $s['XNUHOST'] -and $phase -in @('SWITCH_ACCEPTED', 'SESSION_ARMED', 'FRAMEWORK_STOPPED')) {
-            $phase = 'GUEST_STARTED'; $phases += $phase
+            $phase = 'GUEST_STARTED'; $phases += $phase; $script:GuestStarted = $true
         }
         if ($newGeneration -and ($s['READY'] -eq 'yes' -or [int]$s['LOGREADY'] -gt 0) -and $phase -in @('GUEST_STARTED', 'FRAMEWORK_STOPPED', 'SESSION_ARMED', 'SWITCH_ACCEPTED')) {
             $phase = 'GUEST_READY'; $phases += $phase
@@ -1404,7 +1444,8 @@ finally {
         $healthFile = Join-Path $script:Evidence 'recovery-health.txt'
         $healthOk = (Test-Path -LiteralPath $healthFile) -and ((Get-Content -LiteralPath $healthFile -Raw) -match 'selinux=Enforcing' -and (Get-Content -LiteralPath $healthFile -Raw) -match 'boot_completed=1' -and (Get-Content -LiteralPath $healthFile -Raw) -match 'guest=none')
         $script:RecoveryClassification = Get-RecoveryClassification $script:RecoveryVerified $script:GuestStarted $healthOk $result $bootNow $script:ExpectedBoot
-        Save-Evidence 'attempt-classification.txt' "attempt=$($script:AttemptClassification)`nrecovery=$($script:RecoveryClassification)`nreceipt_result=$result" | Out-Null
+        $preGuest = if ($script:RecoveryVerified -and -not $script:GuestStarted) { "verified-$result" } else { 'not-applicable' }
+        Save-Evidence 'attempt-classification.txt' "attempt=$($script:AttemptClassification)`nrecovery=$($script:RecoveryClassification)`nreceipt_result=$result`nreceipt_verified=$($script:RecoveryVerified)`npreguest_recovery=$preGuest" | Out-Null
     }
     if ($Execute) { Show-Summary 'finished (see evidence and measure.json)' }
 }
