@@ -1273,6 +1273,8 @@ printf 'BOOT='; cat /proc/sys/kernel/random/boot_id 2>/dev/null; echo
 printf 'UPTIME='; cut -d' ' -f1 /proc/uptime 2>/dev/null; echo
 printf 'STOPPED='; if [ -e "$S/control/stopped" ]; then echo yes; else echo no; fi
 printf 'XNUHOST='; cat "$S/control/xnuhost.pid" 2>/dev/null; echo
+printf 'XEXIT='; head -n 1 "$S/session/xnuhost.exit" 2>/dev/null; echo
+printf 'PANIC='; tail -c 65536 "$S/session/xnuhost.log" 2>/dev/null | tr -d '\000' | grep -c 'guest panic: the kernel halted'; echo
 printf 'READY='; if [ -e "$S/session/ready" ]; then echo yes; else echo no; fi
 printf 'RECEIPT='; if [ -e "$S/control/deadline.receipt" ]; then echo yes; else echo no; fi
 printf 'REASON='; sed -n 's/^reason=//p' "$S/control/deadline.receipt" 2>/dev/null | head -n 1; echo
@@ -1297,6 +1299,23 @@ printf 'DISPLAYPID='; cat "$S/control/display.pid" 2>/dev/null; echo
         if ($line -match '^([A-Z_]+)=(.*)$') { $kv[$Matches[1]] = $Matches[2] }
     }
     $kv
+}
+
+# A current generation's return is terminal for startup, even while
+# the final recovery receipt is still pending. Do not start measuring on
+# stale readiness/KMS rows once return has started. The recovery poll
+# continues to verify the complete receipt and Android health separately.
+function Get-StartupReturnReason($Snapshot, [string]$Token, [long]$Start, [string]$Boot) {
+    if (-not $Token -or $Start -le 0 -or -not $Boot) { return '' }
+    if ($Snapshot['STATE'] -notin @('returning','returned') -or
+        $Snapshot['RTOKEN'] -cne $Token -or $Snapshot['RSTART'] -ne "$Start" -or
+        $Snapshot['RBOOT'] -cne $Boot -or $Snapshot['RECEIPT'] -ne 'yes') { return '' }
+    $pidText = [string]$Snapshot['XNUHOST']
+    if ($pidText -match '^[1-9][0-9]*$' -and
+        $Snapshot['XEXIT'] -ceq "pid $pidText exit 4" -and
+        $Snapshot['PANIC'] -match '^[1-9][0-9]*$') { return 'GUEST_PANIC' }
+    if ($Snapshot['STATE'] -eq 'returned' -and $Snapshot['RESULT'] -and $Snapshot['OUTCOME']) { return 'RETURNED' }
+    return 'EARLY_RETURN'
 }
 
 function Wait-SessionStartup([int]$Warmup, [int]$Measure, [bool]$DisplayDrm, [string]$PreviousToken, [long]$PreviousStart) {
@@ -1328,16 +1347,22 @@ function Wait-SessionStartup([int]$Warmup, [int]$Measure, [bool]$DisplayDrm, [st
             $newGeneration = $true
             $script:SessionToken = $token
         }
-        $line = "t=$([math]::Round(((Get-Date) - $accepted).TotalSeconds, 1)) phase=$phase state=$state token=$token uptime=$uptime start=$start max=$max stopped=$($s['STOPPED']) ready=$($s['READY']) receipt=$($s['RECEIPT']) thermal=$($s['THERMAL']) request=$($s['REQUEST'])"
+        $line = "t=$([math]::Round(((Get-Date) - $accepted).TotalSeconds, 1)) phase=$phase state=$state token=$token uptime=$uptime start=$start max=$max stopped=$($s['STOPPED']) ready=$($s['READY']) receipt=$($s['RECEIPT']) reason=$($s['REASON']) kms=$($s['KMS']) xexit=$($s['XEXIT']) panic=$($s['PANIC']) thermal=$($s['THERMAL']) request=$($s['REQUEST'])"
         if ($line -ne $last) { Add-Content -LiteralPath $log -Value $line; $last = $line }
         if ($newGeneration -and $s['THERMAL'] -and $s['TTOKEN'] -eq $token -and $s['TBOOT'] -eq $script:ExpectedBoot) {
             $phase = 'THERMAL_FAULT'; $phases += $phase
             $early = if (-not $s['XNUHOST'] -and $s['READY'] -ne 'yes') { 'THERMAL_ABORT_BEFORE_GUEST_START' } else { 'THERMAL_ABORT' }
             break
         }
-        if ($newGeneration -and $state -eq 'returned' -and $s['RTOKEN'] -eq $token -and $s['RSTART'] -eq "$start" -and $s['RBOOT'] -eq $script:ExpectedBoot -and $s['RESULT'] -and $s['OUTCOME']) {
-            $phase = 'RETURNED'; $phases += $phase; $early = 'RETURNED'
-            break
+        if ($newGeneration) {
+            $returnReason = Get-StartupReturnReason $s $token $start $script:ExpectedBoot
+            if ($returnReason) {
+                if ($s['XNUHOST'] -match '^[1-9][0-9]*$' -or $s['READY'] -eq 'yes') { $script:GuestStarted = $true }
+                $phase = if ($state -eq 'returned' -and $s['RESULT'] -and $s['OUTCOME']) { 'RETURNED' } else { 'RETURN_REQUESTED' }
+                $phases += $phase
+                $early = $returnReason
+                break
+            }
         }
         if ($newGeneration -and $s['REQUEST'] -match '^(thermal|deadline):') {
             $phase = 'RETURN_REQUESTED'; $phases += $phase
@@ -1360,7 +1385,7 @@ function Wait-SessionStartup([int]$Warmup, [int]$Measure, [bool]$DisplayDrm, [st
         if ($newGeneration -and ($s['READY'] -eq 'yes' -or [int]$s['LOGREADY'] -gt 0) -and $phase -in @('GUEST_STARTED', 'FRAMEWORK_STOPPED', 'SESSION_ARMED', 'SWITCH_ACCEPTED')) {
             $phase = 'GUEST_READY'; $phases += $phase
         }
-        if ($phase -eq 'GUEST_READY' -and [int]$s['KMS'] -gt 0) {
+        if ($newGeneration -and $state -eq 'running' -and $phase -eq 'GUEST_READY' -and [int]$s['KMS'] -gt 0) {
             $phase = 'DISPLAY_PRESENTING'; $phases += $phase
             break
         }
