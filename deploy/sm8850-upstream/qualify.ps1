@@ -53,7 +53,8 @@ param(
     [ValidateRange(20, 120)][int]$WarmupSeconds = 45,
     [ValidateRange(20, 120)][int]$MeasureSeconds = 60,
     [string]$EvidenceDir = '',
-    [string]$MigrationToken = ''
+    [string]$MigrationToken = '',
+    [string]$MissingAhb1ReceiptSha256 = ''
 )
 
 Set-StrictMode -Version Latest
@@ -676,20 +677,106 @@ echo BACKED_UP
     Say 'runtime addon: verified packaged pair; no image-side override; upstream loader selects it'
 }
 
+# Data itself is writable during guest sessions; its migration-time hash is historical.
+function Get-ResumeProvenance([string]$Journal, [string]$Token, [string]$Receipt,
+    [string]$ReceiptSha, [string]$SourceState, [string]$SourceSha, [string]$MissingPin) {
+    $kv = @{}
+    foreach ($line in ($Journal -split '\r?\n')) {
+        if (-not $line) { continue }
+        if ($line -notmatch '^([a-z0-9_]+)=(.*)$') { Fail 'resume: malformed migration journal' }
+        if ($kv.ContainsKey($Matches[1])) { Fail 'resume: duplicate migration journal field' }
+        $kv[$Matches[1]] = $Matches[2]
+    }
+    if ($Token -notmatch '^[A-Za-z0-9._-]+$' -or $kv['token'] -cne $Token -or
+        $kv['stage'] -cne $Stage -or $kv['ahb1'] -cne '/data/adb/oneios-m3q-framework' -or
+        $kv['new'] -cne "$Stage.new.$Token" -or $kv['old'] -cne "$Stage.pre-migration.$Token" -or
+        $kv['data_status'] -cne 'consumed-copy-not-rearmed') {
+        Fail 'resume: migration journal identity or consumed Data state does not match'
+    }
+    if ($Receipt -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12} [0-9a-fA-F]{32,64}$') {
+        Fail 'resume: data.consumed is malformed'
+    }
+    if ($ReceiptSha -notmatch '^[0-9a-fA-F]{64}$' -or
+        $kv['data_receipt_sha256'] -notmatch '^[0-9a-fA-F]{64}$' -or
+        $ReceiptSha -ne $kv['data_receipt_sha256']) {
+        Fail 'resume: data.consumed SHA-256 differs from the migration journal'
+    }
+    if ($SourceState -ceq 'present') {
+        if ($SourceSha -ne $ReceiptSha) { Fail 'resume: the copied data.consumed receipt differs from AHB1' }
+        return 'source-and-journal'
+    }
+    if ($SourceState -cne 'missing') { Fail 'resume: AHB1 source state is invalid' }
+    if ($MissingPin -notmatch '^[0-9a-fA-F]{64}$' -or $MissingPin -ne $ReceiptSha) {
+        Fail 'resume: AHB1 is missing; an exact -MissingAhb1ReceiptSha256 pin from the migration journal is required'
+    }
+    return 'journal-and-operator-pin'
+}
+
+function Assert-ResumeProvenance([string]$Token) {
+    if (-not $Token -or $Token -notmatch '^[A-Za-z0-9._-]+$') { Fail 'resume: a safe -MigrationToken is required' }
+    $journalDir = "$Stage.migration.$Token"
+    $old = "$Stage.pre-migration.$Token"
+    # Private directories, single-link receipt files. Existing invalid AHB1 is not "missing".
+    $probe = @'
+set -e
+S='@STAGE@'
+J='@JOURNAL@'
+O='@OLD@'
+A=/data/adb/oneios-m3q-framework
+bad() { echo "resume provenance: $*" >&2; exit 1; }
+private_dir() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u %a' "$1")" = '0 700' ]
+}
+private_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u %a %h' "$1")" = '0 600 1' ]
+}
+for d in "$S" "$S/image" "$S/data" "$J" "$O"; do
+    private_dir "$d" || bad "missing or unsafe directory $d"
+done
+for f in "$J/journal" "$S/data.consumed" "$S/data/data.img" "$S/data/unique-chip-id"; do
+    private_file "$f" || bad "missing or unsafe file $f"
+done
+[ "$(stat -c %s "$S/data/data.img")" = 8589934592 ] || bad 'Data is not 8 GiB'
+[ "$(stat -c %s "$S/data/unique-chip-id")" = 8 ] || bad 'unique-chip-id is not 8 bytes'
+hash=$(sha256sum "$S/data.consumed") || bad 'cannot hash Data receipt'
+printf 'RECEIPT_SHA=%s\n' "${hash%% *}"
+printf 'RECEIPT=%s\n' "$(cat "$S/data.consumed")"
+if [ -e "$A" ] || [ -L "$A" ]; then
+    private_dir "$A" || bad 'AHB1 is not a private directory'
+    private_file "$A/data.consumed" || bad 'AHB1 receipt missing or unsafe'
+    hash=$(sha256sum "$A/data.consumed") || bad 'cannot hash AHB1 receipt'
+    printf 'SOURCE=present\nSOURCE_SHA=%s\n' "${hash%% *}"
+else
+    printf 'SOURCE=missing\nSOURCE_SHA=\n'
+fi
+printf '@@JOURNAL@@\n'
+cat "$J/journal"
+'@
+    $probe = $probe.Replace('@STAGE@', $Stage).Replace('@JOURNAL@', $journalDir).Replace('@OLD@', $old)
+    $result = Invoke-Root ($probe.Replace([string][char]13, ''))
+    $parts = $result -split '(?m)^@@JOURNAL@@\r?\n', 2
+    if ($parts.Count -ne 2) { Fail 'resume: provenance probe did not return the journal boundary' }
+    $fields = @{}
+    foreach ($line in ($parts[0] -split '\r?\n')) {
+        if (-not $line) { continue }
+        if ($line -notmatch '^(RECEIPT_SHA|RECEIPT|SOURCE|SOURCE_SHA)=(.*)$') { Fail 'resume: unexpected provenance probe output' }
+        if ($fields.ContainsKey($Matches[1])) { Fail 'resume: duplicate provenance probe field' }
+        $fields[$Matches[1]] = $Matches[2]
+    }
+    foreach ($key in 'RECEIPT_SHA','RECEIPT','SOURCE','SOURCE_SHA') {
+        if (-not $fields.ContainsKey($key)) { Fail "resume: missing provenance field $key" }
+    }
+    $mode = Get-ResumeProvenance $parts[1] $Token $fields['RECEIPT'] $fields['RECEIPT_SHA'] $fields['SOURCE'] $fields['SOURCE_SHA'] $MissingAhb1ReceiptSha256
+    $evidence = @("migration=$Token", "source=$($fields['SOURCE'])", "receipt_sha256=$($fields['RECEIPT_SHA'])", "verification=$mode", 'data_rearm=none') -join [char]10
+    Save-Evidence 'resume-provenance.txt' $evidence | Out-Null
+    if ($mode -eq 'journal-and-operator-pin') {
+        Say 'resume: AHB1 is absent; Data receipt matches the private journal and explicit operator pin. No AHB1 rollback copy remains.'
+    } else { Say 'resume: Data receipt matches both AHB1 and the migration journal' }
+}
+
 function Assert-ResumeStage([string]$Token, [switch]$LegacyAddon) {
     if (-not $Token) { Fail '-Resume requires -MigrationToken' }
     if ($Token -notmatch '^[A-Za-z0-9._-]+$') { Fail "MigrationToken is not a safe token: '$Token'" }
-    $journalDir = "/data/local/tmp/oneios.migration.$Token"
-    $journalText = ''
-    try { $journalText = (Invoke-Root "cat $journalDir/journal").Trim() } catch { Fail "resume: no migration journal $journalDir/journal" }
-    $kv = @{}
-    foreach ($line in ($journalText -split "`n")) { if ($line -match '^([a-z0-9_]+)=(.*)$') { $kv[$Matches[1]] = $Matches[2] } }
-    if ($kv['token'] -ne $Token -or $kv['stage'] -ne $Stage -or $kv['ahb1'] -ne '/data/adb/oneios-m3q-framework') {
-        Fail 'resume: the migration journal does not name this stage, AHB1 and token'
-    }
-    $old = "/data/local/tmp/oneios.pre-migration.$Token"
-    $ok = (Invoke-Root "if [ -d '$old' ] && [ -d '$Stage/image' ] && [ -d '/data/adb/oneios-m3q-framework' ]; then echo yes; fi").Trim()
-    if ($ok -ne 'yes') { Fail "resume: the migrated stage, previous stage backup or AHB1 is missing" }
     $state = (Invoke-Root "cat $Stage/control/state 2>/dev/null").Trim()
     if ($state -in @('starting', 'running', 'returning')) { Fail "resume: a switch is active or pending (state '$state')" }
     $keys = (Invoke-Root "cat $Stage/control/keys/session 2>/dev/null").Trim()
@@ -700,12 +787,7 @@ function Assert-ResumeStage([string]$Token, [switch]$LegacyAddon) {
     if ($guest) { Fail "resume: a guest or display helper is running ($guest)" }
     Assert-AndroidHealthy
 
-    $consumed = (Invoke-Root "cat $Stage/data.consumed").Trim()
-    $ahb1Consumed = (Invoke-Root "cat /data/adb/oneios-m3q-framework/data.consumed").Trim()
-    if ($consumed -ne $ahb1Consumed) { Fail 'resume: the copied data.consumed receipt differs from AHB1' }
-    if ($consumed -notmatch '^[0-9a-fA-F-]{36} [0-9a-fA-F]{32,64}$') { Fail 'resume: data.consumed is malformed' }
-    $dataBytes = (Invoke-Root "stat -c %s $Stage/data/data.img").Trim()
-    if ($dataBytes -ne '8589934592') { Fail "resume: the Data copy is $dataBytes bytes, not the preserved 8 GiB store" }
+    Assert-ResumeProvenance $Token
     $status = Invoke-OneiosTool @('phone', 'status') -AllowFail
     Save-Evidence 'resume-status.txt' $status.Text | Out-Null
     $imageCheck = Invoke-OneiosTool @('phone', 'image-check')
@@ -1342,6 +1424,9 @@ if ($BundleSelfTest) {
 }
 
 if (-not $Bundle -or -not $Serial) { Fail '-Bundle and -Serial are required (or use -SelfTest)' }
+if ($MissingAhb1ReceiptSha256 -and (-not $Resume -or $RollbackOnly -or $Retry -or $RetryPreflight -or $AlignRuntimeAddon -or $MissingAhb1ReceiptSha256 -notmatch '^[0-9a-fA-F]{64}$')) {
+    Fail '-MissingAhb1ReceiptSha256 requires ordinary -Resume and an exact 64-character SHA-256'
+}
 if ($AlignRuntimeAddon -and (-not $Resume -or -not $Execute -or $RollbackOnly -or $Retry -or $RetryPreflight -or $AdbPath)) {
     Fail '-AlignRuntimeAddon requires -Resume -Execute with the real ADB transport, and performs no switch'
 }
@@ -1391,6 +1476,10 @@ if ($RetryPreflight -or $Retry) {
     Say 'retry: preflight passed; starting the transactional retry'
 }
 if (-not $Execute) {
+    if ($Resume) {
+        Assert-ResumeStage $MigrationToken
+        Say 'RESUME_PREFLIGHT=PASS; no installation or switch was requested'
+    }
     Say 'dry run: bundle verified, device identity checked, nothing changed.'
     Say 'the AHB1 inventory, admission, staging and switch run only with -Execute.'
     Say "evidence: $script:Evidence"
