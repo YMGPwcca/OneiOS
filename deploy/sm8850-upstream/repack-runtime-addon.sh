@@ -73,12 +73,15 @@ while IFS= read -r line; do
     case "$rel" in ''|/*|*..*) exit 1 ;; esac
     mkdir -p "$B/$(dirname "$rel")"
     case "$rel" in
-        "$BASE"|"$BASE.sha256"|"$META"|qualify.ps1|README.md|scripts/oneios_switch.sh|audit-graphics.py) ;;
+        "$BASE"|"$BASE.sha256"|"$META"|qualify.ps1|README.md|scripts/oneios_switch.sh|scripts/oneios-keyevent|audit-graphics.py) ;;
         *) ln "$OLD/$rel" "$B/$rel" ;;
     esac
 done < "$OLD/MANIFEST.sha256"
 cp "$SRC/qualify.ps1" "$SRC/README.md" "$SRC/audit-graphics.py" "$B/"
 cp "$SW" "$B/scripts/oneios_switch.sh"
+if grep -q "^key_event_stream()" "$SW"; then
+    bash "$SRC/build-keyevent.sh" "$B/scripts/oneios-keyevent"
+fi
 cp "$R/runtime.json" "$B/$META"
 # Archive the exact prepared runtime with its generated manifest first.
 ( cd "$R"; { echo runtime.json; find . -type f ! -name runtime.json -printf '%P\n' | LC_ALL=C sort; } ) > "$D/members"

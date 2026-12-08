@@ -189,6 +189,16 @@ function Assert-Bundle {
         $entries += $rel
     }
     if ($entries.Count -lt 1) { Fail 'MANIFEST.sha256 is empty' }
+    $switchPath = Join-Path $Bundle 'scripts/oneios_switch.sh'
+    $keyReaderPath = Join-Path $Bundle 'scripts/oneios-keyevent'
+    $needsKeyReader = (Test-Path -LiteralPath $switchPath) -and
+        ((Get-Content -LiteralPath $switchPath -Raw) -match '(?m)^key_event_stream\(\)')
+    if ($needsKeyReader -or (Test-Path -LiteralPath $keyReaderPath)) {
+        if (-not $seen.ContainsKey('scripts/oneios_switch.sh') -or
+            -not $seen.ContainsKey('scripts/oneios-keyevent') -or -not $needsKeyReader) {
+            Fail 'the hardened key reader and matching switch script must both be manifest-admitted'
+        }
+    }
     $runtimeJsons = @($entries | Where-Object { $_ -match '(^|/)oneios-runtime-[^/]*\.runtime\.json$' })
     if ($runtimeJsons.Count -ne 1) {
         Fail "MANIFEST.sha256 must admit exactly one oneios-runtime-*.runtime.json (found $($runtimeJsons.Count))"
@@ -732,14 +742,28 @@ function Assert-ResumeStage([string]$Token, [switch]$LegacyAddon) {
 
 function Install-SessionScripts {
     $dir = Join-Path $Bundle 'scripts'
-    foreach ($f in 'oneios_root.sh', 'oneios_switch.sh', 'oneios_return.sh') {
+    $files = @('oneios_root.sh', 'oneios_switch.sh', 'oneios_return.sh')
+    $keyInstall = ''
+    if (Test-Path -LiteralPath (Join-Path $dir 'oneios-keyevent')) {
+        $files += 'oneios-keyevent'
+        $keyInstall = @'
+[ ! -f "$ST/bin/oneios-keyevent" ] || cp -p "$ST/bin/oneios-keyevent" "$BK/oneios-keyevent"
+cp "$IN/oneios-keyevent" "$ST/bin/oneios-keyevent.new"
+chmod 0755 "$ST/bin/oneios-keyevent.new"
+chown 0:0 "$ST/bin/oneios-keyevent.new"
+"$ST/bin/oneios-keyevent.new" --self-test
+mv -f "$ST/bin/oneios-keyevent.new" "$ST/bin/oneios-keyevent"
+sha256sum "$ST/bin/oneios-keyevent"
+'@
+    }
+    foreach ($f in $files) {
         if (-not (Test-Path -LiteralPath (Join-Path $dir $f))) { Fail "the bundle has no scripts/$f" }
     }
     $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
     $inc = "/data/local/tmp/oneios-incoming.$stamp"
     $stageDir = "/data/local/tmp/oneios-incoming-stage.$stamp"
     (Invoke-Adb @('shell', "rm -rf $stageDir && mkdir -m 700 $stageDir")).Text | Out-Null
-    foreach ($f in 'oneios_root.sh', 'oneios_switch.sh', 'oneios_return.sh') {
+    foreach ($f in $files) {
         (Invoke-Adb @('push', (Join-Path $dir $f), "$stageDir/$f")).Text | Out-Null
     }
     $installer = @"
@@ -753,6 +777,7 @@ for f in oneios_root.sh oneios_switch.sh oneios_return.sh; do
   [ -f "`$ST/`$f" ] && cp -p "`$ST/`$f" "`$BK/`$f" || true
 done
 [ -f "`$ST/bin/oneios_root.sh" ] && cp -p "`$ST/bin/oneios_root.sh" "`$BK/bin-oneios_root.sh" || true
+$keyInstall
 cp "`$IN/oneios_root.sh" "`$ST/bin/oneios_root.sh"
 cp "`$IN/oneios_switch.sh" "`$IN/oneios_return.sh" "`$ST/"
 chmod 0755 "`$ST/bin/oneios_root.sh" "`$ST/oneios_switch.sh" "`$ST/oneios_return.sh"
@@ -767,7 +792,7 @@ echo "@@OK session scripts"
     Set-Content -LiteralPath $local -Value $installer -Encoding ascii
     (Invoke-Adb @('push', $local, "$stageDir/install-session-scripts.sh")).Text | Out-Null
     $expected = @{}
-    foreach ($f in 'oneios_root.sh', 'oneios_switch.sh', 'oneios_return.sh') {
+    foreach ($f in $files) {
         $expected[$f] = (Get-FileHash -LiteralPath (Join-Path $dir $f) -Algorithm SHA256).Hash.ToLowerInvariant()
     }
     $expected['install-session-scripts.sh'] = (Get-FileHash -LiteralPath $local -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -781,6 +806,12 @@ echo "@@OK session scripts"
     $r = Invoke-Root "sh $inc/install-session-scripts.sh"
     Save-Evidence 'session-scripts.txt' $r | Out-Null
     if ($r -notmatch '@@OK session scripts') { Fail "installing the upstream session scripts failed: $r" }
+    if ($files -contains 'oneios-keyevent') {
+        if ($r -notmatch 'KEYEVENT_SELFTEST=PASS' -or
+            $r -notmatch ([regex]::Escape($expected['oneios-keyevent']) + '\s+.*/bin/oneios-keyevent')) {
+            Fail 'the installed recovery key reader did not pass its self-test or hash check'
+        }
+    }
     Say "session scripts: upstream oneios_root.sh / oneios_switch.sh / oneios_return.sh installed (old copies in $Stage/rollback/session-$stamp)"
 }
 

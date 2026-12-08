@@ -57,6 +57,7 @@ chmod 0755 "$B/bin/adb-transport.sh"
 cp "$ROOT/app/app-android/app/src/full/assets/root/oneios_root.sh" "$B/scripts/oneios_root.sh"
 cp "$ROOT/app/switcher/assets/oneios_switch.sh" "$B/scripts/oneios_switch.sh"
 cp "$ROOT/app/switcher/assets/oneios_return.sh" "$B/scripts/oneios_return.sh"
+bash "$ROOT/deploy/sm8850-upstream/build-keyevent.sh" "$B/scripts/oneios-keyevent"
 # A kernel.kc built here, when the bundle carries one, for the image's kernel update.
 for d in "$ROOT"/out/kernel/*/; do
     [ -f "$d/kernel.kc" ] || continue
