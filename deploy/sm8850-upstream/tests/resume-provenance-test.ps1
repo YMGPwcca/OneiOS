@@ -47,4 +47,57 @@ Check 'duplicate journal key' 'refuse' ($j + [char]10 + "token=$tok") $receipt $
 Check 'rearmed data status' 'refuse' ($j.Replace('consumed-copy-not-rearmed','rearmed')) $receipt $sha 'missing' '' $sha
 Check 'malformed receipt' 'refuse' $j 'not-a-receipt' $sha 'missing' '' $sha
 Check 'unrecognized source state' 'refuse' $j $receipt $sha 'unknown' '' $sha
+# Exercise the real probe parser and production caller, including the same
+# terminal LF stripping that Invoke-Bounded performs.
+foreach ($name in 'ConvertFrom-ResumeProbe','Assert-ResumeProvenance') {
+    $fn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}, $true)
+    if (-not $fn) { throw "missing production function $name" }
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
+$frame = @(
+    '@@RESUME_PROBE_BEGIN@@'
+    "RECEIPT_SHA=$sha"
+    "RECEIPT=$receipt"
+    'SOURCE=missing'
+    'SOURCE_SHA='
+    '@@JOURNAL@@'
+    $j
+    ''
+    '@@RESUME_PROBE_END@@'
+) -join [char]10
+foreach ($v in @($frame, $frame.Replace([string][char]10, ([string][char]13+[char]10)))) {
+    $p = ConvertFrom-ResumeProbe $v.Trim()
+    if ($p.Fields['RECEIPT_SHA'] -ne $sha -or $p.Fields['SOURCE_SHA'] -ne '') { throw 'probe fields parsed incorrectly' }
+    if ((Get-ResumeProvenance $p.Journal $tok $p.Fields['RECEIPT'] $p.Fields['RECEIPT_SHA'] $p.Fields['SOURCE'] $p.Fields['SOURCE_SHA'] $sha) -ne 'journal-and-operator-pin') { throw 'probe provenance mismatch' }
+}
+Write-Host 'ok: complete LF and CRLF frames with trimmed terminal LF'
+foreach ($v in @(
+    $frame.Replace('@@JOURNAL@@','')
+    $frame.Replace('@@RESUME_PROBE_END@@','')
+    $frame.Replace('@@RESUME_PROBE_BEGIN@@','')
+    ($frame + [char]10 + 'unexpected stderr')
+    $frame.Replace('SOURCE=missing',('SOURCE=missing'+[char]10+'SOURCE=missing'))
+    $frame.Replace('SOURCE_SHA=','OTHER=')
+    $frame.Replace($j,'')
+)) {
+    $refused = $false
+    try { $null = ConvertFrom-ResumeProbe $v.Trim() } catch { if ($_ -match 'resume:') { $refused = $true } else { throw } }
+    if (-not $refused) { throw 'partial or malformed probe frame accepted' }
+}
+Write-Host 'ok: 7 incomplete, contaminated or malformed frames refused'
+$MissingAhb1ReceiptSha256 = $sha
+$script:probeText = ''
+$script:saved = @{}
+function Invoke-Root([string]$Command) {
+    $script:probeText = $Command
+    $frame.Trim()
+}
+function Save-Evidence([string]$Name,[string]$Text) { $script:saved[$Name] = $Text }
+function Say([string]$Message) { Write-Host $Message }
+Assert-ResumeProvenance $tok
+if (-not $script:probeText.EndsWith([string][char]10) -or $script:probeText.Contains([char]13) -or $script:probeText -notmatch '@@RESUME_PROBE_END@@') { throw 'probe script not safely terminated' }
+if ($script:saved['resume-provenance-probe.txt'] -match [regex]::Escape($receipt) -or $script:saved['resume-provenance-probe.txt'] -notmatch 'RECEIPT=<redacted>') { throw 'probe diagnostic did not redact receipt' }
+if ($script:saved['resume-provenance.txt'] -notmatch 'verification=journal-and-operator-pin') { throw 'probe did not publish provenance' }
+Write-Host 'ok: production caller appends LF, verifies frame and publishes redacted evidence'
+Write-Host 'RESUME_PROBE_TRANSPORT_TEST=PASS'
 Write-Host 'RESUME_PROVENANCE_TEST=PASS'

@@ -712,6 +712,34 @@ function Get-ResumeProvenance([string]$Journal, [string]$Token, [string]$Receipt
     return 'journal-and-operator-pin'
 }
 
+# Accept the transport's CRLF normalization and final Trim(), not missing
+# boundaries, duplicate keys, partial journal, or stdout/stderr noise.
+function ConvertFrom-ResumeProbe([string]$Text) {
+    $lines = @($Text -split '\r?\n')
+    $begin = [Array]::IndexOf($lines, '@@RESUME_PROBE_BEGIN@@')
+    $journal = [Array]::IndexOf($lines, '@@JOURNAL@@')
+    $end = [Array]::IndexOf($lines, '@@RESUME_PROBE_END@@')
+    if ($begin -ne 0 -or $journal -le $begin -or $end -le $journal -or $end -ne ($lines.Count - 1)) {
+        Fail "resume: incomplete provenance probe frame (begin=$begin journal=$journal end=$end lines=$($lines.Count)); see resume-provenance-probe.txt"
+    }
+    $fields = @{}
+    for ($i = $begin + 1; $i -lt $journal; $i++) {
+        if ($lines[$i] -notmatch '^(RECEIPT_SHA|RECEIPT|SOURCE|SOURCE_SHA)=(.*)$') { Fail 'resume: unexpected provenance probe output' }
+        if ($fields.ContainsKey($Matches[1])) { Fail 'resume: duplicate provenance probe field' }
+        $fields[$Matches[1]] = $Matches[2]
+    }
+    foreach ($key in 'RECEIPT_SHA','RECEIPT','SOURCE','SOURCE_SHA') {
+        if (-not $fields.ContainsKey($key)) { Fail "resume: missing provenance field $key" }
+    }
+    $body = @()
+    for ($i = $journal + 1; $i -lt $end; $i++) {
+        if ($lines[$i] -match '^@@') { Fail 'resume: unexpected marker inside provenance journal' }
+        $body += $lines[$i]
+    }
+    if (-not ($body -join [char]10).Trim()) { Fail 'resume: empty provenance journal' }
+    [pscustomobject]@{ Fields = $fields; Journal = ($body -join [char]10) }
+}
+
 function Assert-ResumeProvenance([string]$Token) {
     if (-not $Token -or $Token -notmatch '^[A-Za-z0-9._-]+$') { Fail 'resume: a safe -MigrationToken is required' }
     $journalDir = "$Stage.migration.$Token"
@@ -723,6 +751,7 @@ S='@STAGE@'
 J='@JOURNAL@'
 O='@OLD@'
 A=/data/adb/oneios-m3q-framework
+echo '@@RESUME_PROBE_BEGIN@@'
 bad() { echo "resume provenance: $*" >&2; exit 1; }
 private_dir() {
     [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u %a' "$1")" = '0 700' ]
@@ -749,24 +778,20 @@ if [ -e "$A" ] || [ -L "$A" ]; then
 else
     printf 'SOURCE=missing\nSOURCE_SHA=\n'
 fi
-printf '@@JOURNAL@@\n'
+echo '@@JOURNAL@@'
 cat "$J/journal"
+printf '\n@@RESUME_PROBE_END@@\n'
 '@
     $probe = $probe.Replace('@STAGE@', $Stage).Replace('@JOURNAL@', $journalDir).Replace('@OLD@', $old)
-    $result = Invoke-Root ($probe.Replace([string][char]13, ''))
-    $parts = $result -split '(?m)^@@JOURNAL@@\r?\n', 2
-    if ($parts.Count -ne 2) { Fail 'resume: provenance probe did not return the journal boundary' }
-    $fields = @{}
-    foreach ($line in ($parts[0] -split '\r?\n')) {
-        if (-not $line) { continue }
-        if ($line -notmatch '^(RECEIPT_SHA|RECEIPT|SOURCE|SOURCE_SHA)=(.*)$') { Fail 'resume: unexpected provenance probe output' }
-        if ($fields.ContainsKey($Matches[1])) { Fail 'resume: duplicate provenance probe field' }
-        $fields[$Matches[1]] = $Matches[2]
-    }
-    foreach ($key in 'RECEIPT_SHA','RECEIPT','SOURCE','SOURCE_SHA') {
-        if (-not $fields.ContainsKey($key)) { Fail "resume: missing provenance field $key" }
-    }
-    $mode = Get-ResumeProvenance $parts[1] $Token $fields['RECEIPT'] $fields['RECEIPT_SHA'] $fields['SOURCE'] $fields['SOURCE_SHA'] $MissingAhb1ReceiptSha256
+    # Android's shell must receive a terminated final command; require the
+    # completion marker even if the su/ADB wrapper returns zero on failure.
+    $probe = $probe.Replace([string][char]13, '') + [char]10
+    $result = Invoke-Root $probe
+    $safe = ($result -replace '(?m)^RECEIPT=.*$', 'RECEIPT=<redacted>')
+    Save-Evidence 'resume-provenance-probe.txt' $safe | Out-Null
+    $parsed = ConvertFrom-ResumeProbe $result
+    $fields = $parsed.Fields
+    $mode = Get-ResumeProvenance $parsed.Journal $Token $fields['RECEIPT'] $fields['RECEIPT_SHA'] $fields['SOURCE'] $fields['SOURCE_SHA'] $MissingAhb1ReceiptSha256
     $evidence = @("migration=$Token", "source=$($fields['SOURCE'])", "receipt_sha256=$($fields['RECEIPT_SHA'])", "verification=$mode", 'data_rearm=none') -join [char]10
     Save-Evidence 'resume-provenance.txt' $evidence | Out-Null
     if ($mode -eq 'journal-and-operator-pin') {
