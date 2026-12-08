@@ -783,9 +783,9 @@ cat "$J/journal"
 printf '\n@@RESUME_PROBE_END@@\n'
 '@
     # Replace whole assignments only; protocol markers must never be interpolated.
-    $probe = $probe.Replace("S='__ONEIOS_PROBE_STAGE_PATH__'", "S='$Stage'").
-        Replace("J='__ONEIOS_PROBE_JOURNAL_PATH__'", "J='$journalDir'").
-        Replace("O='__ONEIOS_PROBE_OLD_PATH__'", "O='$old'")
+    $probe = $probe.Replace("S='__ONEIOS_PROBE_STAGE_PATH__'", "S='$Stage'")
+    $probe = $probe.Replace("J='__ONEIOS_PROBE_JOURNAL_PATH__'", "J='$journalDir'")
+    $probe = $probe.Replace("O='__ONEIOS_PROBE_OLD_PATH__'", "O='$old'")
     if ($probe -match '__ONEIOS_PROBE_[A-Z_]+__') { Fail 'resume: unresolved provenance probe path' }
     # Android's shell must receive a terminated final command; require the
     # completion marker even if the su/ADB wrapper returns zero on failure.
