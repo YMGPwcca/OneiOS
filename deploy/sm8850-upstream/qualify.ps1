@@ -803,6 +803,41 @@ printf '\n@@RESUME_PROBE_END@@\n'
     } else { Say 'resume: Data receipt matches both AHB1 and the migration journal' }
 }
 
+# A watcher-driven return after guest exit need not leave return.request.
+# Absence is normal; failed reads and transport errors remain failures.
+function Assert-ResumeReturnRequest([string]$State) {
+    if ($Stage -notmatch '^/[A-Za-z0-9_./-]+$') { Fail 'resume: invalid stage path for return request check' }
+    $probe = @'
+set -e
+S='__ONEIOS_RETURN_PROBE_STAGE__'
+D="$S/session"
+P="$D/return.request"
+[ -d "$D" ] && [ ! -L "$D" ] && [ -r "$D" ] && [ -x "$D" ] || { echo 'resume: session directory missing or unsafe' >&2; exit 1; }
+if [ -L "$P" ]; then
+    echo 'resume: return.request is a symlink' >&2
+    exit 1
+elif [ -e "$P" ]; then
+    [ -f "$P" ] || { echo 'resume: return.request is not a regular file' >&2; exit 1; }
+    cat "$P" >/dev/null
+    echo RETURN_REQUEST_PRESENT
+else
+    echo RETURN_REQUEST_ABSENT
+fi
+'@
+    $probe = $probe.Replace("S='__ONEIOS_RETURN_PROBE_STAGE__'", "S='$Stage'").Replace([string][char]13, '') + [char]10
+    $request = (Invoke-Root $probe).Trim()
+    switch -CaseSensitive ($request) {
+        'RETURN_REQUEST_ABSENT' { return }
+        'RETURN_REQUEST_PRESENT' {
+            # An old marker is harmless after a completed return. The other
+            # Resume checks still require healthy idle Android.
+            if ($State -cne 'returned') { Fail 'resume: a return request is pending' }
+            return
+        }
+        default { Fail "resume: unexpected return.request probe result: '$request'" }
+    }
+}
+
 function Assert-ResumeStage([string]$Token, [switch]$LegacyAddon) {
     if (-not $Token) { Fail '-Resume requires -MigrationToken' }
     if ($Token -notmatch '^[A-Za-z0-9._-]+$') { Fail "MigrationToken is not a safe token: '$Token'" }
@@ -810,8 +845,7 @@ function Assert-ResumeStage([string]$Token, [switch]$LegacyAddon) {
     if ($state -in @('starting', 'running', 'returning')) { Fail "resume: a switch is active or pending (state '$state')" }
     $keys = (Invoke-Root "cat $Stage/control/keys/session 2>/dev/null").Trim()
     if ($keys) { Fail "resume: a session token is still present ('$keys'); recovery has not completed" }
-    $request = (Invoke-Root "cat $Stage/session/return.request 2>/dev/null").Trim()
-    if ($request -and $state -ne 'returned') { Fail "resume: a return request is pending ($request)" }
+    Assert-ResumeReturnRequest $state
     $guest = (Invoke-Adb @('shell', 'pidof', 'xnuhost oneios-display OneiOSDisplay') -AllowFail).Text.Trim()
     if ($guest) { Fail "resume: a guest or display helper is running ($guest)" }
     Assert-AndroidHealthy
