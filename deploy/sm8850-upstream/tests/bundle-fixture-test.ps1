@@ -47,8 +47,12 @@ Manifest
 $files = @(Get-ChildItem -LiteralPath $b -File -Recurse | Where-Object Name -ne 'MANIFEST.sha256')
 if ($files.Count -ne 23) { throw "fixture layout has $($files.Count) files, expected 23 plus MANIFEST" }
 
-try { & pwsh -NoProfile -File $qualify -Bundle $b -BundleSelfTest 2>&1 | Out-Null; throw 'bundle without kernelcache was admitted' }
-catch { if ($_ -notmatch 'kernelcache') { throw } }
+$PSNativeCommandUseErrorActionPreference = $false
+function Refused([string]$Reason) {
+    $output = (& pwsh -NoProfile -File $qualify -Bundle $b -BundleSelfTest 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or $output -notmatch $Reason) { throw "expected refusal ($Reason), got: $output" }
+}
+Refused 'kernelcache'
 Write-Host 'ok 1: 23-entry layout is refused until the kernelcache input is present'
 
 Put 'kb/kernelcache.macho' 'kernelcache'
@@ -62,5 +66,20 @@ if ($out -notmatch 'bundle self-test: 25 manifest entries; metadata oneios-runti
     throw "unexpected bundle self-test output: $out"
 }
 Write-Host 'ok 2: the exact manifest-admitted runtime metadata and kernelcache are accepted'
+Put 'scripts/oneios_switch.sh' 'key_event_stream() { :; }'
+Manifest
+Refused 'hardened key reader and matching switch script'
+Write-Host 'ok 3: hardened switch without its helper is refused'
+Put 'scripts/oneios-keyevent' 'helper'
+Refused 'hardened key reader and matching switch script'
+Write-Host 'ok 4: unadmitted helper is refused'
+Manifest
+$out = (& pwsh -NoProfile -File $qualify -Bundle $b -BundleSelfTest 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 0 -or $out -notmatch '26 manifest entries') { throw "paired fixture failed: $out" }
+Write-Host 'ok 5: manifest-admitted switch and helper are accepted together'
+Put 'scripts/oneios_switch.sh' 'legacy switch'
+Manifest
+Refused 'hardened key reader and matching switch script'
+Write-Host 'ok 6: orphan helper with legacy switch is refused'
 Remove-Item -LiteralPath $b -Recurse -Force
 Write-Host 'BUNDLE_FIXTURE_TEST=PASS'
