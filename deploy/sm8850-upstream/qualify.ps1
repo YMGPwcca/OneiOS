@@ -747,9 +747,9 @@ function Assert-ResumeProvenance([string]$Token) {
     # Private directories, single-link receipt files. Existing invalid AHB1 is not "missing".
     $probe = @'
 set -e
-S='@STAGE@'
-J='@JOURNAL@'
-O='@OLD@'
+S='__ONEIOS_PROBE_STAGE_PATH__'
+J='__ONEIOS_PROBE_JOURNAL_PATH__'
+O='__ONEIOS_PROBE_OLD_PATH__'
 A=/data/adb/oneios-m3q-framework
 echo '@@RESUME_PROBE_BEGIN@@'
 bad() { echo "resume provenance: $*" >&2; exit 1; }
@@ -782,7 +782,11 @@ echo '@@JOURNAL@@'
 cat "$J/journal"
 printf '\n@@RESUME_PROBE_END@@\n'
 '@
-    $probe = $probe.Replace('@STAGE@', $Stage).Replace('@JOURNAL@', $journalDir).Replace('@OLD@', $old)
+    # Replace whole assignments only; protocol markers must never be interpolated.
+    $probe = $probe.Replace("S='__ONEIOS_PROBE_STAGE_PATH__'", "S='$Stage'").
+        Replace("J='__ONEIOS_PROBE_JOURNAL_PATH__'", "J='$journalDir'").
+        Replace("O='__ONEIOS_PROBE_OLD_PATH__'", "O='$old'")
+    if ($probe -match '__ONEIOS_PROBE_[A-Z_]+__') { Fail 'resume: unresolved provenance probe path' }
     # Android's shell must receive a terminated final command; require the
     # completion marker even if the su/ADB wrapper returns zero on failure.
     $probe = $probe.Replace([string][char]13, '') + [char]10

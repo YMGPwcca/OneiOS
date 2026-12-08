@@ -73,6 +73,7 @@ foreach ($v in @($frame, $frame.Replace([string][char]10, ([string][char]13+[cha
 Write-Host 'ok: complete LF and CRLF frames with trimmed terminal LF'
 foreach ($v in @(
     $frame.Replace('@@JOURNAL@@','')
+    $frame.Replace('@@JOURNAL@@', "@$Stage.migration.$tok@")
     $frame.Replace('@@RESUME_PROBE_END@@','')
     $frame.Replace('@@RESUME_PROBE_BEGIN@@','')
     ($frame + [char]10 + 'unexpected stderr')
@@ -84,12 +85,18 @@ foreach ($v in @(
     try { $null = ConvertFrom-ResumeProbe $v.Trim() } catch { if ($_ -match 'resume:') { $refused = $true } else { throw } }
     if (-not $refused) { throw 'partial or malformed probe frame accepted' }
 }
-Write-Host 'ok: 7 incomplete, contaminated or malformed frames refused'
+Write-Host 'ok: 8 incomplete, contaminated or malformed frames refused'
 $MissingAhb1ReceiptSha256 = $sha
 $script:probeText = ''
 $script:saved = @{}
 function Invoke-Root([string]$Command) {
     $script:probeText = $Command
+    # Inspect the actual generated script, not just the canned response.
+    $lines = @($Command -split '\r?\n')
+    foreach ($line in @("S='$Stage'", "J='$Stage.migration.$tok'", "O='$Stage.pre-migration.$tok'", "echo '@@RESUME_PROBE_BEGIN@@'", "echo '@@JOURNAL@@'", "printf '\n@@RESUME_PROBE_END@@\n'")) {
+        if (@($lines | Where-Object { $_ -ceq $line }).Count -ne 1) { throw "generated probe lost or changed assignment/marker: $line" }
+    }
+    if ($Command -match '__ONEIOS_PROBE_[A-Z_]+__' -or $Command.Contains("@$Stage.migration.$tok@")) { throw 'generated probe contains unresolved path or corrupted marker' }
     $frame.Trim()
 }
 function Save-Evidence([string]$Name,[string]$Text) { $script:saved[$Name] = $Text }
@@ -98,6 +105,6 @@ Assert-ResumeProvenance $tok
 if (-not $script:probeText.EndsWith([string][char]10) -or $script:probeText.Contains([char]13) -or $script:probeText -notmatch '@@RESUME_PROBE_END@@') { throw 'probe script not safely terminated' }
 if ($script:saved['resume-provenance-probe.txt'] -match [regex]::Escape($receipt) -or $script:saved['resume-provenance-probe.txt'] -notmatch 'RECEIPT=<redacted>') { throw 'probe diagnostic did not redact receipt' }
 if ($script:saved['resume-provenance.txt'] -notmatch 'verification=journal-and-operator-pin') { throw 'probe did not publish provenance' }
-Write-Host 'ok: production caller appends LF, verifies frame and publishes redacted evidence'
+Write-Host 'ok: production caller preserves all rendered markers and paths, appends LF, verifies frame and publishes redacted evidence'
 Write-Host 'RESUME_PROBE_TRANSPORT_TEST=PASS'
 Write-Host 'RESUME_PROVENANCE_TEST=PASS'
