@@ -65,10 +65,12 @@ impl RxCounts {
 thread_local! {
     /// Set while the device hands a guest's frame to the backend (on the vCPU): a frame for the guest made there
     /// does not wait for buffers.
+    #[allow(clippy::missing_const_for_thread_local)]
     static IN_SEND: Cell<bool> = const { Cell::new(false) };
     /// The per-frame packet buffer of this backend thread (12-byte virtio_net_hdr + frame), reused: the receive
     /// path's drain (wifi::wlan's `receive`) walks bursts frame by frame, and a heap allocation per frame showed in
     /// the 2026-12-04 session's pump (8687 frames/60 s, a malloc and a free among every ~70 us of hostcalls).
+    #[allow(clippy::missing_const_for_thread_local)]
     static PACKET: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 

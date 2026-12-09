@@ -2887,3 +2887,51 @@ fn input_script_merged_from_user_config_and_cli_override() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The upstream-first SM8850 (Galaxy S26 Ultra) qualification session: the host row allows the Android takeover, and
+/// the DRM/KMS back end runs the guest at 60 Hz. This is the configuration the deployment transaction stages; it is the
+/// path that replaced the fork's AHardwareBuffer presentation architecture, so its effective values are pinned here.
+#[test]
+fn sm8850_qualification_session_is_drm_at_60_hz() {
+    let dir = testdir("sm8850-qual");
+    let image = image_set(&dir, "sm8850-image");
+    let root = dir.join("sm8850-root");
+    fs::create_dir_all(&root).unwrap();
+    let meminfo = dir.join("sm8850-meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: root.to_str().unwrap().into() };
+    let props = host_props(&dir, "sm8850-s26u", "SM-S948B", "SM8850");
+    let find = |name| bhw::host_find(name).map(Host);
+
+    let c = mode_finish(
+        &rig,
+        &props,
+        &["--mode", "takeover", "--set", "session-mode=takeover", "--set", "display=drm", "--set", "hz=60"],
+    )
+    .unwrap();
+    assert!(c.host == find("galaxy-s26-ultra") && c.host.as_ref().unwrap().0.takeover);
+    assert!(c.mode == Mode::Takeover && c.session_mode == SessionMode::Takeover && c.touch_exclusive);
+    assert!(c.display == DisplayBackend::Drm && c.hz == 60);
+    // The session composes the display's command line from exactly these fields (session.rs's display_boot_args call);
+    // the 60 Hz line and the absent fixed-range line are pinned by `settings_and_sizes` in this file.
+    // The KMS back end scans out 32-bit pixels; asking it for the helper's half floats is refused by the same build.
+    let e = mode_finish(
+        &rig,
+        &props,
+        &[
+            "--mode",
+            "takeover",
+            "--set",
+            "session-mode=takeover",
+            "--set",
+            "display=drm",
+            "--set",
+            "hz=60",
+            "--set",
+            "display-format=rgba16f",
+        ],
+    )
+    .unwrap_err();
+    assert_eq!(e.to_string(), "display-format=rgba16f needs --display shm");
+    let _ = fs::remove_dir_all(&dir);
+}
