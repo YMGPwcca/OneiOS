@@ -2571,13 +2571,36 @@ mod kms {
         result
     }
 
-    pub fn reset_crtc_for_modeset(
-        raw: RawFd,
-        connector: u32,
-        crtc: u32,
-        crtc_idx: usize,
-        connectors: &[u32],
-    ) -> Result<(), String> {
+    pub enum Recovery<T> {
+        Unsafe(String),
+        Legacy(String),
+        Active(T),
+    }
+
+    // SETCRTC also changes connector routing. Only allow it after verifying exclusive ownership.
+    pub fn recover_modeset<T>(
+        ownership: Result<u32, String>,
+        retry: impl FnOnce(u32) -> Result<T, String>,
+    ) -> Recovery<T> {
+        match ownership {
+            Err(why) => Recovery::Unsafe(why),
+            Ok(prop) => match retry(prop) {
+                Ok(props) => Recovery::Active(props),
+                Err(why) => Recovery::Legacy(why),
+            },
+        }
+    }
+
+    #[test]
+    fn recovery_preserves_legacy_fallback_only_for_exclusive_crtc() {
+        let failed = recover_modeset::<()>(Ok(11), |_| Err("plane-only TEST_ONLY".into()));
+        assert!(matches!(failed, Recovery::Legacy(why) if why == "plane-only TEST_ONLY"));
+        let shared = recover_modeset::<()>(Err("shared".into()), |_| panic!("must not touch shared CRTC"));
+        assert!(matches!(shared, Recovery::Unsafe(_)));
+        assert!(matches!(recover_modeset(Ok(11), Ok), Recovery::Active(11)));
+    }
+
+    pub fn exclusive_crtc_property(raw: RawFd, connector: u32, crtc: u32, connectors: &[u32]) -> Result<u32, String> {
         enable_atomic_caps(raw)?;
 
         let conn_props = object_props(raw, connector, OBJECT_CONNECTOR);
@@ -2599,7 +2622,16 @@ mod kms {
                 return Err("reset: CRTC shared by another connector".into());
             }
         }
+        Ok(conn_crtc)
+    }
 
+    pub fn reset_crtc_for_modeset(
+        raw: RawFd,
+        connector: u32,
+        crtc: u32,
+        crtc_idx: usize,
+        conn_crtc: u32,
+    ) -> Result<(), String> {
         let props = object_props(raw, crtc, OBJECT_CRTC);
         let active = find_prop(&props, "reset CRTC", "ACTIVE")?;
         let mode = find_prop(&props, "reset CRTC", "MODE_ID")?;
@@ -4038,60 +4070,44 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                         return Err(());
                     }
 
-                    if let Err(why) = kms::reset_crtc_for_modeset(
+                    let ownership = kms::exclusive_crtc_property(
                         raw,
                         *connector,
                         crtc,
-                        crtc_idx,
                         &connectors[..res.count_connectors as usize],
-                    ) {
-                        loge!("display: SM8850 CRTC reset failed: {why}");
-                        return Err(());
-                    }
-
-                    logi!("display: SM8850 CRTC reset committed");
-
-                    match kms::prepare_active_crtc_mode(raw, *connector, crtc, &ms_props, &mode) {
-                        Ok(note) => {
-                            logi!("display: SM8850 mode-only committed: {note}");
+                    );
+                    match kms::recover_modeset(ownership, |conn_crtc| {
+                        kms::reset_crtc_for_modeset(raw, *connector, crtc, crtc_idx, conn_crtc)?;
+                        logi!("display: SM8850 CRTC reset committed");
+                        let note = kms::prepare_active_crtc_mode(raw, *connector, crtc, &ms_props, &mode)?;
+                        logi!("display: SM8850 mode-only committed: {note}");
+                        let (props, _, note) = kms::probe_atomic_modeset_path(
+                            raw,
+                            *connector,
+                            (crtc, crtc_idx),
+                            &mode,
+                            bufs[0].fb,
+                            src,
+                            true,
+                        )?;
+                        if let Some(note) = note {
+                            logi!("display: post-reset split probe: {note}");
                         }
-                        Err(why) => {
-                            loge!("display: SM8850 mode-only failed: {why}");
+                        kms::atomic_plane_attach(raw, *connector, crtc, &props, &mode, bufs[0].fb, src)
+                            .map_err(|(why, _)| why)?;
+                        Ok(props)
+                    }) {
+                        kms::Recovery::Unsafe(why) => {
+                            loge!("display: cannot safely reset CRTC: {why}");
                             return Err(());
                         }
-                    }
-
-                    logi!("display: SM8850 V3 plane-only reprobe after active mode");
-
-                    match kms::probe_atomic_modeset_path(
-                        raw,
-                        *connector,
-                        (crtc, crtc_idx),
-                        &mode,
-                        bufs[0].fb,
-                        src,
-                        true,
-                    ) {
-                        Ok((props, _, note)) => {
-                            if let Some(note) = note {
-                                logi!("display: post-reset split probe: {note}");
-                            }
+                        kms::Recovery::Legacy(why) => modeset_res = Err((format!("SM8850 recovery: {why}"), None)),
+                        kms::Recovery::Active(props) => {
                             ms_props = props;
-                        }
-                        Err(why) => {
-                            loge!("display: post-reset probe failed: {why}");
-                            return Err(());
+                            modeset_res = Ok(());
+                            logi!("display: SM8850 V3 KMS recovery succeeded");
                         }
                     }
-
-                    modeset_res = kms::atomic_plane_attach(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
-
-                    if let Err((why, _)) = &modeset_res {
-                        loge!("display: post-reset modeset failed: {why}");
-                        return Err(());
-                    }
-
-                    logi!("display: SM8850 V3 KMS recovery succeeded");
                 }
                 match modeset_res {
                     Ok(()) => {
