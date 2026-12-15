@@ -1,0 +1,15 @@
+--- a/runtime/scripts/oneios_switch.sh
++++ b/runtime/scripts/oneios_switch.sh
+@@ -1705,6 +1705,12 @@
+         # xnuhost, so the file holds xnuhost's own pid, as the switch, the watcher and the return expect. It runs in
+         # the foreground: a shell without job control starts a background (&) command with SIGINT and SIGQUIT
+         # ignored, and xnuhost takes SIGINT as a return and SIGQUIT as its dump.
++        # Temporary GPU compiler diagnostic.
++        export REIMS_VGPU_LOG='info,reims_vgpu::graphics::compile=debug'
++        echo "REIMS_COMPILE_DIAG=$REIMS_VGPU_LOG"
++        if read -r diag_uptime diag_idle < /proc/uptime; then
++            echo "REIMS_DIAG_CLOCK uptime=$diag_uptime"
++        fi
+         AT="running /data/runtime/$R_XNUHOST"
+         echo "oneios inner: $(date '+%F %T') starting /data/runtime/$R_XNUHOST"
+         /system/bin/sh -c 'echo $$ > /data/session/xnuhost.pid || exit 70; exec "$@"' xnuhost "$@"
