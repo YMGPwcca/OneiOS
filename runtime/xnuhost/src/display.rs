@@ -2645,7 +2645,6 @@ mod kms {
         Ok(())
     }
 
-
     fn strip_modeset_objects(a: &mut ModesetArrays) {
         let n = (a.count_props[0] + a.count_props[1]) as usize;
         drop(a.objs.drain(..2));
@@ -2680,29 +2679,19 @@ mod kms {
         fb: u32,
         src: (u32, u32),
     ) -> Result<(), (String, Option<i32>)> {
-        let mut arrays = build_modeset_arrays(
-            connector, crtc, p, 0, fb,
-            mode.hdisplay as u32,
-            mode.vdisplay as u32,
-            src,
-        );
+        let mut arrays =
+            build_modeset_arrays(connector, crtc, p, 0, fb, mode.hdisplay as u32, mode.vdisplay as u32, src);
 
         strip_modeset_objects(&mut arrays);
 
         if !submit_arrays(raw, &mut arrays, ATOMIC_TEST_ONLY) {
             let e = std::io::Error::last_os_error();
-            return Err((
-                format!("plane-only TEST_ONLY: {e}"),
-                e.raw_os_error(),
-            ));
+            return Err((format!("plane-only TEST_ONLY: {e}"), e.raw_os_error()));
         }
 
         if !submit_arrays(raw, &mut arrays, 0) {
             let e = std::io::Error::last_os_error();
-            return Err((
-                format!("plane-only commit: {e}"),
-                e.raw_os_error(),
-            ));
+            return Err((format!("plane-only commit: {e}"), e.raw_os_error()));
         }
 
         Ok(())
@@ -2745,17 +2734,13 @@ mod kms {
         initial_fb: u32,
         src: (u32, u32),
     ) -> Result<(AtomicModesetProps, PlaneProps, Option<String>), String> {
-        probe_atomic_modeset_path(
-            raw, connector, crtc, crtc_idx,
-            mode, initial_fb, src, false,
-        )
+        probe_atomic_modeset_path(raw, connector, (crtc, crtc_idx), mode, initial_fb, src, false)
     }
 
     pub fn probe_atomic_modeset_path(
         raw: RawFd,
         connector: u32,
-        crtc: u32,
-        crtc_idx: usize,
+        (crtc, crtc_idx): (u32, usize),
         mode: &ModeInfo,
         initial_fb: u32,
         src: (u32, u32),
@@ -4078,7 +4063,15 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
 
                     logi!("display: SM8850 V3 plane-only reprobe after active mode");
 
-                    match kms::probe_atomic_modeset_path(raw, *connector, crtc, crtc_idx, &mode, bufs[0].fb, src, true) {
+                    match kms::probe_atomic_modeset_path(
+                        raw,
+                        *connector,
+                        (crtc, crtc_idx),
+                        &mode,
+                        bufs[0].fb,
+                        src,
+                        true,
+                    ) {
                         Ok((props, _, note)) => {
                             if let Some(note) = note {
                                 logi!("display: post-reset split probe: {note}");
@@ -4091,8 +4084,7 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                         }
                     }
 
-                    modeset_res =
-                        kms::atomic_plane_attach(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
+                    modeset_res = kms::atomic_plane_attach(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
 
                     if let Err((why, _)) = &modeset_res {
                         loge!("display: post-reset modeset failed: {why}");
