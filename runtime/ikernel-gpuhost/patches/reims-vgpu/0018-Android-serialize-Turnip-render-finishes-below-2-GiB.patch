@@ -1,0 +1,83 @@
+From b6a6582c68185b8173f2e9ec3ad88b937a784094 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Mon, 14 Dec 2026 23:02:09 +0100
+Subject: [PATCH] Android: serialize Turnip render finishes below 2 GiB free
+ memory
+
+Patch 0017 deferred overlapping render finishes only when the process held
+1 GiB or more of private memory. A wallpaper's first shaders start several
+Turnip compiles together from a small footprint, and the host ran out of
+memory (mmap and thread spawn failures, gpu-host abort) before that
+threshold was reached. Treat free memory at or below 2 GiB as pressure too.
+The 2 GiB floor is a guess; confirm on the phone with the
+render-finishes-deferred counter during the Flocon wallpaper launch.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../src/os/linux/heap_trim.rs                 | 36 ++++++++++++++++++-
+ 1 file changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
+index 50d8495..df03a1d 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
+@@ -170,7 +170,7 @@ pub(crate) fn finish_render_if_room(
+         .try_finish(
+             || LinuxClock::new().now_mono(),
+             || {
+-                should_purge(
++                pressed(
+                     true,
+                     Resident::now(),
+                     crate::os::compile_helper::reclaim_headroom,
+@@ -201,6 +201,26 @@ fn should_purge(
+         })
+ }
+ 
++/// Below this much free memory a render finish never overlaps another, whatever the footprint:
++/// concurrent Turnip compiles each take hundreds of MiB, and the process can be far from the
++/// [`should_purge`] footprint when they start together (a wallpaper's first shaders).
++#[cfg(any(target_os = "android", test))]
++const LOW_HEADROOM: u64 = 2 << 30;
++
++/// [`should_purge`], or an absolute shortage of free memory. A missing measurement is no pressure.
++#[cfg(any(target_os = "android", test))]
++fn pressed(
++    enabled: bool,
++    resident: Option<Resident>,
++    headroom: impl FnOnce() -> Option<u64>,
++) -> bool {
++    if !enabled {
++        return false;
++    }
++    let free = headroom();
++    free.is_some_and(|free| free <= LOW_HEADROOM) || should_purge(true, resident, || free)
++}
++
+ /// A compile-pool make ended after `took` of wall time. Where that reaches [`HEAVY`], a trim of
+ /// the heap follows on the trim thread, coalesced with the others asked for (the module docs).
+ pub fn make_ended(took: Duration) {
+@@ -439,6 +459,20 @@ mod tests {
+         assert_eq!(gate.try_finish(now, unread, || 44), Some(44));
+     }
+ 
++    #[test]
++    fn low_free_memory_defers_overlap_without_a_large_footprint() {
++        let small = Resident::of_statm("100000 50000 0", 4096);
++        assert!(pressed(true, small, || Some(LOW_HEADROOM)));
++        assert!(pressed(true, None, || Some(1 << 28)));
++        assert!(!pressed(true, small, || Some(LOW_HEADROOM + 1)));
++        assert!(!pressed(true, small, || None));
++        assert!(!pressed(false, small, || panic!(
++            "disabled must not sample"
++        )));
++        let high = Resident::of_statm("900000 786432 524288", 4096);
++        assert!(pressed(true, high, || Some(1 << 30)));
++    }
++
+     #[test]
+     fn turnip_keeps_parallel_finishes_with_unknown_headroom() {
+         let gate = RenderFinishes::new();
+-- 
+2.43.0
+
