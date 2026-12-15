@@ -574,12 +574,24 @@ check_list() {
 #   cell cap scales from what is written here (its top: the third column of control/base/clocks).
 CLOCKS_TOP=hardware
 clocks_top_pick() { # <xnuhost to ask>
-    if [ "${ENGINE:-xnu}" = ikernel ]; then
-        CLOCKS_TOP=hardware
-        echo "CPU clock ceiling: clocks-top=hardware (engine=ikernel: uncapped CPU and GPU clocks)"
-        return 0
-    fi
+    S26_SOC_POLICY=0
     ci=$("$1" --host-info $(for f in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do [ -f "$f" ] && echo "--config $f"; done) 2>/dev/null </dev/null | grep -m1 '^host-info: ')
+    if [ "${ENGINE:-xnu}" = ikernel ]; then
+        # Keep the native default on other devices.
+        # S26 Ultra may opt into the existing One UI ceilings.
+        case "$ci" in
+            "host-info: device=galaxy-s26-ultra takeover=yes clocks-top=oneui "*)
+                if [ "$(getprop ro.product.model)" = SM-S948B ]; then
+                    S26_SOC_POLICY=1
+                fi
+                ;;
+            *)
+                CLOCKS_TOP=hardware
+                echo "CPU clock ceiling: clocks-top=hardware (engine=ikernel: uncapped CPU and GPU clocks)"
+                return 0
+                ;;
+        esac
+    fi
     case "$ci" in *" clocks-top=oneui "*) CLOCKS_TOP=oneui ;; *) CLOCKS_TOP=hardware ;; esac
     echo "CPU clock ceiling: clocks-top=$CLOCKS_TOP (${ci:-no answer from xnuhost --host-info: hardware})"
 }
@@ -589,6 +601,9 @@ clock_top() { # <list of numbers>: the largest
 clocks_save() {
     out="$CTL/base/clocks"
     true > "$out"
+    if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
+        echo 1 > "$CTL/base/s26-soc-policy"
+    fi
     # Samsung's cpufreq_limit (drivers/cpufreq/cpufreq_limit.c of the SM8650 kernel): SSRM's one value for every
     # cluster, held as a freq QoS request of its own above scaling_max_freq and scaling_min_freq (so a write there
     # does not lift it: the phone, 2026-11-12, 2035200 kept); -1 releases it. First in the file: released first,
@@ -615,6 +630,14 @@ clocks_save() {
         # docs/hardware.md 7d, would otherwise hold the whole session there).
         [ "$CLOCKS_TOP" != oneui ] || [ "$mx" -ge "$hi" ] || top=$mx
         [ "$top" -ge $((hi / 100 * 60)) ] || top=$((hi / 100 * 60))
+        if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
+            case "${pol##*/}" in
+                policy0) boot_top=2112000 ;;
+                policy6) boot_top=2438400 ;;
+                *) boot_top=$top ;;
+            esac
+            [ "$top" -le "$boot_top" ] || top=$boot_top
+        fi
         echo "${pol#"$T"}/scaling_max_freq $mx $top" >> "$out"
     done
     # 2>/dev/null before the <: the shell opens the redirections in order, and a node the phone does not have
@@ -1051,7 +1074,65 @@ cap_pct() { # choose the stricter percentage, battery wins ties
     case "$CASE_LEVEL:$CASE_POLICY" in 0:*) CPCT=100 ;; 1:*) CPCT=80 ;; 2:s25-lrp) CPCT=60 ;; 2:*) CPCT=65 ;; *) CPCT=50 ;; esac
     PCT=$BPCT LEVEL=$BATTERY_LEVEL CAP_SOURCE=battery
     if [ "$CPCT" -lt "$PCT" ]; then PCT=$CPCT LEVEL=$CASE_LEVEL CAP_SOURCE=case; fi
+    if [ "${SOC_ON:-0}" = 1 ] && [ "${SOC_PCT:-100}" -lt "$PCT" ]; then
+        PCT=$SOC_PCT LEVEL=$SOC_LEVEL CAP_SOURCE=soc
+    fi
 }
+
+# B1: real junction sensors, not cpu-hw-trip-* threshold zones.
+soc_zones() {
+    for z in "$T"/sys/class/thermal/thermal_zone*; do
+        read -r name < "$z/type" 2>/dev/null || continue
+        printf '%s\n' "$name" |
+            grep -Eq '^(cpu|gpuss)-[0-9]+(-[0-9]+)*$' ||
+            continue
+        printf '%s\n' "$z"
+    done
+}
+
+soc_read() {
+    SOC_MAX=0 SOC_COUNT=0 SOC_HOT=unknown
+    for z in $SOC_ZONES; do
+        read -r temp < "$z/temp" 2>/dev/null || continue
+        case "$temp" in ''|*[!0-9]*) continue ;; esac
+        [ "$temp" -gt 0 ] && [ "$temp" -lt 150000 ] || continue
+        SOC_COUNT=$((SOC_COUNT + 1))
+        if [ "$temp" -gt "$SOC_MAX" ]; then
+            SOC_MAX=$temp
+            read -r SOC_HOT < "$z/type" 2>/dev/null || SOC_HOT=unknown
+        fi
+    done
+}
+
+soc_step() {
+    SOC_REASON=""
+    if [ "$SOC_COUNT" -lt 27 ]; then
+        SOC_LEVEL=3 SOC_PCT=50 SOC_REASON=sensor_unavailable
+    elif [ "$SOC_MAX" -ge 85000 ]; then
+        SOC_LEVEL=3 SOC_PCT=50 SOC_REASON=thermal_limit
+    elif [ "$SOC_MAX" -ge 78000 ]; then
+        [ "$SOC_PCT" -le 60 ] || { SOC_LEVEL=2 SOC_PCT=60; }
+    elif [ "$SOC_MAX" -ge 70000 ]; then
+        [ "$SOC_PCT" -le 80 ] || { SOC_LEVEL=1 SOC_PCT=80; }
+    fi
+    # No upward clock transition in B1.
+}
+
+soc_verify_boot_clocks() {
+    for p in 0 6; do
+        node="/sys/devices/system/cpu/cpufreq/policy$p/scaling_max_freq"
+        case "$p" in
+            0) limit=2112000 ;;
+            6) limit=2438400 ;;
+        esac
+        want=$(awk -v n="$node" '$1 == n { print $3; exit }' "$CTL/base/clocks")
+        read -r got < "$T$node" 2>/dev/null || return 1
+        case "$want:$got" in *[!0-9:]*|:*|*:) return 1 ;; esac
+        [ "$want" -gt 0 ] && [ "$got" -gt 0 ] || return 1
+        [ "$want" -le "$limit" ] && [ "$got" -le "$want" ] || return 1
+    done
+}
+
 deg() { echo "$(($1 / 10)).$(($1 % 10)) C"; }
 tdeg() { case "${1#-}" in ''|*[!0-9]*) echo "?" ;; *) deg "$1" ;; esac; } # a reading that may be missing
 pol_name() { pn=${1#/sys/devices/system/cpu/cpufreq/}; echo "${pn%/scaling_max_freq}"; }
@@ -1250,6 +1331,40 @@ case "$MODE" in
             csay "level $LEVEL ($PCT % of each policy's top; stricter cap from $CAP_SOURCE, battery level $BATTERY_LEVEL, case level $CASE_LEVEL): case $(tdeg "$CASE") ($CASE_N), cell $(tdeg "$CELL"):$out"
             return 0
         }
+        SOC_ON=0 SOC_PCT=100 SOC_LEVEL=0 SOC_ASKED=0
+        if [ -s "$CTL/base/s26-soc-policy" ]; then
+            SOC_ON=1
+            SOC_ZONES=$(soc_zones)
+        fi
+        soc_tick() {
+            [ "$SOC_ON" = 1 ] || return 0
+
+            read -r st < "$CTL/state" 2>/dev/null || st=""
+            case "$st" in starting|running) ;; *) return 1 ;; esac
+            [ ! -e "$CTL/cpu-cap.off" ] || return 1
+
+            old_soc_pct=$SOC_PCT
+            soc_read
+            soc_step
+
+            if [ "$SOC_PCT" != "$old_soc_pct" ]; then
+                csay "S26_SOC: $SOC_MAX mC ($SOC_HOT), cap=$SOC_PCT%"
+                cap_write || return 1
+            fi
+
+            if [ -n "$SOC_REASON" ]; then
+                if [ "$SOC_ASKED" = 0 ]; then
+                    SOC_ASKED=1
+                    [ -e "$SESSION/return.request" ] ||
+                        echo "S26_SOC: $SOC_REASON $SOC_MAX mC ($SOC_HOT)" > "$SESSION/return.request"
+                    csay "S26_SOC_RETURN: $SOC_REASON $SOC_MAX mC"
+                fi
+            elif [ "$SOC_ASKED" = 0 ] && [ ! -e "$CTL/cpu-cap.soc-ready" ]; then
+                echo 1 > "$CTL/cpu-cap.soc-ready"
+                csay "S26_SOC_READY: $SOC_COUNT sensors, $SOC_MAX mC"
+            fi
+            return 0
+        }
         LEVEL=0 PCT=100 CAP_SOURCE=none BATTERY_LEVEL=0 CASE_LEVEL=0
         CASE= CELL= CASE_LOW=0 CELL_LOW=0 bad="" asked=0 t=0
         echo 0 > "$CTL/cpu-cap.level"
@@ -1290,7 +1405,16 @@ case "$MODE" in
             t=$((t + CAP_EVERY))
             cap_pct
             [ "$PCT" = 100 ] || [ $((t % 60)) -ne 0 ] || csay "level $LEVEL: case $(tdeg "$CASE"), cell $(tdeg "$CELL")"
-            sleep $CAP_EVERY
+            if [ "$SOC_ON" = 1 ]; then
+                j=0
+                while [ "$j" -lt 8 ]; do
+                    soc_tick || exit 0
+                    sleep 0.25
+                    j=$((j + 1))
+                done
+            else
+                sleep $CAP_EVERY
+            fi
         done ;;
     --usb-watch)
         # The session's USB watcher, started once One UI's framework is stopped
@@ -2416,6 +2540,13 @@ kill -9 $(pidof zygote64) $(pidof zygote) 2>/dev/null
 rmdir "$CTL/stop.lock" 2>/dev/null
 # system_server is gone, so nothing of One UI writes the clock caps any more.
 clocks_tops
+if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
+    if [ ! -s "$CTL/base/s26-soc-policy" ] || ! soc_verify_boot_clocks; then
+        echo "S26_SOC: boot ceiling verification failed" > "$SESSION/return.request"
+        end_for_return "S26 SOC boot clock verification"
+    fi
+    echo "S26_SOC_BOOT_CLOCKS=VERIFIED"
+fi
 # The Android takeover's CPU cap: case 45/47/50 C, battery 50/52/55 C; only battery level 3 asks for return.
 # Not a condition of the session: without it the session runs as a hosted one does (the kernel's trips, xnuhost's
 # thermal step); the return writes One UI's clocks back either way.
@@ -2426,6 +2557,20 @@ if [ "$SMODE" = takeover ]; then
     while [ $n -lt 10 ] && [ ! -s "$CTL/cpu-cap.pid" ]; do sleep 0.2; n=$((n + 1)); done
     if [ -s "$CTL/cpu-cap.pid" ]; then echo "CPU cap (Android takeover): pid $(cat "$CTL/cpu-cap.pid"), log $CTL/cpu-cap.log"
     else echo "CPU cap (Android takeover): did not start within 2 s (log $CTL/cpu-cap.log): the session goes on without it"; fi
+    if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
+        n=0
+        while [ "$n" -lt 15 ] && [ ! -s "$CTL/cpu-cap.soc-ready" ]; do
+            return_asked && end_for_return "S26 SOC monitor initialization"
+            sleep 0.2
+            n=$((n + 1))
+        done
+        if [ ! -s "$CTL/cpu-cap.soc-ready" ]; then
+            echo "S26_SOC: monitor not ready" > "$SESSION/return.request"
+            end_for_return "S26 SOC monitor initialization"
+        fi
+        return_asked && end_for_return "S26 SOC monitor initialization"
+        echo "S26_SOC_MONITOR=READY"
+    fi
     # Its stops (takeover_stops): recorded in control/base/stopped before each, so the stop loop below keeps them
     # stopped and every return starts them again; before xnuhost, so that ram=auto gives the guest what they held.
     takeover_stops
