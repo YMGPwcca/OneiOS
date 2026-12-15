@@ -1233,6 +1233,19 @@ case "$MODE" in
         mkdir -p "$CTL/base"
         if [ "$MODE" = --clocks-save ]; then clocks_save; else clocks_tops; fi
         exit 0 ;;
+    --clocks-pick)
+        # The tests' way in (test-cpu-cap.sh, against a fake phone): the clock policy pick alone.
+        [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        ENGINE=${ONEIOS_TEST_ENGINE:-ikernel}
+        clocks_top_pick "${ONEIOS_TEST_XNUHOST:-$T/none}"
+        echo "S26_SOC_POLICY=${S26_SOC_POLICY:-0}"
+        exit 0 ;;
+    --s26-verify-clocks)
+        # The tests' way in (test-cpu-cap.sh, against a fake sysfs): the S26 boot ceiling readback alone.
+        [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        soc_verify_boot_clocks || exit 1
+        echo "S26_SOC_BOOT_CLOCKS=VERIFIED"
+        exit 0 ;;
     --usb-save)
         # The tests' way in (against a fake phone): the step the session takes at its baseline.
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
