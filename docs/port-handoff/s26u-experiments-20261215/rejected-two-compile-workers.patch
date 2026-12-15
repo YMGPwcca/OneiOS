@@ -1,0 +1,86 @@
+From 15be6f53626b3e94c9b53fd43f9a966cb12460b2 Mon Sep 17 00:00:00 2001
+From: OneiOS Local Test <oneios-local@localhost>
+Date: Mon, 14 Dec 2026 23:13:24 +0700
+Subject: [PATCH] experiment(android): limit graphics compile pool to two
+ workers
+
+---
+ crates/reims-vgpu/src/graphics/compile.rs | 51 +++++++++++++++++++++--
+ 1 file changed, 47 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index a3a3197..6c58746 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -152,6 +152,16 @@ use zerocopy::FromBytes;
+ /// The most compile threads a device runs.
+ const MAX_THREADS: usize = 4;
+ 
++/// Android experiment: reduce simultaneous compiler allocations.
++/// Keep the existing scheduling policy and desktop worker count.
++fn graphics_worker_count(available: usize, android: bool) -> usize {
++    if android {
++        2
++    } else {
++        available.clamp(2, MAX_THREADS)
++    }
++}
++
+ /// The target of each compile's line.
+ const LOG_TARGET: &str = "reims_vgpu::graphics::compile";
+ 
+@@ -447,10 +457,20 @@ impl CompilePool {
+     /// the most. A thread the host refuses is not started; with none, compiles run where they
+     /// are handed over. `now` reads the platform's monotonic clock.
+     pub(crate) fn new(now: Now) -> CompilePool {
+-        let threads = std::thread::available_parallelism()
+-            .map_or(2, |n| n.get())
+-            .clamp(2, MAX_THREADS);
+-        CompilePool::with_threads(threads, now)
++        let available = std::thread::available_parallelism()
++            .map_or(2, |n| n.get());
++        let threads = graphics_worker_count(
++            available,
++            cfg!(target_os = "android"),
++        );
++        let pool = CompilePool::with_threads(threads, now);
++        #[cfg(target_os = "android")]
++        eprintln!(
++            "reims-vgpu: Android graphics compile pool: requested={} started={}",
++            threads,
++            pool.threads,
++        );
++        pool
+     }
+ 
+     /// The platform's monotonic clock, as the pool reads it.
+@@ -1614,3 +1634,26 @@ mod tests {
+         );
+     }
+ }
++
++
++#[cfg(test)]
++mod android_worker_count_tests {
++    use super::graphics_worker_count;
++
++    #[test]
++    fn android_graphics_compile_pool_is_bounded() {
++        for available in 0..=128 {
++            assert_eq!(graphics_worker_count(available, true), 2);
++        }
++    }
++
++    #[test]
++    fn desktop_graphics_compile_pool_is_unchanged() {
++        for available in 0..=128 {
++            assert_eq!(
++                graphics_worker_count(available, false),
++                available.clamp(2, 4),
++            );
++        }
++    }
++}
+-- 
+2.56.1
+

@@ -1,0 +1,65 @@
+--- a/runtime/scripts/oneios_switch.sh
++++ b/runtime/scripts/oneios_switch.sh
+@@ -645,6 +645,20 @@
+     case "$v" in ''|*[!0-9]*) ;; *) [ -z "$top" ] || echo "/sys/kernel/gpu/gpu_max_clock $v $top" >> "$out" ;; esac
+     k="$T/sys/class/kgsl/kgsl-3d0"
+     v=$(cat "$k/max_gpuclk" 2>/dev/null); top=$(clock_top 2>/dev/null < "$k/gpu_available_frequencies")
++    if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
++        top=$(awk -v old="$v" '
++            {
++                for(i=1;i<=NF;i++)
++                    if($i ~ /^[0-9]+$/ &&
++                       $i <= 1000000000 &&
++                       $i <= old &&
++                       $i > best)
++                        best=$i
++            }
++            END {if(best>0) printf "%.0f\n",best}
++        ' "$k/gpu_available_frequencies" 2>/dev/null)
++        echo "S26_GPU_B2A: original=$v target=$top"
++    fi
+     case "$v" in ''|*[!0-9]*) ;; *) [ -z "$top" ] || echo "/sys/class/kgsl/kgsl-3d0/max_gpuclk $v $top" >> "$out" ;; esac
+     pl=""
+     [ ! -e "$k/thermal_pwrlevel" ] || pl="; KGSL thermal_pwrlevel $(cat "$k/thermal_pwrlevel" 2>/dev/null)"
+@@ -1705,6 +1719,12 @@
+         # xnuhost, so the file holds xnuhost's own pid, as the switch, the watcher and the return expect. It runs in
+         # the foreground: a shell without job control starts a background (&) command with SIGINT and SIGQUIT
+         # ignored, and xnuhost takes SIGINT as a return and SIGQUIT as its dump.
++        # Temporary GPU compiler diagnostic.
++        export REIMS_VGPU_LOG='info,reims_vgpu::graphics::compile=debug'
++        echo "REIMS_COMPILE_DIAG=$REIMS_VGPU_LOG"
++        if read -r diag_uptime diag_idle < /proc/uptime; then
++            echo "REIMS_DIAG_CLOCK uptime=$diag_uptime"
++        fi
+         AT="running /data/runtime/$R_XNUHOST"
+         echo "oneios inner: $(date '+%F %T') starting /data/runtime/$R_XNUHOST"
+         /system/bin/sh -c 'echo $$ > /data/session/xnuhost.pid || exit 70; exec "$@"' xnuhost "$@"
+@@ -2484,6 +2504,28 @@
+ # system_server is gone, so nothing of One UI writes the clock caps any more.
+ clocks_tops
+ if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
++    wanted=$(awk '
++        $1=="/sys/class/kgsl/kgsl-3d0/max_gpuclk" {print $3}
++    ' "$CTL/base/clocks")
++    got=$(cat "$T/sys/class/kgsl/kgsl-3d0/max_gpuclk" 2>/dev/null)
++
++    if ! awk -v w="$wanted" -v g="$got" '
++        BEGIN {
++            exit !(w ~ /^[0-9]+$/ &&
++                   g ~ /^[0-9]+$/ &&
++                   w > 0 && g > 0 &&
++                   w <= 1000000000 && g <= w)
++        }
++    '; then
++        echo "S26_GPU_B2A_VERIFY=FAIL wanted=$wanted actual=$got"
++        [ -e "$SESSION/return.request" ] ||
++            echo "GPU clock verification failed" > "$SESSION/return.request"
++        end_for_return "GPU clock verification"
++    fi
++
++    echo "S26_GPU_B2A_VERIFY=PASS wanted=$wanted actual=$got"
++fi
++if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
+     if [ ! -s "$CTL/base/s26-soc-policy" ] || ! soc_verify_boot_clocks; then
+         echo "S26_SOC: boot ceiling verification failed" > "$SESSION/return.request"
+         end_for_return "S26 SOC boot clock verification"
