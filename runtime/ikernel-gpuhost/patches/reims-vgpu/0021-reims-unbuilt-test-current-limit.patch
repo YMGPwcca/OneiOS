@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 17:00:00 +0700
+Subject: [PATCH] Reims: use a current rt limit in the unbuilt refusal test
+
+Metal2Vulkan a8ff25327 replaced 32-bit block IDs with u64 allocation IDs
+and removed Limit::BlockIds. Keep the test covering an own-basis rt limit
+with Limit::LodClampVariants. Production code is unchanged.
+
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+@@ -1215,7 +1215,7 @@
+             assert_eq!(other_after, other, "{refusal:?}");
+         }
+         // A limit and a gap of rt's own basis stay under their own kinds.
+-        let limit = rt::Error::Limit(rt::Limit::BlockIds);
++        let limit = rt::Error::Limit(rt::Limit::LodClampVariants { max: 4000 });
+         assert_eq!(limit.basis(), Some(Basis::Ours));
+         assert_eq!(RtRefusal::of(&limit), RtRefusal::Limit);
+         let gap = rt::Error::Unsupported(rt::Gap::ImageblockLength);
+-- 
+2.56.1
+
