@@ -444,15 +444,15 @@ pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
     a
 }
 
-/// What iOS gets in this mode, resolved from the config: the line `ikernel: cpus=8 ram=all gpu=uncapped ...` and the
-/// facts the session acts on. Nothing here can cap: the fields say there is no cap.
+/// What iOS gets in this mode, resolved from the config: the line `ikernel: cpus=N ram=all gpu=uncapped ...` and the
+/// facts the session acts on. `memory_max` is read from the guest cgroup on Adreno 830/840 (none on other hosts).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resources {
     /// Online CPUs, all of them iOS's (no cpuset, no affinity, no uclamp.max).
     pub cpus: usize,
     /// No guest RAM block: iOS's processes allocate like any Linux process.
     pub ram_block: Option<u64>,
-    /// No memory.max of ours on the ikernel processes.
+    /// Guest cgroup memory.max in bytes (Adreno 830/840), or None when the guest is uncapped.
     pub memory_max: Option<u64>,
     /// No lock, no prefault, no task trim, no pressure valve.
     pub ram_lock: bool,
@@ -480,9 +480,11 @@ impl Resources {
     }
 
     pub fn line(&self) -> String {
+        let memory_max = self.memory_max.map_or_else(|| "none".to_owned(), |bytes| bytes.to_string());
         format!(
-            "ikernel: cpus={} ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off return-reserve={}MiB realtime={}",
+            "ikernel: cpus={} ram=all gpu=uncapped cpufreq=uncapped memory.max={} lock=off return-reserve={}MiB realtime={}",
             self.cpus,
+            memory_max,
             self.return_reserve_mib,
             if self.realtime { "on" } else { "off" }
         )
@@ -621,6 +623,12 @@ mod tests {
         assert_eq!(
             r.line(),
             "ikernel: cpus=8 ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off return-reserve=512MiB realtime=on"
+        );
+        let mut capped = r.clone();
+        capped.memory_max = Some(6_174_015_488);
+        assert_eq!(
+            capped.line(),
+            "ikernel: cpus=8 ram=all gpu=uncapped cpufreq=uncapped memory.max=6174015488 lock=off return-reserve=512MiB realtime=on"
         );
     }
 

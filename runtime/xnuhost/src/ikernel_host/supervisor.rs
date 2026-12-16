@@ -133,9 +133,53 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
+/// Writes this process's pid to a pre-opened cgroup.procs descriptor before exec (async-signal-safe).
+unsafe fn write_pid_to_cgroup(fd: RawFd) -> bool {
+    // SAFETY: raw getpid/write syscalls on this process's own descriptor.
+    unsafe {
+        let mut buf = [0u8; 24];
+        let mut n = 0usize;
+        let mut v = libc::getpid().max(1) as u32;
+        while v > 0 {
+            buf[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
+        let mut lo = 0usize;
+        let mut hi = n.saturating_sub(1);
+        while lo < hi {
+            buf.swap(lo, hi);
+            lo += 1;
+            hi -= 1;
+        }
+        buf[n] = b'\n';
+        let len = n + 1;
+        let mut off = 0usize;
+        while off < len {
+            let w = libc::write(fd, buf[off..len].as_ptr().cast(), len - off);
+            if w <= 0 {
+                return false;
+            }
+            off += w as usize;
+        }
+        true
+    }
+}
+
 /// Starts `argv` (argv[0] is the path) with `env`, stdout and stderr to a pipe of ours, stdin /dev/null, the realtime
 /// policy's limits, a death signal when xnuhost ends, and the signal mask cleared (xnuhost blocks the stop signals).
 pub fn spawn(argv: &[String], env: &[String], policy: &Policy) -> io::Result<Child> {
+    spawn_in_cgroup(argv, env, policy, None)
+}
+
+/// Like `spawn`, and moves the child into `cgroup_procs` (a cgroup v2 `cgroup.procs` file) before exec. The file is
+/// opened here so a bad path fails before fork; the child writes its own pid there (no race with its first exec).
+pub fn spawn_in_cgroup(
+    argv: &[String],
+    env: &[String],
+    policy: &Policy,
+    cgroup_procs: Option<&str>,
+) -> io::Result<Child> {
     if argv.is_empty() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
@@ -147,6 +191,11 @@ pub fn spawn(argv: &[String], env: &[String], policy: &Policy) -> io::Result<Chi
     envp.push(std::ptr::null());
     let devnull = CString::new("/dev/null").unwrap();
     let (read, write) = pipe()?;
+    let cgroup_file = match cgroup_procs.filter(|p| !p.is_empty()) {
+        Some(path) => Some(std::fs::OpenOptions::new().write(true).open(path)?),
+        None => None,
+    };
+    let cgroup_fd = cgroup_file.as_ref().map(|f| f.as_raw_fd());
     let (w, parent) = (write.as_raw_fd(), std::process::id() as libc::pid_t);
     let policy = *policy;
     let cpu_mask = prepare_all_cpus_mask();
@@ -176,10 +225,18 @@ pub fn spawn(argv: &[String], env: &[String], policy: &Policy) -> io::Result<Chi
             if null < 0 || libc::dup2(null, 0) < 0 || libc::dup2(w, 1) < 0 || libc::dup2(w, 2) < 0 {
                 libc::_exit(125);
             }
+            if let Some(fd) = cgroup_fd {
+                if !write_pid_to_cgroup(fd) {
+                    let msg = b"ikernel: cgroup move failed\n";
+                    libc::write(2, msg.as_ptr().cast(), msg.len());
+                    libc::_exit(124);
+                }
+            }
             libc::execve(argp[0], argp.as_ptr(), envp.as_ptr());
             libc::_exit(127);
         }
     }
+    drop(cgroup_file);
     drop(write);
     Ok(Child { pid, log: read })
 }
@@ -562,6 +619,24 @@ mod tests {
         }
         assert!(parse_online_cpu_set("").is_none());
         assert!(parse_online_cpu_set("5-2,bad").is_none());
+    }
+
+    #[test]
+    fn spawn_in_cgroup_writes_child_pid_before_exec() {
+        let policy = Policy { nice_limit: 0, ..Policy::decide(false, None) };
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("oneios-cgroup-{}-{stamp}.procs", std::process::id()));
+        std::fs::write(&path, b"").unwrap();
+        let argv = ["/bin/sh", "-c", "exit 0"].map(String::from);
+        let child = spawn_in_cgroup(&argv, &["PATH=/bin:/usr/bin".to_owned()], &policy, Some(path.to_str().unwrap()))
+            .expect("spawn");
+        let mut status = 0;
+        // SAFETY: reaps our child.
+        assert_eq!(unsafe { libc::waitpid(child.pid, &mut status, 0) }, child.pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "status {status:#x}");
+        let written = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(written.trim(), child.pid.to_string());
     }
 
     #[test]

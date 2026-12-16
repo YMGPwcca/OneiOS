@@ -2785,7 +2785,10 @@ given; `display=shm` is refused).
 ikernel's command line: `ikernel --root R --scratch S --panel-port P --panel WxH@PPI --refresh HZ --battery-socket
 S/battery.sock --torch-socket S/torch.sock [--gpu @oneios-ikernel-gpu] [--log M] /sbin/launchd`; no RAM size, CPU set
 or GPU level. The start line `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off
-return-reserve=NMiB realtime=on|off` is what a phone run is checked by.
+return-reserve=NMiB realtime=on|off` is what a phone run is checked by. On Adreno 830/840 hosts (`SM8750`/`SM8850`)
+`oneios_switch.sh` creates `/sys/fs/cgroup/oneios_guest` with `memory.max` leaving about 4.9 GiB for the host
+(`ikernel-gpuhost` remains in `oneios_session`), so the line shows that byte limit instead of `none` and `xnuhost`
+logs `ikernel: guest memory cgroup PATH memory.max=BYTES memory.swap.max=0`. Other hosts keep `none`.
 
 The session (`ikernel_host/run.rs`, entered from `session::main` right after the versions line; nothing of the hosted
 machine runs):

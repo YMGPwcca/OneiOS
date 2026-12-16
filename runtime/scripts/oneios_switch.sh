@@ -944,6 +944,63 @@ takeover_memory() {
         echo "Android takeover: vm.swappiness $old could not be written: left as it is"
     fi
 }
+# The guest's own cgroup and memory ceiling for the Adreno 830/840 (SM8750/SM8850) iKernel sessions. Those GPUs'
+# host-side pipeline compiles can spike while the guest's demand-paged iOS processes fill the phone's RAM; without
+# a guest-only ceiling the GPU host is left allocating from host memory that the guest can take first. The GPU host
+# stays in oneios_session; ikernel and every iOS child (moved before exec by ONEIOS_IKERNEL_CGROUP) are capped here,
+# leaving roughly 4.9 GiB of host RAM for the GPU host, the kernel and One UI's return path. A750 (SM8650) and other
+# hosts keep the uncapped session cgroup.
+ikernel_guest_cgroup_setup() {
+    IKERNEL_GUEST_CGROUP=""
+    _ectl="$CTL"
+    [ -n "$T" ] || _ectl=/data/control
+    [ "$(cat "$_ectl/base/engine" 2>/dev/null)" = ikernel ] || return 0
+    case "$(getprop ro.soc.model 2>/dev/null)" in
+        SM8750*|SM8850*) ;;
+        *) return 0 ;;
+    esac
+    _gc="$T/sys/fs/cgroup/oneios_guest"
+    _root="$T/sys/fs/cgroup"
+    _memtotal_kb=$(awk '/^MemTotal:/ { print $2; exit }' "$P/meminfo" 2>/dev/null)
+    case "$_memtotal_kb" in
+        ''|*[!0-9]*)
+            echo "oneios inner: guest memory cgroup: MemTotal not readable; leaving the guest uncapped"
+            return 0 ;;
+    esac
+    _guest_mib=$((_memtotal_kb / 1024 - 4960))
+    _guest_mib=$(((_guest_mib + 128) / 256 * 256))
+    if [ "$_guest_mib" -lt 2048 ]; then
+        echo "oneios inner: guest memory cgroup: ${_guest_mib} MiB fits beside the 4960 MiB host reserve; leaving the guest uncapped"
+        return 0
+    fi
+    case " $(cat "$_root/cgroup.subtree_control" 2>/dev/null) " in
+        *" memory "*) ;;
+        *)
+            if echo +memory 2>/dev/null > "$_root/cgroup.subtree_control"; then
+                echo "oneios inner: cgroup /sys/fs/cgroup memory controller enabled for the guest cap"
+            else
+                echo "oneios inner: guest memory cgroup: the root cgroup's memory controller could not be enabled; leaving the guest uncapped"
+                return 0
+            fi ;;
+    esac
+    [ ! -d "$_gc" ] || rmdir "$_gc" 2>/dev/null || true
+    if ! mkdir -p "$_gc" 2>/dev/null || [ ! -f "$_gc/memory.max" ]; then
+        echo "oneios inner: guest memory cgroup: $_gc has no memory controller; leaving the guest uncapped"
+        return 0
+    fi
+    # Android's /system/bin/sh (mksh) uses 32-bit arithmetic: 6144 MiB in bytes overflows it.
+    _max_bytes=$(awk -v m="$_guest_mib" 'BEGIN { printf "%.0f", m * 1048576 }')
+    if [ -n "$_max_bytes" ] && echo "$_max_bytes" 2>/dev/null > "$_gc/memory.max" && [ "$(cat "$_gc/memory.max" 2>/dev/null)" = "$_max_bytes" ]; then
+        _sw=$(echo 0 2>/dev/null > "$_gc/memory.swap.max" && cat "$_gc/memory.swap.max" 2>/dev/null || echo unwritten)
+        echo "oneios inner: guest memory cgroup $_gc memory.max=$_max_bytes (${_guest_mib} MiB), memory.swap.max=$_sw (4960 MiB host reserve; Adreno 830/840 iKernel)"
+        echo "$_max_bytes" 2>/dev/null > "$_gc/memory.high" || true
+        IKERNEL_GUEST_CGROUP=$_gc
+    else
+        echo "oneios inner: guest memory cgroup: memory.max could not be written; leaving the guest uncapped"
+        rmdir "$_gc" 2>/dev/null
+    fi
+    return 0
+}
 # Places the calling shell (which execs xnuhost) into /sys/fs/cgroup/oneios_session with zero-swap enforcement
 # (memory.swap.max=0 when exposed by the memory controller), uncapped memory.max, all online CPUs in cpuset (v2 and
 # Android v1 /dev/cpuset), and root /dev/cpuctl so Android's background/restricted cpuctl group never caps
@@ -981,6 +1038,7 @@ inner_cgroup_setup() {
     else
         echo "oneios inner: no cgroup of its own (/sys/fs/cgroup/oneios_session); the return ends the session by its mount namespace"
     fi
+    ikernel_guest_cgroup_setup
     # Every core for the guest's vCPUs / iOS threads. Android's v1 cpusets (/dev/cpuset) still
     # apply under the v2 group above: this shell kept the cpuset of the root
     # shell the app started (top-app while the app was in front, background
@@ -1719,6 +1777,8 @@ case "$MODE" in
         # namespace alone, as before.
         at "the session's cgroup"
         inner_cgroup_setup
+        unset ONEIOS_IKERNEL_CGROUP
+        [ -z "$IKERNEL_GUEST_CGROUP" ] || export ONEIOS_IKERNEL_CGROUP="$IKERNEL_GUEST_CGROUP"
         # The switch is exempt from the OOM killer (-1000) and xnuhost would
         # inherit that: with memory gone the kernel would then end One UI's
         # daemons, or panic. The guest is what goes first; its end is a return.
@@ -2331,8 +2391,10 @@ on=$(cat "$CTL/mntns" 2>/dev/null)
 [ -z "$op" ] || [ -z "$on" ] || [ "$(readlink "/proc/$op/ns/mnt" 2>/dev/null)" != "$on" ] ||
     refuse "xnuhost of an earlier session is still running (pid $op): restart the phone first"
 old=""
-for p in $(head -n 3 /sys/fs/cgroup/oneios_session/cgroup.procs 2>/dev/null); do [ -d "/proc/$p" ] && old="$old$p "; done
-[ -z "$old" ] || refuse "processes of an earlier iOS session are still running (cgroup oneios_session: $old): restart the phone first"
+for cgd in /sys/fs/cgroup/oneios_session /sys/fs/cgroup/oneios_guest; do
+    for p in $(head -n 3 "$cgd/cgroup.procs" 2>/dev/null); do [ -d "/proc/$p" ] && old="$old$p "; done
+done
+[ -z "$old" ] || refuse "processes of an earlier iOS session are still running (cgroup oneios_session/oneios_guest: $old): restart the phone first"
 
 # The ways back: the volume keys, and enough battery to get there.
 checking "Checking volume keys, battery and free space…"

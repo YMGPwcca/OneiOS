@@ -71,8 +71,9 @@ SRC=/local/tmp/oneios
 CTL=$S/control
 BASE=$CTL/base
 LOG=$S/return.log
-# xnuhost's cgroup (oneios_switch.sh --inner). Only ever this one path.
+# xnuhost's cgroup (oneios_switch.sh --inner). Only ever these paths.
 CG="$T/sys/fs/cgroup/oneios_session"
+GCG="$T/sys/fs/cgroup/oneios_guest"
 WHO="${1:-manual}"
 # Every wait below has its own limit and its own failsafe; all of them
 # together, each used up to its last second, come to about 7 minutes (20 s for
@@ -762,6 +763,7 @@ if [ -z "$XNS" ]; then
     done
 fi
 [ -d "$CG" ] || CG=""
+[ -d "$GCG" ] || GCG=""
 # The pids in the session's mount namespace: one ls for every process (a
 # readlink each took over a second a round on a phone's few hundred).
 in_session() {
@@ -772,8 +774,25 @@ in_session() {
 # The pids in xnuhost's cgroup: a task that made a mount namespace of its own
 # is still here. (Only pids that exist: the kernel lists no others.)
 in_cgroup() {
-    [ -n "$CG" ] || return 0
-    for p in $(cat "$CG/cgroup.procs" 2>/dev/null); do [ -d "$P/$p" ] && echo "$p"; done
+    for c in "$CG" "$GCG"; do
+        [ -n "$c" ] || continue
+        for p in $(cat "$c/cgroup.procs" 2>/dev/null); do [ -d "$P/$p" ] && echo "$p"; done
+    done
+}
+cgroup_kill() {
+    for c in "$CG" "$GCG"; do
+        if [ -n "$c" ] && [ -e "$c/cgroup.kill" ]; then
+            echo 1 > "$c/cgroup.kill" 2>/dev/null || true
+        fi
+    done
+    return 0
+}
+cgroup_remove() {
+    for c in "$GCG" "$CG"; do
+        [ -n "$c" ] || continue
+        [ ! -d "$c" ] || rmdir "$c" 2>/dev/null || return 1
+    done
+    return 0
 }
 # The pids outside init's namespace whose mount table shows the stage (bound
 # from it, or mounted under it). The session's binds are private to a
@@ -814,7 +833,7 @@ if [ -n "$left" ]; then
     say "SIGKILL to what is left of the session: $left"
     pass=1
     while [ $pass -le 5 ] && [ -n "$left" ]; do
-        [ -n "$CG" ] && [ -e "$CG/cgroup.kill" ] && echo 1 > "$CG/cgroup.kill" 2>/dev/null
+        cgroup_kill
         for p in $left; do kill -9 "$p" 2>/dev/null; done
         sleep 1
         left=$(session_left)
@@ -927,7 +946,7 @@ if [ ! -e "$CTL/stopped" ] && ! framework_down; then
     true > "$CTL/feeder.off"
     end_helper "$CTL/stop-loop.pid" --stop-loop
     end_helper "$CTL/feeder.pid" --feed
-    [ -z "$CG" ] || rmdir "$CG" 2>/dev/null
+    cgroup_remove || true
     # A switch that wrote advise and ended before its stop mark (it writes both
     # under the stop lock, the mode first): One UI runs, so a mode that cannot
     # be written back is logged, never a reason to restart it.
@@ -957,7 +976,7 @@ if [ -n "$left" ]; then
     done
     t0=$(now)
     while [ -n "$left" ] && [ $(($(now) - t0)) -lt 30 ]; do
-        [ -n "$CG" ] && [ -e "$CG/cgroup.kill" ] && echo 1 > "$CG/cgroup.kill" 2>/dev/null
+        cgroup_kill
         for p in $left; do kill -9 "$p" 2>/dev/null; done
         sleep 1
         left=$(session_left)
@@ -965,7 +984,7 @@ if [ -n "$left" ]; then
     [ -n "$left" ] || say "Gate A: the killed processes ended after $(($(now) - t0)) s"
 fi
 [ -z "$left" ] || failsafe "processes still in the session's namespace or cgroup: $left"
-[ -z "$CG" ] || rmdir "$CG" 2>/dev/null || say "the session's cgroup $CG is empty but could not be removed (logged only)"
+[ -z "$CG" ] && [ -z "$GCG" ] || cgroup_remove || say "the session's cgroup $CG/$GCG is empty but could not be removed (logged only)"
 [ -f "$BASE/boot_id" ] || failsafe "no baseline of the switch ($BASE)"
 [ "$(cat "$BASE/boot_id")" = "$(cat "$P/sys/kernel/random/boot_id" 2>/dev/null)" ] || failsafe "the baseline is another boot's"
 # The stage, in every process's mount table and not only init's (OneOS run 45:

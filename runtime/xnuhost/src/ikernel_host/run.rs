@@ -302,12 +302,36 @@ fn follow_thread_with_exit(
     }
 }
 
+fn guest_cgroup_from_env() -> Option<String> {
+    std::env::var("ONEIOS_IKERNEL_CGROUP").ok().map(|p| p.trim().to_owned()).filter(|p| !p.is_empty())
+}
+
+fn guest_cgroup_memory_max(dir: &str) -> Option<u64> {
+    std::fs::read_to_string(std::path::Path::new(dir).join("memory.max")).ok()?.trim().parse::<u64>().ok()
+}
+
 /// engine=ikernel: the whole session.
 pub fn main(config: &Config) -> i32 {
     let s = &config.ikernel;
     // 1. what iOS gets, while this process has one thread
     let cpus = claim_all_cpus();
-    logi!("{}", Resources::of(s, cpus.len(), config.ram_session_reserve).line());
+    let guest_cgroup = guest_cgroup_from_env();
+    let mut resources = Resources::of(s, cpus.len(), config.ram_session_reserve);
+    if let Some(dir) = guest_cgroup.as_deref() {
+        resources.memory_max = guest_cgroup_memory_max(dir);
+    }
+    logi!("{}", resources.line());
+    if let Some(dir) = guest_cgroup.as_deref() {
+        let swap = std::fs::read_to_string(std::path::Path::new(dir).join("memory.swap.max"))
+            .map(|v| v.trim().to_owned())
+            .unwrap_or_else(|_| "unreadable".to_owned());
+        logi!(
+            "ikernel: guest memory cgroup {} memory.max={} memory.swap.max={}",
+            dir,
+            resources.memory_max.map_or_else(|| "unreadable".to_owned(), |v| v.to_string()),
+            swap
+        );
+    }
     let throttle = Throttle::read("");
     let policy = Policy::decide(s.realtime, throttle);
     logi!("{}", policy.line(throttle));
@@ -433,7 +457,8 @@ pub fn main(config: &Config) -> i32 {
     let usb_mux = super::usb_mux::start(config);
     let b = bridge.clone();
     let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |e| b.on_event(e));
-    let code = run_children(config, &policy, &signals, panel, on_event, &bridge, sapd.is_some());
+    let code =
+        run_children(config, &policy, &signals, panel, on_event, &bridge, sapd.is_some(), guest_cgroup.as_deref());
     drop(usb_mux);
     bridge.stop();
     if let Some(link) = control.as_mut() {
@@ -513,6 +538,7 @@ fn run_children(
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
     bridge: &Bridge,
     sapd: bool,
+    guest_cgroup: Option<&str>,
 ) -> i32 {
     let s = &config.ikernel;
     let env = env();
@@ -577,7 +603,8 @@ fn run_children(
     if bridge.pen_stylus_active() {
         set_env_var(&mut ik_env, "IDROID_PEN", "1");
     }
-    let ik = match supervisor::spawn(&argv, &ik_env, policy) {
+    let cgroup_procs = guest_cgroup.map(|dir| format!("{}/cgroup.procs", dir.trim_end_matches('/')));
+    let ik = match supervisor::spawn_in_cgroup(&argv, &ik_env, policy, cgroup_procs.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             loge!("ikernel: cannot start {}: {}", s.bin, e);

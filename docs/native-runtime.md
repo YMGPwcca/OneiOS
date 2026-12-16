@@ -178,10 +178,18 @@ must reuse the root without extracting the image again.
 
 - **Full hardware resources (owner decision 2026-12-12):** before spawning any thread or child, `xnuhost` widens its
   CPU affinity mask to every online CPU from `/sys/devices/system/cpu/online` (respecting the session cgroup's cpuset;
-  `xnuhost` never leaves its cgroup). There is no guest RAM block, no `mlock`, no prefault, no `memory.max` cap of
-  OneiOS's, and no OneiOS CPU or GPU frequency ceiling. iOS processes allocate Linux RAM on demand just as a OneOS
-  Android GSI does; the switch retains `ram-session-reserve` for the return path. Logged at start as
-  `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off return-reserve=RMiB realtime=on|off`.
+  `xnuhost` never leaves its cgroup). There is no guest RAM block, no `mlock`, no prefault, and no OneiOS CPU or GPU
+  frequency ceiling. iOS processes allocate Linux RAM on demand just as a OneOS
+  Android GSI does; the switch retains `ram-session-reserve` for the return path.
+  On Adreno 830/840 hosts (`SM8750`/`SM8850`, S25 Ultra and S26 Ultra), `oneios_switch.sh` also caps the guest in its
+  sibling cgroup `/sys/fs/cgroup/oneios_guest` (`memory.max` sized to keep about 4.9 GiB for the host; `memory.swap.max=0`)
+  because Turnip render-pipeline compiles in `ikernel-gpuhost` can otherwise exhaust RAM and leave the host GPU process
+  without headroom. `xnuhost` moves only `ikernel` (and therefore every iOS child) into that cgroup before `execve`;
+  `ikernel-gpuhost`, `xnuhost` and the Android bridges stay in `oneios_session`, and `oneios_return.sh` kills and removes
+  both cgroups. Other hosts, including the S24 Ultra's Adreno 750 (`SM8650`), remain uncapped.
+  Logged at start as
+  `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncapped memory.max=none|BYTES lock=off return-reserve=RMiB realtime=on|off`;
+  a capped session also logs the cgroup path, byte limit and swap limit.
 - **Bounded realtime (`ikernel_host/realtime.rs`):** threads that iOS itself marks realtime may enter `SCHED_FIFO`
   priorities `1..=40` under `RLIMIT_RTPRIO=40`, `RLIMIT_RTTIME` (200 ms soft / 1 s hard), and `RLIMIT_NICE=-8`, with
   `CAP_SYS_NICE` dropped before `exec`. Linux kernel RT throttling (`/proc/sys/kernel/sched_rt_runtime_us`) is read and
