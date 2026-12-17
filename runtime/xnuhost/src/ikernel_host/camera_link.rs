@@ -942,13 +942,21 @@ pub fn pack_nv12_rotated_resized(
         resize_still_plane::<2>(src_uv, s, (rot_cw, rot_ch), rot, dst_uv, dst_cw);
         return true;
     }
+    // Crop to the destination aspect ratio rather than stretching a preview
+    // when the new lens uses a different HAL stream shape. Align to UV pairs.
+    let (crop_w, crop_h) = if rot_w * dh > rot_h * dw {
+        (((rot_h * dw / dh) & !1).max(2), rot_h)
+    } else {
+        (rot_w, ((rot_w * dh / dw) & !1).max(2))
+    };
+    let (crop_x, crop_y) = (((rot_w - crop_w) / 2) & !1, ((rot_h - crop_h) / 2) & !1);
     let (src_cw_max, src_ch_max) = (sw / 2 - 1, src_ch - 1);
     parallel_rows(dst_y, dh, dw, &|start_dy, strip| {
         for (local_dy, dst_row) in strip.chunks_exact_mut(dw).enumerate() {
             let dy = start_dy + local_dy;
-            let ry = dy * rot_h / dh;
+            let ry = crop_y + dy * crop_h / dh;
             for (dx, px) in dst_row.iter_mut().enumerate() {
-                let rx = dx * rot_w / dw;
+                let rx = crop_x + dx * crop_w / dw;
                 let (sx, sy) = match rot {
                     180 => (sw - 1 - rx, sh - 1 - ry),
                     90 => (ry, sh - 1 - rx),
@@ -962,9 +970,9 @@ pub fn pack_nv12_rotated_resized(
     parallel_rows(dst_uv, dst_ch, dw, &|start_dcy, strip| {
         for (local_dcy, dst_row) in strip.chunks_exact_mut(dw).enumerate() {
             let dcy = start_dcy + local_dcy;
-            let rcy = (dcy * rot_ch / dst_ch).min(rot_ch - 1);
+            let rcy = crop_y / 2 + dcy * (crop_h / 2) / dst_ch;
             for (dcx, pair) in dst_row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                let rcx = (dcx * rot_cw / dst_cw).min(rot_cw - 1);
+                let rcx = crop_x / 2 + dcx * (crop_w / 2) / dst_cw;
                 let (scx, scy) = match rot {
                     180 => (src_cw_max - rcx, src_ch_max - rcy),
                     90 => (rcy, src_ch_max - rcx),
@@ -1322,6 +1330,16 @@ fn raw_camera_allowed(setting: Option<&std::ffi::OsStr>, is_s26: bool) -> bool {
     }
 }
 
+/// SM-S948 5x returns an empty full-resolution YUV still alongside a 16:9
+/// preview. Its 4:3 preview works with the same still stream and resolution.
+fn camera_preview_request(is_s26: bool, raw_still: bool, role: u32, width: u32, height: u32) -> (u32, u32) {
+    if is_s26 && !raw_still && role == OC_ROLE_TELE5 && u64::from(width) * 3 > u64::from(height) * 4 {
+        (((height * 4 / 3) & !1).max(2), height)
+    } else {
+        (width, height)
+    }
+}
+
 fn stream_peer(
     peer: OwnedFd,
     incoming: &mut Incoming,
@@ -1338,10 +1356,9 @@ fn stream_peer(
     };
     let opened = Instant::now();
     // Native iKernel does not run the hosted session's host_env_apply. Detect the
-    // physical S26 when no override is supplied; other devices keep RAW by default.
+    // physical S26 for its YUV defaults and 5x stream-combination workaround.
     let raw_setting = std::env::var_os("ONEIOS_CAMERA_RAW");
-    let is_s26 = raw_setting.is_none()
-        && onebridges::hw::host_read("", "").is_ok_and(|facts| facts.model.starts_with("SM-S948"));
+    let is_s26 = onebridges::hw::host_read("", "").is_ok_and(|facts| facts.model.starts_with("SM-S948"));
     let raw_allowed = raw_camera_allowed(raw_setting.as_deref(), is_s26);
 
     if helper.as_ref().is_some_and(|h| h.camera.is_gone()) {
@@ -1453,7 +1470,8 @@ fn stream_peer(
         still_req,
         session.camera.pid()
     );
-    if let Err(e) = session.camera.start_with_raw_still(role, req_w, req_h, DEFAULT_FPS, still_req, raw_still) {
+    let (preview_w, preview_h) = camera_preview_request(is_s26, raw_still, role, req_w, req_h);
+    if let Err(e) = session.camera.start_with_raw_still(role, preview_w, preview_h, DEFAULT_FPS, still_req, raw_still) {
         loge!("ikernel: camera: start role {} failed (errno {}); recycling helper", role, e);
         close_helper(helper);
         return;
@@ -1689,10 +1707,12 @@ fn stream_peer(
                                 expected_start_seq += 1;
                                 start_deadline =
                                     Instant::now() + Duration::from_millis(timeouts.start_ack_ms.max(1) as u64);
+                                let (preview_w, preview_h) =
+                                    camera_preview_request(is_s26, tx.raw_still, role, req_w, req_h);
                                 if let Err(e) = session.camera.start_with_raw_still(
                                     role,
-                                    req_w,
-                                    req_h,
+                                    preview_w,
+                                    preview_h,
                                     DEFAULT_FPS,
                                     target_still,
                                     tx.raw_still,
@@ -1811,7 +1831,11 @@ fn stream_peer(
         }
         if !header_sent {
             active_rotation = sensor_to_guest_rotation(frame.orientation);
-            let (out_w, out_h) = rotated_dimensions(frame.width, frame.height, active_rotation);
+            let (out_w, out_h) = if is_s26 && role == OC_ROLE_TELE5 && !raw_still {
+                rotated_dimensions(req_w, req_h, active_rotation)
+            } else {
+                rotated_dimensions(frame.width, frame.height, active_rotation)
+            };
             let (still_out_w, still_out_h) =
                 negotiated_still.map_or((out_w, out_h), |(sw, sh)| rotated_dimensions(sw, sh, active_rotation));
             header_prev_dims = (out_w, out_h);
@@ -2021,6 +2045,43 @@ mod tests {
         assert!(raw_camera_allowed(None, false));
         assert!(raw_camera_allowed(Some(OsStr::new("1")), true));
         assert!(!raw_camera_allowed(Some(OsStr::new("0")), false));
+    }
+
+    #[test]
+    fn s26_5x_yuv_uses_four_by_three_preview_only_for_affected_stream() {
+        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, 1920, 1080), (1440, 1080));
+        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, 1440, 1080), (1440, 1080));
+        assert_eq!(camera_preview_request(true, false, OC_ROLE_WIDE, 1920, 1080), (1920, 1080));
+        assert_eq!(camera_preview_request(true, true, OC_ROLE_TELE5, 1920, 1080), (1920, 1080));
+        assert_eq!(camera_preview_request(false, false, OC_ROLE_TELE5, 1920, 1080), (1920, 1080));
+    }
+
+    #[test]
+    fn resized_preview_crops_without_stretching_and_keeps_chroma_aligned() {
+        let mut src = vec![0u8; 8 * 8 * 3 / 2];
+        for y in 0..8 {
+            src[y * 8..(y + 1) * 8].fill(y as u8);
+        }
+        for y in 0..4 {
+            src[64 + y * 8..64 + (y + 1) * 8].fill(100 + y as u8);
+        }
+        let mut out = Vec::new();
+        assert!(pack_nv12_rotated_resized(0, 1, 8, 8, 8, 0, 8, 4, &src, &mut out));
+        assert!(out[HEADER_LEN..HEADER_LEN + 8].iter().all(|&v| v == 2));
+        assert!(out[HEADER_LEN + 24..HEADER_LEN + 32].iter().all(|&v| v == 5));
+        assert!(out[HEADER_LEN + 32..HEADER_LEN + 40].iter().all(|&v| v == 101));
+        assert!(out[HEADER_LEN + 40..].iter().all(|&v| v == 102));
+
+        for y in 0..8 {
+            for x in 0..8 {
+                src[y * 8 + x] = (y * 8 + x) as u8;
+            }
+        }
+        for (rotation, first, last) in [(0, 16, 47), (90, 58, 5), (180, 47, 16), (270, 5, 58)] {
+            assert!(pack_nv12_rotated_resized(0, 1, 8, 8, 8, rotation, 8, 4, &src, &mut out));
+            assert_eq!(out[HEADER_LEN], first, "rotation {rotation}");
+            assert_eq!(out[HEADER_LEN + 31], last, "rotation {rotation}");
+        }
     }
 
     #[test]
