@@ -1340,6 +1340,7 @@ pub fn collect_update_items(
         use oneios_package::pack;
         let guest_executable = Path::new(rel).strip_prefix(pack::IKERNEL_GUEST).is_ok_and(|path| {
             path == Path::new(pack::IKERNEL_ISLAND)
+                || path == Path::new(pack::IKERNEL_CAMERA_ZOOM)
                 || pack::ikernel_guest_files()
                     .chain(pack::IKERNEL_APP_FILES)
                     .any(|(file, mode)| path == Path::new(file) && mode & 0o111 != 0)

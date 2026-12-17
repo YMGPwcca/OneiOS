@@ -29,13 +29,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-const DEFAULT_PARTS: [GuestPart; 10] = [
+const DEFAULT_PARTS: [GuestPart; 11] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
     GuestPart::Dns,
     GuestPart::Gpsd,
     GuestPart::UltraIsland,
+    GuestPart::CameraZoom,
     GuestPart::OneiosApp,
     GuestPart::Installer,
     GuestPart::Tests,
@@ -2894,6 +2895,40 @@ pub(crate) fn plan_units(
                     sign_id: "org.oneios.UltraIsland".into(),
                 });
             }
+            GuestPart::CameraZoom => {
+                let dir = repo_root.join("userland/camera-zoom");
+                units.push(GuestUnit {
+                    cache_key: "camera-zoom".into(),
+                    label: "Camera zoom stops".into(),
+                    sources: vec![
+                        require_file(&dir.join("CameraZoom.m"))?,
+                        require_file(&dir.join("camera_zoom_mapping.c"))?,
+                    ],
+                    extra_inputs: vec![require_file(&dir.join("camera_zoom_mapping.h"))?],
+                    entitlements: None,
+                    plist_copy: None,
+                    dest_rel: PathBuf::from("guest/usr/local/lib/liboneios-camera-zoom.dylib"),
+                    expected_arch: "arm64e",
+                    min_ios: ios_min.to_owned(),
+                    target: target27.clone(),
+                    flags: [
+                        "-O2",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-fobjc-arc",
+                        "-dynamiclib",
+                        "-install_name",
+                        "/usr/local/lib/liboneios-camera-zoom.dylib",
+                        "-framework",
+                        "Foundation",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                    sign_id: "org.oneios.CameraZoom".into(),
+                });
+            }
             GuestPart::OneiosApp => {
                 let dir = repo_root.join("userland/OneiOSApp/LinuxUIKit");
                 let src = require_file(&dir.join("main.m"))?;
@@ -3468,9 +3503,12 @@ fn android_netbench(ctx: &Ctx, unit: &GuestUnit) -> Result<PathBuf> {
 
 pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     let parts = resolve_parts(&ctx.guest_parts);
-    let needs_idroid = parts
-        .iter()
-        .any(|p| !matches!(p, GuestPart::Gpsd | GuestPart::UltraIsland | GuestPart::OneiosApp | GuestPart::Netbench));
+    let needs_idroid = parts.iter().any(|p| {
+        !matches!(
+            p,
+            GuestPart::Gpsd | GuestPart::UltraIsland | GuestPart::CameraZoom | GuestPart::OneiosApp | GuestPart::Netbench
+        )
+    });
     let idroid_src = if needs_idroid { ctx.source()? } else { ctx.root.clone() };
     let clang = ctx.root.join("scripts/ios/ios-clang");
     if !oneios_ios::is_executable(&clang) {
@@ -3984,6 +4022,9 @@ int main(void) {
             ("userland/ultra-island/UltraIslandTweak.m", ""),
             ("userland/ultra-island/ultra_island_geometry.h", ""),
             ("userland/ultra-island/ultra_island_targets.h", ""),
+            ("userland/camera-zoom/CameraZoom.m", ""),
+            ("userland/camera-zoom/camera_zoom_mapping.c", ""),
+            ("userland/camera-zoom/camera_zoom_mapping.h", ""),
             ("runtime/ikernel/tests/netbench.c", ""),
             ("runtime/ikernel/tests/clockcheck.c", ""),
             ("runtime/ikernel/tests/aiocheck.c", ""),
@@ -4037,6 +4078,12 @@ dispatch_data_t data = dispatch_data_create(lib, size, NULL, DISPATCH_DATA_DESTR
     fn ultra_island_is_default_and_selectable() {
         assert!(resolve_parts(&[]).contains(&GuestPart::UltraIsland));
         assert_eq!(resolve_parts(&[GuestPart::UltraIsland]), [GuestPart::UltraIsland]);
+    }
+
+    #[test]
+    fn camera_zoom_is_default_and_selectable() {
+        assert!(resolve_parts(&[]).contains(&GuestPart::CameraZoom));
+        assert_eq!(resolve_parts(&[GuestPart::CameraZoom]), [GuestPart::CameraZoom]);
     }
 
     #[test]
@@ -4160,6 +4207,24 @@ dispatch_data_t data = dispatch_data_create(lib, size, NULL, DISPATCH_DATA_DESTR
         );
 
         let app = by_key("oneios-app");
+        let (camera_zoom_units, camera_zoom_skipped) =
+            plan_units(&dir, &dir, &cache, &[GuestPart::CameraZoom], "27.0", None, false).unwrap();
+        assert!(camera_zoom_skipped.is_empty());
+        let camera_zoom = &camera_zoom_units[0];
+        assert_eq!(camera_zoom.cache_key, "camera-zoom");
+        assert_eq!(camera_zoom.expected_arch, "arm64e");
+        assert_eq!(camera_zoom.sign_id, "org.oneios.CameraZoom");
+        assert_eq!(camera_zoom.dest_rel, Path::new("guest/usr/local/lib/liboneios-camera-zoom.dylib"));
+        assert_eq!(
+            camera_zoom.sources,
+            [
+                dir.join("userland/camera-zoom/CameraZoom.m"),
+                dir.join("userland/camera-zoom/camera_zoom_mapping.c"),
+            ]
+        );
+        assert_eq!(camera_zoom.extra_inputs, [dir.join("userland/camera-zoom/camera_zoom_mapping.h")]);
+        assert!(camera_zoom.entitlements.is_none());
+
         assert_eq!(app.expected_arch, "arm64e");
         assert_eq!(app.target, "arm64e-apple-ios27.0");
         assert_eq!(app.sign_id, "org.oneios.ControlCenter");

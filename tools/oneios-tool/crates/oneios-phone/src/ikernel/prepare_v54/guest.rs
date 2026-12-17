@@ -48,6 +48,7 @@ pub(super) fn v54(stage: &Path, root: &Path) -> Result<bool> {
 pub(super) struct Payload {
     files: Vec<(PathBuf, String, u32)>,
     stamp: String,
+    camera_zoom: bool,
 }
 
 fn verify_runtime_file(sums: &str, file: &str, path: &Path) -> Result<()> {
@@ -62,14 +63,26 @@ fn verify_runtime_file(sums: &str, file: &str, path: &Path) -> Result<()> {
 }
 
 impl Payload {
-    pub(super) fn load(stage: &Path, config: &str) -> Result<Self> {
+    pub(super) fn load(stage: &Path, config: &str, model: &str, os_build: &str) -> Result<Self> {
         let runtime = stage.join("runtime");
         let bundle = check_bundle(stage)?;
+        let camera_zoom = model.starts_with("SM-S948") && os_build == "24B156";
         let mut files = Vec::new();
+        let mut camera_zoom_found = false;
         for (rel, mode) in pack::ikernel_guest_files_in(&runtime.join(pack::IKERNEL_GUEST)) {
+            if rel == pack::IKERNEL_CAMERA_ZOOM {
+                if !camera_zoom {
+                    continue;
+                }
+                camera_zoom_found = true;
+            }
             let dest = pack::ikernel_guest_destination(rel);
             files.push((runtime.join(pack::IKERNEL_GUEST).join(rel), dest.to_owned(), mode));
         }
+        ensure!(
+            !camera_zoom || camera_zoom_found,
+            "SM-S948/24B156 camera zoom shim missing. Update the OneiOS runtime"
+        );
         for name in ["Info.plist", "reims-graphics", "wire-version-3"] {
             let mode = if name == "reims-graphics" { 0o755 } else { 0o644 };
             files.push((bundle.join(name), format!("System/Library/Extensions/reims-graphics.bundle/{name}"), mode));
@@ -84,7 +97,7 @@ impl Payload {
             let size = regular(src).context("incomplete iKernel guest kit. Update the runtime")?;
             ensure!(size > 0 || src.ends_with("wire-version-3"), "empty guest file {}", src.display());
         }
-        Ok(Self { files, stamp })
+        Ok(Self { files, stamp, camera_zoom })
     }
 
     fn runtime_sums(&self, stage: &Path) -> Result<String> {
@@ -131,7 +144,8 @@ impl Payload {
     /// Re-read the final System copy against that same manifest before publication.
     pub(super) fn verify_migrated_companion(&self, stage: &Path, old: &Path, root: &Path) -> Result<()> {
         if !self.has_companion() {
-            return self.check_upgrade_kit(stage, old);
+            self.check_upgrade_kit(stage, old)?;
+            return self.verify_camera_zoom_copy(stage, root);
         }
         let sums = self.runtime_sums(stage)?;
         let app = root.join(pack::IKERNEL_APP);
@@ -145,6 +159,30 @@ impl Payload {
             verify_runtime_file(&sums, &format!("{}/{name}", pack::IKERNEL_GUEST), &target)
                 .context("migrated OneiOS.app differs from the verified runtime")?;
         }
+        self.verify_camera_zoom_copy(stage, root)
+    }
+
+    fn verify_camera_zoom_copy(&self, stage: &Path, root: &Path) -> Result<()> {
+        let target = root.join(pack::IKERNEL_CAMERA_ZOOM);
+        let Some(installed) = optional(&target)? else {
+            ensure!(!self.camera_zoom, "migrated SM-S948 root is missing the Camera zoom shim");
+            return Ok(());
+        };
+        ensure!(self.camera_zoom, "unsupported model's migrated root contains the Camera zoom shim");
+        let (source, _, mode) = self
+            .files
+            .iter()
+            .find(|(_, rel, _)| rel == pack::IKERNEL_CAMERA_ZOOM)
+            .context("Camera zoom shim absent from prepared V54 payload")?;
+        ensure!(
+            installed.is_file()
+                && installed.len() == regular(source)?
+                && installed.permissions().mode() & 0o777 == *mode,
+            "migrated Camera zoom shim metadata differs from the verified runtime"
+        );
+        let sums = self.runtime_sums(stage)?;
+        let relative = source.strip_prefix(stage.join("runtime"))?.to_str().context("guest file name")?;
+        verify_runtime_file(&sums, relative, &target)?;
         Ok(())
     }
 
@@ -160,21 +198,31 @@ impl Payload {
         // A restored System tree can retain the stamp without the companion.
         // Legacy kits have no app members, so leave their manual installs alone.
         for (src, rel, mode) in &self.files {
-            if Path::new(rel).starts_with(pack::IKERNEL_APP) {
+            if Path::new(rel).starts_with(pack::IKERNEL_APP) || rel == pack::IKERNEL_CAMERA_ZOOM {
                 let Some(installed) = optional(&root.join(rel))? else { return Ok(false) };
                 if !installed.is_file()
                     || installed.len() != regular(src)?
                     || installed.permissions().mode() & 0o777 != *mode
+                    || oneios_common::sha256_file(root.join(rel))?.1 != oneios_common::sha256_file(src)?.1
                 {
                     return Ok(false);
                 }
             }
+        }
+        if !self.camera_zoom && optional(&root.join(pack::IKERNEL_CAMERA_ZOOM))?.is_some() {
+            return Ok(false);
         }
         Ok(true)
     }
 
     pub(super) fn install(&self, stage: &Path, root: &Path, config: &str) -> Result<()> {
         ensure!(v54(stage, root)?, "unexpected iKernel DeviceTree");
+        if !self.camera_zoom {
+            let stale = root.join(pack::IKERNEL_CAMERA_ZOOM);
+            if optional(&stale)?.is_some() {
+                fs::remove_file(&stale).context("removing unsupported Camera zoom shim")?;
+            }
+        }
         let base = stage.join(".ikernel-guest-update");
         DirBuilder::new().mode(0o700).create(&base).context("check for an interrupted .ikernel-guest-update")?;
         let cleanup = oneios_common::job::temp(&base);
@@ -338,10 +386,12 @@ fn publish(cleanup: oneios_common::job::Temp, root: &Path, updates: &[(&str, u32
     Ok(())
 }
 
-fn android_model() -> Result<String> {
+pub(super) fn android_model() -> Result<String> {
     let prop = Command::new("/system/bin/getprop").arg("ro.product.model").output()?;
     ensure!(prop.status.success(), "model unavailable");
-    Ok(std::str::from_utf8(&prop.stdout)?.trim().to_owned())
+    let model = std::str::from_utf8(&prop.stdout)?.trim();
+    ensure!(!model.is_empty(), "model unavailable");
+    Ok(model.to_owned())
 }
 
 fn prepare_camera(stage: &Path, root: &Path, tmp: &Path) -> Result<()> {
@@ -465,19 +515,51 @@ mod tests {
     }
 
     #[test]
+    fn camera_zoom_shim_is_prepared_only_for_s948_24b156() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let guest = legacy_kit(&stage);
+        let camera_zoom_rel = pack::IKERNEL_CAMERA_ZOOM;
+        member(&guest, camera_zoom_rel, b"camera zoom shim");
+
+        let supported = Payload::load(&stage, "", "SM-S948B", "24B156").unwrap();
+        assert!(supported.camera_zoom);
+        assert!(supported.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
+
+        let unsupported = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
+        assert!(!unsupported.camera_zoom);
+        assert!(!unsupported.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
+        let newer_build = Payload::load(&stage, "", "SM-S948B", "24C69").unwrap();
+        assert!(!newer_build.camera_zoom);
+        assert!(!newer_build.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
+
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        member(&root, STAMP, supported.stamp.as_bytes());
+        assert!(!supported.current(&root).unwrap());
+        member(&root, camera_zoom_rel, b"camera zoom shim");
+        fs::set_permissions(root.join(camera_zoom_rel), Permissions::from_mode(0o755)).unwrap();
+        assert!(supported.current(&root).unwrap());
+        assert!(!unsupported.current(&root).unwrap());
+
+        fs::remove_file(guest.join(camera_zoom_rel)).unwrap();
+        assert!(Payload::load(&stage, "", "SM-S948B", "24B156").is_err());
+        assert!(!Payload::load(&stage, "", "SM-S928B", "24B156").unwrap().camera_zoom);
+    }
+
+    #[test]
     fn companion_upgrade_refuses_legacy_kit_if_app_would_be_lost() {
         let (stage, _guard) = super::super::tests::fixture();
         let old = stage.join("old");
         fs::create_dir(&old).unwrap();
         let guest = legacy_kit(&stage);
-        let payload = Payload::load(&stage, "").unwrap();
+        let payload = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
         assert!(payload.require_companion(&stage).is_err());
         payload.check_upgrade_kit(&stage, &old).unwrap();
         companion(&old);
         assert!(payload.check_upgrade_kit(&stage, &old).is_err());
         assert!(payload.verify_migrated_companion(&stage, &old, &stage.join("new")).is_err());
         member(&guest, "Applications/OneiOS.app/OneiOS", b"incomplete");
-        assert!(Payload::load(&stage, "").is_err());
+        assert!(Payload::load(&stage, "", "SM-S928B", "24B156").is_err());
         assert_eq!(fs::read(old.join("Applications/OneiOS.app/OneiOS")).unwrap(), b"guest");
     }
 
@@ -498,7 +580,7 @@ mod tests {
             sums.push_str(&format!("{hash}  {}/{rel}\n", pack::IKERNEL_GUEST));
         }
         fs::write(stage.join("runtime.sha256"), &sums).unwrap();
-        let payload = Payload::load(&stage, "").unwrap();
+        let payload = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
         // A matching digest alone cannot make this fake executable a signed app.
         assert!(payload.require_companion(&stage).is_err());
         let check = || payload.verify_migrated_companion(&stage, &old, &root);
@@ -521,11 +603,11 @@ mod tests {
     fn companion_uses_transport_names_for_checksums_and_uikit_names_on_disk() {
         let (stage, _guard) = super::super::tests::fixture();
         let guest = legacy_kit(&stage);
-        let legacy = Payload::load(&stage, "").unwrap();
+        let legacy = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
         for (rel, _) in pack::IKERNEL_APP_FILES {
             member(&guest, rel, b"guest");
         }
-        let payload = Payload::load(&stage, "").unwrap();
+        let payload = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
         assert_eq!(payload.files.len(), legacy.files.len() + 4);
         let root = stage.join("root");
         fs::create_dir(&root).unwrap();
@@ -639,7 +721,7 @@ mod tests {
         parent_dirs(&tmp, STAMP).unwrap();
         fs::write(tmp.join(AIRPLAY_PREFS), b"merged").unwrap();
         fs::write(tmp.join(STAMP), b"installed").unwrap();
-        let mut payload = Payload { files: Vec::new(), stamp: "installed".into() };
+        let mut payload = Payload { files: Vec::new(), stamp: "installed".into(), camera_zoom: false };
         assert!(!payload.current(&root).unwrap());
         publish(work, &root, &[(AIRPLAY_PREFS, 0o600), (STAMP, 0o600)]).unwrap();
         assert_eq!(fs::read(root.join(AIRPLAY_PREFS)).unwrap(), b"merged");

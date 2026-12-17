@@ -623,6 +623,14 @@ fn zoom_scale(requested: u32, actual: u32, cameras: &[OcCamera]) -> f32 {
     let equiv =
         |role| cameras.iter().find(|c| c.role == role && c.facing == OC_FACING_BACK as u32).map_or(0, |c| c.equiv35_mm);
     let base = match actual {
+        OC_ROLE_ULTRAWIDE => {
+            let (wide, ultra) = (equiv(OC_ROLE_WIDE), equiv(OC_ROLE_ULTRAWIDE));
+            if wide > 0 && ultra > 0 {
+                ultra as f32 / wide as f32
+            } else {
+                nominal_zoom_tenths(actual) as f32 / 10.0
+            }
+        }
         OC_ROLE_TELE3 | OC_ROLE_TELE5 => {
             onecamera::proto::Role::from_wire(actual).unwrap().tele_base_zoom(equiv(OC_ROLE_WIDE), equiv(actual))
         }
@@ -2868,6 +2876,19 @@ mod tests {
     }
 
     #[test]
+    fn physical_ultrawide_zoom_uses_inventory_focal_ratio() {
+        use CameraControl::ZoomRatio;
+        let cam = |role, equiv35_mm| OcCamera { role, facing: OC_FACING_BACK as u32, equiv35_mm, ..Default::default() };
+        let s26 = [cam(OC_ROLE_WIDE, 23), cam(OC_ROLE_ULTRAWIDE, 13)];
+
+        let ratio = zoom_scale(OC_ROLE_ULTRAWIDE, OC_ROLE_ULTRAWIDE, &s26);
+        assert!((ratio - (0.5 / (13.0 / 23.0))).abs() < 1e-6);
+        let lens_zoom = routed_control(ZoomRatio(1.2), ratio);
+        assert!(matches!(lens_zoom, ZoomRatio(z) if (z - (0.6 / (13.0 / 23.0))).abs() < 1e-6));
+        assert_eq!(zoom_scale(OC_ROLE_ULTRAWIDE, OC_ROLE_ULTRAWIDE, &[]), 1.0);
+    }
+
+    #[test]
     fn physical_tele_crops_are_relative_to_the_reported_wide_lens() {
         let cam = |role, equiv35_mm| OcCamera { role, facing: OC_FACING_BACK as u32, equiv35_mm, ..Default::default() };
         let s24 = [cam(OC_ROLE_WIDE, 22), cam(OC_ROLE_TELE3, 61), cam(OC_ROLE_TELE5, 113)];
@@ -2983,7 +3004,7 @@ mod tests {
             controls.iter().copied().filter(|(_, ctrl)| matches!(ctrl, CameraControl::ZoomRatio(_))).collect();
         assert_eq!(
             zooms,
-            [(OC_ROLE_ULTRAWIDE, CameraControl::ZoomRatio(2.0)), (OC_ROLE_TELE3, CameraControl::ZoomRatio(2.0))]
+            [(OC_ROLE_ULTRAWIDE, CameraControl::ZoomRatio(22.0 / 13.0)), (OC_ROLE_TELE3, CameraControl::ZoomRatio(2.0))]
         );
         let got_controls: Vec<_> = controls.iter().map(|&(_, ctrl)| ctrl).collect();
         assert_eq!(got_controls.iter().filter(|&&c| c == CameraControl::AfTrigger(1)).count(), 2);
