@@ -283,6 +283,9 @@ impl Payload {
             updates.push((AIRPLAY_PREFS, 0o600));
         }
         camera::default_camera_encoding(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
+        if android_model()?.starts_with("SM-S948") {
+            camera::disable_s26_smart_framing(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
         updates.push((CAMERA_PREFS, 0o600));
         camera::publish_camera_services(&tmp.join(REGISTRY)).map_err(|e| anyhow::anyhow!("{e}"))?;
         updates.push((REGISTRY, 0o644));

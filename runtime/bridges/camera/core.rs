@@ -5,11 +5,11 @@ use crate::cam_log;
 use crate::convert::{yuv_to_nv12, Yuv};
 use crate::meta::{assign_roles, CamInfo, CAM_MAX_LIST, CAM_STILL_MAX_HEIGHT, CAM_STILL_MAX_WIDTH};
 use crate::msg::{CameraControl, ControlState};
-use crate::proto::{OcFrame, Role, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_NV12, OC_FRAME_MAGIC};
 #[cfg(test)]
 use crate::proto::OC_FRAME_BYTES_MAX;
-use crate::proto::{OC_FMT_RAW16, OC_RAW_HEADER_BYTES, OC_RAW_STILL_BYTES_MAX};
+use crate::proto::{OcFrame, Role, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_NV12, OC_FRAME_MAGIC};
 use crate::proto::{CAM_HELPER_PREVIEW_BYTES_MAX, CAM_HELPER_PREVIEW_MAX_HEIGHT, OC_MAX_HEIGHT, OC_MAX_WIDTH};
+use crate::proto::{OC_FMT_RAW16, OC_RAW_HEADER_BYTES, OC_RAW_STILL_BYTES_MAX};
 use crate::ring::{RingWriter, CAM_RING_SLOTS, CAM_RING_STILL_SLOTS};
 use crate::util::{monotonic_ns, sleep_until, strerror};
 use std::io;

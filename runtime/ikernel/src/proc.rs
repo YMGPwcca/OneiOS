@@ -3675,10 +3675,7 @@ mod tests {
         let expected = Some(kCameraZoomDylibPath.to_bytes());
         assert_eq!(wants_camera_zoom(camera, true), expected);
         assert_eq!(wants_camera_zoom(normalized_camera, true), expected);
-        assert_eq!(
-            wants_camera_zoom(b"/private/preboot/Cryptexes/OS/Applications/Camera.app/Camera", true),
-            expected
-        );
+        assert_eq!(wants_camera_zoom(b"/private/preboot/Cryptexes/OS/Applications/Camera.app/Camera", true), expected);
         assert_eq!(wants_camera_zoom(camera, false), None);
         assert_eq!(wants_camera_zoom(b"/Applications/Camera.app/CameraHelper", true), None);
         assert_eq!(wants_camera_zoom(b"/Applications/Other.app/Camera", true), None);

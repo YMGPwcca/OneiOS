@@ -199,6 +199,7 @@ pub struct Bridge {
     battery: Arc<Mutex<Battery>>,
     volume: Arc<Volume>,
     audio: Arc<Mutex<Option<AudioHelper>>>,
+    mic: Mutex<Option<MicLink>>,
     haptic: Mutex<Option<HapticServer>>,
     mic: Mutex<Option<MicLink>>,
     camera: Mutex<Option<CameraServer>>,
@@ -305,6 +306,7 @@ impl Bridge {
             battery: Arc::new(Mutex::new(Battery::open())),
             volume: Arc::new(Volume::default()),
             audio: Arc::new(Mutex::new(None)),
+            mic: Mutex::new(None),
             haptic: Mutex::new(None),
             mic: Mutex::new(None),
             camera: Mutex::new(None),
@@ -333,6 +335,13 @@ impl Bridge {
     /// scanout listener (`@oneios-scanout`, bound before the GPU host starts), and the watch on the scratch folder.
     /// Before ikernel and the GPU host start, so their sockets are not missed.
     pub fn start_devices(&self) {
+        if !self.paths.root_parent.is_empty() && !self.paths.bin.is_empty() {
+            let helper = format!("{}/oneios-audio", self.paths.bin);
+            match MicLink::start(&self.paths.root_parent, &helper, self.audio.clone()) {
+                Ok(mic) => *self.mic.lock().unwrap_or_else(|e| e.into_inner()) = Some(mic),
+                Err(e) => loge!("ikernel: microphone bridge unavailable: {}", e),
+            }
+        }
         if !self.paths.scratch.is_empty() {
             let root_parent = (!self.paths.root_parent.is_empty()).then_some(self.paths.root_parent.as_str());
             *self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -654,6 +663,9 @@ impl Bridge {
     /// The readers stopped and the links closed (the end, before the children are killed). Twice is harmless.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        if let Some(mut mic) = self.mic.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            mic.stop();
+        }
         if let Some(mut cell) = self.cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
             cell.stop();
         }

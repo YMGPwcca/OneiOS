@@ -3124,6 +3124,10 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         fs::write(&launchd_local, inject_island(&fs::read(&launchd_local)?, model)?)?;
     }
     oneios_fwprep::camera::default_camera_encoding(&root_tmp).map_err(|e| anyhow!("default_camera_encoding: {e}"))?;
+    if adb.root_ok("getprop ro.product.model", "reading camera model")?.trim().starts_with("SM-S948") {
+        oneios_fwprep::camera::disable_s26_smart_framing(&root_tmp)
+            .map_err(|e| anyhow!("disable_s26_smart_framing: {e}"))?;
+    }
 
     // 3. Stage all updated files into ikernel-root atomically with SHA-256 verification.
     let mut items = vec![

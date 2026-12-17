@@ -789,6 +789,31 @@ pub fn default_camera_encoding(root: &Path) -> Result<()> {
     write_file_atomic(&path, &out)
 }
 
+/// Disable CameraUI's automatic framing on a phone without a square front sensor.
+pub fn disable_s26_smart_framing(root: &Path) -> Result<()> {
+    let path = root.join("private/var/mobile/Library/Preferences/com.apple.camera.plist");
+    let mut prefs = match read_file(&path) {
+        Ok(raw) => {
+            unmarshal(&raw)?.into_dictionary().ok_or_else(|| errorf!("camera preferences are not a dictionary"))?
+        }
+        Err(err) if err.is_not_exist() => Dictionary::new(),
+        Err(err) => return Err(err),
+    };
+    let keys = [
+        "CAMUserPreferencesWantsSmartFramingAutoZoomDefault",
+        "CAMUserPreferencesWantsSmartFramingAutoRotationDefault",
+    ];
+    if keys.iter().all(|key| prefs.get(*key).and_then(PlistValue::as_boolean) == Some(false)) {
+        return Ok(());
+    }
+    for key in keys {
+        prefs.insert(key.into(), b(false));
+    }
+    let out = marshal_binary(&PlistValue::Dictionary(prefs))?;
+    mkdir_all(path.parent().unwrap_or(Path::new("")), 0o755)?;
+    write_file_atomic(&path, &out)
+}
+
 /// Refresh only the camera services of an existing native registry.
 pub fn publish_camera_services(path: &Path) -> Result<()> {
     let mut tree = read_registry(path)?;
@@ -992,6 +1017,30 @@ mod tests {
         write_plist(&pref, &PlistValue::Array(vec![])).unwrap();
         let malformed = fs::read(&pref).unwrap();
         assert!(default_camera_encoding(root.path()).is_err());
+        assert_eq!(fs::read(&pref).unwrap(), malformed);
+    }
+
+    #[test]
+    fn s26_smart_framing_defaults_disable_auto_and_preserve_other_preferences() {
+        let root = TempDir::new();
+        let pref = root.join("private/var/mobile/Library/Preferences/com.apple.camera.plist");
+        fs::create_dir_all(pref.parent().unwrap()).unwrap();
+        let zoom = "CAMUserPreferencesWantsSmartFramingAutoZoomDefault";
+        let rotation = "CAMUserPreferencesWantsSmartFramingAutoRotationDefault";
+        write_plist(&pref, &dict([(zoom, b(true)), (rotation, b(true)), ("LastSelectedLens", s("Front Camera"))]))
+            .unwrap();
+        disable_s26_smart_framing(root.path()).unwrap();
+        let bytes = fs::read(&pref).unwrap();
+        let saved = unmarshal(&bytes).unwrap();
+        let prefs = saved.as_dictionary().unwrap();
+        assert_eq!(prefs[zoom], b(false));
+        assert_eq!(prefs[rotation], b(false));
+        assert_eq!(prefs["LastSelectedLens"], s("Front Camera"));
+        disable_s26_smart_framing(root.path()).unwrap();
+        assert_eq!(fs::read(&pref).unwrap(), bytes);
+        write_plist(&pref, &PlistValue::Array(vec![])).unwrap();
+        let malformed = fs::read(&pref).unwrap();
+        assert!(disable_s26_smart_framing(root.path()).is_err());
         assert_eq!(fs::read(&pref).unwrap(), malformed);
     }
 

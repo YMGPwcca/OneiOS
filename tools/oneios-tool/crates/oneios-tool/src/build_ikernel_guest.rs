@@ -3506,7 +3506,11 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     let needs_idroid = parts.iter().any(|p| {
         !matches!(
             p,
-            GuestPart::Gpsd | GuestPart::UltraIsland | GuestPart::CameraZoom | GuestPart::OneiosApp | GuestPart::Netbench
+            GuestPart::Gpsd
+                | GuestPart::UltraIsland
+                | GuestPart::CameraZoom
+                | GuestPart::OneiosApp
+                | GuestPart::Netbench
         )
     });
     let idroid_src = if needs_idroid { ctx.source()? } else { ctx.root.clone() };
@@ -4217,10 +4221,7 @@ dispatch_data_t data = dispatch_data_create(lib, size, NULL, DISPATCH_DATA_DESTR
         assert_eq!(camera_zoom.dest_rel, Path::new("guest/usr/local/lib/liboneios-camera-zoom.dylib"));
         assert_eq!(
             camera_zoom.sources,
-            [
-                dir.join("userland/camera-zoom/CameraZoom.m"),
-                dir.join("userland/camera-zoom/camera_zoom_mapping.c"),
-            ]
+            [dir.join("userland/camera-zoom/CameraZoom.m"), dir.join("userland/camera-zoom/camera_zoom_mapping.c"),]
         );
         assert_eq!(camera_zoom.extra_inputs, [dir.join("userland/camera-zoom/camera_zoom_mapping.h")]);
         assert!(camera_zoom.entitlements.is_none());

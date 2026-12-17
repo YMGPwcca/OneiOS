@@ -1378,7 +1378,11 @@ fn camera_preview_request(is_s26: bool, raw_still: bool, role: u32, width: u32, 
 }
 
 fn camera_preview_fps(is_s26: bool, raw_still: bool, role: u32) -> u32 {
-    if is_s26 && !raw_still && role == OC_ROLE_TELE5 { 60 } else { DEFAULT_FPS }
+    if is_s26 && !raw_still && role == OC_ROLE_TELE5 {
+        60
+    } else {
+        DEFAULT_FPS
+    }
 }
 
 fn stream_peer(
@@ -3004,7 +3008,10 @@ mod tests {
             controls.iter().copied().filter(|(_, ctrl)| matches!(ctrl, CameraControl::ZoomRatio(_))).collect();
         assert_eq!(
             zooms,
-            [(OC_ROLE_ULTRAWIDE, CameraControl::ZoomRatio(22.0 / 13.0)), (OC_ROLE_TELE3, CameraControl::ZoomRatio(2.0))]
+            [
+                (OC_ROLE_ULTRAWIDE, CameraControl::ZoomRatio(22.0 / 13.0)),
+                (OC_ROLE_TELE3, CameraControl::ZoomRatio(2.0))
+            ]
         );
         let got_controls: Vec<_> = controls.iter().map(|&(_, ctrl)| ctrl).collect();
         assert_eq!(got_controls.iter().filter(|&&c| c == CameraControl::AfTrigger(1)).count(), 2);
