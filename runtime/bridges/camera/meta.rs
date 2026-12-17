@@ -859,6 +859,9 @@ pub(crate) mod tests {
         assert_eq!(info.pick_size(1600, 900), Some((1280, 720))); // the same shape, not larger
         assert_eq!(info.pick_size(800, 800), Some((1920, 1080))); // no such shape: the largest that fits
         assert_eq!(info.pick_size(4000, 3000), Some((1440, 1080))); // never above the transport's limit
+        info.sizes.push((1920, 1440));
+        assert_eq!(info.pick_size(1920, 1440), Some((1440, 1080))); // VirtIO stays bounded
+        assert_eq!(info.pick_size_within(1920, 1440, 1920, 1440), Some((1920, 1440))); // helper ring
         assert_eq!(info.fallback_size(1920, 1080), Some((1280, 720)));
         assert_eq!(info.fallback_size(1280, 720), None); // don't substitute a 4:3 mode
         assert_eq!(info.pick_fps(30), Some((30, 30)));

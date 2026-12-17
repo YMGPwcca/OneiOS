@@ -5,9 +5,11 @@ use crate::cam_log;
 use crate::convert::{yuv_to_nv12, Yuv};
 use crate::meta::{assign_roles, CamInfo, CAM_MAX_LIST, CAM_STILL_MAX_HEIGHT, CAM_STILL_MAX_WIDTH};
 use crate::msg::{CameraControl, ControlState};
-use crate::proto::{OcFrame, Role, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_NV12, OC_FRAME_BYTES_MAX, OC_FRAME_MAGIC};
+use crate::proto::{OcFrame, Role, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_NV12, OC_FRAME_MAGIC};
+#[cfg(test)]
+use crate::proto::OC_FRAME_BYTES_MAX;
 use crate::proto::{OC_FMT_RAW16, OC_RAW_HEADER_BYTES, OC_RAW_STILL_BYTES_MAX};
-use crate::proto::{OC_MAX_HEIGHT, OC_MAX_WIDTH};
+use crate::proto::{CAM_HELPER_PREVIEW_BYTES_MAX, CAM_HELPER_PREVIEW_MAX_HEIGHT, OC_MAX_HEIGHT, OC_MAX_WIDTH};
 use crate::ring::{RingWriter, CAM_RING_SLOTS, CAM_RING_STILL_SLOTS};
 use crate::util::{monotonic_ns, sleep_until, strerror};
 use std::io;
@@ -449,7 +451,7 @@ impl FrameSink for Stream {
                 return;
             }
             let bytes = w * h * 3 / 2;
-            if bytes > s.ring.still_slot_bytes() as usize {
+            if bytes > s.ring.slot_bytes() as usize {
                 return;
             }
             let slot = s.ring.begin();
@@ -647,7 +649,7 @@ impl Core {
         let ring = RingWriter::create_with_still_bytes(
             CAM_RING_SLOTS,
             CAM_RING_STILL_SLOTS,
-            OC_FRAME_BYTES_MAX,
+            CAM_HELPER_PREVIEW_BYTES_MAX,
             OC_RAW_STILL_BYTES_MAX as u32,
         )
         .map_err(|e| errno_of(&e))?;
@@ -777,8 +779,9 @@ impl Core {
         still: Option<(i32, i32)>,
     ) -> Result<(), i32> {
         (self.camera, self.width, self.height, self.fps) = (None, 0, 0, 0);
-        let Some((w, h)) = camera.pick_size(width, height) else {
-            cam_log!("camera {} has no picture size within {}x{}", camera.id, OC_MAX_WIDTH, OC_MAX_HEIGHT);
+        let max_height = if height > OC_MAX_HEIGHT as i32 { CAM_HELPER_PREVIEW_MAX_HEIGHT } else { OC_MAX_HEIGHT };
+        let Some((w, h)) = camera.pick_size_within(width, height, OC_MAX_WIDTH as i32, max_height as i32) else {
+            cam_log!("camera {} has no picture size within {}x{}", camera.id, OC_MAX_WIDTH, max_height);
             return Err(libc::ENOENT);
         };
         let still_picked = still.and_then(|(sw, sh)| camera.pick_still_size(sw, sh));
@@ -999,7 +1002,7 @@ impl Backend for TestBackend {
             ("3", OC_FACING_BACK, 7.9, 4.1, 3.1, 90),
             ("4", OC_FACING_BACK, 18.6, 5.8, 4.35, 90),
         ];
-        let sizes = vec![(4000, 3000), (1920, 1080), (1440, 1080), (1280, 720), (640, 480), (320, 240)];
+        let sizes = vec![(4000, 3000), (1920, 1440), (1920, 1080), (1440, 1080), (1280, 720), (640, 480), (320, 240)];
         Ok(LENSES
             .iter()
             .take(max)

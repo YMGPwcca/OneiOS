@@ -25,6 +25,9 @@ pub const OC_MAX_HEIGHT: u32 = 1080;
 pub const OC_FRAME_DATA: u32 = 64;
 pub const OC_FRAME_BYTES_MAX: u32 = OC_MAX_WIDTH * OC_MAX_HEIGHT * 3 / 2;
 pub const OC_BUFFER_BYTES: u32 = OC_FRAME_DATA + OC_FRAME_BYTES_MAX;
+/// Helper-to-host ring capacity; the guest VirtIO frame ABI remains 1920x1080.
+pub const CAM_HELPER_PREVIEW_MAX_HEIGHT: u32 = 1440;
+pub const CAM_HELPER_PREVIEW_BYTES_MAX: u32 = OC_MAX_WIDTH * CAM_HELPER_PREVIEW_MAX_HEIGHT * 3 / 2;
 pub const OC_MAX_CAMERAS: u32 = 8;
 
 /// Which camera (`OC_ROLE_*`). The S24 Ultra's five: S5KHP2 wide, S5K3LU front, IMX564 ultra-wide, IMX754 3x,

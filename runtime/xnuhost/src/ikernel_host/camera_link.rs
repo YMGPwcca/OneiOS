@@ -29,9 +29,9 @@ use onecamera::link::{Camera, Event};
 use onecamera::meta::{CAM_STILL_MAX_HEIGHT, CAM_STILL_MAX_WIDTH};
 use onecamera::msg::{CameraControl, ControlState, ManualFocus, MeteringRegion};
 use onecamera::proto::{
-    OcCamera, OcFrame, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_RAW16, OC_FRAME_BYTES_MAX, OC_MAX_HEIGHT, OC_MAX_WIDTH,
-    OC_RAW_HEADER_BYTES, OC_RAW_STILL_BYTES_MAX, OC_ROLE_FRONT, OC_ROLE_TELE3, OC_ROLE_TELE5, OC_ROLE_ULTRAWIDE,
-    OC_ROLE_WIDE,
+    OcCamera, OcFrame, CAM_HELPER_PREVIEW_BYTES_MAX, CAM_HELPER_PREVIEW_MAX_HEIGHT, OC_FACING_BACK, OC_FACING_FRONT,
+    OC_FMT_RAW16, OC_FRAME_BYTES_MAX, OC_MAX_HEIGHT, OC_MAX_WIDTH, OC_RAW_HEADER_BYTES, OC_RAW_STILL_BYTES_MAX,
+    OC_ROLE_FRONT, OC_ROLE_TELE3, OC_ROLE_TELE5, OC_ROLE_ULTRAWIDE, OC_ROLE_WIDE,
 };
 use onecamera::ring::ReadError;
 use xh_core::{loge, logi};
@@ -426,6 +426,20 @@ impl StreamTx {
 
     fn timed_out(&self, stall_timeout_ms: i32) -> bool {
         self.is_busy() && self.last_progress.elapsed() >= Duration::from_millis(stall_timeout_ms.max(1) as u64)
+    }
+
+    fn read_preview(&mut self, camera: &Camera, role: u32, frame: &mut OcFrame) -> Result<(), ReadError> {
+        match camera.frame_for_role(role, frame, &mut self.raw) {
+            Err(ReadError::TooBig) => {
+                let needed = frame.bytes as usize;
+                if needed <= self.raw.len() || needed > CAM_HELPER_PREVIEW_BYTES_MAX as usize {
+                    return Err(ReadError::Corrupt);
+                }
+                self.raw = vec![0; needed];
+                camera.frame_for_role(role, frame, &mut self.raw)
+            }
+            result => result,
+        }
     }
 
     fn read_still(&mut self, camera: &Camera, role: u32, frame: &mut OcFrame) -> Result<(), ReadError> {
@@ -950,6 +964,21 @@ pub fn pack_nv12_rotated_resized(
         (rot_w, ((rot_w * dh / dw) & !1).max(2))
     };
     let (crop_x, crop_y) = (((rot_w - crop_w) / 2) & !1, ((rot_h - crop_h) / 2) & !1);
+    if rot == 0 && crop_w == dw && crop_h == dh {
+        parallel_rows(dst_y, dh, dw, &|start, strip| {
+            for (i, row) in strip.chunks_exact_mut(dw).enumerate() {
+                let offset = (crop_y + start + i) * s + crop_x;
+                row.copy_from_slice(&src_y[offset..offset + dw]);
+            }
+        });
+        parallel_rows(dst_uv, dst_ch, dw, &|start, strip| {
+            for (i, row) in strip.chunks_exact_mut(dw).enumerate() {
+                let offset = (crop_y / 2 + start + i) * s + crop_x;
+                row.copy_from_slice(&src_uv[offset..offset + dw]);
+            }
+        });
+        return true;
+    }
     let (src_cw_max, src_ch_max) = (sw / 2 - 1, src_ch - 1);
     parallel_rows(dst_y, dh, dw, &|start_dy, strip| {
         for (local_dy, dst_row) in strip.chunks_exact_mut(dw).enumerate() {
@@ -1334,10 +1363,14 @@ fn raw_camera_allowed(setting: Option<&std::ffi::OsStr>, is_s26: bool) -> bool {
 /// preview. Its 4:3 preview works with the same still stream and resolution.
 fn camera_preview_request(is_s26: bool, raw_still: bool, role: u32, width: u32, height: u32) -> (u32, u32) {
     if is_s26 && !raw_still && role == OC_ROLE_TELE5 && u64::from(width) * 3 > u64::from(height) * 4 {
-        (((height * 4 / 3) & !1).max(2), height)
+        (width, ((width * 3 / 4) & !1).clamp(2, CAM_HELPER_PREVIEW_MAX_HEIGHT))
     } else {
         (width, height)
     }
+}
+
+fn camera_preview_fps(is_s26: bool, raw_still: bool, role: u32) -> u32 {
+    if is_s26 && !raw_still && role == OC_ROLE_TELE5 { 60 } else { DEFAULT_FPS }
 }
 
 fn stream_peer(
@@ -1460,18 +1493,19 @@ fn stream_peer(
     let mut zoom_factor = zoom_scale(requested_role, role, &session.cameras);
     let mut active_controls = ControlState::default();
     let still_req = select_still_size_for_role(role, &session.cameras);
+    let (preview_w, preview_h) = camera_preview_request(is_s26, raw_still, role, req_w, req_h);
+    let preview_fps = camera_preview_fps(is_s26, raw_still, role);
     logi!(
         "ikernel: camera: mode {} -> starting role {} {}x{}@{} still={:?} (helper pid {})",
         mode,
         role,
-        req_w,
-        req_h,
-        DEFAULT_FPS,
+        preview_w,
+        preview_h,
+        preview_fps,
         still_req,
         session.camera.pid()
     );
-    let (preview_w, preview_h) = camera_preview_request(is_s26, raw_still, role, req_w, req_h);
-    if let Err(e) = session.camera.start_with_raw_still(role, preview_w, preview_h, DEFAULT_FPS, still_req, raw_still) {
+    if let Err(e) = session.camera.start_with_raw_still(role, preview_w, preview_h, preview_fps, still_req, raw_still) {
         loge!("ikernel: camera: start role {} failed (errno {}); recycling helper", role, e);
         close_helper(helper);
         return;
@@ -1684,13 +1718,16 @@ fn stream_peer(
                                 // not. Capping a 4080x3060 lens at the previous lens's 4000x3000 can make
                                 // Camera3 choose a preview-sized source, then enlarge it to the wire dimensions.
                                 let target_still = select_still_size_for_role(new_role, &session.cameras);
+                                let (preview_w, preview_h) =
+                                    camera_preview_request(is_s26, tx.raw_still, new_role, target_w, target_h);
+                                let preview_fps = camera_preview_fps(is_s26, tx.raw_still, new_role);
                                 logi!(
                                     "ikernel: camera: switching active role {} -> {} ({}x{}@{} still={:?})",
                                     role,
                                     new_role,
-                                    target_w,
-                                    target_h,
-                                    DEFAULT_FPS,
+                                    preview_w,
+                                    preview_h,
+                                    preview_fps,
                                     target_still
                                 );
                                 role = new_role;
@@ -1707,13 +1744,11 @@ fn stream_peer(
                                 expected_start_seq += 1;
                                 start_deadline =
                                     Instant::now() + Duration::from_millis(timeouts.start_ack_ms.max(1) as u64);
-                                let (preview_w, preview_h) =
-                                    camera_preview_request(is_s26, tx.raw_still, role, req_w, req_h);
                                 if let Err(e) = session.camera.start_with_raw_still(
                                     role,
                                     preview_w,
                                     preview_h,
-                                    DEFAULT_FPS,
+                                    preview_fps,
                                     target_still,
                                     tx.raw_still,
                                 ) {
@@ -1823,7 +1858,7 @@ fn stream_peer(
             notify.frame_ready.store(true, Ordering::Release);
             continue;
         }
-        if session.camera.frame_for_role(role, &mut frame, &mut tx.raw).is_err() {
+        if tx.read_preview(&session.camera, role, &mut frame).is_err() {
             continue;
         }
         if frame.status != 0 || frame.bytes == 0 {
@@ -2049,11 +2084,15 @@ mod tests {
 
     #[test]
     fn s26_5x_yuv_uses_four_by_three_preview_only_for_affected_stream() {
-        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, 1920, 1080), (1440, 1080));
+        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, 1920, 1080), (1920, 1440));
         assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, 1440, 1080), (1440, 1080));
         assert_eq!(camera_preview_request(true, false, OC_ROLE_WIDE, 1920, 1080), (1920, 1080));
         assert_eq!(camera_preview_request(true, true, OC_ROLE_TELE5, 1920, 1080), (1920, 1080));
         assert_eq!(camera_preview_request(false, false, OC_ROLE_TELE5, 1920, 1080), (1920, 1080));
+        assert_eq!(camera_preview_fps(true, false, OC_ROLE_TELE5), 60);
+        assert_eq!(camera_preview_fps(true, true, OC_ROLE_TELE5), DEFAULT_FPS);
+        assert_eq!(camera_preview_fps(true, false, OC_ROLE_WIDE), DEFAULT_FPS);
+        assert_eq!(camera_preview_fps(false, false, OC_ROLE_TELE5), DEFAULT_FPS);
     }
 
     #[test]
@@ -2391,6 +2430,40 @@ mod tests {
         });
         joins.lock().unwrap().push(handle);
         Some(camera)
+    }
+
+    #[test]
+    fn preview_reader_grows_for_helper_only_1440p_frames() {
+        let spawns = Arc::new(AtomicU64::new(0));
+        let live = Arc::new(AtomicU64::new(0));
+        let joins = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let camera = spawn_inproc_helper_opts(false, |_| false, spawns, live, joins.clone(), None, None).unwrap();
+        assert!(!camera.list(8, Duration::from_secs(2)).is_empty());
+        let (send, recv) = std::sync::mpsc::channel();
+        camera.listen(Some(Arc::new(move |event| {
+            if matches!(event, Event::Frame) {
+                let _ = send.send(());
+            }
+        })));
+        camera.start(OC_ROLE_TELE5, 1920, 1440, 30).unwrap();
+        let mut tx = StreamTx::new();
+        let mut frame = OcFrame::default();
+        let mut received = false;
+        for _ in 0..30 {
+            recv.recv_timeout(Duration::from_secs(5)).unwrap();
+            if tx.read_preview(&camera, OC_ROLE_TELE5, &mut frame).is_ok() {
+                received = true;
+                break;
+            }
+        }
+        assert!(received);
+        assert_eq!((frame.width, frame.height), (1920, 1440));
+        assert_eq!(frame.bytes, CAM_HELPER_PREVIEW_BYTES_MAX);
+        assert_eq!(tx.raw.len(), CAM_HELPER_PREVIEW_BYTES_MAX as usize);
+        camera.close();
+        for thread in joins.lock().unwrap().drain(..) {
+            thread.join().unwrap();
+        }
     }
 
     fn connect_unix_client(path: &str) -> std::os::unix::net::UnixStream {
