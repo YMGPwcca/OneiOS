@@ -51,7 +51,9 @@ impl CameraLens {
             }
         }
         if let Some(v) = self.equiv35_mm {
-            props.insert("FocalLengthIn35mmFilm".into(), PlistValue::Integer((v.round() as i64).into()));
+            let mm = PlistValue::Integer((v.round() as i64).into());
+            props.insert("FocalLengthIn35mmFilm".into(), mm.clone());
+            props.insert("FocalLenIn35mmFilm".into(), mm);
         }
         PlistValue::Dictionary(props)
     }

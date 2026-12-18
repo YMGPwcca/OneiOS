@@ -1367,10 +1367,16 @@ fn raw_camera_allowed(setting: Option<&std::ffi::OsStr>, is_s26: bool) -> bool {
     }
 }
 
-/// All S26 lenses use the same guest preview geometry; the 5x still itself is 4000x3000.
+/// S26 preview and still outputs share the 4:3 aspect ratio on the HAL side. A 16:9 preview makes the
+/// telephoto HAL crop or zero the 4:3 still (3x looks digitally zoomed; 5x turns black). Use 1440x1080
+/// for the HAL preview and let the guest stream crop it to its unchanged 16:9 wire shape.
 fn camera_preview_request(is_s26: bool, raw_still: bool, role: u32, width: u32, height: u32) -> (u32, u32) {
-    let _ = (is_s26, raw_still, role);
-    (width, height)
+    let _ = role;
+    if is_s26 && !raw_still && width == 1920 && height == 1080 {
+        (1440, 1080)
+    } else {
+        (width, height)
+    }
 }
 
 fn camera_preview_fps(is_s26: bool, raw_still: bool, role: u32) -> u32 {
@@ -2146,10 +2152,11 @@ mod tests {
     }
 
     #[test]
-    fn s26_5x_preview_uses_the_same_geometry_as_every_lens() {
-        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, 1920, 1080), (1920, 1080));
+    fn s26_preview_uses_a_four_by_three_hal_preview_without_1920x1440() {
+        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, 1920, 1080), (1440, 1080));
+        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE3, 1920, 1080), (1440, 1080));
+        assert_eq!(camera_preview_request(true, false, OC_ROLE_WIDE, 1920, 1080), (1440, 1080));
         assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, 1440, 1080), (1440, 1080));
-        assert_eq!(camera_preview_request(true, false, OC_ROLE_WIDE, 1920, 1080), (1920, 1080));
         assert_eq!(camera_preview_request(true, true, OC_ROLE_TELE5, 1920, 1080), (1920, 1080));
         assert_eq!(camera_preview_request(false, false, OC_ROLE_TELE5, 1920, 1080), (1920, 1080));
         assert_eq!(camera_preview_fps(true, false, OC_ROLE_TELE5), 60);

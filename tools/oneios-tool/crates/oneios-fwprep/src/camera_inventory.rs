@@ -261,13 +261,16 @@ mod tests {
         normalize_s26_ultra_stills(&mut lenses);
         let optics = |name: &str| lenses[name].optics();
         let field = |name: &str| optics(name).as_dictionary().unwrap()["FocalLengthIn35mmFilm"].as_unsigned_integer();
+        let short = |name: &str| optics(name).as_dictionary().unwrap()["FocalLenIn35mmFilm"].as_unsigned_integer();
         assert_eq!(field("Back Camera"), Some(23));
+        assert_eq!(short("Back Camera"), Some(23));
         assert_eq!(field("Back Ultra Wide Camera"), Some(13));
         assert_eq!(field("Back Telephoto Camera"), Some(69));
         let TelephotoRoute::Shared { five } = &lenses["Back Telephoto Camera"].telephoto else {
             panic!("missing shared 5x lens");
         };
         assert_eq!(five.optics().as_dictionary().unwrap()["FocalLengthIn35mmFilm"].as_unsigned_integer(), Some(115));
+        assert_eq!(five.optics().as_dictionary().unwrap()["FocalLenIn35mmFilm"].as_unsigned_integer(), Some(115));
     }
 
     #[test]
