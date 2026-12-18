@@ -1506,7 +1506,7 @@ fn receiver_main(
                     nfds += 1;
                     // A blank/restore commit issued while the panel was off can leave its fence unsignaled on
                     // SM8850; do not wait forever on the first post-wake frame.
-                    if timeout_ms < 0 || BLANK_FENCE_WAIT_MS < timeout_ms {
+                    if !(0..=BLANK_FENCE_WAIT_MS).contains(&timeout_ms) {
                         timeout_ms = BLANK_FENCE_WAIT_MS;
                     }
                 }
