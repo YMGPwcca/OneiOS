@@ -14,8 +14,8 @@ bool oneios_camera_zoom_map_rear_photo(const double *factors, size_t factor_coun
 {
     static const double expected_factors[6] = {1, 2, 4, 8, 16, 80};
     static const double expected_displays[6] = {0.5, 1, 2, 4, 8, 40};
-    static const double target_factors[6] = {1.2, 2, 4, 6, 10, 80};
-    static const double target_displays[6] = {0.6, 1, 2, 3, 5, 40};
+    static const double target_factors[6] = {1.2, 2, 4, 6, 10, 20};
+    static const double target_displays[6] = {0.6, 1, 2, 3, 5, 10};
 
     if (factor_count != 6 || display_count != 6) return false;
     for (size_t i = 0; i < 6; ++i) {

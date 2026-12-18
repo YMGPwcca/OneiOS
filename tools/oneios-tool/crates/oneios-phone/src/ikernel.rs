@@ -2810,13 +2810,16 @@ fn camera_lens_map(
         return Ok(oneios_fwprep::camera::s24_ultra_default_lenses());
     }
     let records = inventory.context("stage a matching runtime/bin/camctl with HAL inventory support first")?;
-    let lenses = oneios_fwprep::camera_inventory::parse_inventory(records)
+    let mut lenses = oneios_fwprep::camera_inventory::parse_inventory(records)
         .map_err(|e| anyhow!("invalid HAL camera inventory: {e}"))?;
     // A busy or partially enumerated logical group must not quietly remove a
     // real S24 lens. Other Samsung models can have fewer physical cameras.
     let roles: Vec<_> = records.split_whitespace().filter_map(|v| v.strip_prefix("role=")).collect();
     if s24 && !["ultrawide", "tele3", "tele5"].iter().all(|r| roles.contains(r)) {
         bail!("incomplete SM-S928 camera inventory, preserve the current profile or use --camera-lenses s24");
+    }
+    if model.starts_with("SM-S948") {
+        oneios_fwprep::camera::normalize_s26_ultra_stills(&mut lenses);
     }
     eprintln!("sync-v54 camera: HAL roles {}", roles.join(", "));
     Ok(lenses)
@@ -4141,6 +4144,9 @@ mod tests {
         let lenses = camera_lens_map("SM-S918", CameraLenses::Auto, Some(pair)).unwrap();
         assert_eq!(lenses.len(), 2);
         assert_eq!(lenses["Back Camera"].width, 4080);
+        let s26 = camera_lens_map("SM-S948B", CameraLenses::Auto, Some(pair)).unwrap();
+        assert_eq!((s26["Back Camera"].width, s26["Back Camera"].height), (4000, 3000));
+        assert_eq!((s26["Front Camera"].width, s26["Front Camera"].height), (4000, 3000));
     }
 
     #[test]

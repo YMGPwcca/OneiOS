@@ -12,8 +12,8 @@ int main(void)
     double displays[6] = {0};
 
     assert(oneios_camera_zoom_map_rear_photo(rear_factors, 6, rear_display, 6, factors, displays));
-    const double expected_factors[] = {1.2, 2, 4, 6, 10, 80};
-    const double expected_displays[] = {0.6, 1, 2, 3, 5, 40};
+    const double expected_factors[] = {1.2, 2, 4, 6, 10, 20};
+    const double expected_displays[] = {0.6, 1, 2, 3, 5, 10};
     for (unsigned i = 0; i < 6; ++i) {
         assert(fabs(factors[i] - expected_factors[i]) < 1e-9);
         assert(fabs(displays[i] - expected_displays[i]) < 1e-9);

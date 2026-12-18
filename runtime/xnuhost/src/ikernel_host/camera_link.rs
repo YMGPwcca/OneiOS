@@ -1385,6 +1385,20 @@ fn camera_preview_fps(is_s26: bool, raw_still: bool, role: u32) -> u32 {
     }
 }
 
+/// One UI's 12 MP stills on the SM-S948 are 4000x3000 (portrait 3000x4000) on every lens.
+/// The 200 MP wide sensor and 3x telephoto advertise other 4:3 readouts in the HAL; the host
+/// stream uniformly scales the 3x 3648x2736 output to this geometry without cropping.
+const S26_STILL_WIDTH: u32 = 4000;
+const S26_STILL_HEIGHT: u32 = 3000;
+
+fn camera_still_request(is_s26: bool, role: u32, cameras: &[OcCamera]) -> Option<(u32, u32)> {
+    if is_s26 && cameras.iter().any(|c| c.role == role) {
+        Some((S26_STILL_WIDTH, S26_STILL_HEIGHT))
+    } else {
+        select_still_size_for_role(role, cameras)
+    }
+}
+
 fn stream_peer(
     peer: OwnedFd,
     incoming: &mut Incoming,
@@ -1504,7 +1518,7 @@ fn stream_peer(
     let mut active_rotation = sensor_to_guest_rotation(default_orientation);
     let mut zoom_factor = zoom_scale(requested_role, role, &session.cameras);
     let mut active_controls = ControlState::default();
-    let still_req = select_still_size_for_role(role, &session.cameras);
+    let still_req = camera_still_request(is_s26 && !raw_still, role, &session.cameras);
     let (preview_w, preview_h) = camera_preview_request(is_s26, raw_still, role, req_w, req_h);
     let preview_fps = camera_preview_fps(is_s26, raw_still, role);
     logi!(
@@ -1729,7 +1743,8 @@ fn stream_peer(
                                 // The wire header stays fixed for this connection. The sensor selection does
                                 // not. Capping a 4080x3060 lens at the previous lens's 4000x3000 can make
                                 // Camera3 choose a preview-sized source, then enlarge it to the wire dimensions.
-                                let target_still = select_still_size_for_role(new_role, &session.cameras);
+                                let target_still =
+                                    camera_still_request(is_s26 && !tx.raw_still, new_role, &session.cameras);
                                 let (preview_w, preview_h) =
                                     camera_preview_request(is_s26, tx.raw_still, new_role, target_w, target_h);
                                 let preview_fps = camera_preview_fps(is_s26, tx.raw_still, new_role);
@@ -1883,8 +1898,11 @@ fn stream_peer(
             } else {
                 rotated_dimensions(frame.width, frame.height, active_rotation)
             };
-            let (still_out_w, still_out_h) =
-                negotiated_still.map_or((out_w, out_h), |(sw, sh)| rotated_dimensions(sw, sh, active_rotation));
+            let (still_out_w, still_out_h) = if is_s26 && !tx.raw_still && negotiated_still.is_some() {
+                rotated_dimensions(S26_STILL_WIDTH, S26_STILL_HEIGHT, active_rotation)
+            } else {
+                negotiated_still.map_or((out_w, out_h), |(sw, sh)| rotated_dimensions(sw, sh, active_rotation))
+            };
             header_prev_dims = (out_w, out_h);
             header_still_dims = (still_out_w, still_out_h);
             let mut dims = [0u8; 16];
@@ -2092,6 +2110,43 @@ mod tests {
         assert!(raw_camera_allowed(None, false));
         assert!(raw_camera_allowed(Some(OsStr::new("1")), true));
         assert!(!raw_camera_allowed(Some(OsStr::new("0")), false));
+    }
+
+    #[test]
+    fn s26_stills_request_uniform_4000x3000_for_every_lens() {
+        let cam = |role, facing| OcCamera { role, facing: facing as u32, ..Default::default() };
+        let cameras = [
+            cam(OC_ROLE_WIDE, OC_FACING_BACK),
+            cam(OC_ROLE_FRONT, OC_FACING_FRONT),
+            cam(OC_ROLE_ULTRAWIDE, OC_FACING_BACK),
+            cam(OC_ROLE_TELE3, OC_FACING_BACK),
+            cam(OC_ROLE_TELE5, OC_FACING_BACK),
+        ];
+        for role in [OC_ROLE_WIDE, OC_ROLE_FRONT, OC_ROLE_ULTRAWIDE, OC_ROLE_TELE3, OC_ROLE_TELE5] {
+            assert_eq!(camera_still_request(true, role, &cameras), Some((4000, 3000)));
+            assert_eq!(select_still_size_for_role(role, &cameras), Some((CAM_STILL_MAX_WIDTH, CAM_STILL_MAX_HEIGHT)));
+        }
+        assert_eq!(
+            camera_still_request(false, OC_ROLE_WIDE, &cameras),
+            Some((CAM_STILL_MAX_WIDTH, CAM_STILL_MAX_HEIGHT))
+        );
+        assert_eq!(camera_still_request(true, OC_ROLE_WIDE, &[]), None);
+    }
+
+    #[test]
+    fn still_resize_scales_four_by_three_without_cropping() {
+        let mut src = vec![0u8; 8 * 6 * 3 / 2];
+        for y in 0..6 {
+            for x in 0..8 {
+                src[y * 8 + x] = (y * 10 + x) as u8;
+            }
+        }
+        src[8 * 6..].fill(128);
+        let mut out = Vec::new();
+        assert!(pack_nv12_rotated_resized(1, 7, 8, 6, 8, 0, 16, 12, &src, &mut out));
+        assert_eq!(out.len(), HEADER_LEN + 16 * 12 * 3 / 2);
+        assert_eq!(out[HEADER_LEN], 0);
+        assert_eq!(out[HEADER_LEN + 16 * 12 - 1], 57);
     }
 
     #[test]

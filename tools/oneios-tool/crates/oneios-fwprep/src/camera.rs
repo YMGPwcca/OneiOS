@@ -282,6 +282,21 @@ pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
     lenses
 }
 
+/// One UI's 12 MP stills on the SM-S948 (S26 Ultra) are 4000x3000 (3000x4000 in portrait) on every
+/// lens. Align every V54 lens with that single 4:3 geometry instead of exposing the HAL's mixed
+/// readout sizes (4080x3060, 3648x2736, 4000x3000). The native camera link uniformly scales the
+/// 3x telephoto's 3648x2736 stream to 4000x3000 without cropping it.
+pub fn normalize_s26_ultra_stills(lenses: &mut HashMap<String, CameraLens>) {
+    for lens in lenses.values_mut() {
+        lens.width = 4000;
+        lens.height = 3000;
+        if let TelephotoRoute::Shared { five } = &mut lens.telephoto {
+            five.width = 4000;
+            five.height = 3000;
+        }
+    }
+}
+
 /// Fallback session preset names if an iOS 27 device plist delegates all presets to `deviceInfoBase`
 /// and no sibling device carries presets.
 const FALLBACK_SESSION_PRESETS: &[&str] = &[
@@ -1018,6 +1033,50 @@ mod tests {
         let malformed = fs::read(&pref).unwrap();
         assert!(default_camera_encoding(root.path()).is_err());
         assert_eq!(fs::read(&pref).unwrap(), malformed);
+    }
+
+    #[test]
+    fn s26_still_geometry_normalizes_every_lens_and_shared_telephoto() {
+        let mut lenses = s24_ultra_default_lenses();
+        normalize_s26_ultra_stills(&mut lenses);
+        for lens in lenses.values() {
+            assert_eq!((lens.width, lens.height), (4000, 3000));
+        }
+        let shared = lenses.values().find_map(|lens| match &lens.telephoto {
+            TelephotoRoute::Shared { five } => Some(five),
+            _ => None,
+        });
+        assert!(shared.is_some_and(|five| (five.width, five.height) == (4000, 3000)));
+
+        let mk_dev = |name: &str| {
+            dict([
+                ("uniqueName", s(name)),
+                ("MultiStream", dict([("AVCaptureSessionPresets", dict([("AVCaptureSessionPresetPhoto", dict([]))]))])),
+            ])
+        };
+        let src = marshal_binary(&dict([(
+            "AVCaptureDevices",
+            PlistValue::Array(vec![
+                mk_dev("Back Camera"),
+                mk_dev("Front Camera"),
+                mk_dev("Back Ultra Wide Camera"),
+                mk_dev("Back Telephoto Camera"),
+            ]),
+        )]))
+        .unwrap();
+        let parsed = unmarshal(&configure_camera_profile(&src, &lenses).unwrap()).unwrap();
+        for device in parsed.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap() {
+            let ms = device.as_dictionary().unwrap()["MultiStream"].as_dictionary().unwrap();
+            let formats = ms["AVCaptureDeviceFormats"].as_dictionary().unwrap();
+            let photo = formats["4000x3000"].as_dictionary().unwrap();
+            assert_eq!(
+                photo["HighResStillImageDimensions"],
+                PlistValue::Array(vec![dict([("Width", int(4000)), ("Height", int(3000))])])
+            );
+            let fig = ms["FigCaptureStreamFormats"].as_dictionary().unwrap()["4000x3000"].as_dictionary().unwrap();
+            assert_eq!(fig["SensorWidth"].as_signed_integer(), Some(4000));
+            assert_eq!(fig["SensorHeight"].as_signed_integer(), Some(3000));
+        }
     }
 
     #[test]
