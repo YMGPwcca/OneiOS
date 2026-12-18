@@ -13,7 +13,6 @@ typedef id (*ZoomPointsIMP)(id, SEL, id, id, id);
 static ZoomPointsIMP originalZoomPoints;
 static atomic_flag installLock = ATOMIC_FLAG_INIT;
 static atomic_flag featureHookLock = ATOMIC_FLAG_INIT;
-static id (*originalSupportedVideoConfigurations)(id, SEL);
 
 static BOOL supportedCameraProcess(void)
 {
@@ -100,24 +99,6 @@ static void ignoreBoolSetter(id self, SEL cmd, BOOL value)
     (void)value;
 }
 
-static id filteredSupportedVideoConfigurations(id self, SEL cmd)
-{
-    id value = originalSupportedVideoConfigurations
-        ? originalSupportedVideoConfigurations(self, cmd)
-        : nil;
-    if ([value isKindOfClass:NSArray.class]) {
-        NSMutableArray *kept = [NSMutableArray array];
-        for (id item in (NSArray *)value) {
-            if ([item isKindOfClass:NSNumber.class]) {
-                NSInteger raw = [(NSNumber *)item integerValue];
-                if (raw == 3 || raw == 13) [kept addObject:item];
-            }
-        }
-        if (kept.count > 0) return kept;
-    }
-    if (value) return value;
-    return @[@3, @13];
-}
 
 static void installFalseBoolMethod(Class cls, SEL selector)
 {
@@ -141,16 +122,6 @@ static void installNoopSetter(Class cls, SEL selector)
     }
 }
 
-static void installVideoConfigurationFilter(Class cls, SEL selector)
-{
-    Method method = class_getInstanceMethod(cls, selector);
-    const char *encoding = method ? method_getTypeEncoding(method) : NULL;
-    if (method && method_getNumberOfArguments(method) == 2 && encoding && encoding[0] == '@' &&
-        method_getImplementation(method) != (IMP)filteredSupportedVideoConfigurations) {
-        originalSupportedVideoConfigurations =
-            (id (*)(id, SEL))method_setImplementation(method, (IMP)filteredSupportedVideoConfigurations);
-    }
-}
 
 static void installCameraFeatureHooks(void)
 {
@@ -165,8 +136,6 @@ static void installCameraFeatureHooks(void)
         "centerStageSupported",
         "smartFramingAutoZoomEnabled",
         "smartFramingAutoRotationEnabled",
-        "isVideoConfigurationControlSupported",
-        "isVideoConfigurationControlEnabled",
     };
     static const char *const noopSetters[] = {
         "setSmartFramingAutoZoomEnabled:",
@@ -177,7 +146,6 @@ static void installCameraFeatureHooks(void)
     Class *classes = (Class *)malloc(sizeof(Class) * (size_t)count);
     if (!classes) return;
     count = objc_getClassList(classes, count);
-    SEL videoConfigurations = sel_registerName("supportedVideoConfigurationRawValues");
     for (int i = 0; i < count; ++i) {
         Class cls = classes[i];
         for (size_t j = 0; j < sizeof(falseBoolSelectors) / sizeof(falseBoolSelectors[0]); ++j) {
@@ -186,7 +154,6 @@ static void installCameraFeatureHooks(void)
         for (size_t j = 0; j < sizeof(noopSetters) / sizeof(noopSetters[0]); ++j) {
             installNoopSetter(cls, sel_registerName(noopSetters[j]));
         }
-        installVideoConfigurationFilter(cls, videoConfigurations);
     }
     free(classes);
 }
