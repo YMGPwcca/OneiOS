@@ -1367,14 +1367,10 @@ fn raw_camera_allowed(setting: Option<&std::ffi::OsStr>, is_s26: bool) -> bool {
     }
 }
 
-/// SM-S948 5x returns an empty full-resolution YUV still alongside a 16:9
-/// preview. Its 4:3 preview works with the same still stream and resolution.
+/// All S26 lenses use the same guest preview geometry; the 5x still itself is 4000x3000.
 fn camera_preview_request(is_s26: bool, raw_still: bool, role: u32, width: u32, height: u32) -> (u32, u32) {
-    if is_s26 && !raw_still && role == OC_ROLE_TELE5 && u64::from(width) * 3 > u64::from(height) * 4 {
-        (width, ((width * 3 / 4) & !1).clamp(2, CAM_HELPER_PREVIEW_MAX_HEIGHT))
-    } else {
-        (width, height)
-    }
+    let _ = (is_s26, raw_still, role);
+    (width, height)
 }
 
 fn camera_preview_fps(is_s26: bool, raw_still: bool, role: u32) -> u32 {
@@ -2150,8 +2146,8 @@ mod tests {
     }
 
     #[test]
-    fn s26_5x_yuv_uses_four_by_three_preview_only_for_affected_stream() {
-        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, 1920, 1080), (1920, 1440));
+    fn s26_5x_preview_uses_the_same_geometry_as_every_lens() {
+        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, 1920, 1080), (1920, 1080));
         assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, 1440, 1080), (1440, 1080));
         assert_eq!(camera_preview_request(true, false, OC_ROLE_WIDE, 1920, 1080), (1920, 1080));
         assert_eq!(camera_preview_request(true, true, OC_ROLE_TELE5, 1920, 1080), (1920, 1080));

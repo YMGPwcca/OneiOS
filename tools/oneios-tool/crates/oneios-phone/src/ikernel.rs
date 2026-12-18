@@ -4144,8 +4144,10 @@ mod tests {
         let lenses = camera_lens_map("SM-S918", CameraLenses::Auto, Some(pair)).unwrap();
         assert_eq!(lenses.len(), 2);
         assert_eq!(lenses["Back Camera"].width, 4080);
+        assert_eq!(lenses["Back Camera"].equiv35_mm, Some(22.0));
         let s26 = camera_lens_map("SM-S948B", CameraLenses::Auto, Some(pair)).unwrap();
         assert_eq!((s26["Back Camera"].width, s26["Back Camera"].height), (4000, 3000));
+        assert_eq!(s26["Back Camera"].equiv35_mm, Some(23.0));
         assert_eq!((s26["Front Camera"].width, s26["Front Camera"].height), (4000, 3000));
     }
 

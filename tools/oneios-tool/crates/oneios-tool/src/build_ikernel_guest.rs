@@ -726,8 +726,10 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  // A logical stream keeps its Fig identity when the HAL changes physical lenses.\n",
             "  NSDictionary *lens = state->lensByRole[@(state->role)];\n",
             "  if (lens && (CFEqual(k, CFSTR(\"LensFNumber\")) || CFEqual(k, CFSTR(\"FocalLength\")) ||\n",
-            "               CFEqual(k, CFSTR(\"PixelSize\")))) {\n",
-            "    id value = lens[(NSString *)k];\n",
+            "               CFEqual(k, CFSTR(\"PixelSize\")) || CFEqual(k, CFSTR(\"FocalLengthIn35mmFilm\")) ||\n",
+            "               CFEqual(k, CFSTR(\"NominalFocalLengthIn35mmFilm\")))) {\n",
+            "    NSString *lensKey = CFEqual(k, CFSTR(\"NominalFocalLengthIn35mmFilm\")) ? @\"FocalLengthIn35mmFilm\" : (NSString *)k;\n",
+            "    id value = lens[lensKey];\n",
             "    if (value) *out = CFRetain((CFTypeRef)value);\n",
             "    pthread_mutex_unlock(&state->lock);\n",
             "    return value ? 0 : -12784;\n",
@@ -857,6 +859,20 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    props[@\"SupportedFormatsArray\"] = [NSDictionary dictionary];"
         ),
         "SupportedPropertiesDictionary controls",
+    )?;
+    out = replace_once(
+        &out,
+        concat!(
+            "    for (NSString *name in @[@\"PixelSize\", @\"FocalLength\", @\"LensFNumber\"])\n",
+            "      if (state->properties[name]) props[name] = empty;\n"
+        ),
+        concat!(
+            "    for (NSString *name in @[@\"PixelSize\", @\"FocalLength\", @\"LensFNumber\", @\"FocalLengthIn35mmFilm\",\n",
+            "                             @\"NominalFocalLengthIn35mmFilm\"])\n",
+            "      if (state->properties[name] || [name isEqualToString:@\"NominalFocalLengthIn35mmFilm\"] && state->properties[@\"FocalLengthIn35mmFilm\"])\n",
+            "        props[name] = empty;\n"
+        ),
+        "SupportedPropertiesDictionary lens optics",
     )?;
     out = replace_once(
         &out,
@@ -1200,6 +1216,11 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          NSDictionary *lens = state->lensByRole[@(frameRole)];\n",
             "          if (lens[@\"LensFNumber\"]) metadata[@\"Fnumber\"] = lens[@\"LensFNumber\"];\n",
             "          if (lens[@\"FocalLength\"]) metadata[@\"FocalLength\"] = lens[@\"FocalLength\"];\n",
+            "          if (lens[@\"FocalLengthIn35mmFilm\"]) {\n",
+            "            metadata[@\"FocalLengthIn35mmFilm\"] = lens[@\"FocalLengthIn35mmFilm\"];\n",
+            "            metadata[@\"FocalLengthIn35mmFormat\"] = lens[@\"FocalLengthIn35mmFilm\"];\n",
+            "            metadata[@\"NominalFocalLengthIn35mmFilm\"] = lens[@\"FocalLengthIn35mmFilm\"];\n",
+            "          }\n",
             "          if (!state->front) {\n",
             "            metadata[@\"SynchronizedStreamsIsPrimaryStream\"] = @YES;\n",
             "            metadata[@\"SynchronizedStreamsCaptureID\"] = @(++captureID);\n",
@@ -3807,6 +3828,8 @@ int main(void) {
                     "    @\"PortType\" : state->front ? @\"PortTypeFront\" : @\"PortTypeBack\",\n",
                     "    @\"UniqueID\" : state->front ? @\"Front Camera\" : @\"Back Camera\"\n",
                     "  };\n",
+                    "    for (NSString *name in @[@\"PixelSize\", @\"FocalLength\", @\"LensFNumber\"])\n",
+                    "      if (state->properties[name]) props[name] = empty;\n",
                     "    props[@\"SupportedFormatsArray\"] = [NSDictionary dictionary];\n",
                     "    NSDictionary *output = @{\n",
                     "      @\"NativeWidth\" : @(state->width),\n",
@@ -4834,6 +4857,7 @@ int main(void) {
             "if (multiplex) return current;",
             "SynchronizedStreamsIsPrimaryStream",
             "TotalSensorCropRect",
+            "FocalLengthIn35mmFilm",
             "config[@\"PixelFormat\"] = base[@\"PixelFormat\"]",
             "multiCameraStitchingEnabled:sensorBinningFactor:",
             "lensByRole[@(ONEIOS_ROLE_TELE5)] = tele5",

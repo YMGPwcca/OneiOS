@@ -100,8 +100,7 @@ fn parse_record(line: &str) -> Result<Record<'_>> {
             .ok_or_else(|| errorf!("invalid {key}"))?;
         Ok(Some(value))
     };
-    // Only real focal length belongs in Fig. The equivalent value is for role assignment.
-    optical("equiv35_mm")?;
+    let equiv35_mm = optical("equiv35_mm")?;
     let diopters = optical("min_focus_d")?;
     let minimum_focus_distance_mm = match diopters {
         None | Some(0.0) => None,
@@ -120,6 +119,7 @@ fn parse_record(line: &str) -> Result<Record<'_>> {
         // cropped or scaled, so its dimensions alone cannot establish extra binning.
         pixel_size: optical("pixel_um")?,
         focal_length: optical("focal_mm")?,
+        equiv35_mm,
         lens_f_number: optical("aperture")?,
         has_auto_focus: diopters.map(|d| d > 0.0),
         minimum_focus_distance_mm,
@@ -240,6 +240,7 @@ mod tests {
         let back = &lenses["Back Camera"];
         assert_eq!((back.width, back.height), (4080, 3060));
         assert_eq!((back.pixel_size, back.focal_length, back.lens_f_number), (Some(2.4), Some(6.3), Some(1.7)));
+        assert_eq!(back.equiv35_mm, Some(22.0));
         assert_eq!(back.minimum_focus_distance_mm, Some(100));
         assert_eq!(lenses["Front Camera"].minimum_focus_distance_mm, Some(200));
         assert_eq!(lenses["Back Ultra Wide Camera"].minimum_focus_distance_mm, Some(50));
@@ -251,6 +252,22 @@ mod tests {
             (tele.width, tele.height, tele.focal_length, tele.minimum_focus_distance_mm),
             (4000, 3000, Some(7.9), Some(400))
         );
+    }
+
+    #[test]
+    fn s26_profile_publishes_oneui_35mm_equivalent_values() {
+        use crate::camera::normalize_s26_ultra_stills;
+        let mut lenses = parse_inventory(&[WIDE, FRONT, ULTRA, TELE3, TELE5].join("\n")).unwrap();
+        normalize_s26_ultra_stills(&mut lenses);
+        let optics = |name: &str| lenses[name].optics();
+        let field = |name: &str| optics(name).as_dictionary().unwrap()["FocalLengthIn35mmFilm"].as_unsigned_integer();
+        assert_eq!(field("Back Camera"), Some(23));
+        assert_eq!(field("Back Ultra Wide Camera"), Some(13));
+        assert_eq!(field("Back Telephoto Camera"), Some(69));
+        let TelephotoRoute::Shared { five } = &lenses["Back Telephoto Camera"].telephoto else {
+            panic!("missing shared 5x lens");
+        };
+        assert_eq!(five.optics().as_dictionary().unwrap()["FocalLengthIn35mmFilm"].as_unsigned_integer(), Some(115));
     }
 
     #[test]

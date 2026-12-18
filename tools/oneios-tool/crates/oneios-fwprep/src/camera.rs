@@ -32,6 +32,8 @@ pub struct CameraLens {
     pub pixel_size: Option<f64>,
     /// Fig FocalLength in millimetres.
     pub focal_length: Option<f64>,
+    /// EXIF FocalLengthIn35mmFilm, in whole millimetres, when the HAL reports it.
+    pub equiv35_mm: Option<f64>,
     pub lens_f_number: Option<f64>,
     pub has_auto_focus: Option<bool>,
     pub minimum_focus_distance_mm: Option<i64>,
@@ -39,7 +41,7 @@ pub struct CameraLens {
 }
 
 impl CameraLens {
-    fn optics(&self) -> PlistValue {
+    pub(crate) fn optics(&self) -> PlistValue {
         let mut props = Dictionary::new();
         for (key, value) in
             [("PixelSize", self.pixel_size), ("FocalLength", self.focal_length), ("LensFNumber", self.lens_f_number)]
@@ -47,6 +49,9 @@ impl CameraLens {
             if let Some(v) = value {
                 props.insert(key.into(), PlistValue::Real(v));
             }
+        }
+        if let Some(v) = self.equiv35_mm {
+            props.insert("FocalLengthIn35mmFilm".into(), PlistValue::Integer((v.round() as i64).into()));
         }
         PlistValue::Dictionary(props)
     }
@@ -264,6 +269,7 @@ pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
                     ..Default::default()
                 }),
             },
+            ..Default::default()
         },
     );
     lenses.insert(
@@ -288,12 +294,25 @@ pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
 /// The native camera link uniformly scales tele3 3648x2736 and tele5 4080x3060 to 4000x3000
 /// without cropping them.
 pub fn normalize_s26_ultra_stills(lenses: &mut HashMap<String, CameraLens>) {
-    for lens in lenses.values_mut() {
+    for (name, lens) in lenses.iter_mut() {
         lens.width = 4000;
         lens.height = 3000;
         if let TelephotoRoute::Shared { five } = &mut lens.telephoto {
             five.width = 4000;
             five.height = 3000;
+        }
+        // One UI S26 Ultra EXIF values, checked against four rear-lens captures on 2026-12-18.
+        // The HAL's diagonal-only estimate gives 66/113 mm for the teles; One UI stores 69/115 mm.
+        match name.as_str() {
+            "Back Camera" => lens.equiv35_mm = Some(23.0),
+            "Back Ultra Wide Camera" => lens.equiv35_mm = Some(13.0),
+            "Back Telephoto Camera" => {
+                lens.equiv35_mm = Some(69.0);
+                if let TelephotoRoute::Shared { five } = &mut lens.telephoto {
+                    five.equiv35_mm = Some(115.0);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -423,6 +442,9 @@ fn parse_lenses(inventory: &[u8]) -> Result<HashMap<String, CameraLens>> {
                 lens.pixel_size = Some(v.as_f64().ok_or_else(|| errorf!("json: invalid pixelSize for {name}"))?);
             } else if k.eq_ignore_ascii_case("focallength") {
                 lens.focal_length = Some(v.as_f64().ok_or_else(|| errorf!("json: invalid focalLength for {name}"))?);
+            } else if k.eq_ignore_ascii_case("focallengthin35mmfilm") || k.eq_ignore_ascii_case("equiv35mm") {
+                lens.equiv35_mm =
+                    Some(v.as_f64().ok_or_else(|| errorf!("json: invalid focalLengthIn35mmFilm for {name}"))?);
             } else if k.eq_ignore_ascii_case("lensfnumber") {
                 lens.lens_f_number = Some(v.as_f64().ok_or_else(|| errorf!("json: invalid lensFNumber for {name}"))?);
             } else if k.eq_ignore_ascii_case("hasautofocus") {
