@@ -227,6 +227,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "struct StreamState;\n",
             "static pthread_mutex_t g_oneios_active_lock = PTHREAD_MUTEX_INITIALIZER;\n",
             "static struct StreamState *g_oneios_active_stream = NULL;\n",
+            "// Physical role of the current multiplexed rear frame, read by the camera graph.\n",
+            "static uint32_t g_oneios_mux_frame_role = 0;\n",
             "static struct StreamState *oneios_lock_active_stream(int *outFd);\n",
             "static void oneios_unlock_active_stream(struct StreamState *st);\n",
             "extern const void *FigCaptureSynchronizedStreamsGroupGetClassID(void);"
@@ -1083,6 +1085,13 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "        if (state->session == session) {\n",
             "          state->feedbackRole = record[0];\n",
             "          memcpy(&state->previewFeedback, record + 1, 4);\n",
+            "          pthread_mutex_lock(&g_oneios_active_lock);\n",
+            "          if (g_oneios_active_stream == state) {\n",
+            "            uint32_t role = state->physicalRole == ONEIOS_ROLE_WIDE && state->groupWideBase > 0\n",
+            "                ? state->feedbackRole : 0;\n",
+            "            __atomic_store_n(&g_oneios_mux_frame_role, role, __ATOMIC_RELAXED);\n",
+            "          }\n",
+            "          pthread_mutex_unlock(&g_oneios_active_lock);\n",
             "        }\n",
             "        pthread_mutex_unlock(&state->lock);\n",
             "        continue;\n",
@@ -1222,12 +1231,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          NSDictionary *lens = state->lensByRole[@(frameRole)];\n",
             "          if (lens[@\"LensFNumber\"]) metadata[@\"Fnumber\"] = lens[@\"LensFNumber\"];\n",
             "          if (lens[@\"FocalLength\"]) metadata[@\"FocalLength\"] = lens[@\"FocalLength\"];\n",
-            "          float digitalZoom = frameZoom;\n",
-            "          if (frameRole == ONEIOS_ROLE_TELE3) digitalZoom = frameZoom / 3.0f;\n",
-            "          else if (frameRole == ONEIOS_ROLE_TELE5) digitalZoom = frameZoom / 5.0f;\n",
-            "          else if (frameRole == ONEIOS_ROLE_ULTRAWIDE) digitalZoom = frameZoom / 1.2f;\n",
-            "          if (digitalZoom < 1.0f) digitalZoom = 1.0f;\n",
-            "          metadata[@\"DigitalZoomRatio\"] = @(digitalZoom);\n",
+            "          // zoomFactor is already relative to the selected physical lens.\n",
+            "          metadata[@\"DigitalZoomRatio\"] = @(frameZoom);\n",
             "          if (lens[@\"FocalLengthIn35mmFilm\"]) {\n",
             "            metadata[@\"FocalLengthIn35mmFilm\"] = lens[@\"FocalLengthIn35mmFilm\"];\n",
             "            metadata[@\"FocalLenIn35mmFilm\"] = lens[@\"FocalLengthIn35mmFilm\"];\n",
@@ -1317,6 +1322,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  state->control = control + 1;\n",
             "  pthread_mutex_lock(&g_oneios_active_lock);\n",
             "  g_oneios_active_stream = state;\n",
+            "  __atomic_store_n(&g_oneios_mux_frame_role, 0, __ATOMIC_RELAXED);\n",
             "  pthread_mutex_unlock(&g_oneios_active_lock);\n",
             "  oneios_replay_controls_locked(state, control);\n",
             "  state->pumping = true;"
@@ -1336,7 +1342,10 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    state->zoomFactor = 1.0f;\n",
             "  }\n",
             "  pthread_mutex_lock(&g_oneios_active_lock);\n",
-            "  if (g_oneios_active_stream == state) g_oneios_active_stream = NULL;\n",
+            "  if (g_oneios_active_stream == state) {\n",
+            "    g_oneios_active_stream = NULL;\n",
+            "    __atomic_store_n(&g_oneios_mux_frame_role, 0, __ATOMIC_RELAXED);\n",
+            "  }\n",
             "  pthread_mutex_unlock(&g_oneios_active_lock);"
         ),
         "stop_stream clear active stream",
@@ -1346,7 +1355,10 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         "      staleControl = state->control - 1;",
         concat!(
             "      pthread_mutex_lock(&g_oneios_active_lock);\n",
-            "      if (g_oneios_active_stream == state) g_oneios_active_stream = NULL;\n",
+            "      if (g_oneios_active_stream == state) {\n",
+            "        g_oneios_active_stream = NULL;\n",
+            "        __atomic_store_n(&g_oneios_mux_frame_role, 0, __ATOMIC_RELAXED);\n",
+            "      }\n",
             "      pthread_mutex_unlock(&g_oneios_active_lock);\n",
             "      staleControl = state->control - 1;"
         ),
@@ -1544,6 +1556,12 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          float base = grouped ? [sg->props[@\"BaseZoomFactorsByPortType\"][@\"PortTypeBack\"] floatValue] : 0;\n",
             "          if (port->groupWideBase != base) port->clientZoom = 0;\n",
             "          port->groupWideBase = base;\n",
+            "          pthread_mutex_lock(&g_oneios_active_lock);\n",
+            "          if (g_oneios_active_stream == port) {\n",
+            "            uint32_t role = base > 0 && port->physicalRole == ONEIOS_ROLE_WIDE ? port->feedbackRole : 0;\n",
+            "            __atomic_store_n(&g_oneios_mux_frame_role, role, __ATOMIC_RELAXED);\n",
+            "          }\n",
+            "          pthread_mutex_unlock(&g_oneios_active_lock);\n",
             "        }\n",
             "        port->standbyPort = grouped && member != (id)sg->masterStream &&\n",
             "            (!ports.count || [ports indexOfObjectIdenticalTo:member] != NSNotFound);\n",
@@ -4457,6 +4475,7 @@ static void record(int fd, int op, int value) { sends[op]++; last[op] = value; }
             section("#define ONEIOS_ROLE_WIDE", "#include <objc/message.h>"),
             section("static int32_t oneios_bias_milli_ev", "static void oneios_replay_controls_locked"),
             section("static void oneios_apply_rear_zoom_and_lens_locked", "static int stream_copy"),
+            section("static float oneios_mux_camera_base_zoom", "typedef float (*OneIOSStreamBaseZoom)"),
             section("enum { STILL_WIDE", "static unsigned oneios_still_port(id"),
             r#"
 int main(void) {
@@ -4474,6 +4493,18 @@ int main(void) {
       assert(oneios_still_port_mask(mask | 8, base, 0) == (mask | 8));
     }
   }
+  // BW receives the physical image on the logical wide port. Its base must
+  // follow the delivered lens or a 3x/5x photo is cropped a second time.
+  assert(oneios_mux_camera_base_zoom(2, 0) == 2);
+  assert(oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_FRONT) == 2);
+  assert(oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_ULTRAWIDE) == 2);
+  assert(oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_WIDE) == 2);
+  assert(4 / oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_WIDE) == 2);
+  assert(6 / oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_TELE3) == 1);
+  assert(10 / oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_TELE5) == 1);
+  assert(20 / oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_TELE5) == 2);
+  assert(9 / oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_TELE3) == 1.5f);
+  assert(3 / oneios_mux_camera_base_zoom(1, ONEIOS_ROLE_TELE3) == 1);
   struct StreamState s = { .front = true };
   int32_t region[] = {4600, 4467, 5400, 5533, 1000};
   for (int i = 0; i < 23; ++i) {
