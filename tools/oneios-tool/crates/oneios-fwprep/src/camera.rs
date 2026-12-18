@@ -284,8 +284,9 @@ pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
 
 /// One UI's 12 MP stills on the SM-S948 (S26 Ultra) are 4000x3000 (3000x4000 in portrait) on every
 /// lens. Align every V54 lens with that single 4:3 geometry instead of exposing the HAL's mixed
-/// readout sizes (4080x3060, 3648x2736, 4000x3000). The native camera link uniformly scales the
-/// 3x telephoto's 3648x2736 stream to 4000x3000 without cropping it.
+/// readout sizes (4000x3000 on wide, ultrawide and front, 4080x3060 on tele5, 3648x2736 on tele3).
+/// The native camera link uniformly scales tele3 3648x2736 and tele5 4080x3060 to 4000x3000
+/// without cropping them.
 pub fn normalize_s26_ultra_stills(lenses: &mut HashMap<String, CameraLens>) {
     for lens in lenses.values_mut() {
         lens.width = 4000;
