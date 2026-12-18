@@ -207,8 +207,8 @@ mod tests {
                 }
             }
             let lenses = parse_inventory(&rows.join("\n")).unwrap();
-            let output = configure_camera_profile(&source, &lenses).unwrap();
-            assert_eq!(configure_camera_profile(&output, &lenses).unwrap(), output);
+            let output = configure_camera_profile(&source, &lenses, "unknown").unwrap();
+            assert_eq!(configure_camera_profile(&output, &lenses, "unknown").unwrap(), output);
             let profile = unmarshal(&output).unwrap();
             let devices = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
             let find = |name: &str| {

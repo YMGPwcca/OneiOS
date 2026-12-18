@@ -283,8 +283,11 @@ impl Payload {
             updates.push((AIRPLAY_PREFS, 0o600));
         }
         camera::default_camera_encoding(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
-        if android_model()?.starts_with("SM-S948") {
+        let model = android_model()?;
+        if model.starts_with("SM-S948") {
             camera::disable_s26_smart_framing(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let os_build = oneios_fwprep::install::root_build(root).unwrap_or_default();
+            camera::migrate_s26_video_configuration(&tmp, &model, &os_build).map_err(|e| anyhow::anyhow!("{e}"))?;
         }
         updates.push((CAMERA_PREFS, 0o600));
         camera::publish_camera_services(&tmp.join(REGISTRY)).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -413,7 +416,7 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path) -> Result<()> {
     let source = root.join(if saved { CAM_ORIG } else { CAM });
     regular(&source)?;
     let original = fs::read(source)?;
-    let patched = camera::configure_camera_profile(&original, &lenses).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let patched = camera::configure_camera_profile(&original, &lenses, model).map_err(|e| anyhow::anyhow!("{e}"))?;
     fs::create_dir_all(tmp.join(CAM).parent().unwrap())?;
     if !saved {
         fs::write(tmp.join(CAM_ORIG), original)?;

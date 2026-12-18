@@ -724,6 +724,39 @@ fn replay_controls_for_role(camera: &Camera, controls: &ControlState, rotation_c
     }
 }
 
+/// An unobserved burst of lens selections needs only its last valid lens and
+/// the zoom commands that follow it. A shutter or any other control is a
+/// barrier: it must still see the lens selected before it.
+fn coalesce_lens_bursts(commands: &mut Vec<GuestCommand>, cameras: &[OcCamera]) {
+    let mut start = 0;
+    while start < commands.len() {
+        let mut end = start;
+        let mut first_role = None;
+        let mut last_role = None;
+        while end < commands.len() {
+            match commands[end] {
+                GuestCommand::SelectRole(role) if select_camera_for_role(role, cameras).is_some() => {
+                    first_role.get_or_insert(end);
+                    last_role = Some(end);
+                }
+                GuestCommand::Control(CameraControl::ZoomRatio(_)) => {}
+                _ => break,
+            }
+            end += 1;
+        }
+        // A trailing zoom makes the final lens state explicit, even if it
+        // is the same lens that was active before the burst.
+        match (first_role, last_role) {
+            (Some(first), Some(last)) if first != last && last + 1 < end => {
+                commands.drain(start..last);
+                end -= last - start;
+            }
+            _ => {}
+        }
+        start = if end == start { start + 1 } else { end };
+    }
+}
+
 /// Selects the best camera role, target capture resolution, and initial sensor orientation for `mode`
 /// (`MODE_BACK`, `MODE_FRONT`, `MODE_ULTRAWIDE`, `MODE_TELE3`, or `MODE_TELE5`). Falls back by lens facing if a
 /// non-standard Android device assigned a different focal-length role to its rear camera.
@@ -1689,6 +1722,7 @@ fn stream_peer(
             if fds[0].revents & libc::POLLIN != 0 && !parser.read_batch(peer.as_raw_fd(), &mut cmds) {
                 break;
             }
+            coalesce_lens_bursts(&mut cmds, &session.cameras);
             for cmd in cmds.drain(..) {
                 match cmd {
                     GuestCommand::Feedback => tx.feedback = true,
@@ -2841,6 +2875,65 @@ mod tests {
     }
 
     #[test]
+    fn rapid_lens_bursts_keep_shutter_and_other_control_boundaries() {
+        use CameraControl::ZoomRatio;
+        let cam = |role| OcCamera { role, facing: OC_FACING_BACK as u32, ..Default::default() };
+        let cameras = [cam(OC_ROLE_WIDE), cam(OC_ROLE_TELE3), cam(OC_ROLE_TELE5)];
+        let mut commands = vec![
+            GuestCommand::SelectRole(OC_ROLE_WIDE),
+            GuestCommand::Control(ZoomRatio(2.0)),
+            GuestCommand::SelectRole(OC_ROLE_TELE3),
+            GuestCommand::Control(ZoomRatio(1.0)),
+            GuestCommand::SelectRole(OC_ROLE_TELE5),
+            GuestCommand::Control(ZoomRatio(1.6)),
+            GuestCommand::Still,
+            GuestCommand::SelectRole(OC_ROLE_TELE3),
+            GuestCommand::Control(ZoomRatio(1.0)),
+            GuestCommand::Control(CameraControl::AfTrigger(1)),
+            GuestCommand::SelectRole(OC_ROLE_TELE5),
+            GuestCommand::Control(ZoomRatio(2.0)),
+        ];
+        coalesce_lens_bursts(&mut commands, &cameras);
+        assert_eq!(
+            commands,
+            [
+                GuestCommand::SelectRole(OC_ROLE_TELE5),
+                GuestCommand::Control(ZoomRatio(1.6)),
+                GuestCommand::Still,
+                GuestCommand::SelectRole(OC_ROLE_TELE3),
+                GuestCommand::Control(ZoomRatio(1.0)),
+                GuestCommand::Control(CameraControl::AfTrigger(1)),
+                GuestCommand::SelectRole(OC_ROLE_TELE5),
+                GuestCommand::Control(ZoomRatio(2.0)),
+            ]
+        );
+
+        // An unavailable role is ignored by the normal command loop and must not
+        // erase the valid lens and zoom updates that precede or follow it.
+        let mut invalid = vec![
+            GuestCommand::SelectRole(OC_ROLE_TELE3),
+            GuestCommand::Control(ZoomRatio(1.5)),
+            GuestCommand::SelectRole(255),
+            GuestCommand::Control(ZoomRatio(2.0)),
+            GuestCommand::SelectRole(OC_ROLE_TELE5),
+        ];
+        let unchanged = invalid.clone();
+        coalesce_lens_bursts(&mut invalid, &cameras);
+        assert_eq!(invalid, unchanged);
+
+        // Without a final zoom, a round trip back to the active lens can
+        // implicitly reset its prior zoom. Keep that legacy ordering intact.
+        let mut no_final_zoom = vec![
+            GuestCommand::SelectRole(OC_ROLE_TELE3),
+            GuestCommand::Control(ZoomRatio(1.5)),
+            GuestCommand::SelectRole(OC_ROLE_WIDE),
+        ];
+        let unchanged = no_final_zoom.clone();
+        coalesce_lens_bursts(&mut no_final_zoom, &cameras);
+        assert_eq!(no_final_zoom, unchanged);
+    }
+
+    #[test]
     fn malformed_controls_end_batch_without_interpreting_payload_as_shutters() {
         use std::io::Write;
         for len in [0, 2, 65, 255] {
@@ -3026,9 +3119,12 @@ mod tests {
         let mut prev_payload = vec![0u8; (w as usize) * (h as usize) * 3 / 2];
         client.read_exact(&mut prev_payload).unwrap();
 
-        // Live multi-lens switch to Tele3 + manual ISO + flash + reset + legacy still shutter.
+        // A rapid intermediate Wide -> Tele3 switch must reach Tele3 directly.
+        // The following shutter still has to capture on the final selected lens.
         let mut live_cmds = Vec::new();
         push_ext(&mut live_cmds, OP_ZOOM, &2000u32.to_le_bytes());
+        push_ext(&mut live_cmds, OP_SELECT_ROLE, &[OC_ROLE_WIDE as u8]);
+        push_ext(&mut live_cmds, OP_ZOOM, &1200u32.to_le_bytes());
         push_ext(&mut live_cmds, OP_SELECT_ROLE, &[OC_ROLE_TELE3 as u8]);
         push_ext(&mut live_cmds, OP_ZOOM, &2000u32.to_le_bytes());
         push_ext(&mut live_cmds, OP_AF_TRIGGER, &[1]);

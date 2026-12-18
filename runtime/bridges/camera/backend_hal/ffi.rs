@@ -1909,11 +1909,14 @@ impl HalBackend {
                 still_settings = upgraded;
             }
         }
-        // Keep the preview rate (30/60 fps), but let a still request integrate longer than one
-        // preview frame when the scene is dim. Without this the 3x/5x photo is exposed for 16-33 ms
-        // instead of the 60 ms One UI uses and comes out ~2-3x too dark.
-        if raw_sensor.is_none() && negotiated_still.is_some() && !still_settings.is_empty() {
-            let (lo, hi) = still_fps_range(&camera.fps);
+        // A supported lower AE range can permit longer still exposures without
+        // changing preview FPS. Actual AE convergence remains HAL-dependent.
+        let still_fps = if raw_sensor.is_none() && negotiated_still.is_some() && !still_settings.is_empty() {
+            still_fps_range(&camera.fps)
+        } else {
+            None
+        };
+        if let Some((lo, hi)) = still_fps {
             let fps = [lo, hi];
             if let Some(patched) =
                 patch_camera_metadata(&still_settings, &[MetaOverride::i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &fps)])

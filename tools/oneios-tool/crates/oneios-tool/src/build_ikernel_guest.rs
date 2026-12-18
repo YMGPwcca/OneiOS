@@ -2318,7 +2318,10 @@ fn patch_audio_driver(source: &str) -> Result<String> {
     let source = replace_once(
         source,
         "static int gSpeaker = -1;",
-        r#"static bool speaker_record(int fd, const void *data, size_t size) {
+        r#"static void mic_open_failed(const char *endpoint, int error) {
+  os_log(gLog, "device 'DigitalMic': %{public}s endpoint open failed (errno %d)", endpoint, error);
+}
+static bool speaker_record(int fd, const void *data, size_t size) {
   if (!data || !size || fd < 0) return false;
   ssize_t n = write(fd, data, size);
   if (n < 0 && errno == EINTR) n = write(fd, data, size);
@@ -2326,6 +2329,34 @@ fn patch_audio_driver(source: &str) -> Result<String> {
 }
 static int gSpeaker = -1;"#,
         "speaker descriptor",
+    )?;
+    // Report which endpoint failed without recording audio content or exposing
+    // microphone access to other processes.
+    let source = replace_once(
+        &source,
+        r#"  gMic = open("/dev/idroid-mic-pcm", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (gMic >= 0) {
+    gDemand = open("/dev/idroid-mic-demand", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (gDemand < 0) {
+      close(gMic);
+      gMic = -1;
+    }
+  }"#,
+        r#"  gMic = open("/dev/idroid-mic-pcm", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (gMic < 0) {
+    mic_open_failed("PCM", errno);
+  } else {
+    gDemand = open("/dev/idroid-mic-demand", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (gDemand < 0) {
+      const int error = errno;
+      close(gMic);
+      gMic = -1;
+      mic_open_failed("demand", error);
+    }
+  }
+  os_log(gLog, "device 'DigitalMic': %{public}s",
+         mic_available() ? "input ready for publication (device 7, stream 6)" : "input not published");"#,
+        "microphone endpoints",
     )?;
     let source = replace_once(
         &source,
@@ -3662,6 +3693,19 @@ static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }
 
     const AUDIO_FIXTURE: &str = r#"
 static int gSpeaker = -1;
+static int gMic = -1, gDemand = -1;
+static int gLog;
+static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }
+static void initialize_microphone(void) {
+  gMic = open("/dev/idroid-mic-pcm", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (gMic >= 0) {
+    gDemand = open("/dev/idroid-mic-demand", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (gDemand < 0) {
+      close(gMic);
+      gMic = -1;
+    }
+  }
+}
 static void start(void) {
   const uint32_t format[4] = {0x55414449, 48000, 2, 16};
   if (gSpeaker >= 0) write(gSpeaker, format, sizeof format);
@@ -4656,11 +4700,18 @@ int main(void) {
             r#"
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 02000000
+#endif
 #include <unistd.h>
-enum { kSpeaker, kActuator, kDeviceCount, kObjStream = 3, kBytesPerFrame = 4, kPeriodFrames = 4800 };
+enum { kSpeaker, kActuator, kDeviceCount, kObjStream = 3, kObjMic = 6, kObjInput = 7,
+       kBytesPerFrame = 4, kPeriodFrames = 4800 };
 typedef uint32_t UInt32;
 typedef uint64_t UInt64;
 typedef double Float64;
@@ -4670,7 +4721,60 @@ typedef struct { unsigned mBitsPerChannel, mBytesPerFrame, mFramesPerPacket, mBy
 static unsigned calls;
 static unsigned closes;
 static int error;
+static int gLog;
+static void mic_log(int log, const char *format, ...);
+#define os_log mic_log
 static unsigned char record[2048];
+static int mic_open_calls, mic_close_calls, mic_results[2], mic_errors[2];
+static char mic_logs[512];
+static int mic_open(const char *path, int flags) {
+  int n = mic_open_calls++;
+  assert(n < 2);
+  if (n == 0) assert(!strcmp(path, "/dev/idroid-mic-pcm") && flags == (O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+  else assert(!strcmp(path, "/dev/idroid-mic-demand") && flags == (O_RDWR | O_NONBLOCK | O_CLOEXEC));
+  if (mic_results[n] < 0) errno = mic_errors[n];
+  return mic_results[n];
+}
+static int mic_close(int fd) {
+  if (fd == 42) {
+    closes++;
+    return 0;
+  }
+  assert(fd == 41);
+  mic_close_calls++;
+  errno = EINTR;  // ensure diagnostic uses open's errno, not errno after cleanup
+  return 0;
+}
+static void mic_log(int log, const char *format, ...) {
+  (void)log;
+  const char *kind = strstr(format, "endpoint") ? "endpoint" : "state";
+  size_t used = strlen(mic_logs);
+  snprintf(mic_logs + used, sizeof mic_logs - used, "%s: ", kind);
+  used = strlen(mic_logs);
+  if (strstr(format, "%{public}s endpoint open failed (errno %d)")) {
+    const char *endpoint = "";
+    int error = 0;
+    va_list ap;
+    va_start(ap, format);
+    endpoint = va_arg(ap, const char *);
+    error = va_arg(ap, int);
+    va_end(ap);
+    snprintf(mic_logs + used, sizeof mic_logs - used, "%s endpoint open failed (errno %d)", endpoint, error);
+  } else if (strstr(format, "%{public}s")) {
+    const char *state = "";
+    va_list ap;
+    va_start(ap, format);
+    state = va_arg(ap, const char *);
+    va_end(ap);
+    snprintf(mic_logs + used, sizeof mic_logs - used, "%s", state);
+  } else {
+    va_list ap;
+    va_start(ap, format);
+    vsnprintf(mic_logs + used, sizeof mic_logs - used, format, ap);
+    va_end(ap);
+  }
+  strncat(mic_logs, "\n", sizeof mic_logs - strlen(mic_logs) - 1);
+}
 static int close_speaker(int fd) {
   assert(fd == 42);
   closes++;
@@ -4683,8 +4787,9 @@ static ssize_t capture(int fd, const void *src, size_t n) {
   memcpy(record, src, n);
   return n;
 }
+#define open mic_open
+#define close mic_close
 #define write capture
-#define close close_speaker
 "#,
             &patch_audio_driver(AUDIO_FIXTURE).unwrap(),
             r#"
@@ -4724,7 +4829,41 @@ static void check_clock(int i, UInt32 numer, UInt32 denom, UInt64 period) {
   assert(check_stamp(i, 0, tick) != second);
   stop_clock(i);
 }
+static void check_microphone_initialization(void) {
+  mic_open_calls = mic_close_calls = 0;
+  memset(mic_results, 0, sizeof mic_results);
+  memset(mic_errors, 0, sizeof mic_errors);
+  mic_logs[0] = 0;
+  gMic = gDemand = -1;
+  mic_results[0] = -1;
+  mic_errors[0] = ENOENT;
+  initialize_microphone();
+  assert(mic_open_calls == 1 && mic_close_calls == 0 && !mic_available());
+  assert(strstr(mic_logs, "PCM endpoint open failed (errno 2)"));
+  assert(strstr(mic_logs, "input not published"));
+
+  mic_open_calls = mic_close_calls = 0;
+  mic_logs[0] = 0;
+  gMic = gDemand = -1;
+  mic_results[0] = 41;
+  mic_results[1] = -1;
+  mic_errors[1] = EACCES;
+  initialize_microphone();
+  assert(mic_open_calls == 2 && mic_close_calls == 1 && !mic_available());
+  assert(strstr(mic_logs, "demand endpoint open failed (errno 13)"));
+  assert(strstr(mic_logs, "input not published"));
+
+  mic_open_calls = mic_close_calls = 0;
+  mic_logs[0] = 0;
+  gMic = gDemand = -1;
+  mic_results[0] = 41;
+  mic_results[1] = 42;
+  initialize_microphone();
+  assert(mic_open_calls == 2 && mic_close_calls == 0 && mic_available());
+  assert(strstr(mic_logs, "input ready for publication (device 7, stream 6)"));
+}
 int main(void) {
+  check_microphone_initialization();
   const Format fmt = {16, 4, 1, 4};
   Format padded = fmt;
   padded.mBytesPerFrame = 8;

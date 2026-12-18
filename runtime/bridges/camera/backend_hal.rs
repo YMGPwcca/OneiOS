@@ -1590,21 +1590,17 @@ pub(crate) fn build_settings_for_capture(
     patch_camera_metadata(base, &overrides)
 }
 
-/// The still capture's AE frame-rate range: a dark scene needs an exposure longer than a 30/60 fps
-/// preview frame allows. Prefer the HAL's [15, 30] range, else the range with the lowest minimum FPS.
-pub fn still_fps_range(ranges: &[(i32, i32)]) -> (i32, i32) {
-    ranges
-        .iter()
-        .copied()
-        .find(|&r| r == (15, 30))
-        .or_else(|| {
-            ranges
-                .iter()
-                .copied()
-                .filter(|&(lo, hi)| lo > 0 && hi >= lo)
-                .min_by_key(|&(lo, hi)| (lo, std::cmp::Reverse(hi)))
-        })
-        .unwrap_or((15, 30))
+/// Prefer a supported AE range that permits a longer still exposure.
+/// No advertised range means leaving the HAL's still template unchanged.
+#[cfg(any(target_os = "android", test))]
+fn still_fps_range(ranges: &[(i32, i32)]) -> Option<(i32, i32)> {
+    ranges.iter().copied().find(|&r| r == (15, 30)).or_else(|| {
+        ranges
+            .iter()
+            .copied()
+            .filter(|&(lo, hi)| lo > 0 && hi >= lo)
+            .min_by_key(|&(lo, hi)| (lo, std::cmp::Reverse(hi)))
+    })
 }
 
 /// Camera3 reuses the preceding settings for an empty request. Always pair a shutter request
@@ -3394,8 +3390,9 @@ pub(crate) mod tests {
 
     #[test]
     fn still_fps_range_prefers_long_exposure() {
-        assert_eq!(still_fps_range(&[(60, 60), (30, 30), (15, 30)]), (15, 30));
-        assert_eq!(still_fps_range(&[(30, 30), (15, 24)]), (15, 24));
-        assert_eq!(still_fps_range(&[]), (15, 30));
+        assert_eq!(still_fps_range(&[(60, 60), (30, 30), (15, 30)]), Some((15, 30)));
+        assert_eq!(still_fps_range(&[(30, 30), (15, 24)]), Some((15, 24)));
+        assert_eq!(still_fps_range(&[]), None);
+        assert_eq!(still_fps_range(&[(0, 30), (60, 30), (-1, 30)]), None);
     }
 }
