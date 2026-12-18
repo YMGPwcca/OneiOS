@@ -2576,8 +2576,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         ),
         "provider sync primary trace",
     )?;
-    out = replace_once(
-        &out,
+    // Diagnostics must never break a provider that lacks this exact function.
+    out = out.replace(
         "static int start_stream(CFTypeRef stream) {",
         concat!(
             "static int oneios_start_stream_impl(CFTypeRef stream);\n",
@@ -2590,18 +2590,15 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "}\n",
             "static int oneios_start_stream_impl(CFTypeRef stream) {"
         ),
-        "provider start_stream trace wrapper",
-    )?;
-    out = replace_once(
-        &out,
+    );
+    out = out.replace(
         "static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, CFStringRef port) {",
         concat!(
             "static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, CFStringRef port) {\n",
             "  { struct StreamState *st = CMBaseObjectGetDerivedStorage(stream);\n",
             "    os_log(OS_LOG_DEFAULT, \"oneios-start: pump enter role=%{public}u outputs=%{public}lu front=%{public}d\", st ? (unsigned)st->role : 0u, (unsigned long)outputs.count, st && st->front); }\n"
         ),
-        "provider pump trace entry",
-    )?;
+    );
     out = replace_once(
         &out,
         "  if (CFEqual(k, CFSTR(\"VideoOutputConfigurations\"))) {",
@@ -4898,7 +4895,7 @@ static void record(int fd, int op, int value) { sends[op]++; last[op] = value; }
 "#,
             section("#define ONEIOS_ROLE_WIDE", "#include <objc/message.h>"),
             section("static int32_t oneios_bias_milli_ev", "static void oneios_replay_controls_locked"),
-            section("static void oneios_apply_rear_zoom_and_lens_locked", "static int stream_copy"),
+            section("static void oneios_apply_rear_zoom_and_lens_locked", "static int oneios_stream_copy_impl"),
             section("static float oneios_mux_camera_base_zoom", "typedef float (*OneIOSStreamBaseZoom)"),
             section("enum { STILL_WIDE", "static unsigned oneios_still_port(id"),
             r#"
@@ -5337,8 +5334,8 @@ int main(void) {
             assert!(patched.contains("VideoMaxIntegrationTime"));
         }
         // Boot 39 failed on the first Back stream, before the group received a port map.
-        let stream = patched.split_once("static int stream_copy(").unwrap().1;
-        let (read, write) = stream.split_once("static int set(").unwrap();
+        let stream = patched.split_once("static int oneios_stream_copy_impl(").unwrap().1;
+        let (read, write) = stream.split_once("static int oneios_set_impl(").unwrap();
         assert!(patched.contains(r#"oneiosSecondaryConfig = @"SynchronizedStreamsSecondaryStreamConfiguration";"#));
         assert!(read.contains("if (!state->front) props[oneiosSecondaryConfig]"));
         let check = "if (!state->front && [oneiosSecondaryConfig isEqualToString:(NSString *)k])";
@@ -5350,8 +5347,12 @@ int main(void) {
         assert!(put.contains("if ((id)v == [NSNull null]) v = NULL;"));
         // BW checks the property list *before* calling copyProperty. Both steps must
         // work for the V54 group, even when no pair of cameras has a measured pose.
-        let group = patched.split_once("static int sync_group_copy(").unwrap().1;
-        let (copy, set) = group.split_once("static int sync_group_set(").unwrap();
+        let group = patched
+            .split_once("static int oneios_sync_group_copy_impl(CFTypeRef o, CFStringRef k, CFAllocatorRef a, CFTypeRef *out) {")
+            .unwrap()
+            .1;
+        let (copy, set) =
+            group.split_once("static int oneios_sync_group_set_impl(CFTypeRef o, CFStringRef k, CFTypeRef v) {").unwrap();
         let (supported, reads) = copy.split_once("} else if").unwrap();
         assert!(supported.contains("@\"Extrinsics\": ro"));
         let extrinsics = reads.split_once("CFSTR(\"Extrinsics\")").unwrap().1.split_once("} else").unwrap().0;
