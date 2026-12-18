@@ -1038,6 +1038,18 @@ mod tests {
     #[test]
     fn s26_still_geometry_normalizes_every_lens_and_shared_telephoto() {
         let mut lenses = s24_ultra_default_lenses();
+        // Actual SM-S948 HAL readouts: tele3 is 3648x2736 and the other 4:3 stills are 4080x3060.
+        let tele3 = lenses.get_mut("Back Telephoto Camera").unwrap();
+        tele3.width = 3648;
+        tele3.height = 2736;
+        if let TelephotoRoute::Shared { five } = &mut tele3.telephoto {
+            five.width = 4080;
+            five.height = 3060;
+        }
+        lenses.get_mut("Back Camera").unwrap().width = 4080;
+        lenses.get_mut("Back Camera").unwrap().height = 3060;
+        lenses.get_mut("Back Ultra Wide Camera").unwrap().width = 4080;
+        lenses.get_mut("Back Ultra Wide Camera").unwrap().height = 3060;
         normalize_s26_ultra_stills(&mut lenses);
         for lens in lenses.values() {
             assert_eq!((lens.width, lens.height), (4000, 3000));
