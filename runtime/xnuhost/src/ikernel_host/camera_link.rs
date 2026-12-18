@@ -1392,11 +1392,11 @@ const S26_STILL_WIDTH: u32 = 4000;
 const S26_STILL_HEIGHT: u32 = 3000;
 
 fn camera_still_request(is_s26: bool, role: u32, cameras: &[OcCamera]) -> Option<(u32, u32)> {
-    if is_s26 && cameras.iter().any(|c| c.role == role) {
-        Some((S26_STILL_WIDTH, S26_STILL_HEIGHT))
-    } else {
-        select_still_size_for_role(role, cameras)
-    }
+    // Ask the helper for the largest advertised still rather than the 4000x3000 output geometry: tele5 advertises
+    // 4080x3060, and a 4000x3000 cap makes pick_still_size skip it and fall back to 1920x1440. The iKernel stream
+    // still scales every lens to S26_STILL_WIDTH x S26_STILL_HEIGHT in the guest header.
+    let _ = is_s26;
+    select_still_size_for_role(role, cameras)
 }
 
 fn stream_peer(
@@ -2113,7 +2113,7 @@ mod tests {
     }
 
     #[test]
-    fn s26_stills_request_uniform_4000x3000_for_every_lens() {
+    fn s26_stills_request_the_largest_advertised_size_for_every_lens() {
         let cam = |role, facing| OcCamera { role, facing: facing as u32, ..Default::default() };
         let cameras = [
             cam(OC_ROLE_WIDE, OC_FACING_BACK),
@@ -2123,7 +2123,7 @@ mod tests {
             cam(OC_ROLE_TELE5, OC_FACING_BACK),
         ];
         for role in [OC_ROLE_WIDE, OC_ROLE_FRONT, OC_ROLE_ULTRAWIDE, OC_ROLE_TELE3, OC_ROLE_TELE5] {
-            assert_eq!(camera_still_request(true, role, &cameras), Some((4000, 3000)));
+            assert_eq!(camera_still_request(true, role, &cameras), Some((CAM_STILL_MAX_WIDTH, CAM_STILL_MAX_HEIGHT)));
             assert_eq!(select_still_size_for_role(role, &cameras), Some((CAM_STILL_MAX_WIDTH, CAM_STILL_MAX_HEIGHT)));
         }
         assert_eq!(
