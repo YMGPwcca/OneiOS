@@ -62,6 +62,7 @@ static id oneios_transport_ports(id self, SEL cmd) {
 static float oneios_mux_camera_base_zoom(float base, uint32_t role) {
   if (role == ONEIOS_ROLE_TELE3) return base * 3.0f;
   if (role == ONEIOS_ROLE_TELE5) return base * 5.0f;
+  if (role == ONEIOS_ROLE_FRONT) return base * ONEIOS_FRONT_UI_BASE_ZOOM;
   return base;
 }
 typedef float (*OneIOSStreamBaseZoom)(id, SEL);
@@ -69,6 +70,11 @@ static OneIOSStreamBaseZoom oneios_original_stream_base;
 static OneIOSStreamBaseZoom oneios_original_stream_base_after_gdc;
 
 static float oneios_graph_stream_base(id stream, float base) {
+  // CameraUI's front "1x" is 1.585x of the iPhone front sensor. The S26 front
+  // sensor's native field already matches that 1x view, so make the graph treat
+  // 1.585 as its base instead of cropping the native stream by 1.585.
+  if ([@"PortTypeFront" isEqual:oneios_still_get(stream, "portType")])
+    return oneios_mux_camera_base_zoom(base, ONEIOS_ROLE_FRONT);
   uint32_t role = __atomic_load_n(&g_oneios_mux_frame_role, __ATOMIC_RELAXED);
   if ((role != ONEIOS_ROLE_TELE3 && role != ONEIOS_ROLE_TELE5) ||
       ![@"PortTypeBack" isEqual:oneios_still_get(stream, "portType")]) return base;

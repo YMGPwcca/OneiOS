@@ -204,6 +204,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "#define ONEIOS_ROLE_ULTRAWIDE 3u\n",
             "#define ONEIOS_ROLE_TELE3 4u\n",
             "#define ONEIOS_ROLE_TELE5 5u\n",
+            "// CameraUI's front '1x' on iPhone17,2 requests 1.585x; S26 has no front ultra-wide.\n",
+            "#define ONEIOS_FRONT_UI_BASE_ZOOM 1.585f\n",
             "\n",
             "#define ONEIOS_OP_SELECT_ROLE 0x10u\n",
             "#define ONEIOS_OP_AF_MODE 0x14u\n",
@@ -485,10 +487,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  if (state->iso > 0) oneios_send_i32_ctrl(fd, ONEIOS_OP_ISO, state->iso);\n",
             "  if (state->exposureDurationNs > 0)\n",
             "    oneios_send_i64_ctrl(fd, ONEIOS_OP_EXPOSURE_DURATION, state->exposureDurationNs);\n",
-            "  if (state->zoomFactor > 0.0f && fabsf(state->zoomFactor - 1.0f) > 0.001f) {\n",
-            "    uint32_t zm = (uint32_t)lroundf(state->zoomFactor * 1000.0f);\n",
-            "    oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, zm < 500u ? 500u : zm);\n",
-            "  }\n",
+            "  // The camera graph applies digital zoom relative to the selected lens. Keep the\n",
+            "  // HAL at its native field so preview and stills are not cropped twice.\n",
+            "  oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, 1000u);\n",
             "  if (state->hasFlashMode) oneios_send_u8_ctrl(fd, ONEIOS_OP_FLASH_MODE, state->flashMode);\n",
             "  if (state->torchLevel > 0.0f) {\n",
             "    uint32_t tm = (uint32_t)lroundf(state->torchLevel * 1000.0f);\n",
@@ -505,7 +506,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    if (!state->clientZoom && oneios_num_double((id)v, &d) && d > 0.0) {\n",
             "      float z = (float)(d < 0.5 ? 0.5 : (d > 100.0 ? 100.0 : d));\n",
             "      state->zoomFactor = z;\n",
-            "      oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, (uint32_t)lroundf(z * 1000.0f));\n",
+            "      oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, 1000u);\n",
             "    }\n",
             "  } else if (CFEqual(k, CFSTR(\"AutoFocusRangeRestriction\"))) {\n",
             "    if (oneios_num_double((id)v, &d) && (d == 0 || d == 1 || d == 2)) state->nearFocus = d == 1;\n",
@@ -647,7 +648,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  if (state->front || (wideBase <= 0 && state->physicalRole != ONEIOS_ROLE_WIDE)) {\n",
             "    float z = totalZoom < 1.0f ? 1.0f : (totalZoom > 10.0f ? 10.0f : totalZoom);\n",
             "    state->zoomFactor = z;\n",
-            "    oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, (uint32_t)lroundf(z * 1000.0f));\n",
+            "    oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, 1000u);\n",
             "    return;\n",
             "  }\n",
             "  float optical = wideBase > 0 ? totalZoom / wideBase : totalZoom;\n",
@@ -674,7 +675,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    oneios_send_u8_ctrl(fd, ONEIOS_OP_SELECT_ROLE, targetRole);\n",
             "  }\n",
             "  state->zoomFactor = lensZoom;\n",
-            "  oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, (uint32_t)lroundf(lensZoom * 1000.0f));\n",
+            "  // Let the camera graph crop the native lens frame; sending lensZoom to the\n",
+            "  // HAL as well double-crops stills (and works differently per physical sensor).\n",
+            "  oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, 1000u);\n",
             "}\n",
             "static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,\n",
             "                       CFTypeRef *out) {"
@@ -1131,6 +1134,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "      double frameExposureBias = (feedback & 0x800) ? (int16_t)(feedback >> 16) / 1000.0 :\n",
             "          log2((state->exposureBiasQ8 ?: 256u) / 256.0);\n",
             "      float frameZoom = fmaxf(1.0f, state->zoomFactor);\n",
+            "      if (state->front) frameZoom = fmaxf(1.0f, frameZoom / ONEIOS_FRONT_UI_BASE_ZOOM);\n",
             "      uint8_t frameRole = state->feedbackRole ?: state->role;\n",
             "      pthread_mutex_unlock(&state->lock);\n",
             "      [previous release];\n",
@@ -1231,8 +1235,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          NSDictionary *lens = state->lensByRole[@(frameRole)];\n",
             "          if (lens[@\"LensFNumber\"]) metadata[@\"Fnumber\"] = lens[@\"LensFNumber\"];\n",
             "          if (lens[@\"FocalLength\"]) metadata[@\"FocalLength\"] = lens[@\"FocalLength\"];\n",
-            "          // zoomFactor is already relative to the selected physical lens.\n",
-            "          metadata[@\"DigitalZoomRatio\"] = @(frameZoom);\n",
+            "          // BW applies the stream's relative zoom to the still; publish a neutral\n",
+            "          // provider ratio so EXIF does not multiply the same zoom a second time.\n",
+            "          metadata[@\"DigitalZoomRatio\"] = @1.0;\n",
             "          if (lens[@\"FocalLengthIn35mmFilm\"]) {\n",
             "            metadata[@\"FocalLengthIn35mmFilm\"] = lens[@\"FocalLengthIn35mmFilm\"];\n",
             "            metadata[@\"FocalLenIn35mmFilm\"] = lens[@\"FocalLengthIn35mmFilm\"];\n",
@@ -4540,7 +4545,8 @@ int main(void) {
   // BW receives the physical image on the logical wide port. Its base must
   // follow the delivered lens or a 3x/5x photo is cropped a second time.
   assert(oneios_mux_camera_base_zoom(2, 0) == 2);
-  assert(oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_FRONT) == 2);
+  assert(fabsf(oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_FRONT) - 2 * ONEIOS_FRONT_UI_BASE_ZOOM) < 1e-5f);
+  assert(fabsf(ONEIOS_FRONT_UI_BASE_ZOOM / oneios_mux_camera_base_zoom(1, ONEIOS_ROLE_FRONT) - 1) < 1e-5f);
   assert(oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_ULTRAWIDE) == 2);
   assert(oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_WIDE) == 2);
   assert(4 / oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_WIDE) == 2);
@@ -4591,19 +4597,24 @@ int main(void) {
   oneios_auto_focus_locked(&s, 1, false, region);
   assert(s.afMode == 1 && sends[ONEIOS_OP_AF_TRIGGER] == 5);
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 6, 2);
-  assert(!sends[ONEIOS_OP_SELECT_ROLE]);
+  assert(s.zoomFactor == 6 && last[ONEIOS_OP_ZOOM] == 1000 && !sends[ONEIOS_OP_SELECT_ROLE]);
   s.front = false;
   s.physicalRole = ONEIOS_ROLE_WIDE;
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1, 2);
   assert(s.role == ONEIOS_ROLE_ULTRAWIDE);
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1.5f, 2);
-  assert(last[ONEIOS_OP_ZOOM] == 1500);
+  assert(last[ONEIOS_OP_ZOOM] == 1000 && s.zoomFactor == 1.5f);
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 2, 2);
-  assert(s.role == ONEIOS_ROLE_WIDE);
+  assert(s.role == ONEIOS_ROLE_WIDE && s.zoomFactor == 1 && last[ONEIOS_OP_ZOOM] == 1000);
+  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 4, 2);
+  assert(s.role == ONEIOS_ROLE_WIDE && s.zoomFactor == 2 && last[ONEIOS_OP_ZOOM] == 1000);
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 6, 2);
   assert(s.role == ONEIOS_ROLE_TELE3);
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 10, 2);
-  assert(s.role == ONEIOS_ROLE_TELE5 && sends[ONEIOS_OP_SELECT_ROLE] == 4);
+  assert(s.role == ONEIOS_ROLE_TELE5 && s.zoomFactor == 1 && last[ONEIOS_OP_ZOOM] == 1000 &&
+         sends[ONEIOS_OP_SELECT_ROLE] == 4);
+  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 20, 2);
+  assert(s.role == ONEIOS_ROLE_TELE5 && s.zoomFactor == 2 && last[ONEIOS_OP_ZOOM] == 1000);
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1, 1);
   assert(s.role == ONEIOS_ROLE_WIDE);
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 3, 1);
