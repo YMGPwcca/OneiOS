@@ -185,6 +185,14 @@ const FORCED_COMMON_DISABLED_BOOLS: &[&str] = &[
     "ActionModeSupported",
     "SpatialOverCaptureSupported",
     "StereoVideoCaptureSupported",
+    "CenterStageSupported",
+    "CinematicFramingSupported",
+    "SmartFramingSupported",
+    "ProResSupported",
+    "AppleLogSupportedForProRes",
+    "AppleLog2SupportedForProRes",
+    "DICOMCaptureSupported",
+    "TeleAutoVideoFrameRateAllows24FPS",
 ];
 
 const FORCED_COMMON_ZEROED_VERSIONS: &[&str] = &[
@@ -344,6 +352,12 @@ const FALLBACK_SESSION_PRESETS: &[&str] = &[
 
 fn strip_model_suffix(raw: &str) -> &str {
     raw.strip_suffix("AP").or_else(|| raw.strip_suffix("DEV")).unwrap_or(raw)
+}
+
+fn disable_device_framing_capabilities(d: &mut Dictionary) {
+    for &k in &["CenterStageSupported", "CinematicFramingSupported", "SmartFramingSupported"] {
+        d.insert(k.into(), b(false));
+    }
 }
 
 fn disable_ane_isp_keys(d: &mut Dictionary) {
@@ -707,6 +721,7 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
             device.insert("synchronizedStreamsClientBaseZoomFactorsByPortType".into(), client_zooms.clone());
             device.insert("synchronizedStreamsBaseZoomFactorOverrides".into(), client_zooms);
             disable_ane_isp_keys(&mut device);
+            disable_device_framing_capabilities(&mut device);
             let existing_presets = device
                 .get("MultiStream")
                 .and_then(PlistValue::as_dictionary)
@@ -762,6 +777,7 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
             .cloned();
         device.insert("stillImageNoiseReductionAndFusionScheme".into(), int(0));
         disable_ane_isp_keys(&mut device);
+        disable_device_framing_capabilities(&mut device);
         let has_af = lens.has_auto_focus.unwrap_or(true);
         let sensor = if name.starts_with("Back ") { lenses.get("Back Camera").unwrap_or(lens) } else { lens };
         device.insert("MultiStream".into(), build_multistream(existing_presets.as_ref(), lens, sensor, 10.0, has_af));
@@ -844,7 +860,7 @@ pub fn default_camera_encoding(root: &Path) -> Result<()> {
     write_file_atomic(&path, &out)
 }
 
-/// Disable CameraUI's automatic framing on a phone without a square front sensor.
+/// Disable CameraUI features the S26 Ultra lacks, and keep video on the working 120 fps configuration.
 pub fn disable_s26_smart_framing(root: &Path) -> Result<()> {
     let path = root.join("private/var/mobile/Library/Preferences/com.apple.camera.plist");
     let mut prefs = match read_file(&path) {
@@ -854,41 +870,36 @@ pub fn disable_s26_smart_framing(root: &Path) -> Result<()> {
         Err(err) if err.is_not_exist() => Dictionary::new(),
         Err(err) => return Err(err),
     };
-    let keys = [
+    let bool_keys = [
         "CAMUserPreferencesWantsSmartFramingAutoZoomDefault",
         "CAMUserPreferencesWantsSmartFramingAutoRotationDefault",
+        "CAMFeatureDevelopmentAllowSmartFraming",
+        "CAMFeatureDevelopmentAllowAutoSmartFraming",
+        "CAMFeatureDevelopmentAllowSmartFramingUsingDynamicAspectRatio",
+        "CAMFeatureDevelopmentUserSelectableAspectRatio",
+        "CAMFeatureDevelopmentAllowPortraitAspectRatio",
+        "CAMFeatureDevelopmentAspectRatioCropThreeTwoSupported",
+        "CAMUserPreferenceEnableVideoConfigurationControl",
+        "CAMUserPreferenceEnablePALVideoFormats",
+        "CAMFeatureDevelopmentExternalStorageAllVideoFormats",
     ];
-    if keys.iter().all(|key| prefs.get(*key).and_then(PlistValue::as_boolean) == Some(false)) {
+    let video_key = "CAMUserPreferenceVideoConfiguration";
+    let crop_key = "CAMUserPreferenceAspectRatioCrop";
+    let already_configured = bool_keys
+        .iter()
+        .all(|key| prefs.get(*key).and_then(PlistValue::as_boolean) == Some(false))
+        && prefs.get(video_key).and_then(PlistValue::as_signed_integer) == Some(13)
+        && prefs.get(crop_key).and_then(PlistValue::as_signed_integer) == Some(0);
+    if already_configured {
         return Ok(());
     }
-    for key in keys {
+    for key in bool_keys {
         prefs.insert(key.into(), b(false));
     }
+    prefs.insert(video_key.into(), int(13));
+    prefs.insert(crop_key.into(), int(0));
     let out = marshal_binary(&PlistValue::Dictionary(prefs))?;
     mkdir_all(path.parent().unwrap_or(Path::new("")), 0o755)?;
-    write_file_atomic(&path, &out)
-}
-
-/// On S26 Ultra / iOS 24B156, raw video configuration 13 selects unsupported 4K120.
-/// The verified HD30 configuration is raw value 7. Leave other models and builds untouched.
-pub fn migrate_s26_video_configuration(root: &Path, model: &str, os_build: &str) -> Result<()> {
-    if !model.starts_with("SM-S948") || os_build != "24B156" {
-        return Ok(());
-    }
-    let path = root.join("private/var/mobile/Library/Preferences/com.apple.camera.plist");
-    let mut prefs = match read_file(&path) {
-        Ok(raw) => {
-            unmarshal(&raw)?.into_dictionary().ok_or_else(|| errorf!("camera preferences are not a dictionary"))?
-        }
-        Err(err) if err.is_not_exist() => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    let key = "CAMUserPreferenceVideoConfiguration";
-    if prefs.get(key).and_then(PlistValue::as_signed_integer) != Some(13) {
-        return Ok(());
-    }
-    prefs.insert(key.into(), int(7));
-    let out = marshal_binary(&PlistValue::Dictionary(prefs))?;
     write_file_atomic(&path, &out)
 }
 
@@ -1186,56 +1197,48 @@ mod tests {
     }
 
     #[test]
-    fn s26_video_configuration_migrates_only_unsupported_4k120_value() {
-        let root = TempDir::new();
-        let pref = root.join("private/var/mobile/Library/Preferences/com.apple.camera.plist");
-        fs::create_dir_all(pref.parent().unwrap()).unwrap();
-        let key = "CAMUserPreferenceVideoConfiguration";
-        write_plist(
-            &pref,
-            &dict([(key, int(13)), ("CAMUserPreferenceCaptureMode", int(2)), ("LastSelectedLens", s("Back Camera"))]),
-        )
-        .unwrap();
-
-        migrate_s26_video_configuration(root.path(), "SM-S948B", "24B156").unwrap();
-        let bytes = fs::read(&pref).unwrap();
-        let saved = unmarshal(&bytes).unwrap();
-        let prefs = saved.as_dictionary().unwrap();
-        assert_eq!(prefs[key], int(7));
-        assert_eq!(prefs["CAMUserPreferenceCaptureMode"], int(2));
-        assert_eq!(prefs["LastSelectedLens"], s("Back Camera"));
-        migrate_s26_video_configuration(root.path(), "SM-S948B", "24B156").unwrap();
-        assert_eq!(fs::read(&pref).unwrap(), bytes);
-
-        for value in [7, 12, 14] {
-            write_plist(&pref, &dict([(key, int(value))])).unwrap();
-            let original = fs::read(&pref).unwrap();
-            migrate_s26_video_configuration(root.path(), "SM-S948B", "24B156").unwrap();
-            assert_eq!(fs::read(&pref).unwrap(), original, "preserved raw video configuration {value}");
-        }
-        for (model, build) in [("SM-S918", "24B156"), ("SM-S948B", "24B157")] {
-            write_plist(&pref, &dict([(key, int(13))])).unwrap();
-            let original = fs::read(&pref).unwrap();
-            migrate_s26_video_configuration(root.path(), model, build).unwrap();
-            assert_eq!(fs::read(&pref).unwrap(), original, "preserved {model} / {build}");
-        }
-    }
-
-    #[test]
-    fn s26_smart_framing_defaults_disable_auto_and_preserve_other_preferences() {
+    fn s26_camera_preferences_disable_framing_and_pin_working_video() {
         let root = TempDir::new();
         let pref = root.join("private/var/mobile/Library/Preferences/com.apple.camera.plist");
         fs::create_dir_all(pref.parent().unwrap()).unwrap();
         let zoom = "CAMUserPreferencesWantsSmartFramingAutoZoomDefault";
         let rotation = "CAMUserPreferencesWantsSmartFramingAutoRotationDefault";
-        write_plist(&pref, &dict([(zoom, b(true)), (rotation, b(true)), ("LastSelectedLens", s("Front Camera"))]))
-            .unwrap();
+        write_plist(
+            &pref,
+            &dict([
+                (zoom, b(true)),
+                (rotation, b(true)),
+                ("CAMFeatureDevelopmentAllowSmartFraming", b(true)),
+                ("CAMFeatureDevelopmentUserSelectableAspectRatio", b(true)),
+                ("CAMUserPreferenceEnableVideoConfigurationControl", b(true)),
+                ("CAMUserPreferenceVideoConfiguration", int(7)),
+                ("CAMUserPreferenceAspectRatioCrop", int(1)),
+                ("LastSelectedLens", s("Front Camera")),
+            ]),
+        )
+        .unwrap();
+
         disable_s26_smart_framing(root.path()).unwrap();
         let bytes = fs::read(&pref).unwrap();
         let saved = unmarshal(&bytes).unwrap();
         let prefs = saved.as_dictionary().unwrap();
-        assert_eq!(prefs[zoom], b(false));
-        assert_eq!(prefs[rotation], b(false));
+        for key in [
+            zoom,
+            rotation,
+            "CAMFeatureDevelopmentAllowSmartFraming",
+            "CAMFeatureDevelopmentAllowAutoSmartFraming",
+            "CAMFeatureDevelopmentAllowSmartFramingUsingDynamicAspectRatio",
+            "CAMFeatureDevelopmentUserSelectableAspectRatio",
+            "CAMFeatureDevelopmentAllowPortraitAspectRatio",
+            "CAMFeatureDevelopmentAspectRatioCropThreeTwoSupported",
+            "CAMUserPreferenceEnableVideoConfigurationControl",
+            "CAMUserPreferenceEnablePALVideoFormats",
+            "CAMFeatureDevelopmentExternalStorageAllVideoFormats",
+        ] {
+            assert_eq!(prefs[key], b(false), "expected {key}=false");
+        }
+        assert_eq!(prefs["CAMUserPreferenceVideoConfiguration"], int(13));
+        assert_eq!(prefs["CAMUserPreferenceAspectRatioCrop"], int(0));
         assert_eq!(prefs["LastSelectedLens"], s("Front Camera"));
         disable_s26_smart_framing(root.path()).unwrap();
         assert_eq!(fs::read(&pref).unwrap(), bytes);
@@ -1483,6 +1486,8 @@ mod tests {
         let back = devices[0].as_dictionary().unwrap();
         assert_eq!(back.get("ShaderPrecompilationEnabled").and_then(PlistValue::as_boolean), Some(false));
         assert_eq!(back.get("PhotographicStylesSupported").and_then(PlistValue::as_boolean), Some(false));
+        assert_eq!(back.get("CenterStageSupported").and_then(PlistValue::as_boolean), Some(false));
+        assert_eq!(back.get("CinematicFramingSupported").and_then(PlistValue::as_boolean), Some(false));
         let nested = back.get("NestedCaptureSettings").and_then(PlistValue::as_dictionary).unwrap();
         assert_eq!(nested.get("DemosaicSupported").and_then(PlistValue::as_boolean), Some(false));
         assert_eq!(nested.get("DeferredPhotoProcessingSupported").and_then(PlistValue::as_boolean), Some(false));
@@ -1495,6 +1500,9 @@ mod tests {
         assert_eq!(common.get("DolbyVisionSupported").and_then(PlistValue::as_boolean), Some(false));
         assert_eq!(common.get("AppleLogSupported").and_then(PlistValue::as_boolean), Some(false));
         assert_eq!(common.get("StereoVideoCaptureSupported").and_then(PlistValue::as_boolean), Some(false));
+        assert_eq!(common.get("CenterStageSupported").and_then(PlistValue::as_boolean), Some(false));
+        assert_eq!(common.get("CinematicFramingSupported").and_then(PlistValue::as_boolean), Some(false));
+        assert_eq!(common.get("ProResSupported").and_then(PlistValue::as_boolean), Some(false));
         let pools = common.get("initialMemoryPoolSizeDistributionsMB").and_then(PlistValue::as_dictionary).unwrap();
         assert_eq!(pools.get("Default").and_then(PlistValue::as_unsigned_integer), Some(8));
         assert_eq!(pools.get("RealTime").and_then(PlistValue::as_unsigned_integer), Some(24));

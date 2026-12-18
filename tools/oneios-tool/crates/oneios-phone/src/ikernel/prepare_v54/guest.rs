@@ -286,8 +286,6 @@ impl Payload {
         let model = android_model()?;
         if model.starts_with("SM-S948") {
             camera::disable_s26_smart_framing(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
-            let os_build = oneios_fwprep::install::root_build(root).unwrap_or_default();
-            camera::migrate_s26_video_configuration(&tmp, &model, &os_build).map_err(|e| anyhow::anyhow!("{e}"))?;
         }
         updates.push((CAMERA_PREFS, 0o600));
         camera::publish_camera_services(&tmp.join(REGISTRY)).map_err(|e| anyhow::anyhow!("{e}"))?;
