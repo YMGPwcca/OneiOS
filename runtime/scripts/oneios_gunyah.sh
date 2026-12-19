@@ -1138,6 +1138,10 @@ if [ -d "${HP_PARAM}" ] && [ "${SWITCH_MODE}" = "full" ]; then
         echo "==> Fast restart: reusing existing hugepage pool (avail=${CUR_AVAIL} x 2 MiB = $((CUR_AVAIL * 2)) MiB; skipping 45s harvest)"
         echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
     else
+    # One UI has just been stopped: drop the page cache it left so the harvest can turn those
+    # pageblocks into 2 MiB pool pages instead of compacting around them.
+    sync
+    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
     # Wait/cancel any background boot_acquire first so pool_want update always takes effect
     echo 0 > "${HP_PARAM}/acquire" 2>/dev/null || true
     w=0
