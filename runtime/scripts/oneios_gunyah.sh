@@ -1351,7 +1351,13 @@ echo "${MEM_MIB}" > "${STAGE}/last_mem"
 : > "${STAGE}/logs/crosvm.log"
 : > "${STAGE}/logs/console.log"
 
-echo "==> Launching crosvm (mem=${MEM_MIB} MiB, parcel=${PARCEL_MB} MiB, cpus=${VCPUS}, thermal=${THERMAL}, planes=${PLANES}, touch=${TOUCH_DEV:-none})..."
+# Optional A/B for the video-mode commit queue depth: echo 2, 3 or 4 into ${STAGE}/kms-queue-depth
+# before switching (crosvm defaults to 2 when the file or variable is absent).
+if [ -f "${STAGE}/kms-queue-depth" ]; then
+    KMS_DEPTH="$(tr -dc '0-9' < "${STAGE}/kms-queue-depth" 2>/dev/null || true)"
+    case "${KMS_DEPTH}" in 2|3|4) export ONEOS_KMS_QUEUE_DEPTH="${KMS_DEPTH}" ;; esac
+fi
+echo "==> Launching crosvm (mem=${MEM_MIB} MiB, parcel=${PARCEL_MB} MiB, cpus=${VCPUS}, thermal=${THERMAL}, planes=${PLANES}, touch=${TOUCH_DEV:-none}${KMS_DEPTH:+, kms-queue-depth=${KMS_DEPTH}})..."
 # oneios-gunyah launch builds crosvm's command line (runtime/gunyah/src/s25.rs) and then becomes crosvm, so its pid is
 # crosvm's pid. ONEOS_KMS_SHOT_DIR lets a root shell capture the scanned-out frame safely from crosvm itself: touch
 # ${STAGE}/kms-shot.req and read ${STAGE}/kms-shot.ppm (no second DRM client while crosvm is master).
