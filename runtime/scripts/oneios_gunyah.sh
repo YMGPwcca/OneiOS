@@ -380,6 +380,27 @@ restore_oneui() {
     RESTORED=1
     set +e
     echo "==> Restoring One UI (KMS mode=${SWITCH_MODE})..."
+    # The failsafe return reboots the phone and a temporary (RAM) root is gone afterwards; keep the session logs
+    # readable over adb so a failed start can be diagnosed without rooting again.
+    dmesg > "${STAGE}/logs/dmesg.log" 2>/dev/null || true
+    {
+        echo "== refill_stat"
+        cat /sys/module/gh_hugepage_reserve/parameters/refill_stat 2>/dev/null
+        echo "== vm_owners"
+        cat /sys/module/gh_hugepage_reserve/parameters/vm_owners 2>/dev/null
+        echo "== served_summary"
+        cat /sys/module/gh_hugepage_reserve/parameters/served_summary 2>/dev/null
+        echo "== reclaim_debug"
+        cat /sys/module/gh_hugepage_reserve/parameters/reclaim_debug 2>/dev/null
+        echo "== lsmod"
+        lsmod 2>/dev/null
+        echo "== meminfo"
+        grep -E "MemTotal|MemFree|MemAvailable|CmaTotal|CmaFree|AnonHugePages|ShmemHugePages" /proc/meminfo 2>/dev/null
+        echo "== buddyinfo"
+        cat /proc/buddyinfo 2>/dev/null
+    } > "${STAGE}/logs/session-state.txt" 2>&1
+    chmod 0644 "${STAGE}/logs/"* 2>/dev/null || true
+    [ -d "${STAGE}/logs" ] && chmod 0755 "${STAGE}/logs" 2>/dev/null || true
     if [ -s "${STAGE}/logs/last-exit-reason.txt" ]; then
         echo "    Exit reason: $(cat "${STAGE}/logs/last-exit-reason.txt" 2>/dev/null)"
     fi
@@ -814,6 +835,8 @@ stop_display_services() {
         fi
         n=$((n + 1)); sleep 0.1
     done
+    # crosvm's KMS external takeover refuses to start while the composer runs; stopping it is required on every
+    # SoC. On SM8850 the sentinel lights the CRTC again with the atomic reset/mode/plane path instead of SETCRTC.
     if [ -n "${COMPOSER_SVC}" ]; then
         setprop ctl.stop "${COMPOSER_SVC}" 2>/dev/null || true
         n=0
