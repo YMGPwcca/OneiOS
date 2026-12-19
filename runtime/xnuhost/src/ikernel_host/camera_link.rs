@@ -1748,6 +1748,9 @@ fn stream_peer(
     let mut pending_header_mode: Option<(u32, u32, u32)> = None;
     let mut header_wait: Option<Instant> = None;
     let mut header_deadline: Option<Instant> = None;
+    // A valid frame read from the stream that only missed the acknowledged mode. The deadline decides
+    // whether it is used for the header instead of recycling the helper.
+    let mut candidate_frame: Option<OcFrame> = None;
     let mut recycle_helper = false;
     let mut expected_start_seq = 1u64;
     let mut deferred_stills = initial_stills;
@@ -1791,14 +1794,19 @@ fn stream_peer(
             } else {
                 match first_frame_remaining(header_deadline, Instant::now()) {
                     Some(rem) if rem.is_zero() => {
-                        loge!(
-                            "ikernel: camera: role {} acknowledged the start but sent no preview frame in {} ms; recycling helper (helper pid {})",
-                            role,
-                            FIRST_FRAME_WAIT.as_millis(),
-                            session.camera.pid()
-                        );
-                        recycle_helper = true;
-                        break;
+                        if notify.frame_ready.load(Ordering::Acquire) || candidate_frame.is_some() {
+                            // Decide with what already arrived instead of waiting for another frame.
+                            1
+                        } else {
+                            loge!(
+                                "ikernel: camera: role {} acknowledged the start but sent no preview frame in {} ms; recycling helper (helper pid {})",
+                                role,
+                                FIRST_FRAME_WAIT.as_millis(),
+                                session.camera.pid()
+                            );
+                            recycle_helper = true;
+                            break;
+                        }
                     }
                     Some(rem) => rem.as_millis().clamp(1, i32::MAX as u128) as i32,
                     None => -1,
@@ -1872,7 +1880,12 @@ fn stream_peer(
                 );
                 break;
             }
-            continue;
+            let first_frame_due = stream_started
+                && !header_sent
+                && first_frame_remaining(header_deadline, Instant::now()) == Some(Duration::ZERO);
+            if !first_frame_due || (!notify.frame_ready.load(Ordering::Acquire) && candidate_frame.is_none()) {
+                continue;
+            }
         }
         if fds[2].revents != 0 || stopped.load(Ordering::Acquire) {
             break;
@@ -1927,6 +1940,7 @@ fn stream_peer(
                         if !header_sent && (sw, sh) != (req_w, req_h) {
                             requested_size = Some((sw, sh));
                             (req_w, req_h) = (sw, sh);
+                            candidate_frame = None;
                             if let Err(e) = restart_before_header(
                                 &session.camera,
                                 &notify,
@@ -1960,6 +1974,7 @@ fn stream_peer(
                         // must replace the legacy variable-range/default selection.
                         if !header_sent && requested_fps != Some(fps) {
                             requested_fps = Some(fps);
+                            candidate_frame = None;
                             if let Err(e) = restart_before_header(
                                 &session.camera,
                                 &notify,
@@ -2032,6 +2047,7 @@ fn stream_peer(
                                 if !header_sent {
                                     pending_header_mode = Some((preview_w, preview_h, preview_fps));
                                     header_wait = Some(Instant::now());
+                                    candidate_frame = None;
                                     notify.frame_ready.store(false, Ordering::Release);
                                     notify.still_ready.store(false, Ordering::Release);
                                     notify.stream_err.store(0, Ordering::Release);
@@ -2096,6 +2112,7 @@ fn stream_peer(
             && notify.state_seq.load(Ordering::Acquire) >= expected_start_seq
         {
             stream_started = true;
+            header_wait = Some(Instant::now());
             header_deadline = Some(Instant::now() + FIRST_FRAME_WAIT);
             let (aw, ah, afps) = session.camera.active_mode();
             if pending_header_mode.is_some() {
@@ -2155,22 +2172,27 @@ fn stream_peer(
             }
         }
         if !notify.frame_ready.swap(false, Ordering::AcqRel) {
-            continue;
-        }
-        if !stream_started {
-            // Wait for Kind::State so negotiated still dimensions are known before emitting the 16-byte header.
-            notify.frame_ready.store(true, Ordering::Release);
-            continue;
-        }
-        if tx.read_preview(&session.camera, role, &mut frame).is_err() {
-            continue;
-        }
-        if frame.status != 0 || frame.bytes == 0 {
-            continue;
+            match candidate_frame.take() {
+                Some(candidate) => frame = candidate,
+                None => continue,
+            }
+        } else {
+            if !stream_started {
+                // Wait for Kind::State so negotiated still dimensions are known before emitting the header.
+                notify.frame_ready.store(true, Ordering::Release);
+                continue;
+            }
+            if tx.read_preview(&session.camera, role, &mut frame).is_err() {
+                continue;
+            }
+            if frame.status != 0 || frame.bytes == 0 {
+                continue;
+            }
         }
         if let Some(expected) = pending_header_mode {
             let waited = header_wait.map_or(Duration::ZERO, |t| t.elapsed());
             if !header_mode_ready(Some(expected), (frame.width, frame.height, frame.fps), waited) {
+                candidate_frame = Some(frame);
                 continue;
             }
             pending_header_mode = None;
@@ -2690,6 +2712,31 @@ mod tests {
         torch_log: Option<TorchLog>,
         frame_gate: Option<Arc<AtomicBool>>,
     ) -> Option<Camera> {
+        spawn_inproc_helper_full(
+            hang_on_start,
+            allow_still,
+            spawns,
+            live,
+            joins,
+            controls_log,
+            torch_log,
+            frame_gate,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_inproc_helper_full(
+        hang_on_start: bool,
+        allow_still: fn(u32) -> bool,
+        spawns: Arc<AtomicU64>,
+        live: Arc<AtomicU64>,
+        joins: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
+        controls_log: Option<ControlLog>,
+        torch_log: Option<TorchLog>,
+        frame_gate: Option<Arc<AtomicBool>>,
+        state_override: Option<(u32, u32, u32)>,
+    ) -> Option<Camera> {
         use onecamera::core::Core;
         use onecamera::msg::{self, Kind, Msg};
         use onecamera::pod::Pod;
@@ -2773,12 +2820,14 @@ mod tests {
                             None => Err(libc::ENODEV),
                         };
                         let still_packed = core.still_size().map_or(0, |(w, h)| msg::pack_dims(w as u32, h as u32));
+                        let (b, c, d) =
+                            state_override.unwrap_or((core.width() as u32, core.height() as u32, core.fps() as u32));
                         let st = Msg {
                             status: rc.err().unwrap_or(0) as u32,
                             a: u32::from(core.running()),
-                            b: core.width() as u32,
-                            c: core.height() as u32,
-                            d: core.fps() as u32,
+                            b,
+                            c,
+                            d,
                             seq: u64::from(still_packed),
                             ..Msg::new(Kind::State)
                         };
@@ -3021,6 +3070,111 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(live.load(Ordering::Acquire), 0, "zero leaked helpers after wedged recovery + stop");
+    }
+
+    #[test]
+    fn camera_server_recycles_helper_that_acks_but_sends_no_frames() {
+        use std::io::{Read, Write};
+
+        let sock_path = format!("/tmp/oneios-cam-link-test-{}-noframe.sock", std::process::id());
+        let spawns = Arc::new(AtomicU64::new(0));
+        let live = Arc::new(AtomicU64::new(0));
+        let joins = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (spawns_f, live_f, joins_f) = (spawns.clone(), live.clone(), joins.clone());
+        let gate = Arc::new(AtomicBool::new(false));
+
+        let mut server = CameraServer::start_with_factory(
+            sock_path.clone(),
+            Box::new(move || {
+                // The helper answers Start (Kind::State) but never publishes a frame.
+                spawn_inproc_helper_opts(
+                    false,
+                    |_| false,
+                    spawns_f.clone(),
+                    live_f.clone(),
+                    joins_f.clone(),
+                    None,
+                    None,
+                    Some(gate.clone()),
+                )
+            }),
+            ServerTimeouts { start_ack_ms: 150, stop_ack_ms: 150, write_stall_ms: WRITE_STALL_TIMEOUT_MS },
+        )
+        .expect("start CameraServer");
+
+        let mut client = connect_unix_client(&sock_path);
+        client.write_all(&[MODE_BACK]).unwrap();
+        let mut hdr = [0u8; 16];
+        let err = client.read_exact(&mut hdr).unwrap_err();
+        assert!(
+            !matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+            "an acknowledged start without frames must recycle the helper instead of waiting: {err}"
+        );
+        assert_eq!(spawns.load(Ordering::Acquire), 1);
+        drop(client);
+        server.stop();
+        for h in joins.lock().unwrap().drain(..) {
+            h.join().unwrap();
+        }
+        assert_eq!(live.load(Ordering::Acquire), 0, "no leaked helper");
+    }
+
+    #[test]
+    fn camera_server_starts_preview_with_restart_frames_that_miss_the_acked_mode() {
+        use std::io::{Read, Write};
+
+        let sock_path = format!("/tmp/oneios-cam-link-test-{}-restart-mode.sock", std::process::id());
+        let spawns = Arc::new(AtomicU64::new(0));
+        let live = Arc::new(AtomicU64::new(0));
+        let joins = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (spawns_f, live_f, joins_f) = (spawns.clone(), live.clone(), joins.clone());
+        let gate = Arc::new(AtomicBool::new(false));
+        let gate_f = gate.clone();
+
+        let mut server = CameraServer::start_with_factory(
+            sock_path.clone(),
+            Box::new(move || {
+                // The acknowledgement reports a mode the ring never carries, like a HAL fallback.
+                spawn_inproc_helper_full(
+                    false,
+                    |_| false,
+                    spawns_f.clone(),
+                    live_f.clone(),
+                    joins_f.clone(),
+                    None,
+                    None,
+                    Some(gate_f.clone()),
+                    Some((1280, 720, 30)),
+                )
+            }),
+            ServerTimeouts { start_ack_ms: 150, stop_ack_ms: 150, write_stall_ms: WRITE_STALL_TIMEOUT_MS },
+        )
+        .expect("start CameraServer");
+
+        let mut client = connect_unix_client(&sock_path);
+        client.write_all(&[MODE_BACK]).unwrap();
+        // The size option arrives after the first Start: the stream restarts before the header.
+        std::thread::sleep(Duration::from_millis(200));
+        let mut opt = vec![OP_SET_SIZE, 8];
+        opt.extend_from_slice(&1440u32.to_le_bytes());
+        opt.extend_from_slice(&1080u32.to_le_bytes());
+        client.write_all(&opt).unwrap();
+        gate.store(true, Ordering::Release);
+
+        let mut hdr = [0u8; 16];
+        client.read_exact(&mut hdr).unwrap();
+        let (pw, ph) =
+            (u32::from_le_bytes(hdr[0..4].try_into().unwrap()), u32::from_le_bytes(hdr[4..8].try_into().unwrap()));
+        // The frame's own dimensions, not the acknowledged 1280x720.
+        assert_eq!((pw, ph), (1440, 1080));
+        assert_eq!(spawns.load(Ordering::Acquire), 1, "the same helper keeps streaming");
+
+        drop(client);
+        server.stop();
+        for h in joins.lock().unwrap().drain(..) {
+            h.join().unwrap();
+        }
+        assert_eq!(live.load(Ordering::Acquire), 0, "no leaked helper");
     }
 
     #[test]
