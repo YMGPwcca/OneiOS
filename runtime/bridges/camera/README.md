@@ -28,8 +28,9 @@ These changes are host-tested only. See the [camera validation notes](../../../d
 **iKernel flashlight.** Boot 24 logged 75 `torch On` requests through `sysfs-qcom-switch`
 and no visible light. The direct path picked the first writable current and switch nodes.
 Successful writes could not establish which channels drive the rear LED. The same direct path
-reported ON despite a dark LED on the [base Galaxy S25](https://github.com/akshaynexus/OneiOS/issues/308).
-On SM-S928 and SM-S931 models the flashlight prefers the camera server's persistent
+reported ON despite a dark LED on the [base Galaxy S25](https://github.com/akshaynexus/OneiOS/issues/308)
+and the [Galaxy Z Fold5](https://github.com/akshaynexus/OneiOS/issues/416).
+On SM-S928, SM-S931 and SM-F946 (host-tested, not booted) models the flashlight prefers the camera server's persistent
 `oneios-camera` process. If that helper cannot list a rear camera, the bridge falls back to
 direct sysfs. The helper enumerates the cameras without starting capture. Role 0 lets it
 select the rear flash and use Samsung's HAL when idle or capture metadata while that
@@ -108,7 +109,11 @@ The HAL tries full-resolution RAW_SENSOR when the camera advertises the
 size and RAW capability and has usable Bayer calibration. It checks buffer
 allocation and CPU access before accepting the stream. An unsupported
 combination takes the existing YUV ladder. `ONEIOS_CAMERA_RAW=0` in the
-xnuhost environment selects the previous processed still path.
+xnuhost environment selects the previous processed still path. The S26 Ultra
+and the Galaxy Z Fold5 use that path unless `ONEIOS_CAMERA_RAW=1` is set: on the
+Fold5 the rear camera never finished opening when RAW16 was asked for (#416).
+On any model, when an open that asked for RAW16 times out, later opens in the
+session do not ask for it (`YUV stills from now on in this session`).
 
 Format 2 in the separate native still lane carries 128 bytes of calibration
 and tightly packed 16-bit little-endian sensor samples. The four black levels

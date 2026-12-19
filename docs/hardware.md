@@ -3040,6 +3040,11 @@ yet: the audio test cycle adds it (below).
     system_server runs (audioserver's endpoint thread registers itself through `scheduling_policy` and would wait
     for it forever in a session), else a mixer track (MMAP refused, LOW_LATENCY: what the rest of this bullet
     describes). `ONEIOS_AUDIO_MMAP=exclusive|shared|off`, `ONEIOS_AUDIO_PERF=none` (the path before 2026-11-15).
+  - **An MMAP stream that opens but does not start (2026-12-19, host-tested, not booted):** on a Galaxy Z Fold5
+    ([#416](https://github.com/akshaynexus/OneiOS/issues/416)) `requestStart` returns `AAUDIO_ERROR_DISCONNECTED`, as
+    its HAL has no route for MMAP playback, and iOS had no sound. The helper now opens a mixer track at once and asks
+    for no MMAP again in that run. Proof: `speaker: MMAP exclusive... did not start: opened again as a mixer track`,
+    then `speaker running` with `played` going up.
   - **Performance mode before 2026-11-15: NONE by default; LOW_LATENCY opt-in since 2026-11-13** (`ONEIOS_AUDIO_PERF=low`, not run on the phone), asked only when the MMAP
     refusal worked (AAudio tries MMAP only for LOW_LATENCY; a stream that says `AAudioStream_isMMapUsed` anyway is
     closed and opened again with NONE). What it gives a blocking writer, read in AOSP `main` (2026-11-13; not read
@@ -3923,6 +3928,27 @@ recording` and the helper's `microphone running: ... 0 lost`, a waveform in Voic
 back; after it, `recording ended ... iOS cycle N frames` with `read away` small next to `frames to iOS`. If the helper
 gets no sound while system_server is stopped (takeover), its `mic PCM peak` line says so ([U] the record app-op for
 uid 0, section 6 "Missing, unknown").
+
+### iKernel: VirtualAudio's sources are refused (fix-ikernel-mic-sources, 2026-12-19; host-tested, not booted)
+
+**What VirtualAudio does** (read in 24B156's `VirtualAudio.plugin`): for a recording route it reads the device's
+current data sources (`['ssrc', 'inpt', 0]`). If they are not the list it wants, it writes its list and waits for the
+change.
+
+**The fault:** the native driver's `DigitalMic` took exactly one source, with ID 1, and refused every other write. It sent
+no change notice. Upstream's driver does not let the source be set at all. The hosted kernel's Mic takes any list, has the
+sources `'mc01'..'mc04'`, and Voice Memos started it on this same iPhone18,2 identity ("Microphone input data source
+control" above). That this refusal is what stops Voice Memos on 0.1.99 is inferred: no audiomxd log has shown it yet.
+
+**Fix:** `build_ikernel_guest.rs` `patch_audio_mic` gives `DigitalMic` the hosted Mic's four sources (Bottom, Front, Back,
+Bottom 2). It takes any list, reports it back, and tells the HAL about the change. All of them are the one capture.
+The device's UID is not a cause: VirtualAudio makes the same device class for `DigitalMic` and `Mic`.
+
+**Lasting line** (iOS's log): `DigitalMic: N data source(s) selected, first 'ID'`.
+
+**Tested (host):** `cargo test -p oneios-tool build_ikernel_guest` (lists, foreign IDs, more than four), and the arm64e
+driver compiled. **Phone proof (not booted; needs the new guest kit):** `ikernel: mic: iOS started recording` in Voice
+Memos and with Siri, and a recording that plays back.
 
 ### iKernel: the microphone is there but iOS never records (fix-ikernel-mic-route, 2026-12-19; booted, not fixed)
 
