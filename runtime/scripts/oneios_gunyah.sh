@@ -314,11 +314,14 @@ if [ "${ONEOS_LOAD_KSU_CONF:-0}" = "1" ] && [ -f "${KSU_BOOT_DIR}/settings.conf"
     . "${KSU_BOOT_DIR}/settings.conf"
 fi
 # A 1440-wide QHD+ panel (the S25 Ultra, the S24 Ultra) needs two SDE planes. The base S25 has 1080x2340.
+# The S26 Ultra (SM-S948*) has the 1440x3120 panel but its guest framebuffer is 1179x2556 (odd width): the SDE
+# two-plane split halves the source width and needs it even, so the single plane scales 1179 -> 1440 instead.
 if [ "${PLANES}" = "auto" ]; then
     PLANES=single
     case "$(getprop ro.product.model 2>/dev/null)" in
         SM-S931*) ;;
         SM-S938*) PLANES=split ;;
+        SM-S948*) ;;
         *)
             PANEL_WIDTH="$(sed -n '1s/^\([0-9]\{1,\}\)x.*/\1/p' /sys/class/drm/card0-DSI-1/modes 2>/dev/null || true)"
             if [ "${PANEL_WIDTH:-0}" -ge 1440 ] 2>/dev/null; then PLANES=split; fi ;;
