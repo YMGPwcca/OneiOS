@@ -1343,9 +1343,10 @@ echo "${MEM_MIB}" > "${STAGE}/last_mem"
 
 echo "==> Launching crosvm (mem=${MEM_MIB} MiB, parcel=${PARCEL_MB} MiB, cpus=${VCPUS}, thermal=${THERMAL}, planes=${PLANES}, touch=${TOUCH_DEV:-none})..."
 # oneios-gunyah launch builds crosvm's command line (runtime/gunyah/src/s25.rs) and then becomes crosvm, so its pid is
-# crosvm's pid.
+# crosvm's pid. ONEOS_KMS_SHOT_DIR lets a root shell capture the scanned-out frame safely from crosvm itself: touch
+# ${STAGE}/kms-shot.req and read ${STAGE}/kms-shot.ppm (no second DRM client while crosvm is master).
 # shellcheck disable=SC2086 # LAUNCH_ARGS is a list of words.
-"${GUNYAH_BIN}" launch \
+ONEOS_KMS_SHOT_DIR="${STAGE}" "${GUNYAH_BIN}" launch \
     --stage "${STAGE}" \
     --crosvm "${CROSVM}" \
     --firmware "${FIRMWARE}" \

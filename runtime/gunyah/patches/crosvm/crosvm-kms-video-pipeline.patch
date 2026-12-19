@@ -19,7 +19,136 @@
  use std::fs::{File, OpenOptions};
  use std::os::fd::{AsRawFd, FromRawFd};
  use std::os::unix::net::UnixDatagram;
-@@ -381,6 +384,30 @@
+@@ -340,47 +343,128 @@
+ }
+ struct CpuBuffer {
+     file: File,
+-    bytes: Vec<u8>,
++    /// One mapping of the dma-buf, kept for the buffer's lifetime: the framebuffer the guest's
++    /// frame is copied into IS this mapping, so a frame costs one copy (producer -> dma-buf)
++    /// and no mmap/munmap or intermediate copy per flip.
++    mapped: *mut u8,
++    size: usize,
+     buffer: Rc<Buffer>,
+ }
+-impl CpuBuffer {
+-    fn upload(&self) -> Result<()> {
+-        let fd = self.file.as_raw_fd();
+-        // SAFETY: mmap maps the complete allocation, which stays alive in self.file.
+-        let map = unsafe {
+-            libc::mmap(
+-                std::ptr::null_mut(),
+-                self.bytes.len(),
+-                libc::PROT_READ | libc::PROT_WRITE,
+-                libc::MAP_SHARED,
+-                fd,
+-                0,
+-            )
+-        };
+-        ensure!(map != libc::MAP_FAILED, "map DMA buffer failed");
+-        let mut start = DmaSync { flags: 2 }; // START | WRITE
+-                                              // SAFETY: DMA_BUF_IOCTL_SYNC receives a valid u64 payload.
+-        let rc = unsafe { libc::ioctl(fd, 0x40086200u64 as _, &mut start) };
+-        if rc == 0 {
+-            // SAFETY: the mapping and source both cover bytes.len(), and do not overlap.
++impl Drop for CpuBuffer {
++    fn drop(&mut self) {
++        if !self.mapped.is_null() {
++            // SAFETY: mapped/size are the single mmap of self.file's allocation made in
++            // cpu_buffer(), unmapped here exactly once.
+             unsafe {
+-                std::ptr::copy_nonoverlapping(self.bytes.as_ptr(), map.cast(), self.bytes.len());
++                libc::munmap(self.mapped.cast(), self.size);
+             }
+         }
+-        let mut end = DmaSync { flags: 2 | 4 }; // END | WRITE
+-                                                // SAFETY: same valid payload and mapping as above. Always unmap, including on error.
+-        let finish = unsafe { libc::ioctl(fd, 0x40086200u64 as _, &mut end) };
+-        unsafe {
+-            libc::munmap(map, self.bytes.len());
++    }
++}
++impl CpuBuffer {
++    /// The mapped dma-buf, borrowed for as long as `self` is.
++    fn bytes(&self) -> &[u8] {
++        // SAFETY: mapped covers size bytes of a live mapping for the lifetime of self.
++        unsafe { std::slice::from_raw_parts(self.mapped, self.size) }
++    }
++    fn bytes_mut(&mut self) -> &mut [u8] {
++        // SAFETY: as bytes(); the &mut borrow keeps other users out while it lasts.
++        unsafe { std::slice::from_raw_parts_mut(self.mapped, self.size) }
++    }
++    /// DMA_BUF_IOCTL_SYNC: flags 2 = START|WRITE, 2|4 = END|WRITE (include/uapi/linux/dma-buf.h).
++    fn sync(&self, flags: u64) -> Result<()> {
++        let mut s = DmaSync { flags };
++        // SAFETY: DMA_BUF_IOCTL_SYNC receives a valid u64 payload.
++        let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), 0x40086200u64 as _, &mut s) };
++        ensure!(rc == 0, "DMA buffer CPU synchronization failed (flags {flags:#x})");
++        Ok(())
++    }
++    /// Before the CPU writes the frame into the mapping.
++    fn begin_cpu_write(&self) -> Result<()> {
++        self.sync(2)
++    }
++    /// After the CPU wrote the frame, before the display reads it.
++    fn end_cpu_write(&self) -> Result<()> {
++        self.sync(2 | 4)
++    }
++}
++
++/// Optional scanout capture, for diagnosing what the panel actually shows: when `ONEOS_KMS_SHOT_DIR`
++/// names a directory and `<dir>/kms-shot.req` exists, this frame is written to `<dir>/kms-shot.ppm`
++/// (binary PPM, top row first) and the request file is removed. Unset variable: one check-less call.
++/// Runs on the display thread, so it only copies a frame the user explicitly asked for.
++fn maybe_save_shot(bytes: &[u8], width: usize, height: usize, fourcc: u32) {
++    use std::io::Write;
++    static DIR: std::sync::LazyLock<Option<std::path::PathBuf>> = std::sync::LazyLock::new(|| {
++        std::env::var_os("ONEOS_KMS_SHOT_DIR")
++            .filter(|v| !v.is_empty())
++            .map(std::path::PathBuf::from)
++    });
++    let Some(dir) = DIR.as_ref() else {
++        return;
++    };
++    let req = dir.join("kms-shot.req");
++    if !req.exists() {
++        return;
++    }
++    let _ = std::fs::remove_file(&req);
++    let out = dir.join("kms-shot.ppm");
++    let tmp = dir.join("kms-shot.ppm.tmp");
++    let stride = width * 4;
++    if bytes.len() < stride * height {
++        base::warn!("kms: shot: short frame ({} for {width}x{height})", bytes.len());
++        return;
++    }
++    let result = (|| -> std::io::Result<()> {
++        let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
++        write!(f, "P6\n{width} {height}\n255\n")?;
++        let mut row = vec![0u8; width * 3];
++        // XRGB8888/ARGB8888 are B,G,R,A in memory; XBGR8888/ABGR8888 are R,G,B,A.
++        let bgr = fourcc == DRM_FORMAT_XRGB8888 || fourcc == DRM_FORMAT_ARGB8888;
++        for y in 0..height {
++            let src = &bytes[y * stride..y * stride + stride];
++            for x in 0..width {
++                let p = &src[x * 4..x * 4 + 4];
++                row[x * 3] = if bgr { p[2] } else { p[0] };
++                row[x * 3 + 1] = p[1];
++                row[x * 3 + 2] = if bgr { p[0] } else { p[2] };
++            }
++            f.write_all(&row)?;
+         }
+-        ensure!(
+-            rc == 0 && finish == 0,
+-            "DMA buffer CPU synchronization failed"
+-        );
++        f.flush()?;
++        std::fs::rename(&tmp, &out)?;
+         Ok(())
++    })();
++    match result {
++        Ok(()) => base::info!("kms: shot saved to {}", out.display()),
++        Err(e) => base::warn!("kms: shot: {e}"),
      }
  }
  
@@ -50,7 +179,7 @@
  struct Device {
      file: Rc<File>,
      crtc: u32,
-@@ -389,12 +416,19 @@
+@@ -389,12 +473,19 @@
      planes: Vec<Plane>,
      old_planes: Vec<Plane>,
      split: bool,
@@ -70,7 +199,16 @@
      cursor: Option<Rc<Buffer>>,
      cursor_xy: (i32, i32),
      cursor_visible: bool,
-@@ -474,12 +508,13 @@
+@@ -402,6 +493,8 @@
+     cursor_surface: bool,
+     gpu_frames: u64,
+     cpu_frames: u64,
++    /// When the last 240-frame CPU scanout rate line was printed.
++    cpu_report_at: Option<std::time::Instant>,
+     dim_alpha: u32,
+ }
+ impl Device {
+@@ -474,12 +567,13 @@
          ioctl(&file, 0xa1, &mut info)?;
          let mode_name = text(&info.mode.name);
          base::info!("kms: CRTC {} valid={} mode='{}'", crtc, info.valid, mode_name);
@@ -87,7 +225,7 @@
          let width = info.mode.hdisplay as u32;
          let height = info.mode.vdisplay as u32;
          ensure!(
-@@ -536,12 +571,14 @@
+@@ -536,12 +630,14 @@
              "not enough compatible scanout planes"
          );
          base::info!(
@@ -104,7 +242,7 @@
          );
          Ok(Self {
              file,
-@@ -551,12 +588,14 @@
+@@ -551,12 +647,14 @@
              planes,
              old_planes,
              split,
@@ -119,7 +257,39 @@
              cursor: None,
              cursor_xy: (0, 0),
              cursor_visible: false,
-@@ -657,25 +696,51 @@
+@@ -564,6 +662,7 @@
+             cursor_surface: false,
+             gpu_frames: 0,
+             cpu_frames: 0,
++            cpu_report_at: None,
+             dim_alpha: 65535,
+         })
+     }
+@@ -649,33 +748,74 @@
+         );
+         let file = unsafe { File::from_raw_fd(alloc.fd as i32) };
+         let buffer = self.import(file.as_raw_fd(), width, height, width * 4, 0, fourcc)?;
++        // One mapping for the buffer's lifetime: scanout writes the frame straight into it.
++        // SAFETY: mmap maps the complete allocation, which stays alive in file until unmapped
++        // in CpuBuffer::drop.
++        let mapped = unsafe {
++            libc::mmap(
++                std::ptr::null_mut(),
++                size,
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_SHARED,
++                file.as_raw_fd(),
++                0,
++            )
++        };
++        ensure!(mapped != libc::MAP_FAILED, "map DMA buffer failed");
+         Ok(CpuBuffer {
+             file,
+-            bytes: vec![0; size],
++            mapped: mapped.cast(),
++            size,
+             buffer,
+         })
      }
      fn wait(&mut self) -> Result<()> {
          if let Some(fence) = &self.pending {
@@ -185,7 +355,7 @@
          let count = if self.split { 2 } else { 1 };
          ensure!(
              self.planes[..count]
-@@ -763,7 +828,8 @@
+@@ -763,7 +903,8 @@
              self.output_fence,
              (&mut output as *mut u64) as u64,
          );
@@ -195,7 +365,7 @@
          let fence = if output <= i32::MAX as u64 {
              // SAFETY: successful property handling returned a newly owned sync_file fd.
              Some(unsafe { SafeDescriptor::from_raw_descriptor(output as i32) })
-@@ -771,10 +837,17 @@
+@@ -771,10 +912,17 @@
              None
          };
          result?;
@@ -215,7 +385,7 @@
          Ok(fence)
      }
  }
-@@ -796,6 +869,8 @@
+@@ -796,6 +944,8 @@
          self.current = None;
          self.cursor = None;
          self.imports.clear();
@@ -224,13 +394,13 @@
          let _ = master(&self.file, false);
      }
  }
-@@ -806,26 +881,37 @@
+@@ -806,54 +956,100 @@
      width: u32,
      height: u32,
      fourcc: u32,
 -    cpu: Option<CpuBuffer>,
-+    /// CPU-copy framebuffers. One normally; two on a video-mode main surface so the guest can
-+    /// draw the next frame while the previous one's fence is still in flight.
++    /// CPU-copy framebuffers. One normally; four on a video-mode main surface so a frame can be
++    /// written while the previous commits' fences are still in flight (two deep at the CRTC).
 +    cpus: Vec<CpuBuffer>,
 +    cpu_index: usize,
      completion: Option<SafeDescriptor>,
@@ -267,13 +437,24 @@
 +                }
 +            }
 +            self.cpu_index = 0;
++        }
++        let stride = self.width * 4;
++        let fourcc = self.fourcc;
++        let cpu = self.cpus.get_mut(self.cpu_index)?;
++        if let Err(e) = cpu.begin_cpu_write() {
++            base::error!("kms: CPU buffer: {e:#}");
++            return None;
          }
 -        let cpu = self.cpu.as_mut()?;
-+        let cpu = self.cpus.get_mut(self.cpu_index)?;
          Some(GpuDisplayFramebuffer::new(
-             VolatileSlice::new(cpu.bytes.as_mut_slice()),
-             self.width * 4,
-@@ -835,25 +921,38 @@
+-            VolatileSlice::new(cpu.bytes.as_mut_slice()),
+-            self.width * 4,
++            VolatileSlice::new(cpu.bytes_mut()),
++            stride,
+             4,
+-            self.fourcc,
++            fourcc,
+         ))
      }
      fn set_buffer_fourcc(&mut self, fourcc: u32) {
          if self.fourcc != fourcc {
@@ -290,33 +471,49 @@
              let mut dev = self.device.borrow_mut();
 -            dev.wait()?;
 -            cpu.upload()?;
++            // The frame is already written into the mapped dma-buf: finish the CPU side of the
++            // dma-buf sync before anyone else reads it.
++            cpu.end_cpu_write()?;
              if self.cursor {
 +                dev.wait_all()?;
-+                cpu.upload()?;
                  dev.cursor = Some(cpu.buffer.clone());
                  dev.cursor_visible = true;
              } else {
 +                if dev.video {
 +                    // Do not overwrite a dmabuf the display may still be reading; retire its
-+                    // fence (and anything older) first. With two buffers that fence belongs to
-+                    // the commit two frames back, whose frame update has long happened.
++                    // fence (and anything older) first. With four buffers that fence belongs to
++                    // commits several frames back, whose frame updates have long happened.
 +                    dev.wait_buffer(&cpu.buffer)?;
 +                } else {
 +                    dev.wait()?;
 +                }
-+                cpu.upload()?;
++                maybe_save_shot(cpu.bytes(), self.width as usize, self.height as usize, self.fourcc);
                  let _ = dev.present(cpu.buffer.clone())?;
                  dev.cpu_frames += 1;
                  if dev.cpu_frames == 1 {
                      base::info!("kms: first CPU scanout frame");
                  }
++                if dev.cpu_frames % 240 == 0 {
++                    let now = std::time::Instant::now();
++                    if let Some(prev) = dev.cpu_report_at {
++                        let us = now.duration_since(prev).as_micros().max(1);
++                        base::info!(
++                            "kms: CPU scanout {} frames, {} ms for the last 240 ({} fps), {} commit(s) in flight",
++                            dev.cpu_frames,
++                            us / 1000,
++                            (240u128 * 1_000_000) / us,
++                            dev.in_flight.len()
++                        );
++                    }
++                    dev.cpu_report_at = Some(now);
++                }
 +                if self.cpus.len() > 1 {
 +                    self.cpu_index = (self.cpu_index + 1) % self.cpus.len();
 +                }
              }
              Ok(())
          })();
-@@ -877,8 +976,8 @@
+@@ -877,8 +1073,8 @@
          self.completion = Some(dev.present(buffer)?);
          dev.gpu_frames += 1;
          if dev.gpu_frames == 1 {
@@ -327,7 +524,7 @@
          Ok(Waitable::signaled())
      }
      fn take_flip_completion_fence(&mut self) -> Option<SafeDescriptor> {
-@@ -1058,7 +1157,8 @@
+@@ -1058,7 +1254,8 @@
              width,
              height,
              fourcc: DRM_FORMAT_ARGB8888,
