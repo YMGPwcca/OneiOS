@@ -1453,16 +1453,22 @@ fn camera_preview_fps(is_s26: bool, raw_still: bool, role: u32) -> u32 {
     }
 }
 
-/// How long the first frame may miss the acknowledged mode before its own mode is used for the header.
-const FIRST_FRAME_MODE_WAIT: Duration = Duration::from_millis(1500);
+/// How long a started stream waits for its first preview frame: after this a frame that misses the
+/// acknowledged mode is used anyway, and no frame at all recycles the helper.
+const FIRST_FRAME_WAIT: Duration = Duration::from_millis(1500);
 
 /// Whether the first preview frame may define the 16-byte header: an exact match with the
 /// acknowledged mode, or any frame once the wait expired (the HAL may have negotiated a fallback).
 fn header_mode_ready(expected: Option<(u32, u32, u32)>, frame: (u32, u32, u32), waited: Duration) -> bool {
     match expected {
         None => true,
-        Some(expected) => expected == frame || waited >= FIRST_FRAME_MODE_WAIT,
+        Some(expected) => expected == frame || waited >= FIRST_FRAME_WAIT,
     }
+}
+
+/// Time left before a started stream without a header gives up on the helper, if it has a deadline.
+fn first_frame_remaining(deadline: Option<Instant>, now: Instant) -> Option<Duration> {
+    deadline.map(|deadline| deadline.saturating_duration_since(now))
 }
 
 /// One UI's 12 MP stills on the SM-S948 are 4000x3000 (portrait 3000x4000) on every lens.
@@ -1741,6 +1747,7 @@ fn stream_peer(
     // left in the ring by the superseded start until the requested mode arrives.
     let mut pending_header_mode: Option<(u32, u32, u32)> = None;
     let mut header_wait: Option<Instant> = None;
+    let mut header_deadline: Option<Instant> = None;
     let mut recycle_helper = false;
     let mut expected_start_seq = 1u64;
     let mut deferred_stills = initial_stills;
@@ -1779,7 +1786,24 @@ fn stream_peer(
 
     while !stopped.load(Ordering::Acquire) {
         let mut poll_timeout_ms = if stream_started {
-            -1
+            if header_sent {
+                -1
+            } else {
+                match first_frame_remaining(header_deadline, Instant::now()) {
+                    Some(rem) if rem.is_zero() => {
+                        loge!(
+                            "ikernel: camera: role {} acknowledged the start but sent no preview frame in {} ms; recycling helper (helper pid {})",
+                            role,
+                            FIRST_FRAME_WAIT.as_millis(),
+                            session.camera.pid()
+                        );
+                        recycle_helper = true;
+                        break;
+                    }
+                    Some(rem) => rem.as_millis().clamp(1, i32::MAX as u128) as i32,
+                    None => -1,
+                }
+            }
         } else {
             let rem = start_deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
@@ -2072,6 +2096,7 @@ fn stream_peer(
             && notify.state_seq.load(Ordering::Acquire) >= expected_start_seq
         {
             stream_started = true;
+            header_deadline = Some(Instant::now() + FIRST_FRAME_WAIT);
             let (aw, ah, afps) = session.camera.active_mode();
             if pending_header_mode.is_some() {
                 pending_header_mode = Some((aw, ah, afps));
@@ -2173,6 +2198,7 @@ fn stream_peer(
             // Send dimensions and first frame together, even if the first write is short.
             tx.prefix.extend_from_slice(&dims);
             header_sent = true;
+            header_deadline = None;
             logi!(
                 "ikernel: camera: role {} streaming {}x{} NV12 (sensor {}°, rotate {}° -> preview {}x{}, still {}x{})",
                 role,
@@ -2796,7 +2822,15 @@ mod tests {
         assert!(header_mode_ready(None, (640, 480, 24), Duration::ZERO));
         assert!(header_mode_ready(acked, (1920, 1440, 30), Duration::ZERO));
         assert!(!header_mode_ready(acked, (1440, 1080, 30), Duration::ZERO));
-        assert!(header_mode_ready(acked, (1440, 1080, 30), FIRST_FRAME_MODE_WAIT));
+        assert!(header_mode_ready(acked, (1440, 1080, 30), FIRST_FRAME_WAIT));
+    }
+
+    #[test]
+    fn first_frame_deadline_counts_down_from_the_ack() {
+        let now = Instant::now();
+        assert_eq!(first_frame_remaining(None, now), None);
+        assert_eq!(first_frame_remaining(Some(now + FIRST_FRAME_WAIT), now), Some(FIRST_FRAME_WAIT));
+        assert_eq!(first_frame_remaining(Some(now - FIRST_FRAME_WAIT), now), Some(Duration::ZERO));
     }
 
     #[test]
