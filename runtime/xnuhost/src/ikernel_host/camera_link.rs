@@ -1435,6 +1435,18 @@ fn camera_preview_fps(is_s26: bool, raw_still: bool, role: u32) -> u32 {
     }
 }
 
+/// How long the first frame may miss the acknowledged mode before its own mode is used for the header.
+const FIRST_FRAME_MODE_WAIT: Duration = Duration::from_millis(1500);
+
+/// Whether the first preview frame may define the 16-byte header: an exact match with the
+/// acknowledged mode, or any frame once the wait expired (the HAL may have negotiated a fallback).
+fn header_mode_ready(expected: Option<(u32, u32, u32)>, frame: (u32, u32, u32), waited: Duration) -> bool {
+    match expected {
+        None => true,
+        Some(expected) => expected == frame || waited >= FIRST_FRAME_MODE_WAIT,
+    }
+}
+
 /// One UI's 12 MP stills on the SM-S948 are 4000x3000 (portrait 3000x4000) on every lens.
 /// The 200 MP wide sensor and 3x telephoto advertise other 4:3 readouts in the HAL; the host
 /// stream uniformly scales the 3x 3648x2736 output to this geometry without cropping.
@@ -1708,6 +1720,7 @@ fn stream_peer(
     // Set only after a late pre-header option forces a new start. Ignore frames
     // left in the ring by the superseded start until the requested mode arrives.
     let mut pending_header_mode: Option<(u32, u32, u32)> = None;
+    let mut header_wait: Option<Instant> = None;
     let mut recycle_helper = false;
     let mut expected_start_seq = 1u64;
     let mut deferred_stills = initial_stills;
@@ -1972,6 +1985,7 @@ fn stream_peer(
                                 negotiated_still = None;
                                 if !header_sent {
                                     pending_header_mode = Some((preview_w, preview_h, preview_fps));
+                                    header_wait = Some(Instant::now());
                                     notify.frame_ready.store(false, Ordering::Release);
                                     notify.still_ready.store(false, Ordering::Release);
                                     notify.stream_err.store(0, Ordering::Release);
@@ -2108,10 +2122,12 @@ fn stream_peer(
             continue;
         }
         if let Some(expected) = pending_header_mode {
-            if (frame.width, frame.height, frame.fps) != expected {
+            let waited = header_wait.map_or(Duration::ZERO, |t| t.elapsed());
+            if !header_mode_ready(Some(expected), (frame.width, frame.height, frame.fps), waited) {
                 continue;
             }
             pending_header_mode = None;
+            header_wait = None;
         }
         if !header_sent {
             active_rotation = sensor_to_guest_rotation(frame.orientation);
@@ -2743,6 +2759,15 @@ mod tests {
         });
         joins.lock().unwrap().push(handle);
         Some(camera)
+    }
+
+    #[test]
+    fn header_mode_accepts_the_first_frame_after_the_wait() {
+        let acked = Some((1920, 1440, 30));
+        assert!(header_mode_ready(None, (640, 480, 24), Duration::ZERO));
+        assert!(header_mode_ready(acked, (1920, 1440, 30), Duration::ZERO));
+        assert!(!header_mode_ready(acked, (1440, 1080, 30), Duration::ZERO));
+        assert!(header_mode_ready(acked, (1440, 1080, 30), FIRST_FRAME_MODE_WAIT));
     }
 
     #[test]
