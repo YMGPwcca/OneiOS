@@ -1,0 +1,339 @@
+--- a/gpu_display/src/gpu_display_kms.rs
++++ b/gpu_display/src/gpu_display_kms.rs
+@@ -2,11 +2,14 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-//! Direct scanout on Qualcomm SDE command-mode panels. `output_fence` with offset 0
+-//! signals PP_DONE (the current frame's DMA read is complete). Neither page-flip
+-//! events nor connector RETIRE_FENCE have that meaning. Video-mode panels are rejected.
++//! Direct scanout on Qualcomm SDE panels. The CRTC's private `output_fence` (with
++//! offset 0) is the read-completion fence: on command-mode panels it signals at
++//! PP_DONE of the committed frame; on video-mode panels (`...xvidHS`, SM8850) SDE
++//! signals it only after the next frame update, so commits are pipelined two deep
++//! and a buffer stays referenced until its own fence signals. Neither page-flip
++//! events nor connector RETIRE_FENCE carry that completion.
+ use std::cell::RefCell;
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, VecDeque};
+ use std::fs::{File, OpenOptions};
+ use std::os::fd::{AsRawFd, FromRawFd};
+ use std::os::unix::net::UnixDatagram;
+@@ -381,6 +384,30 @@
+     }
+ }
+ 
++/// One pipelined video-mode commit: its read-completion fence and the framebuffer the
++/// display keeps reading until that fence signals.
++struct InFlight {
++    fence: SafeDescriptor,
++    buffer: Rc<Buffer>,
++}
++
++fn wait_output_fence(fence: &SafeDescriptor) -> Result<()> {
++    let mut p = libc::pollfd {
++        fd: fence.as_raw_descriptor(),
++        events: libc::POLLIN,
++        revents: 0,
++    };
++    // SAFETY: p is a valid pollfd. Keep the fence and buffers pinned on a timeout.
++    let n = unsafe { libc::poll(&mut p, 1, 1000) };
++    ensure!(
++        n > 0
++            && p.revents & libc::POLLIN != 0
++            && p.revents & (libc::POLLERR | libc::POLLNVAL) == 0,
++        "SDE release fence failed/timed out"
++    );
++    Ok(())
++}
++
+ struct Device {
+     file: Rc<File>,
+     crtc: u32,
+@@ -389,12 +416,19 @@
+     planes: Vec<Plane>,
+     old_planes: Vec<Plane>,
+     split: bool,
++    /// The panel's SDE timing is video mode (`...xvidHS`): an output fence then signals only
++    /// after the next commit's frame update, so commits are pipelined instead of waited one
++    /// at a time before the next one is submitted.
++    video: bool,
+     output_fence: u32,
+     output_offset: u32,
+     imports: BTreeMap<u32, Rc<Buffer>>,
+     gems: BTreeMap<u32, Weak<Gem>>,
+     current: Option<Rc<Buffer>>,
+     pending: Option<SafeDescriptor>,
++    /// Video mode: commits in flight in submission order (at most two), each with the buffer
++    /// its fence still protects from reuse or release.
++    in_flight: VecDeque<InFlight>,
+     cursor: Option<Rc<Buffer>>,
+     cursor_xy: (i32, i32),
+     cursor_visible: bool,
+@@ -474,12 +508,13 @@
+         ioctl(&file, 0xa1, &mut info)?;
+         let mode_name = text(&info.mode.name);
+         base::info!("kms: CRTC {} valid={} mode='{}'", crtc, info.valid, mode_name);
+-        // SM8850's S6E3HAG panel (S26 Ultra) reports its SDE command-mode timing as "...xvidHS"; the SDE
+-        // output fence still signals PP_DONE, as xnuhost's SM8850 KMS path relies on.
++        // SM8850's S6E3HAG panel (S26 Ultra) reports its SDE video-mode timing as "...xvidHS"; the SDE
++        // output fence still signals frame completion, one frame update later (video mode).
+         ensure!(
+             info.valid != 0 && (mode_name.contains("cmd") || mode_name.contains("vidHS")),
+-            "KMS supports only SDE command-mode panels"
++            "KMS supports only SDE cmdHS/vidHS panels"
+         );
++        let video = mode_name.contains("vid");
+         let width = info.mode.hdisplay as u32;
+         let height = info.mode.vdisplay as u32;
+         ensure!(
+@@ -536,12 +571,14 @@
+             "not enough compatible scanout planes"
+         );
+         base::info!(
+-            "kms: {}x{}@{} cmd, CRTC {}, planes {:?}, PP_DONE release fence",
++            "kms: {}x{}@{} {}, CRTC {}, planes {:?}, {} release fence",
+             width,
+             height,
+             info.mode.refresh,
++            if video { "video" } else { "cmd" },
+             crtc,
+-            planes.iter().map(|p| p.id).collect::<Vec<_>>()
++            planes.iter().map(|p| p.id).collect::<Vec<_>>(),
++            if video { "next-frame pipelined output" } else { "PP_DONE" }
+         );
+         Ok(Self {
+             file,
+@@ -551,12 +588,14 @@
+             planes,
+             old_planes,
+             split,
++            video,
+             output_fence,
+             output_offset,
+             imports: BTreeMap::new(),
+             gems: BTreeMap::new(),
+             current: None,
+             pending: None,
++            in_flight: VecDeque::new(),
+             cursor: None,
+             cursor_xy: (0, 0),
+             cursor_visible: false,
+@@ -657,25 +696,51 @@
+     }
+     fn wait(&mut self) -> Result<()> {
+         if let Some(fence) = &self.pending {
+-            let mut p = libc::pollfd {
+-                fd: fence.as_raw_descriptor(),
+-                events: libc::POLLIN,
+-                revents: 0,
+-            };
+-            // SAFETY: p is a valid pollfd. Keep the fence and buffers pinned on a timeout.
+-            let n = unsafe { libc::poll(&mut p, 1, 1000) };
+-            ensure!(
+-                n > 0
+-                    && p.revents & libc::POLLIN != 0
+-                    && p.revents & (libc::POLLERR | libc::POLLNVAL) == 0,
+-                "SDE release fence failed/timed out"
+-            );
++            wait_output_fence(fence)?;
+         }
+         self.pending = None;
+         Ok(())
+     }
+-    fn present(&mut self, buffer: Rc<Buffer>) -> Result<SafeDescriptor> {
++    /// Video mode: waits for and retires the oldest in-flight commit once two are queued, so the
++    /// next commit has room. Its fence signals on the frame update of the commit behind it.
++    fn retire_oldest(&mut self) -> Result<()> {
++        if self.video {
++            while self.in_flight.len() >= 2 {
++                let front = &self.in_flight.front().unwrap().fence;
++                wait_output_fence(front)?;
++                self.in_flight.pop_front();
++            }
++        }
++        Ok(())
++    }
++    /// Video mode: retires in-flight commits, oldest first, until `buffer` is no longer scanned.
++    fn wait_buffer(&mut self, buffer: &Rc<Buffer>) -> Result<()> {
++        while self
++            .in_flight
++            .iter()
++            .any(|entry| Rc::ptr_eq(&entry.buffer, buffer))
++        {
++            let front = &self.in_flight.front().unwrap().fence;
++            wait_output_fence(front)?;
++            self.in_flight.pop_front();
++        }
++        Ok(())
++    }
++    /// Waits for every submitted commit's fence (cursor uploads and teardown).
++    fn wait_all(&mut self) -> Result<()> {
+         self.wait()?;
++        while let Some(front) = self.in_flight.front() {
++            wait_output_fence(&front.fence)?;
++            self.in_flight.pop_front();
++        }
++        Ok(())
++    }
++    fn present(&mut self, buffer: Rc<Buffer>) -> Result<SafeDescriptor> {
++        if self.video {
++            self.retire_oldest()?;
++        } else {
++            self.wait()?;
++        }
+         let count = if self.split { 2 } else { 1 };
+         ensure!(
+             self.planes[..count]
+@@ -763,7 +828,8 @@
+             self.output_fence,
+             (&mut output as *mut u64) as u64,
+         );
+-        let result = req.commit(&self.file, 0x200); // NONBLOCK; completion is PP_DONE, not flip event.
++        // Video mode also passes ALLOW_MODESET, as xnuhost's output_fence path does.
++        let result = req.commit(&self.file, if self.video { 0x600 } else { 0x200 });
+         let fence = if output <= i32::MAX as u64 {
+             // SAFETY: successful property handling returned a newly owned sync_file fd.
+             Some(unsafe { SafeDescriptor::from_raw_descriptor(output as i32) })
+@@ -771,10 +837,17 @@
+             None
+         };
+         result?;
+-        self.current = Some(buffer);
++        self.current = Some(buffer.clone());
+         self.old_planes.clear();
+         let fence = fence.context("SDE did not return an output fence")?;
+-        self.pending = Some(fence.try_clone()?);
++        if self.video {
++            self.in_flight.push_back(InFlight {
++                fence: fence.try_clone()?,
++                buffer,
++            });
++        } else {
++            self.pending = Some(fence.try_clone()?);
++        }
+         Ok(fence)
+     }
+ }
+@@ -796,6 +869,8 @@
+         self.current = None;
+         self.cursor = None;
+         self.imports.clear();
++        // The detach commit above turned the planes off; the buffers can go now.
++        self.in_flight.clear();
+         let _ = master(&self.file, false);
+     }
+ }
+@@ -806,26 +881,37 @@
+     width: u32,
+     height: u32,
+     fourcc: u32,
+-    cpu: Option<CpuBuffer>,
++    /// CPU-copy framebuffers. One normally; two on a video-mode main surface so the guest can
++    /// draw the next frame while the previous one's fence is still in flight.
++    cpus: Vec<CpuBuffer>,
++    cpu_index: usize,
+     completion: Option<SafeDescriptor>,
+ }
+ impl GpuDisplaySurface for Surface {
+     fn framebuffer(&mut self) -> Option<GpuDisplayFramebuffer> {
+-        if self.cpu.is_none() {
+-            self.cpu =
+-                match self
+-                    .device
+-                    .borrow_mut()
+-                    .cpu_buffer(self.width, self.height, self.fourcc)
+-                {
+-                    Ok(b) => Some(b),
++        if self.cpus.is_empty() {
++            let count = if !self.cursor && self.device.borrow().video {
++                2
++            } else {
++                1
++            };
++            for _ in 0..count {
++                match self.device.borrow_mut().cpu_buffer(
++                    self.width,
++                    self.height,
++                    self.fourcc,
++                ) {
++                    Ok(b) => self.cpus.push(b),
+                     Err(e) => {
+                         base::error!("kms: CPU buffer: {e:#}");
++                        self.cpus.clear();
+                         return None;
+                     }
+-                };
++                }
++            }
++            self.cpu_index = 0;
+         }
+-        let cpu = self.cpu.as_mut()?;
++        let cpu = self.cpus.get_mut(self.cpu_index)?;
+         Some(GpuDisplayFramebuffer::new(
+             VolatileSlice::new(cpu.bytes.as_mut_slice()),
+             self.width * 4,
+@@ -835,25 +921,38 @@
+     }
+     fn set_buffer_fourcc(&mut self, fourcc: u32) {
+         if self.fourcc != fourcc {
+-            self.cpu = None;
++            self.cpus.clear();
++            self.cpu_index = 0;
+             self.fourcc = fourcc;
+         }
+     }
+     fn flip(&mut self) {
+         let result = (|| -> Result<()> {
+-            let cpu = self.cpu.as_ref().context("missing CPU framebuffer")?;
++            let cpu = self.cpus.get(self.cpu_index).context("missing CPU framebuffer")?;
+             let mut dev = self.device.borrow_mut();
+-            dev.wait()?;
+-            cpu.upload()?;
+             if self.cursor {
++                dev.wait_all()?;
++                cpu.upload()?;
+                 dev.cursor = Some(cpu.buffer.clone());
+                 dev.cursor_visible = true;
+             } else {
++                if dev.video {
++                    // Do not overwrite a dmabuf the display may still be reading; retire its
++                    // fence (and anything older) first. With two buffers that fence belongs to
++                    // the commit two frames back, whose frame update has long happened.
++                    dev.wait_buffer(&cpu.buffer)?;
++                } else {
++                    dev.wait()?;
++                }
++                cpu.upload()?;
+                 let _ = dev.present(cpu.buffer.clone())?;
+                 dev.cpu_frames += 1;
+                 if dev.cpu_frames == 1 {
+                     base::info!("kms: first CPU scanout frame");
+                 }
++                if self.cpus.len() > 1 {
++                    self.cpu_index = (self.cpu_index + 1) % self.cpus.len();
++                }
+             }
+             Ok(())
+         })();
+@@ -877,8 +976,8 @@
+         self.completion = Some(dev.present(buffer)?);
+         dev.gpu_frames += 1;
+         if dev.gpu_frames == 1 {
+-            base::info!("kms: first direct dmabuf scanout; PP_DONE fence returned");
+-        }
++                base::info!("kms: first direct dmabuf scanout; output fence returned");
++            }
+         Ok(Waitable::signaled())
+     }
+     fn take_flip_completion_fence(&mut self) -> Option<SafeDescriptor> {
+@@ -1058,7 +1157,8 @@
+             width,
+             height,
+             fourcc: DRM_FORMAT_ARGB8888,
+-            cpu: None,
++            cpus: Vec::new(),
++            cpu_index: 0,
+             completion: None,
+         }))
+     }
