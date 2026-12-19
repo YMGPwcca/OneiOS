@@ -56,6 +56,13 @@ fn blank_wait_expired(start: Option<std::time::Instant>, now: std::time::Instant
     start.is_some_and(|t| now.duration_since(t) >= std::time::Duration::from_millis(BLANK_FENCE_WAIT_MS as u64))
 }
 
+/// Milliseconds left on the blank-fence deadline, never zero so poll still wakes up for the check.
+fn blank_remaining_ms(start: Option<std::time::Instant>) -> i32 {
+    let Some(start) = start else { return BLANK_FENCE_WAIT_MS };
+    let waited = start.elapsed().as_millis().min(BLANK_FENCE_WAIT_MS as u128) as i32;
+    (BLANK_FENCE_WAIT_MS - waited).max(1)
+}
+
 /// One 64-byte wire packet (all fields little-endian).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Packet {
@@ -1510,6 +1517,8 @@ fn receiver_main(
             if c.pending.is_some() {
                 if let Some(bf) = c.blank_fence.as_ref() {
                     blank_wait_start.get_or_insert_with(std::time::Instant::now);
+                    let remaining = blank_remaining_ms(blank_wait_start);
+                    timeout_ms = if timeout_ms < 0 { remaining } else { timeout_ms.min(remaining) };
                     blank_fence_slot = Some(nfds);
                     fds[nfds] = libc::pollfd { fd: bf.as_raw_fd(), events: libc::POLLIN, revents: 0 };
                     nfds += 1;
@@ -1733,6 +1742,16 @@ mod tests {
         let waited = Duration::from_millis(BLANK_FENCE_WAIT_MS as u64);
         assert!(blank_wait_expired(Some(now - waited), now));
         assert!(!blank_wait_expired(Some(now - waited / 2), now));
+    }
+
+    #[test]
+    fn blank_remaining_caps_poll_at_the_deadline() {
+        assert_eq!(blank_remaining_ms(None), BLANK_FENCE_WAIT_MS);
+        let now = std::time::Instant::now();
+        let fresh = blank_remaining_ms(Some(now));
+        assert!(fresh > 0 && fresh <= BLANK_FENCE_WAIT_MS);
+        let waited = Duration::from_millis(BLANK_FENCE_WAIT_MS as u64);
+        assert_eq!(blank_remaining_ms(Some(std::time::Instant::now() - waited)), 1);
     }
 
     fn dummy_fd() -> OwnedFd {
