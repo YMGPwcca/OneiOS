@@ -1471,6 +1471,25 @@ fn first_frame_remaining(deadline: Option<Instant>, now: Instant) -> Option<Dura
     deadline.map(|deadline| deadline.saturating_duration_since(now))
 }
 
+/// A first preview frame kept for the header fallback, with its pixels copied out of the ring scratch
+/// buffer: a later read can overwrite that buffer even when it is rejected.
+struct HeaderCandidate {
+    frame: OcFrame,
+    pixels: Vec<u8>,
+}
+
+impl HeaderCandidate {
+    fn save(raw: &[u8], frame: OcFrame) -> Self {
+        Self { frame, pixels: raw[..frame.bytes as usize].to_vec() }
+    }
+
+    /// Puts the saved pixels back into the scratch buffer and returns the frame they belong to.
+    fn restore(self, raw: &mut [u8]) -> OcFrame {
+        raw[..self.pixels.len()].copy_from_slice(&self.pixels);
+        self.frame
+    }
+}
+
 /// One UI's 12 MP stills on the SM-S948 are 4000x3000 (portrait 3000x4000) on every lens.
 /// The 200 MP wide sensor and 3x telephoto advertise other 4:3 readouts in the HAL; the host
 /// stream uniformly scales the 3x 3648x2736 output to this geometry without cropping.
@@ -1750,7 +1769,7 @@ fn stream_peer(
     let mut header_deadline: Option<Instant> = None;
     // A valid frame read from the stream that only missed the acknowledged mode. The deadline decides
     // whether it is used for the header instead of recycling the helper.
-    let mut candidate_frame: Option<OcFrame> = None;
+    let mut candidate_frame: Option<HeaderCandidate> = None;
     let mut recycle_helper = false;
     let mut expected_start_seq = 1u64;
     let mut deferred_stills = initial_stills;
@@ -2173,7 +2192,7 @@ fn stream_peer(
         }
         if !notify.frame_ready.swap(false, Ordering::AcqRel) {
             match candidate_frame.take() {
-                Some(candidate) => frame = candidate,
+                Some(candidate) => frame = candidate.restore(&mut tx.raw),
                 None => continue,
             }
         } else {
@@ -2192,7 +2211,7 @@ fn stream_peer(
         if let Some(expected) = pending_header_mode {
             let waited = header_wait.map_or(Duration::ZERO, |t| t.elapsed());
             if !header_mode_ready(Some(expected), (frame.width, frame.height, frame.fps), waited) {
-                candidate_frame = Some(frame);
+                candidate_frame = Some(HeaderCandidate::save(&tx.raw, frame));
                 continue;
             }
             pending_header_mode = None;
@@ -2872,6 +2891,18 @@ mod tests {
         assert!(header_mode_ready(acked, (1920, 1440, 30), Duration::ZERO));
         assert!(!header_mode_ready(acked, (1440, 1080, 30), Duration::ZERO));
         assert!(header_mode_ready(acked, (1440, 1080, 30), FIRST_FRAME_WAIT));
+    }
+
+    #[test]
+    fn header_candidate_keeps_its_pixels_across_a_later_read() {
+        let frame = OcFrame { bytes: 4, ..OcFrame::default() };
+        let mut raw = [1u8, 2, 3, 4, 5, 6];
+        let candidate = HeaderCandidate::save(&raw, frame);
+        // A later read can fill the scratch buffer and still be rejected.
+        raw.copy_from_slice(&[9; 6]);
+        let restored = candidate.restore(&mut raw);
+        assert_eq!(restored.bytes, 4);
+        assert_eq!(raw[..4], [1, 2, 3, 4]);
     }
 
     #[test]
