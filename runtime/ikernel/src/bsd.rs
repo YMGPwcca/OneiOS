@@ -247,45 +247,6 @@ fn open_camera(flags: c_int, stream: u8) -> Sys {
     }
 }
 
-fn microphone_flags(demand: bool) -> c_int {
-    (if demand { d::O_RDWR_ } else { d::O_RDONLY_ }) | d::O_NONBLOCK_ | d::O_CLOEXEC_
-}
-
-fn microphone_open_allowed(phone: bool, exe: &CStr, dflags: c_int, demand: bool) -> bool {
-    phone && exe == c"/usr/libexec/audiomxd" && dflags == microphone_flags(demand)
-}
-
-fn open_microphone(dflags: c_int, demand: bool) -> Sys {
-    unsafe {
-        if !microphone_open_allowed(crate::identity::phone(), cbuf(&*crate::g_exe_path.get()), dflags, demand) {
-            return Sys::fail(d::EACCES_);
-        }
-        let name = if demand { c"mic-demand.fifo" } else { c"mic-pcm.fifo" };
-        let mut fifo = [0 as c_char; path::kMax];
-        if snprintf(fifo.as_mut_ptr(), fifo.len(), c"%s/../%s".as_ptr(), path::root().as_ptr(), name.as_ptr())
-            >= fifo.len() as c_int
-        {
-            return Sys::fail(d::ENAMETOOLONG_);
-        }
-        let mode = if demand { O_RDWR } else { O_RDONLY };
-        let fd = open(fifo.as_ptr(), mode | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-        if fd < 0 {
-            return host(fd);
-        }
-        let mut st: libc::stat = zeroed();
-        if fstat(fd, &mut st) != 0
-            || st.st_mode & S_IFMT != S_IFIFO
-            || st.st_uid != getuid()
-            || st.st_mode & 0o7777 != 0o600
-            || st.st_nlink != 1
-        {
-            close(fd);
-            return Sys::fail(d::EACCES_);
-        }
-        host(fd)
-    }
-}
-
 fn open_haptic(flags: c_int) -> Sys {
     unsafe {
         if cbuf(&*crate::g_exe_path.get()) != c"/usr/libexec/audiomxd" || flags & O_ACCMODE != O_WRONLY {
@@ -3087,18 +3048,6 @@ mod tests {
         assert_eq!(rlimit_to_host(RLIMIT_STACK, 8 << 20), 8 << 20);
         assert_eq!(rlimit_to_darwin(libc::RLIM_INFINITY), DARWIN_RLIM_INFINITY);
         assert_eq!(rlimit_to_darwin(4096), 4096);
-    }
-
-    #[test]
-    fn microphone_open_is_restricted_to_the_phone_audio_server_and_exact_mode() {
-        for demand in [false, true] {
-            let flags = microphone_flags(demand);
-            assert!(microphone_open_allowed(true, c"/usr/libexec/audiomxd", flags, demand));
-            assert!(!microphone_open_allowed(false, c"/usr/libexec/audiomxd", flags, demand));
-            assert!(!microphone_open_allowed(true, c"/usr/libexec/Camera", flags, demand));
-            assert!(!microphone_open_allowed(true, c"/usr/libexec/audiomxd", flags | d::O_TRUNC_, demand));
-            assert!(!microphone_open_allowed(true, c"/usr/libexec/audiomxd", microphone_flags(!demand), demand));
-        }
     }
 
     #[test]

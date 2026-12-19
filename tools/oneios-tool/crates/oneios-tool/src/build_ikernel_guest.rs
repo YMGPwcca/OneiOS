@@ -2890,11 +2890,6 @@ fn patch_audio_mic(source: &str) -> Result<String> {
             "      const ssize_t got = read(gMic, mainBuffer, size);\n      if (got > 0) mic_gain((int16_t*)mainBuffer, (size_t)got / sizeof(int16_t));\n",
         ),
         (
-            "mic open report",
-            "      close(gMic);\n      gMic = -1;\n    }\n  }\n#endif\n",
-            "      close(gMic);\n      gMic = -1;\n    }\n  }\n  if (mic_available()) os_log(gLog, \"DigitalMic: published\");\n  else os_log_error(gLog, \"DigitalMic: no microphone from the host: %{public}s\", strerror(errno));\n#endif\n",
-        ),
-        (
             "mic gain helper",
             "static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }\n",
             concat!("static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }\n", "@MIC_GAIN@"),
