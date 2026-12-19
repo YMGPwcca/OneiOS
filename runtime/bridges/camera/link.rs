@@ -339,6 +339,7 @@ impl Camera {
     }
 
     /// Starts the helper and optionally requires the requested FPS to be an advertised fixed HAL rate.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_with_raw_still_and_fps(
         &self,
         role: u32,
@@ -364,7 +365,7 @@ impl Camera {
         let still_packed = still.map_or(0, |(w, h)| msg::pack_dims(w, h));
         self.shared.send_capture_change(&Msg {
             status: still_packed,
-            seq: u64::from(raw && still.is_some()) * msg::START_FLAG_RAW_STILL
+            seq: (u64::from(raw && still.is_some()) * msg::START_FLAG_RAW_STILL)
                 | if require_fixed_fps { msg::START_FLAG_FIXED_FPS } else { 0 },
             a: role,
             b: width,

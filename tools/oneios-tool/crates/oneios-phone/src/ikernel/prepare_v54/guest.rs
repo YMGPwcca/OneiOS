@@ -446,7 +446,10 @@ fn merge_video_probe_record(inventory: &str, probe: &str, role: &str) -> Result<
         let mut fields = std::collections::HashMap::new();
         for word in words {
             let (key, value) = word.split_once('=').context("invalid camera probe field")?;
-            ensure!(!key.is_empty() && !value.is_empty() && fields.insert(key, value).is_none(), "duplicate or empty camera probe field");
+            ensure!(
+                !key.is_empty() && !value.is_empty() && fields.insert(key, value).is_none(),
+                "duplicate or empty camera probe field"
+            );
         }
         Ok(fields)
     }

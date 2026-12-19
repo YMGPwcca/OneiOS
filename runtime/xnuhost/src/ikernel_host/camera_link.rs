@@ -265,8 +265,12 @@ fn decode_extended_command(opcode: u8, payload: &[u8]) -> Option<GuestCommand> {
         OP_SET_SIZE if payload.len() == 8 => {
             let w = read_u32_le(payload, 0);
             let h = read_u32_le(payload, 4);
-            (w >= 320 && h >= 240 && w <= onecamera::proto::CAM_HELPER_PREVIEW_MAX_WIDTH
-                && h <= onecamera::proto::CAM_HELPER_PREVIEW_MAX_HEIGHT && w & 1 == 0 && h & 1 == 0)
+            (w >= 320
+                && h >= 240
+                && w <= onecamera::proto::CAM_HELPER_PREVIEW_MAX_WIDTH
+                && h <= onecamera::proto::CAM_HELPER_PREVIEW_MAX_HEIGHT
+                && w & 1 == 0
+                && h & 1 == 0)
                 .then_some(GuestCommand::SetSize(w, h))
         }
         OP_SET_FPS if payload.len() == 4 => {
@@ -1428,7 +1432,6 @@ fn camera_preview_fps(is_s26: bool, raw_still: bool, role: u32) -> u32 {
         DEFAULT_FPS
     }
 }
-
 
 /// One UI's 12 MP stills on the SM-S948 are 4000x3000 (portrait 3000x4000) on every lens.
 /// The 200 MP wide sensor and 3x telephoto advertise other 4:3 readouts in the HAL; the host
@@ -2742,8 +2745,7 @@ mod tests {
         let spawns = Arc::new(AtomicU64::new(0));
         let live = Arc::new(AtomicU64::new(0));
         let joins = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let camera =
-            spawn_inproc_helper_opts(false, |_| false, spawns, live, joins.clone(), None, None, None).unwrap();
+        let camera = spawn_inproc_helper_opts(false, |_| false, spawns, live, joins.clone(), None, None, None).unwrap();
         assert!(!camera.list(8, Duration::from_secs(2)).is_empty());
         let (send, recv) = std::sync::mpsc::channel();
         camera.listen(Some(Arc::new(move |event| {
@@ -3036,10 +3038,7 @@ mod tests {
         assert!(decode_extended_command(OP_SET_SIZE, &too_tall).is_none());
 
         for fps in [24_u32, 30, 60] {
-            assert_eq!(
-                decode_extended_command(OP_SET_FPS, &fps.to_le_bytes()),
-                Some(GuestCommand::SetFps(fps))
-            );
+            assert_eq!(decode_extended_command(OP_SET_FPS, &fps.to_le_bytes()), Some(GuestCommand::SetFps(fps)));
         }
         assert!(decode_extended_command(OP_SET_FPS, &25u32.to_le_bytes()).is_none());
     }
@@ -3675,8 +3674,7 @@ mod tests {
         let live = Arc::new(AtomicU64::new(0));
         let joins = Arc::new(std::sync::Mutex::new(Vec::new()));
         let frame_gate = Arc::new(AtomicBool::new(false));
-        let (spawns_f, live_f, joins_f, gate_f) =
-            (spawns.clone(), live.clone(), joins.clone(), frame_gate.clone());
+        let (spawns_f, live_f, joins_f, gate_f) = (spawns.clone(), live.clone(), joins.clone(), frame_gate.clone());
 
         let mut server = CameraServer::start_with_factory(
             sock_path.clone(),

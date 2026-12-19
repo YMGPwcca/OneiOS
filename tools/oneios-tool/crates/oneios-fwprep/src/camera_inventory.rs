@@ -149,8 +149,14 @@ fn parse_video_modes(raw: &str) -> Result<Vec<VideoMode>> {
     for value in modes {
         let object = value.as_object().ok_or_else(|| errorf!("invalid video mode"))?;
         let mode = VideoMode {
-            width: object.get("width").and_then(JsonValue::as_i64).ok_or_else(|| errorf!("invalid video mode width"))?,
-            height: object.get("height").and_then(JsonValue::as_i64).ok_or_else(|| errorf!("invalid video mode height"))?,
+            width: object
+                .get("width")
+                .and_then(JsonValue::as_i64)
+                .ok_or_else(|| errorf!("invalid video mode width"))?,
+            height: object
+                .get("height")
+                .and_then(JsonValue::as_i64)
+                .ok_or_else(|| errorf!("invalid video mode height"))?,
             min_frame_duration_ns: object
                 .get("minFrameDurationNs")
                 .and_then(JsonValue::as_u64)
@@ -168,7 +174,6 @@ fn parse_video_modes(raw: &str) -> Result<Vec<VideoMode>> {
     Ok(parsed)
 }
 
-
 /// Parse optional probe records. `width`/`height` are returned output dimensions;
 /// requested dimensions must match exactly. Timestamps are monotonic sensor times,
 /// not wall-clock estimates. Probe records belong to their enclosing role record.
@@ -182,11 +187,17 @@ fn parse_measured_video_modes(raw: &str) -> Result<Vec<MeasuredVideoMode>> {
     let mut seen = std::collections::HashSet::new();
     for value in modes {
         let object = value.as_object().ok_or_else(|| errorf!("invalid measured video mode"))?;
-        let requested_width = object.get("requestedWidth").and_then(JsonValue::as_i64)
+        let requested_width = object
+            .get("requestedWidth")
+            .and_then(JsonValue::as_i64)
             .ok_or_else(|| errorf!("invalid requested video width"))?;
-        let requested_height = object.get("requestedHeight").and_then(JsonValue::as_i64)
+        let requested_height = object
+            .get("requestedHeight")
+            .and_then(JsonValue::as_i64)
             .ok_or_else(|| errorf!("invalid requested video height"))?;
-        let timestamps = object.get("frameTimestampsNs").and_then(JsonValue::as_array)
+        let timestamps = object
+            .get("frameTimestampsNs")
+            .and_then(JsonValue::as_array)
             .ok_or_else(|| errorf!("invalid frame timestamp list"))?;
         if !(60..=120).contains(&timestamps.len()) {
             return Err(errorf!("invalid frame timestamp count"));
@@ -196,12 +207,24 @@ fn parse_measured_video_modes(raw: &str) -> Result<Vec<MeasuredVideoMode>> {
             frame_timestamps_ns.push(timestamp.as_u64().ok_or_else(|| errorf!("invalid frame timestamp"))?);
         }
         let mode = MeasuredVideoMode {
-            width: object.get("width").and_then(JsonValue::as_i64).ok_or_else(|| errorf!("invalid measured video width"))?,
-            height: object.get("height").and_then(JsonValue::as_i64).ok_or_else(|| errorf!("invalid measured video height"))?,
-            fps: object.get("fps").and_then(JsonValue::as_u64).and_then(|v| u32::try_from(v).ok())
+            width: object
+                .get("width")
+                .and_then(JsonValue::as_i64)
+                .ok_or_else(|| errorf!("invalid measured video width"))?,
+            height: object
+                .get("height")
+                .and_then(JsonValue::as_i64)
+                .ok_or_else(|| errorf!("invalid measured video height"))?,
+            fps: object
+                .get("fps")
+                .and_then(JsonValue::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| errorf!("invalid measured video FPS"))?,
             frame_timestamps_ns,
-            missed_frames: object.get("missedFrames").and_then(JsonValue::as_u64).and_then(|v| u32::try_from(v).ok())
+            missed_frames: object
+                .get("missedFrames")
+                .and_then(JsonValue::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| errorf!("invalid missed frame count"))?,
         };
         if !(2..=16384).contains(&mode.width)
@@ -231,9 +254,15 @@ fn parse_fps_ranges(raw: &str) -> Result<Vec<FpsRange>> {
     for value in ranges {
         let object = value.as_object().ok_or_else(|| errorf!("invalid FPS range"))?;
         let range = FpsRange {
-            min: object.get("min").and_then(JsonValue::as_u64).and_then(|v| u32::try_from(v).ok())
+            min: object
+                .get("min")
+                .and_then(JsonValue::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| errorf!("invalid minimum FPS"))?,
-            max: object.get("max").and_then(JsonValue::as_u64).and_then(|v| u32::try_from(v).ok())
+            max: object
+                .get("max")
+                .and_then(JsonValue::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| errorf!("invalid maximum FPS"))?,
         };
         if range.min == 0 || range.min > range.max || range.max > 1000 || !seen.insert((range.min, range.max)) {
@@ -347,11 +376,7 @@ mod tests {
         );
         assert_eq!(
             wide.fps_ranges,
-            vec![
-                FpsRange { min: 24, max: 24 },
-                FpsRange { min: 30, max: 30 },
-                FpsRange { min: 60, max: 60 },
-            ]
+            vec![FpsRange { min: 24, max: 24 }, FpsRange { min: 30, max: 30 }, FpsRange { min: 60, max: 60 },]
         );
         assert!(lenses["Front Camera"].video_modes.is_empty());
         assert!(lenses["Front Camera"].fps_ranges.is_empty());
@@ -365,10 +390,8 @@ mod tests {
         ] {
             assert!(parse_inventory(&format!("{}\n{FRONT}", VIDEO_WIDE.replace(from, to))).is_err());
         }
-        let duplicate_mode = VIDEO_WIDE.replace(
-            "}] fpsRanges=",
-            r#"},{"width":1280,"height":720,"minFrameDurationNs":40000000}] fpsRanges="#,
-        );
+        let duplicate_mode = VIDEO_WIDE
+            .replace("}] fpsRanges=", r#"},{"width":1280,"height":720,"minFrameDurationNs":40000000}] fpsRanges="#);
         assert!(parse_inventory(&format!("{duplicate_mode}\n{FRONT}")).is_err());
     }
 

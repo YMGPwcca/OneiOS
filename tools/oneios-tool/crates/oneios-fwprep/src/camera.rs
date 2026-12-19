@@ -267,13 +267,9 @@ impl MeasuredVideoMode {
             }
             previous = timestamp;
         }
-        let elapsed = self.frame_timestamps_ns[self.frame_timestamps_ns.len() - 1]
-            - self.frame_timestamps_ns[0];
+        let elapsed = self.frame_timestamps_ns[self.frame_timestamps_ns.len() - 1] - self.frame_timestamps_ns[0];
         let intervals = (self.frame_timestamps_ns.len() - 1) as u64;
-        elapsed > 0
-            && elapsed <= 5_000_000_000
-            && intervals * 1_000_000_000_000
-                >= elapsed * u64::from(self.fps) * 950
+        elapsed > 0 && elapsed <= 5_000_000_000 && intervals * 1_000_000_000_000 >= elapsed * u64::from(self.fps) * 950
     }
 }
 
@@ -307,9 +303,7 @@ fn supported_video_modes(lens: &CameraLens) -> Vec<VideoConfiguration> {
     let mut modes: Vec<_> = VIDEO_TARGETS
         .iter()
         .flat_map(|&(width, height)| {
-            supported_video_rates(lens, width, height)
-                .into_iter()
-                .map(move |fps| (width, height, fps))
+            supported_video_rates(lens, width, height).into_iter().map(move |fps| (width, height, fps))
         })
         .collect();
     modes.extend(
@@ -346,7 +340,10 @@ fn physical_camera_video_modes(name: &str, lens: &CameraLens) -> (bool, Vec<Vide
     (has_video_inventory(lens), supported_video_modes(lens))
 }
 
-fn virtual_camera_video_modes(required: &[&str], lenses: &HashMap<String, CameraLens>) -> (bool, Vec<VideoConfiguration>) {
+fn virtual_camera_video_modes(
+    required: &[&str],
+    lenses: &HashMap<String, CameraLens>,
+) -> (bool, Vec<VideoConfiguration>) {
     let mut observed = false;
     let mut mode_sets = Vec::with_capacity(required.len() + 1);
     for name in required {
@@ -395,7 +392,6 @@ fn preset_format(preset: &str, available: &[(i64, i64, u32)]) -> Option<String> 
             .map(|(width, height, fps)| video_format_name(*width, *height, *fps))
     })
 }
-
 
 /// Virtual multi-camera devices in Apple's `AVCaptureSession.plist` and the physical lenses required to enable each.
 fn virtual_camera_requirements(name: &str) -> Option<&'static [&'static str]> {
@@ -785,9 +781,11 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
                 let key = format!("AVCaptureSessionPreset{width}x{height}");
                 presets.insert(
                     key,
-                    dict([("DeviceFormat", s(&video_format_name(width, height, *fps))),
-                          ("MinFrameRate", int(*fps as i64)),
-                          ("MaxFrameRate", int(*fps as i64))]),
+                    dict([
+                        ("DeviceFormat", s(&video_format_name(width, height, *fps))),
+                        ("MinFrameRate", int(*fps as i64)),
+                        ("MaxFrameRate", int(*fps as i64)),
+                    ]),
                 );
             }
         }
@@ -838,10 +836,7 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
         };
         let mut formats = Dictionary::new();
         formats.insert("Common".into(), dict([]));
-        formats.insert(
-            format.clone(),
-            make_format_dict(lens.width, lens.height, &photo_stream_name, 30),
-        );
+        formats.insert(format.clone(), make_format_dict(lens.width, lens.height, &photo_stream_name, 30));
         if has_video_inventory {
             for &(width, height, fps) in &available_video {
                 let name = video_format_name(width, height, fps);
@@ -851,16 +846,10 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
             }
         } else {
             if has_1080p {
-                formats.insert(
-                    "1080p30".into(),
-                    make_format_dict(1920, 1080, &photo_stream_name, 30),
-                );
+                formats.insert("1080p30".into(), make_format_dict(1920, 1080, &photo_stream_name, 30));
             }
             if has_720p {
-                formats.insert(
-                    "720p30".into(),
-                    make_format_dict(1280, 720, &photo_stream_name, 30),
-                );
+                formats.insert("720p30".into(), make_format_dict(1280, 720, &photo_stream_name, 30));
             }
         }
         for (p, val) in presets.iter_mut() {
@@ -910,21 +899,13 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
         let mut stream_formats = Dictionary::new();
         stream_formats.insert(
             photo_stream_name.clone(),
-            dict([
-                ("SensorWidth", int(sensor.width)),
-                ("SensorHeight", int(sensor.height)),
-                ("MaxFrameRate", int(30)),
-            ]),
+            dict([("SensorWidth", int(sensor.width)), ("SensorHeight", int(sensor.height)), ("MaxFrameRate", int(30))]),
         );
         for &(width, height, fps) in &available_video {
             let name = video_format_name(width, height, fps);
             stream_formats.insert(
                 name,
-                dict([
-                    ("SensorWidth", int(width)),
-                    ("SensorHeight", int(height)),
-                    ("MaxFrameRate", int(fps as i64)),
-                ]),
+                dict([("SensorWidth", int(width)), ("SensorHeight", int(height)), ("MaxFrameRate", int(fps as i64))]),
             );
         }
         ms.insert("FigCaptureStreamFormats".into(), PlistValue::Dictionary(stream_formats));
@@ -1064,7 +1045,15 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
         let (has_video_inventory, available_video) = physical_camera_video_modes(&name, lens);
         device.insert(
             "MultiStream".into(),
-            build_multistream(existing_presets.as_ref(), lens, sensor, 10.0, has_af, has_video_inventory, available_video),
+            build_multistream(
+                existing_presets.as_ref(),
+                lens,
+                sensor,
+                10.0,
+                has_af,
+                has_video_inventory,
+                available_video,
+            ),
         );
         if let Some(mm) = lens.minimum_focus_distance_mm {
             device.insert("minimumFocusDistance".into(), int(mm));
@@ -1168,14 +1157,12 @@ pub fn disable_s26_smart_framing(root: &Path) -> Result<()> {
     let crop_key = "CAMUserPreferenceAspectRatioCrop";
     let video_control_key = "CAMUserPreferenceEnableVideoConfigurationControl";
     let video_configuration_key = "CAMUserPreferenceVideoConfiguration";
-    let stale_forced_video_preferences =
-        prefs.get(video_control_key).and_then(PlistValue::as_boolean) == Some(false)
-            && prefs.get(video_configuration_key).and_then(PlistValue::as_signed_integer) == Some(13);
-    let already_configured = bool_keys
-        .iter()
-        .all(|key| prefs.get(*key).and_then(PlistValue::as_boolean) == Some(false))
-        && prefs.get(crop_key).and_then(PlistValue::as_signed_integer) == Some(0)
-        && !stale_forced_video_preferences;
+    let stale_forced_video_preferences = prefs.get(video_control_key).and_then(PlistValue::as_boolean) == Some(false)
+        && prefs.get(video_configuration_key).and_then(PlistValue::as_signed_integer) == Some(13);
+    let already_configured =
+        bool_keys.iter().all(|key| prefs.get(*key).and_then(PlistValue::as_boolean) == Some(false))
+            && prefs.get(crop_key).and_then(PlistValue::as_signed_integer) == Some(0)
+            && !stale_forced_video_preferences;
     if already_configured {
         return Ok(());
     }
@@ -1870,11 +1857,10 @@ mod tests {
         let lens = CameraLens {
             width: 4000,
             height: 3000,
-            video_modes: VIDEO_TARGETS.iter().map(|&(width, height)| VideoMode {
-                width,
-                height,
-                min_frame_duration_ns: 16_666_667,
-            }).collect(),
+            video_modes: VIDEO_TARGETS
+                .iter()
+                .map(|&(width, height)| VideoMode { width, height, min_frame_duration_ns: 16_666_667 })
+                .collect(),
             fps_ranges: VIDEO_RATES.iter().map(|&fps| FpsRange { min: fps, max: fps }).collect(),
             ..Default::default()
         };
@@ -1882,8 +1868,8 @@ mod tests {
         lenses.insert("Back Camera".to_owned(), lens);
         let output = configure_camera_profile(&source, &lenses, "SM-S948B").unwrap();
         let profile = unmarshal(&output).unwrap();
-        let device = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0]
-            .as_dictionary().unwrap();
+        let device =
+            profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0].as_dictionary().unwrap();
         let multistream = device["MultiStream"].as_dictionary().unwrap();
         let device_formats = multistream["AVCaptureDeviceFormats"].as_dictionary().unwrap();
         let fig_formats = multistream["FigCaptureStreamFormats"].as_dictionary().unwrap();
@@ -1915,10 +1901,13 @@ mod tests {
         let mk_dev = |name: &str| {
             dict([
                 ("uniqueName", s(name)),
-                ("MultiStream", dict([("AVCaptureSessionPresets", dict([
-                    ("AVCaptureSessionPresetPhoto", dict([])),
-                    ("AVCaptureSessionPresetHigh", dict([])),
-                ]))])),
+                (
+                    "MultiStream",
+                    dict([(
+                        "AVCaptureSessionPresets",
+                        dict([("AVCaptureSessionPresetPhoto", dict([])), ("AVCaptureSessionPresetHigh", dict([]))]),
+                    )]),
+                ),
             ])
         };
         let source = marshal_binary(&dict([(
@@ -1929,11 +1918,10 @@ mod tests {
         let full_video = || CameraLens {
             width: 4000,
             height: 3000,
-            video_modes: VIDEO_TARGETS.iter().map(|&(width, height)| VideoMode {
-                width,
-                height,
-                min_frame_duration_ns: 16_666_667,
-            }).collect(),
+            video_modes: VIDEO_TARGETS
+                .iter()
+                .map(|&(width, height)| VideoMode { width, height, min_frame_duration_ns: 16_666_667 })
+                .collect(),
             fps_ranges: VIDEO_RATES.iter().map(|&fps| FpsRange { min: fps, max: fps }).collect(),
             ..Default::default()
         };
@@ -1953,12 +1941,21 @@ mod tests {
         let output = configure_camera_profile(&source, &lenses, "SM-S948B").unwrap();
         let profile = unmarshal(&output).unwrap();
         let devices = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
-        let wide_device = devices.iter().filter_map(PlistValue::as_dictionary)
-            .find(|device| device["uniqueName"].as_string() == Some("Back Camera")).unwrap();
-        let tele_device = devices.iter().filter_map(PlistValue::as_dictionary)
-            .find(|device| device["uniqueName"].as_string() == Some("Back Telephoto Camera")).unwrap();
-        let dual = devices.iter().filter_map(PlistValue::as_dictionary)
-            .find(|device| device["uniqueName"].as_string() == Some("Back Dual Camera")).unwrap();
+        let wide_device = devices
+            .iter()
+            .filter_map(PlistValue::as_dictionary)
+            .find(|device| device["uniqueName"].as_string() == Some("Back Camera"))
+            .unwrap();
+        let tele_device = devices
+            .iter()
+            .filter_map(PlistValue::as_dictionary)
+            .find(|device| device["uniqueName"].as_string() == Some("Back Telephoto Camera"))
+            .unwrap();
+        let dual = devices
+            .iter()
+            .filter_map(PlistValue::as_dictionary)
+            .find(|device| device["uniqueName"].as_string() == Some("Back Dual Camera"))
+            .unwrap();
         let wide = wide_device["MultiStream"].as_dictionary().unwrap();
         let tele = tele_device["MultiStream"].as_dictionary().unwrap();
         let dual_multistream = dual["MultiStream"].as_dictionary().unwrap();
@@ -1986,10 +1983,7 @@ mod tests {
         let tele_formats = tele["AVCaptureDeviceFormats"].as_dictionary().unwrap();
         assert_eq!(tele_formats.len(), 3); // Common, photo, and the shared 720p24 mode.
         let dual_presets = dual_multistream["AVCaptureSessionPresets"].as_dictionary().unwrap();
-        assert_eq!(
-            dual_presets["AVCaptureSessionPresetHigh"].as_dictionary().unwrap()["DeviceFormat"],
-            s(common)
-        );
+        assert_eq!(dual_presets["AVCaptureSessionPresetHigh"].as_dictionary().unwrap()["DeviceFormat"], s(common));
     }
 
     #[test]
@@ -1998,10 +1992,13 @@ mod tests {
             "AVCaptureDevices",
             PlistValue::Array(vec![dict([
                 ("uniqueName", s("Back Camera")),
-                ("MultiStream", dict([("AVCaptureSessionPresets", dict([
-                    ("AVCaptureSessionPresetPhoto", dict([])),
-                    ("AVCaptureSessionPresetHigh", dict([])),
-                ]))])),
+                (
+                    "MultiStream",
+                    dict([(
+                        "AVCaptureSessionPresets",
+                        dict([("AVCaptureSessionPresetPhoto", dict([])), ("AVCaptureSessionPresetHigh", dict([]))]),
+                    )]),
+                ),
             ])]),
         )]))
         .unwrap();
@@ -2026,8 +2023,8 @@ mod tests {
         lenses.insert("Back Camera".to_owned(), lens.clone());
         let output = configure_camera_profile(&src, &lenses, "SM-S948B").unwrap();
         let profile = unmarshal(&output).unwrap();
-        let device = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0]
-            .as_dictionary().unwrap();
+        let device =
+            profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0].as_dictionary().unwrap();
         let multistream = device["MultiStream"].as_dictionary().unwrap();
         let formats = multistream["AVCaptureDeviceFormats"].as_dictionary().unwrap();
         assert!(formats.contains_key("720p24"));
@@ -2050,8 +2047,8 @@ mod tests {
         lenses.insert("Back Camera".to_owned(), lens);
         let output = configure_camera_profile(&src, &lenses, "SM-S948B").unwrap();
         let profile = unmarshal(&output).unwrap();
-        let device = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0]
-            .as_dictionary().unwrap();
+        let device =
+            profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0].as_dictionary().unwrap();
         let multistream = device["MultiStream"].as_dictionary().unwrap();
         let formats = multistream["AVCaptureDeviceFormats"].as_dictionary().unwrap();
         assert!(!formats.contains_key("720p24"));
@@ -2071,17 +2068,23 @@ mod tests {
             PlistValue::Array(vec![
                 dict([
                     ("uniqueName", s("Back Camera")),
-                    ("MultiStream", dict([("AVCaptureSessionPresets", dict([
-                        ("AVCaptureSessionPresetPhoto", dict([])),
-                        ("AVCaptureSessionPresetHigh", dict([])),
-                    ]))])),
+                    (
+                        "MultiStream",
+                        dict([(
+                            "AVCaptureSessionPresets",
+                            dict([("AVCaptureSessionPresetPhoto", dict([])), ("AVCaptureSessionPresetHigh", dict([]))]),
+                        )]),
+                    ),
                 ]),
                 dict([
                     ("uniqueName", s("Back Telephoto Camera")),
-                    ("MultiStream", dict([("AVCaptureSessionPresets", dict([
-                        ("AVCaptureSessionPresetPhoto", dict([])),
-                        ("AVCaptureSessionPresetHigh", dict([])),
-                    ]))])),
+                    (
+                        "MultiStream",
+                        dict([(
+                            "AVCaptureSessionPresets",
+                            dict([("AVCaptureSessionPresetPhoto", dict([])), ("AVCaptureSessionPresetHigh", dict([]))]),
+                        )]),
+                    ),
                 ]),
             ]),
         )]))
@@ -2115,29 +2118,25 @@ mod tests {
             unmarshal(&configure_camera_profile(&source, lenses, "SM-S948B").unwrap()).unwrap()
         };
         let profile = profile_with(&lenses);
-        let device = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0]
-            .as_dictionary().unwrap();
-        let formats = device["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"]
-            .as_dictionary().unwrap();
+        let device =
+            profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0].as_dictionary().unwrap();
+        let formats = device["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"].as_dictionary().unwrap();
         assert!(formats.contains_key("2160p60"));
-        let tele = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[1]
-            .as_dictionary().unwrap();
-        let tele_formats = tele["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"]
-            .as_dictionary().unwrap();
+        let tele = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[1].as_dictionary().unwrap();
+        let tele_formats =
+            tele["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"].as_dictionary().unwrap();
         assert!(!tele_formats.contains_key("2160p60"));
 
         wide.measured_video_modes[0].missed_frames = 1;
         lenses.insert("Back Camera".to_owned(), wide);
         let profile = profile_with(&lenses);
-        let device = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0]
-            .as_dictionary().unwrap();
-        let formats = device["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"]
-            .as_dictionary().unwrap();
+        let device =
+            profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0].as_dictionary().unwrap();
+        let formats = device["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"].as_dictionary().unwrap();
         assert!(!formats.contains_key("2160p60"));
-        let tele = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[1]
-            .as_dictionary().unwrap();
-        let tele_formats = tele["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"]
-            .as_dictionary().unwrap();
+        let tele = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[1].as_dictionary().unwrap();
+        let tele_formats =
+            tele["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"].as_dictionary().unwrap();
         assert!(!tele_formats.contains_key("2160p60"));
     }
 

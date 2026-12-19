@@ -763,6 +763,7 @@ impl Core {
         self.start_with_raw_still_and_fps(index, width, height, fps, still, raw, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_with_raw_still_and_fps(
         &mut self,
         index: usize,
@@ -832,24 +833,19 @@ impl Core {
         let sink: Arc<dyn FrameSink> = self.stream.clone();
         let name = self.backend.name();
         let attempt = self.backend.start(&camera, w, h, lo, hi, Arc::clone(&sink));
-        let (attempt, w, h) =
-            match (
-                attempt,
-                if attempt == Err(libc::EOPNOTSUPP) && !exact_high_resolution {
-                    camera.fallback_size(w, h)
-                } else {
-                    None
-                },
-            ) {
-                (Err(libc::EOPNOTSUPP), Some((smaller_w, smaller_h))) => {
-                    cam_log!(
-                        "{name}: camera {} refused {w}x{h}; retrying {smaller_w}x{smaller_h} on the same lens",
-                        camera.id
-                    );
-                    (self.backend.start(&camera, smaller_w, smaller_h, lo, hi, sink), smaller_w, smaller_h)
-                }
-                (result, _) => (result, w, h),
-            };
+        let (attempt, w, h) = match (
+            attempt,
+            if attempt == Err(libc::EOPNOTSUPP) && !exact_high_resolution { camera.fallback_size(w, h) } else { None },
+        ) {
+            (Err(libc::EOPNOTSUPP), Some((smaller_w, smaller_h))) => {
+                cam_log!(
+                    "{name}: camera {} refused {w}x{h}; retrying {smaller_w}x{smaller_h} on the same lens",
+                    camera.id
+                );
+                (self.backend.start(&camera, smaller_w, smaller_h, lo, hi, sink), smaller_w, smaller_h)
+            }
+            (result, _) => (result, w, h),
+        };
         if let Err(e) = attempt {
             self.stream.lock().running = false;
             self.running = false;
@@ -1044,8 +1040,16 @@ impl Backend for TestBackend {
             ("3", OC_FACING_BACK, 7.9, 4.1, 3.1, 90),
             ("4", OC_FACING_BACK, 18.6, 5.8, 4.35, 90),
         ];
-        let sizes =
-            vec![(4000, 3000), (3840, 2160), (1920, 1440), (1920, 1080), (1440, 1080), (1280, 720), (640, 480), (320, 240)];
+        let sizes = vec![
+            (4000, 3000),
+            (3840, 2160),
+            (1920, 1440),
+            (1920, 1080),
+            (1440, 1080),
+            (1280, 720),
+            (640, 480),
+            (320, 240),
+        ];
         Ok(LENSES
             .iter()
             .take(max)
@@ -1366,10 +1370,7 @@ mod tests {
         assert_eq!(core.start(wide, 4096, 2160, 30), Err(libc::ENOTSUP));
         assert!(core.start(wide, 1280, 720, 24).is_ok()); // legacy variable ranges remain usable
         core.stop();
-        assert_eq!(
-            core.start_with_raw_still_and_fps(wide, 1280, 720, 24, None, false, true),
-            Err(libc::ENOTSUP)
-        );
+        assert_eq!(core.start_with_raw_still_and_fps(wide, 1280, 720, 24, None, false, true), Err(libc::ENOTSUP));
         assert_eq!(core.find("3"), Some(3));
         assert!(core.find("9").is_none() && core.find("id:x").is_none() && core.find("").is_none());
         let reader = RingReader::attach(core.ring_fd().unwrap()).unwrap();

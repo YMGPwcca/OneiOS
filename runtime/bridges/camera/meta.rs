@@ -600,10 +600,7 @@ impl CamInfo {
         let route = format!("role={} id_hex={}", self.role.name(), id_hex(&self.id));
         for &(width, height, duration_ns) in &self.modes.video_modes {
             let mut line = format!("oneios-camera-video-mode-v1 {route} ");
-            let _ = write!(
-                line,
-                r#"{{"width":{width},"height":{height},"minFrameDurationNs":{duration_ns}}}"#
-            );
+            let _ = write!(line, r#"{{"width":{width},"height":{height},"minFrameDurationNs":{duration_ns}}}"#);
             lines.push(line);
         }
         for &(min, max) in &self.fps {
@@ -913,8 +910,8 @@ pub(crate) mod tests {
             .i64s(
                 CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS,
                 &[
-                    0x23, 1920, 1080, 33_333_333, 0x23, 1280, 720, 16_666_667,
-                    0x23, 3840, 2160, 0, 0x21, 1920, 1080, 10_000_000,
+                    0x23, 1920, 1080, 33_333_333, 0x23, 1280, 720, 16_666_667, 0x23, 3840, 2160, 0, 0x21, 1920, 1080,
+                    10_000_000,
                 ],
             )
             .i32s(CAM_TAG_AE_AVAILABLE_FPS_RANGES, &[15, 30, 30, 30, 60, 60, 7, 24])
@@ -1191,9 +1188,7 @@ pub(crate) mod tests {
         let mut c = CamInfo::named("rear-camera", "");
         c.role = Role::Wide;
         c.facing = OC_FACING_BACK;
-        c.modes.video_modes = (1..=CAM_MAX_SIZES)
-            .map(|index| (index as i32 * 16, 720, 33_333_333))
-            .collect();
+        c.modes.video_modes = (1..=CAM_MAX_SIZES).map(|index| (index as i32 * 16, 720, 33_333_333)).collect();
         c.fps = vec![(30, 30), (60, 60)];
 
         let stdout_record = c.inventory_line().unwrap();
@@ -1215,15 +1210,10 @@ pub(crate) mod tests {
             durations.extend_from_slice(&[0x21, 1920, 1080, 10_000_000]);
         }
         durations.extend_from_slice(&[0x23, 1920, 1080, 33_333_333, 0x23, 1280, 720, 16_666_667]);
-        let meta = Builder::new()
-            .i64s(CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS, &durations)
-            .finish();
+        let meta = Builder::new().i64s(CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS, &durations).finish();
         let mut camera = CamInfo::default();
         camera.read(&meta[..]);
-        assert_eq!(
-            camera.modes.video_modes,
-            vec![(1920, 1080, 33_333_333), (1280, 720, 16_666_667)],
-        );
+        assert_eq!(camera.modes.video_modes, vec![(1920, 1080, 33_333_333), (1280, 720, 16_666_667)],);
     }
 
     #[test]

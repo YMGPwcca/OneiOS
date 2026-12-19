@@ -27,7 +27,10 @@ use crate::convert::{nv12_to_rgb, png_write};
 use crate::core::Core;
 use crate::link::{Camera, Event};
 use crate::meta::{id_hex, CamInfo, CAM_TAG_SENSOR_PIXEL_MODE, FORMAT_YUV_420_888};
-use crate::proto::{OcFrame, Role, CAM_HELPER_PREVIEW_MAX_HEIGHT, CAM_HELPER_PREVIEW_MAX_WIDTH, OC_FACING_BACK, OC_FACING_FRONT, OC_MAX_CAMERAS};
+use crate::proto::{
+    OcFrame, Role, CAM_HELPER_PREVIEW_MAX_HEIGHT, CAM_HELPER_PREVIEW_MAX_WIDTH, OC_FACING_BACK, OC_FACING_FRONT,
+    OC_MAX_CAMERAS,
+};
 use crate::proto::{OC_MAX_HEIGHT, OC_MAX_WIDTH};
 use crate::ring::RingReader;
 use crate::util::{atof, atoi, now, parse_size, set_verbose, strerror, truncate, verbose};
@@ -384,7 +387,9 @@ fn options(args: &[String]) -> Option<Options> {
                 o.raw = Some(v.to_owned());
                 i += 1;
             }
-            ("list" | "inventory" | "modes" | "probe-video" | "capture", _) if o.command.is_empty() => o.command = a.to_owned(),
+            ("list" | "inventory" | "modes" | "probe-video" | "capture", _) if o.command.is_empty() => {
+                o.command = a.to_owned()
+            }
             ("helper", Some(v)) if o.command.is_empty() => {
                 o.command = a.to_owned();
                 o.helper = Some(v.to_owned());
@@ -492,10 +497,7 @@ fn collect_probe(
             Err(error) => return Err(format!("frame ring read failed: {error:?}")),
         }
         if previous_sequence != 0 && frame.sequence != previous_sequence + 1 {
-            return Err(format!(
-                "missed frames in ring: sequence {} followed {}",
-                previous_sequence, frame.sequence
-            ));
+            return Err(format!("missed frames in ring: sequence {} followed {}", previous_sequence, frame.sequence));
         }
         if frame.width != width as u32 || frame.height != height as u32 {
             return Err(format!("returned {}x{}, requested {width}x{height}", frame.width, frame.height));
@@ -517,14 +519,13 @@ fn valid_probe_samples(timestamps: &[u64], fps: i32) -> bool {
     if !(60..=120).contains(&timestamps.len()) || fps <= 0 {
         return false;
     }
-    let target_interval = (1_000_000_000u64 + fps as u64 - 1) / fps as u64;
+    let target_interval = 1_000_000_000u64.div_ceil(fps as u64);
     let max_interval = target_interval + target_interval / 2;
     if timestamps.windows(2).any(|pair| pair[1] <= pair[0] || pair[1] - pair[0] > max_interval) {
         return false;
     }
     let elapsed = timestamps[timestamps.len() - 1] - timestamps[0];
-    u128::from(timestamps.len() as u64 - 1) * 1_000_000_000u128 * 100
-        >= u128::from(elapsed) * fps as u128 * 95
+    u128::from(timestamps.len() as u64 - 1) * 1_000_000_000u128 * 100 >= u128::from(elapsed) * fps as u128 * 95
 }
 
 fn measured_inventory_line(camera: &CamInfo, width: i32, height: i32, fps: i32, timestamps: &[u64]) -> Option<String> {
@@ -820,7 +821,9 @@ mod tests {
         camera.modes.video_modes = vec![(3840, 2160, 33_333_333)];
         assert!(metadata_contradicts_fps(&camera, 3840, 2160, 60));
         assert!(!metadata_contradicts_fps(&camera, 3840, 2160, 30));
-        let line = measured_inventory_line(&camera, 3840, 2160, 60, &(1..=60).map(|n| n * 16_666_667).collect::<Vec<_>>()).unwrap();
+        let line =
+            measured_inventory_line(&camera, 3840, 2160, 60, &(1..=60).map(|n| n * 16_666_667).collect::<Vec<_>>())
+                .unwrap();
         assert!(line.starts_with("oneios-camera-v1 role=wide "));
         assert!(line.contains(r#"measuredVideoModes=[{"requestedWidth":3840,"requestedHeight":2160,"width":3840,"height":2160,"fps":60,"frameTimestampsNs":["#));
         assert!(line.ends_with(r#""missedFrames":0}]"#));
