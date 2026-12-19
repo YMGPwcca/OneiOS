@@ -1,6 +1,6 @@
 --- a/gpu_display/src/gpu_display_kms.rs
 +++ b/gpu_display/src/gpu_display_kms.rs
-@@ -2,11 +2,14 @@
+@@ -2,20 +2,30 @@
  // Use of this source code is governed by a BSD-style license that can be
  // found in the LICENSE file.
  
@@ -10,16 +10,45 @@
 +//! Direct scanout on Qualcomm SDE panels. The CRTC's private `output_fence` (with
 +//! offset 0) is the read-completion fence: on command-mode panels it signals at
 +//! PP_DONE of the committed frame; on video-mode panels (`...xvidHS`, SM8850) SDE
-+//! signals it only after the next frame update, so commits are pipelined two deep
-+//! and a buffer stays referenced until its own fence signals. Neither page-flip
-+//! events nor connector RETIRE_FENCE carry that completion.
++//! signals it only after the next frame update, so commits are pipelined and a
++//! buffer stays referenced until its own fence signals. Neither page-flip events nor
++//! connector RETIRE_FENCE carry that completion.
++//!
++//! On video-mode panels a FLUSH reply never waits for a vblank: the frame is copied
++//! into a free CPU scanout buffer and queued, and an epoll set over the in-flight
++//! output fences wakes the display event loop to commit the next queued frame. The
++//! virtio-gpu worker keeps processing the guest's GPU submissions while the panel
++//! paces them, and `ONEOS_KMS_QUEUE_DEPTH` (2..4) bounds how many commits may be
++//! outstanding at the CRTC.
  use std::cell::RefCell;
 -use std::collections::BTreeMap;
 +use std::collections::{BTreeMap, VecDeque};
  use std::fs::{File, OpenOptions};
- use std::os::fd::{AsRawFd, FromRawFd};
+-use std::os::fd::{AsRawFd, FromRawFd};
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
  use std::os::unix::net::UnixDatagram;
-@@ -340,47 +343,128 @@
+ use std::path::Path;
+ use std::rc::{Rc, Weak};
+ 
+ use anyhow::{bail, ensure, Context, Result};
+ use base::{
+-    AsRawDescriptor, Event, FromRawDescriptor, RawDescriptor, SafeDescriptor, VolatileSlice,
++    AsRawDescriptor, FromRawDescriptor, RawDescriptor, SafeDescriptor, VolatileSlice,
+ };
+ use sync::Waitable;
+ use vm_control::gpu::DisplayParameters;
+@@ -30,6 +40,10 @@
+ const PLANE: u32 = 0xeeeeeeee;
+ const CRTC: u32 = 0xcccccccc;
+ const CONNECTOR: u32 = 0xc0c0c0c0;
++/// CPU scanout buffers a video-mode main surface rotates through: two in flight at the
++/// CRTC by default plus one being copied and one queued behind it (or four outstanding
++/// when `ONEOS_KMS_QUEUE_DEPTH=4`).
++const VIDEO_CPU_BUFFERS: usize = 4;
+ 
+ // Fixed-width DRM UAPI structures (64-bit Linux/Android). ioctl payloads contain only integers.
+ macro_rules! uapi {
+@@ -340,44 +354,183 @@
  }
  struct CpuBuffer {
      file: File,
@@ -149,9 +178,9 @@
 +    match result {
 +        Ok(()) => base::info!("kms: shot saved to {}", out.display()),
 +        Err(e) => base::warn!("kms: shot: {e}"),
-     }
- }
- 
++    }
++}
++
 +/// One pipelined video-mode commit: its read-completion fence and the framebuffer the
 +/// display keeps reading until that fence signals.
 +struct InFlight {
@@ -176,10 +205,65 @@
 +    Ok(())
 +}
 +
- struct Device {
-     file: Rc<File>,
-     crtc: u32,
-@@ -389,12 +473,19 @@
++/// Non-blocking: true when the sync_file fence has already signaled.
++fn fence_signaled(fence: &SafeDescriptor) -> bool {
++    let mut p = libc::pollfd {
++        fd: fence.as_raw_descriptor(),
++        events: libc::POLLIN,
++        revents: 0,
++    };
++    // SAFETY: p is a valid pollfd; timeout 0 only checks readability.
++    let n = unsafe { libc::poll(&mut p, 1, 0) };
++    if n <= 0 {
++        return false;
++    }
++    if p.revents & libc::POLLIN != 0 {
++        return true;
++    }
++    if p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
++        base::warn!("kms: output fence poll error revents={:#x}", p.revents);
++        return true;
++    }
++    false
++}
++
++fn epoll_create() -> Result<OwnedFd> {
++    // SAFETY: epoll_create1 takes only flags and returns a fresh fd or -1.
++    let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
++    if fd < 0 {
++        return Err(std::io::Error::last_os_error()).context("epoll_create1 failed");
++    }
++    // SAFETY: fd is a new owned descriptor returned by epoll_create1.
++    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
++}
++
++fn epoll_add(epoll: &OwnedFd, fd: RawDescriptor, key: u64) -> std::io::Result<()> {
++    let mut event = libc::epoll_event {
++        events: libc::EPOLLIN as u32,
++        u64: key,
++    };
++    // SAFETY: epoll and fd are valid descriptors for the duration of the call.
++    let rc = unsafe { libc::epoll_ctl(epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event) };
++    if rc == 0 {
++        Ok(())
++    } else {
++        Err(std::io::Error::last_os_error())
++    }
++}
++
++fn epoll_del(epoll: &OwnedFd, fd: RawDescriptor) {
++    // SAFETY: EPOLL_CTL_DEL with a null event is accepted on this kernel; errors are ignored.
++    unsafe {
++        libc::epoll_ctl(
++            epoll.as_raw_fd(),
++            libc::EPOLL_CTL_DEL,
++            fd,
++            std::ptr::null_mut(),
++        );
+     }
+ }
+ 
+@@ -389,12 +542,30 @@
      planes: Vec<Plane>,
      old_planes: Vec<Plane>,
      split: bool,
@@ -193,13 +277,24 @@
      gems: BTreeMap<u32, Weak<Gem>>,
      current: Option<Rc<Buffer>>,
      pending: Option<SafeDescriptor>,
-+    /// Video mode: commits in flight in submission order (at most two), each with the buffer
-+    /// its fence still protects from reuse or release.
++    /// Video mode: commits in flight in submission order, each with the buffer its fence
++    /// still protects from reuse or release.
 +    in_flight: VecDeque<InFlight>,
++    /// Video mode: copied frames waiting for an in-flight slot at the CRTC, oldest first.
++    queued: VecDeque<Rc<Buffer>>,
++    /// Epoll set over the in-flight fences and the dim socket; the display event loop wakes
++    /// on it and commits queued frames as slots open.
++    wake: Rc<OwnedFd>,
++    next_wake_key: u64,
++    /// Video mode: how many commits may be outstanding before a frame waits in `queued`.
++    max_in_flight: usize,
++    /// Backpressure when all CPU scanout buffers are still queued or in flight.
++    backpressure_waits: u64,
++    backpressure_us: u128,
      cursor: Option<Rc<Buffer>>,
      cursor_xy: (i32, i32),
      cursor_visible: bool,
-@@ -402,6 +493,8 @@
+@@ -402,10 +573,17 @@
      cursor_surface: bool,
      gpu_frames: u64,
      cpu_frames: u64,
@@ -208,7 +303,17 @@
      dim_alpha: u32,
  }
  impl Device {
-@@ -474,12 +567,13 @@
+-    fn open(path: &Path, split: bool) -> Result<Self> {
++    fn open(path: &Path, split: bool, wake: Rc<OwnedFd>) -> Result<Self> {
++        let max_in_flight = std::env::var("ONEOS_KMS_QUEUE_DEPTH")
++            .ok()
++            .and_then(|value| value.trim().parse::<usize>().ok())
++            .map(|value| value.clamp(2, VIDEO_CPU_BUFFERS))
++            .unwrap_or(2);
+         let file = Rc::new(OpenOptions::new().read(true).write(true).open(path)?);
+         ioctl(
+             &file,
+@@ -474,12 +652,13 @@
          ioctl(&file, 0xa1, &mut info)?;
          let mode_name = text(&info.mode.name);
          base::info!("kms: CRTC {} valid={} mode='{}'", crtc, info.valid, mode_name);
@@ -225,7 +330,7 @@
          let width = info.mode.hdisplay as u32;
          let height = info.mode.vdisplay as u32;
          ensure!(
-@@ -536,12 +630,14 @@
+@@ -536,14 +715,16 @@
              "not enough compatible scanout planes"
          );
          base::info!(
@@ -240,9 +345,12 @@
 +            planes.iter().map(|p| p.id).collect::<Vec<_>>(),
 +            if video { "next-frame pipelined output" } else { "PP_DONE" }
          );
-         Ok(Self {
+-        Ok(Self {
++        let device = Self {
              file,
-@@ -551,12 +647,14 @@
+             crtc,
+             width,
+@@ -551,12 +732,20 @@
              planes,
              old_planes,
              split,
@@ -254,18 +362,35 @@
              current: None,
              pending: None,
 +            in_flight: VecDeque::new(),
++            queued: VecDeque::new(),
++            wake,
++            next_wake_key: 1,
++            max_in_flight,
++            backpressure_waits: 0,
++            backpressure_us: 0,
              cursor: None,
              cursor_xy: (0, 0),
              cursor_visible: false,
-@@ -564,6 +662,7 @@
+@@ -564,8 +753,17 @@
              cursor_surface: false,
              gpu_frames: 0,
              cpu_frames: 0,
 +            cpu_report_at: None,
              dim_alpha: 65535,
-         })
+-        })
++        };
++        if video {
++            base::info!(
++                "kms: video-mode commit queue depth {} (ONEOS_KMS_QUEUE_DEPTH, {} CPU buffers)",
++                device.max_in_flight,
++                VIDEO_CPU_BUFFERS
++            );
++        }
++        Ok(device)
      }
-@@ -649,33 +748,74 @@
+     fn import(
+         &mut self,
+@@ -649,33 +847,208 @@
          );
          let file = unsafe { File::from_raw_fd(alloc.fd as i32) };
          let buffer = self.import(file.as_raw_fd(), width, height, width * 4, 0, fourcc)?;
@@ -312,50 +437,184 @@
          Ok(())
      }
 -    fn present(&mut self, buffer: Rc<Buffer>) -> Result<SafeDescriptor> {
-+    /// Video mode: waits for and retires the oldest in-flight commit once two are queued, so the
-+    /// next commit has room. Its fence signals on the frame update of the commit behind it.
-+    fn retire_oldest(&mut self) -> Result<()> {
-+        if self.video {
-+            while self.in_flight.len() >= 2 {
-+                let front = &self.in_flight.front().unwrap().fence;
-+                wait_output_fence(front)?;
-+                self.in_flight.pop_front();
++    /// Removes every in-flight commit whose output fence already signaled, and its fence from
++    /// the wake epoll set. Never blocks.
++    fn prune_in_flight(&mut self) {
++        let mut i = 0;
++        while i < self.in_flight.len() {
++            if fence_signaled(&self.in_flight[i].fence) {
++                let entry = self.in_flight.remove(i).expect("index within len");
++                epoll_del(&self.wake, entry.fence.as_raw_descriptor());
++            } else {
++                i += 1;
 +            }
 +        }
++    }
++    fn record_in_flight(&mut self, buffer: Rc<Buffer>, fence: SafeDescriptor) {
++        let key = self.next_wake_key;
++        self.next_wake_key = self.next_wake_key.wrapping_add(1).max(1);
++        if let Err(e) = epoll_add(&self.wake, fence.as_raw_descriptor(), key) {
++            base::warn!("kms: epoll add output fence failed: {e}");
++        }
++        self.in_flight.push_back(InFlight { fence, buffer });
++    }
++    /// Video mode: commits queued frames while fewer than `max_in_flight` commits are
++    /// outstanding. Never waits for a fence; fence completion wakes DisplayT::flush, which calls
++    /// this again.
++    fn pump_commits(&mut self) {
++        self.prune_in_flight();
++        while self.in_flight.len() < self.max_in_flight {
++            let Some(buffer) = self.queued.pop_front() else {
++                break;
++            };
++            match self.commit_buffer(buffer.clone()) {
++                Ok(fence) => self.record_in_flight(buffer, fence),
++                Err(e) => base::error!("kms: queued commit failed: {e:#}"),
++            }
++        }
++    }
++    fn wait_oldest(&mut self) -> Result<()> {
++        let Some(front) = self.in_flight.front() else {
++            return Ok(());
++        };
++        wait_output_fence(&front.fence)?;
++        let entry = self.in_flight.pop_front().expect("front exists");
++        epoll_del(&self.wake, entry.fence.as_raw_descriptor());
 +        Ok(())
 +    }
-+    /// Video mode: retires in-flight commits, oldest first, until `buffer` is no longer scanned.
++    /// Commits every queued CPU frame, waiting for slots when needed (imported-buffer path and
++    /// teardown).
++    fn drain_queue(&mut self) -> Result<()> {
++        loop {
++            self.pump_commits();
++            if self.queued.is_empty() {
++                return Ok(());
++            }
++            self.wait_oldest()?;
++        }
++    }
++    /// Video mode: waits for the oldest commit if the CRTC already has `max_in_flight` commits.
++    fn retire_for_slot(&mut self) -> Result<()> {
++        loop {
++            self.prune_in_flight();
++            if self.in_flight.len() < self.max_in_flight {
++                return Ok(());
++            }
++            self.wait_oldest()?;
++        }
++    }
++    /// Video mode: waits until `buffer` is neither queued nor held by an in-flight commit.
 +    fn wait_buffer(&mut self, buffer: &Rc<Buffer>) -> Result<()> {
-+        while self
-+            .in_flight
-+            .iter()
-+            .any(|entry| Rc::ptr_eq(&entry.buffer, buffer))
-+        {
-+            let front = &self.in_flight.front().unwrap().fence;
-+            wait_output_fence(front)?;
-+            self.in_flight.pop_front();
++        let begin = std::time::Instant::now();
++        let mut waited = false;
++        loop {
++            self.pump_commits();
++            let in_flight = self
++                .in_flight
++                .iter()
++                .any(|entry| Rc::ptr_eq(&entry.buffer, buffer));
++            let queued = self
++                .queued
++                .iter()
++                .any(|queued| Rc::ptr_eq(queued, buffer));
++            if !in_flight && !queued {
++                break;
++            }
++            if !self.in_flight.is_empty() {
++                waited = true;
++                self.wait_oldest()?;
++            } else if queued {
++                // A slot is free, so pump_commits moves the queued frame into flight (or drops
++                // it when its commit fails); either way the next pass re-checks both sets.
++                self.pump_commits();
++            }
++        }
++        if waited {
++            self.backpressure_waits += 1;
++            self.backpressure_us += begin.elapsed().as_micros();
 +        }
 +        Ok(())
 +    }
-+    /// Waits for every submitted commit's fence (cursor uploads and teardown).
++    /// Waits for every submitted commit's fence and for any queued frames to be committed
++    /// (cursor uploads and teardown).
 +    fn wait_all(&mut self) -> Result<()> {
          self.wait()?;
-+        while let Some(front) = self.in_flight.front() {
-+            wait_output_fence(&front.fence)?;
-+            self.in_flight.pop_front();
++        loop {
++            self.pump_commits();
++            if self.in_flight.is_empty() {
++                if self.queued.is_empty() {
++                    break;
++                }
++                // A queue left with no commit in flight means every commit attempt failed;
++                // drop them rather than spin.
++                self.queued.clear();
++                break;
++            }
++            self.wait_oldest()?;
 +        }
 +        Ok(())
 +    }
-+    fn present(&mut self, buffer: Rc<Buffer>) -> Result<SafeDescriptor> {
++    /// Applies a changed dim alpha without rewinding the picture: queued frames pick the
++    /// current alpha up when they commit; otherwise the latest frame is re-committed.
++    fn requeue_for_dim(&mut self) {
++        if !self.video {
++            if let Some(current) = self.current.clone() {
++                if let Err(e) = self.present(current) {
++                    base::warn!("kms: hardware dim commit failed: {e:#}");
++                }
++            }
++            return;
++        }
++        if self.queued.is_empty() {
++            if let Some(latest) = self
++                .in_flight
++                .back()
++                .map(|entry| entry.buffer.clone())
++                .or_else(|| self.current.clone())
++            {
++                self.queued.push_back(latest);
++            }
++        }
++        self.pump_commits();
++    }
++    fn service_wake(&mut self) {
++        self.pump_commits();
++    }
++    /// Video mode CPU path: queue the copied frame and commit as far as the CRTC allows.
++    /// Returns at once when slots are full; the fence wake commits the rest.
++    fn present_cpu(&mut self, buffer: Rc<Buffer>) -> Result<()> {
 +        if self.video {
-+            self.retire_oldest()?;
++            self.queued.push_back(buffer);
++            self.pump_commits();
++            Ok(())
 +        } else {
 +            self.wait()?;
++            let fence = self.commit_buffer(buffer)?;
++            self.pending = Some(fence.try_clone()?);
++            Ok(())
 +        }
++    }
++    /// Presented imported dmabuf (zero-copy GPU path) or a synchronous commit: returns the
++    /// frame's output fence, keeping the commit within `max_in_flight`.
++    fn present(&mut self, buffer: Rc<Buffer>) -> Result<SafeDescriptor> {
++        if self.video {
++            self.drain_queue()?;
++            self.retire_for_slot()?;
++            let fence = self.commit_buffer(buffer.clone())?;
++            self.record_in_flight(buffer, fence.try_clone()?);
++            Ok(fence)
++        } else {
++            self.wait()?;
++            let fence = self.commit_buffer(buffer)?;
++            self.pending = Some(fence.try_clone()?);
++            Ok(fence)
++        }
++    }
++    fn commit_buffer(&mut self, buffer: Rc<Buffer>) -> Result<SafeDescriptor> {
          let count = if self.split { 2 } else { 1 };
          ensure!(
              self.planes[..count]
-@@ -763,7 +903,8 @@
+@@ -763,7 +1136,8 @@
              self.output_fence,
              (&mut output as *mut u64) as u64,
          );
@@ -365,27 +624,29 @@
          let fence = if output <= i32::MAX as u64 {
              // SAFETY: successful property handling returned a newly owned sync_file fd.
              Some(unsafe { SafeDescriptor::from_raw_descriptor(output as i32) })
-@@ -771,10 +912,17 @@
-             None
-         };
+@@ -773,9 +1147,7 @@
          result?;
--        self.current = Some(buffer);
-+        self.current = Some(buffer.clone());
+         self.current = Some(buffer);
          self.old_planes.clear();
-         let fence = fence.context("SDE did not return an output fence")?;
+-        let fence = fence.context("SDE did not return an output fence")?;
 -        self.pending = Some(fence.try_clone()?);
-+        if self.video {
-+            self.in_flight.push_back(InFlight {
-+                fence: fence.try_clone()?,
-+                buffer,
-+            });
-+        } else {
-+            self.pending = Some(fence.try_clone()?);
-+        }
-         Ok(fence)
+-        Ok(fence)
++        fence.context("SDE did not return an output fence")
      }
  }
-@@ -796,6 +944,8 @@
+ impl Drop for Device {
+@@ -785,7 +1157,9 @@
+             self.gpu_frames,
+             self.cpu_frames
+         );
+-        let _ = self.wait();
++        // Teardown shows nothing new: only drain commits already handed to the CRTC.
++        self.queued.clear();
++        let _ = self.wait_all();
+         let mut req = Request::default();
+         for p in self.planes.iter().chain(self.old_planes.iter()) {
+             p.off(&mut req);
+@@ -796,6 +1170,8 @@
          self.current = None;
          self.cursor = None;
          self.imports.clear();
@@ -394,7 +655,7 @@
          let _ = master(&self.file, false);
      }
  }
-@@ -806,54 +956,100 @@
+@@ -806,54 +1182,111 @@
      width: u32,
      height: u32,
      fourcc: u32,
@@ -417,7 +678,7 @@
 -                    Ok(b) => Some(b),
 +        if self.cpus.is_empty() {
 +            let count = if !self.cursor && self.device.borrow().video {
-+                4
++                VIDEO_CPU_BUFFERS
 +            } else {
 +                1
 +            };
@@ -437,6 +698,21 @@
 +                }
 +            }
 +            self.cpu_index = 0;
++        }
++        if !self.cursor {
++            // The frame is copied straight into this mapped dma-buf: make sure its previous
++            // commit has finished before handing the mapping out.
++            let buffer = self.cpus.get(self.cpu_index)?.buffer.clone();
++            let mut dev = self.device.borrow_mut();
++            let wait = if dev.video {
++                dev.wait_buffer(&buffer)
++            } else {
++                dev.wait()
++            };
++            if let Err(e) = wait {
++                base::error!("kms: CPU buffer wait: {e:#}");
++                return None;
++            }
 +        }
 +        let stride = self.width * 4;
 +        let fourcc = self.fourcc;
@@ -479,16 +755,9 @@
                  dev.cursor = Some(cpu.buffer.clone());
                  dev.cursor_visible = true;
              } else {
-+                if dev.video {
-+                    // Do not overwrite a dmabuf the display may still be reading; retire its
-+                    // fence (and anything older) first. With four buffers that fence belongs to
-+                    // commits several frames back, whose frame updates have long happened.
-+                    dev.wait_buffer(&cpu.buffer)?;
-+                } else {
-+                    dev.wait()?;
-+                }
+-                let _ = dev.present(cpu.buffer.clone())?;
 +                maybe_save_shot(cpu.bytes(), self.width as usize, self.height as usize, self.fourcc);
-                 let _ = dev.present(cpu.buffer.clone())?;
++                dev.present_cpu(cpu.buffer.clone())?;
                  dev.cpu_frames += 1;
                  if dev.cpu_frames == 1 {
                      base::info!("kms: first CPU scanout frame");
@@ -498,11 +767,15 @@
 +                    if let Some(prev) = dev.cpu_report_at {
 +                        let us = now.duration_since(prev).as_micros().max(1);
 +                        base::info!(
-+                            "kms: CPU scanout {} frames, {} ms for the last 240 ({} fps), {} commit(s) in flight",
++                            "kms: CPU scanout {} frames, {} ms for the last 240 ({} fps), {} queued, {} in flight (max {}), backpressure {} waits {} ms",
 +                            dev.cpu_frames,
 +                            us / 1000,
 +                            (240u128 * 1_000_000) / us,
-+                            dev.in_flight.len()
++                            dev.queued.len(),
++                            dev.in_flight.len(),
++                            dev.max_in_flight,
++                            dev.backpressure_waits,
++                            dev.backpressure_us / 1000
 +                        );
 +                    }
 +                    dev.cpu_report_at = Some(now);
@@ -513,7 +786,7 @@
              }
              Ok(())
          })();
-@@ -877,8 +1073,8 @@
+@@ -877,8 +1310,8 @@
          self.completion = Some(dev.present(buffer)?);
          dev.gpu_frames += 1;
          if dev.gpu_frames == 1 {
@@ -524,7 +797,100 @@
          Ok(Waitable::signaled())
      }
      fn take_flip_completion_fence(&mut self) -> Option<SafeDescriptor> {
-@@ -1058,7 +1254,8 @@
+@@ -946,13 +1379,16 @@
+ 
+ pub struct DisplayKms {
+     device: Rc<RefCell<Device>>,
+-    event: Event,
++    wake: Rc<OwnedFd>,
+     dim_sock: Option<UnixDatagram>,
+     dim_sock_path: Option<std::path::PathBuf>,
+     _msm_prime: Option<MsmPrime>,
+ }
+ impl DisplayKms {
+     pub fn new(path: &Path, split: bool) -> GpuDisplayResult<Self> {
++        let wake = Rc::new(epoll_create().map_err(|e| {
++            GpuDisplayError::Listen(format!("KMS epoll: {e:#}"))
++        })?);
+         let (dim_sock, dim_sock_path) = match std::env::var_os("ONEOS_KMS_DIM_SOCK") {
+             Some(p) if !p.is_empty() => {
+                 let pb = std::path::PathBuf::from(p);
+@@ -975,11 +1411,16 @@
+             }
+             _ => (None, None),
+         };
++        if let Some(sock) = &dim_sock {
++            if let Err(e) = epoll_add(&wake, sock.as_raw_fd(), 0) {
++                base::warn!("kms: dim sock epoll add failed: {e}");
++            }
++        }
+         Ok(Self {
+-            device: Rc::new(RefCell::new(Device::open(path, split).map_err(|e| {
++            device: Rc::new(RefCell::new(Device::open(path, split, wake.clone()).map_err(|e| {
+                 GpuDisplayError::Listen(format!("KMS {}: {e:#}", path.display()))
+             })?)),
+-            event: Event::new()?,
++            wake,
+             dim_sock,
+             dim_sock_path,
+             _msm_prime: MsmPrime::enable(),
+@@ -995,39 +1436,30 @@
+ }
+ impl AsRawDescriptor for DisplayKms {
+     fn as_raw_descriptor(&self) -> RawDescriptor {
+-        if let Some(sock) = &self.dim_sock {
+-            sock.as_raw_fd()
+-        } else {
+-            self.event.as_raw_descriptor()
+-        }
++        self.wake.as_raw_fd()
+     }
+ }
+ impl SysDisplayT for DisplayKms {}
+ impl DisplayT for DisplayKms {
+     fn flush(&self) {
+-        let Some(sock) = &self.dim_sock else {
+-            return;
+-        };
+-        let mut latest = None;
+-        let mut buf = [0u8; 4];
+-        while let Ok(n) = sock.recv(&mut buf) {
+-            if n == 4 {
+-                latest = Some(u32::from_le_bytes(buf).min(65535));
+-            }
+-        }
+-        let Some(alpha) = latest else {
+-            return;
+-        };
+         let mut dev = self.device.borrow_mut();
+-        if dev.dim_alpha == alpha {
+-            return;
+-        }
+-        dev.dim_alpha = alpha;
+-        if let Some(current) = dev.current.clone() {
+-            if let Err(e) = dev.present(current) {
+-                base::warn!("kms: hardware dim commit alpha={alpha} failed: {e:#}");
++        if let Some(sock) = &self.dim_sock {
++            let mut latest = None;
++            let mut buf = [0u8; 4];
++            while let Ok(n) = sock.recv(&mut buf) {
++                if n == 4 {
++                    latest = Some(u32::from_le_bytes(buf).min(65535));
++                }
++            }
++            if let Some(alpha) = latest {
++                if dev.dim_alpha != alpha {
++                    dev.dim_alpha = alpha;
++                    dev.requeue_for_dim();
++                }
+             }
+         }
++        // Fence completion wakes the worker through this epoll set: commit queued frames.
++        dev.service_wake();
+     }
+     fn create_surface(
+         &mut self,
+@@ -1058,7 +1490,8 @@
              width,
              height,
              fourcc: DRM_FORMAT_ARGB8888,
