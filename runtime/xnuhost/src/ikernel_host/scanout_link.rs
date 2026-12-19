@@ -3010,4 +3010,92 @@ mod tests {
 
         rx.stop();
     }
+
+    #[test]
+    fn blank_wait_commits_the_first_wake_frame_without_another_event() {
+        let sock = format!("@oneios-scanout-test-blank-fallback-{}", std::process::id());
+        let (backend, state) = FakeBackend::with_self_release(120_000, true);
+        let owner = Arc::new(AtomicBool::new(false));
+        let restore_fence = unsignaled_fd();
+        state.0.lock().unwrap().restore_fences_to_signal.push(restore_fence);
+
+        let mut rx = ScanoutReceiver::start_with_backend_owner(&sock, backend, owner.clone()).unwrap();
+        let client = connect_seqpacket(&sock).unwrap();
+
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_HELLO, version: PROTOCOL_VERSION, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let (ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((ready.magic, ready.flags), (MAGIC_READY, FLAG_SHOWING));
+
+        let dmabuf = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_BUFFER,
+                version: PROTOCOL_VERSION,
+                buffer: 5,
+                width: 1440,
+                height: 3120,
+                stride: 5888,
+                fourcc: 0x3432_4241,
+                ..Default::default()
+            },
+            Some(dmabuf.as_raw_fd()),
+        )
+        .unwrap();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 5, seq: 1, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        {
+            let s = state.0.lock().unwrap();
+            let (guard, _) = state.1.wait_timeout_while(s, Duration::from_secs(2), |st| st.flipped.is_empty()).unwrap();
+            assert_eq!(guard.flipped.len(), 1);
+        }
+
+        // Blank keeps the unsignaled restore fence as the blank/retire boundary.
+        rx.set_showing(false);
+        let (rel1, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel1.magic, rel1.seq), (MAGIC_RELEASED, 1));
+        let (off_ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((off_ready.magic, off_ready.flags), (MAGIC_READY, 0));
+
+        rx.set_showing(true);
+        let (on_ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((on_ready.magic, on_ready.flags), (MAGIC_READY, FLAG_SHOWING));
+
+        // One post-wake frame; the fence stays unsignaled and no further socket traffic arrives.
+        let acq = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_FRAME,
+                version: PROTOCOL_VERSION,
+                buffer: 5,
+                seq: 2,
+                flags: FLAG_ACQUIRE_FENCE,
+                ..Default::default()
+            },
+            Some(acq.as_raw_fd()),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(state.0.lock().unwrap().flipped.len(), 1, "the frame waits for the blank boundary first");
+
+        // No fence signal and no socket event: the deadline alone commits it.
+        {
+            let s = state.0.lock().unwrap();
+            let (guard, _) = state.1.wait_timeout_while(s, Duration::from_secs(2), |st| st.flipped.len() < 2).unwrap();
+            assert_eq!(guard.flipped.len(), 2);
+            assert!(guard.flipped[1].1);
+        }
+
+        rx.stop();
+    }
 }
