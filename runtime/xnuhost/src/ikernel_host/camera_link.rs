@@ -30,9 +30,11 @@ use onecamera::meta::{CAM_STILL_MAX_HEIGHT, CAM_STILL_MAX_WIDTH};
 use onecamera::msg::{CameraControl, ControlState, ManualFocus, MeteringRegion};
 use onecamera::proto::{
     OcCamera, OcFrame, CAM_HELPER_PREVIEW_BYTES_MAX, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_RAW16, OC_FRAME_BYTES_MAX,
-    OC_MAX_HEIGHT, OC_MAX_WIDTH, OC_RAW_HEADER_BYTES, OC_RAW_STILL_BYTES_MAX, OC_ROLE_FRONT, OC_ROLE_TELE3,
-    OC_ROLE_TELE5, OC_ROLE_ULTRAWIDE, OC_ROLE_WIDE,
+    OC_RAW_HEADER_BYTES, OC_RAW_STILL_BYTES_MAX, OC_ROLE_FRONT, OC_ROLE_TELE3, OC_ROLE_TELE5, OC_ROLE_ULTRAWIDE,
+    OC_ROLE_WIDE,
 };
+#[cfg(test)]
+use onecamera::proto::{OC_MAX_HEIGHT, OC_MAX_WIDTH};
 use onecamera::ring::ReadError;
 use xh_core::{loge, logi};
 
@@ -1447,6 +1449,7 @@ fn camera_still_request(is_s26: bool, role: u32, cameras: &[OcCamera]) -> Option
     select_still_size_for_role(role, cameras)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn restart_preview_for_options(
     camera: &Camera,
     role: u32,
@@ -1485,6 +1488,7 @@ struct PendingStreamStart<'a> {
     header_mode: &'a mut Option<(u32, u32, u32)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn restart_before_header(
     camera: &Camera,
     notify: &StreamNotify,
@@ -2604,6 +2608,7 @@ mod tests {
         spawn_inproc_helper_opts(hang_on_start, |_| true, spawns, live, joins, controls_log, torch_log, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_inproc_helper_opts(
         hang_on_start: bool,
         allow_still: fn(u32) -> bool,
