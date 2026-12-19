@@ -48,6 +48,14 @@ pub const FLAG_SHOWING: u32 = 1 << 0;
 /// `RELEASED` flag bit 0: one release sync_file fd is attached.
 pub const FLAG_RELEASE_FENCE: u32 = 1 << 0;
 
+/// Bound on waiting for the restore/blank KMS fence at wake before committing the waiting frame anyway.
+const BLANK_FENCE_WAIT_MS: i32 = 100;
+
+/// True when an unsignaled blank/restore fence has blocked the first frame for the whole wait.
+fn blank_wait_expired(start: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    start.is_some_and(|t| now.duration_since(t) >= std::time::Duration::from_millis(BLANK_FENCE_WAIT_MS as u64))
+}
+
 /// One 64-byte wire packet (all fields little-endian).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Packet {
@@ -1442,6 +1450,9 @@ fn receiver_main(
 ) {
     boost_scanout_thread();
     let mut conn: Option<Connection> = None;
+    // When the blank/restore fence started blocking the first post-wake frame. A monotonic deadline
+    // keeps recurring socket events from resetting the wait (poll's timeout alone would be reset).
+    let mut blank_wait_start: Option<std::time::Instant> = None;
 
     loop {
         // If a blank/retire boundary finished since the previous iteration, clear it and commit any waiting frame.
@@ -1498,6 +1509,7 @@ fn receiver_main(
             }
             if c.pending.is_some() {
                 if let Some(bf) = c.blank_fence.as_ref() {
+                    blank_wait_start.get_or_insert_with(std::time::Instant::now);
                     blank_fence_slot = Some(nfds);
                     fds[nfds] = libc::pollfd { fd: bf.as_raw_fd(), events: libc::POLLIN, revents: 0 };
                     nfds += 1;
@@ -1616,6 +1628,41 @@ fn receiver_main(
             }
         }
 
+        if blank_fence_slot.is_none() {
+            blank_wait_start = None;
+        }
+        // A blank/restore fence that never signals must not hold the first post-wake frame forever.
+        if blank_fence_slot.is_some() && blank_wait_expired(blank_wait_start, std::time::Instant::now()) {
+            let mut drop_conn = None;
+            if let Some(c) = conn.as_mut() {
+                if c.pending.is_some()
+                    && !c.waiting_busy
+                    && c.blank_fence.as_ref().is_some_and(|f| !backend.fence_completed(f.as_raw_fd()))
+                {
+                    logi!(
+                        "ikernel: scanout: blank boundary fence still unsignaled after {} ms; retrying with the waiting frame",
+                        BLANK_FENCE_WAIT_MS
+                    );
+                    c.blank_fence = None;
+                    blank_wait_start = None;
+                    c.reap_retiring(&mut *backend);
+                    let show = showing_flag.load(Ordering::Acquire) && backend.showing();
+                    if show {
+                        if let Err(e) = c.try_commit_pending(&mut *backend, show, &mut ready) {
+                            drop_conn = Some(format!("commit after blank timeout failed: {e}"));
+                        }
+                    }
+                }
+            }
+            if let Some(why) = drop_conn {
+                logi!("ikernel: scanout: connection ended ({})", why);
+                if let Some(old) = conn.take() {
+                    old.teardown(&mut *backend, false);
+                }
+                continue;
+            }
+        }
+
         // Out-fence signaled (or fallback timeout elapsed) while a pending frame waited after EBUSY.
         let (retry_busy, fence_ready) = match fence_slot {
             Some(idx) => {
@@ -1677,6 +1724,16 @@ mod tests {
     }
     use std::sync::{Condvar, Mutex};
     use std::time::Duration;
+
+    #[test]
+    fn blank_wait_expires_on_a_monotonic_deadline() {
+        let now = std::time::Instant::now();
+        assert!(!blank_wait_expired(None, now));
+        assert!(!blank_wait_expired(Some(now), now));
+        let waited = Duration::from_millis(BLANK_FENCE_WAIT_MS as u64);
+        assert!(blank_wait_expired(Some(now - waited), now));
+        assert!(!blank_wait_expired(Some(now - waited / 2), now));
+    }
 
     fn dummy_fd() -> OwnedFd {
         // An eventfd acts as a valid kernel fd for SCM_RIGHTS and poll(POLLIN) tests.
