@@ -201,7 +201,6 @@ pub struct Bridge {
     audio: Arc<Mutex<Option<AudioHelper>>>,
     mic: Mutex<Option<MicLink>>,
     haptic: Mutex<Option<HapticServer>>,
-    mic: Mutex<Option<MicLink>>,
     camera: Mutex<Option<CameraServer>>,
     scanout: Mutex<Option<ScanoutReceiver>>,
     torch: Arc<Mutex<Option<TorchHandle>>>,
@@ -308,7 +307,6 @@ impl Bridge {
             audio: Arc::new(Mutex::new(None)),
             mic: Mutex::new(None),
             haptic: Mutex::new(None),
-            mic: Mutex::new(None),
             camera: Mutex::new(None),
             scanout: Mutex::new(None),
             torch: Arc::new(Mutex::new(None)),
@@ -335,12 +333,13 @@ impl Bridge {
     /// scanout listener (`@oneios-scanout`, bound before the GPU host starts), and the watch on the scratch folder.
     /// Before ikernel and the GPU host start, so their sockets are not missed.
     pub fn start_devices(&self) {
-        if !self.paths.root_parent.is_empty() && !self.paths.bin.is_empty() {
+        if !self.paths.mic_dir.is_empty() {
+            // Its own helper process: the speaker's never waits on the microphone's reads, nor the other way round.
             let helper = format!("{}/oneios-audio", self.paths.bin);
-            match MicLink::start(&self.paths.root_parent, &helper, self.audio.clone()) {
-                Ok(mic) => *self.mic.lock().unwrap_or_else(|e| e.into_inner()) = Some(mic),
-                Err(e) => loge!("ikernel: microphone bridge unavailable: {}", e),
-            }
+            let open: mic_link::OpenBackend =
+                Box::new(move || AudioHelper::spawn(&helper).map(|h| Arc::new(h) as Arc<dyn AudioBackend>));
+            *self.mic.lock().unwrap_or_else(|e| e.into_inner()) =
+                MicLink::start(self.paths.mic_dir.clone().into(), self.paths.mic_headroom_db, open);
         }
         if !self.paths.scratch.is_empty() {
             let root_parent = (!self.paths.root_parent.is_empty()).then_some(self.paths.root_parent.as_str());

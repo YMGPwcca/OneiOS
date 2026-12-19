@@ -5351,8 +5351,9 @@ int main(void) {
             .split_once("static int oneios_sync_group_copy_impl(CFTypeRef o, CFStringRef k, CFAllocatorRef a, CFTypeRef *out) {")
             .unwrap()
             .1;
-        let (copy, set) =
-            group.split_once("static int oneios_sync_group_set_impl(CFTypeRef o, CFStringRef k, CFTypeRef v) {").unwrap();
+        let (copy, set) = group
+            .split_once("static int oneios_sync_group_set_impl(CFTypeRef o, CFStringRef k, CFTypeRef v) {")
+            .unwrap();
         let (supported, reads) = copy.split_once("} else if").unwrap();
         assert!(supported.contains("@\"Extrinsics\": ro"));
         let extrinsics = reads.split_once("CFSTR(\"Extrinsics\")").unwrap().1.split_once("} else").unwrap().0;
