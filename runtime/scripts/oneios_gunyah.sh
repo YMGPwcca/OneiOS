@@ -789,6 +789,16 @@ if lsmod | grep -q udmabuf; then
 else
     insmod "${GUNYAH_LIB}/mods/udmabuf-gki-${GKI}.ko"
 fi
+# Module state next to the session log: the udmabuf mode and msm_prime decide whether the display can import
+# guest-pool scanout buffers directly (pool-scanout udmabuf import engaged) or must CPU-copy every frame.
+UDMABUF_MOD="$(lsmod 2>/dev/null | awk '/^udmabuf/{print $1; exit}')"
+echo "    Host modules: $(lsmod 2>/dev/null | awk '/^(gunyah_host_share|gh_unmovable|udmabuf)/{printf "%s ", $1}')"
+if [ -n "${UDMABUF_MOD}" ]; then
+    for _p in mode msm_prime; do
+        echo "    ${UDMABUF_MOD}.${_p}=$(cat "/sys/module/${UDMABUF_MOD}/parameters/${_p}" 2>/dev/null)"
+    done
+fi
+unset UDMABUF_MOD _p
 
 echo "==> Waking the display & acquiring wake_lock BEFORE stopping One UI..."
 echo "crosvm_kms" > /sys/power/wake_lock 2>/dev/null || true
