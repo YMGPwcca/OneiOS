@@ -247,7 +247,7 @@
 -                    Ok(b) => Some(b),
 +        if self.cpus.is_empty() {
 +            let count = if !self.cursor && self.device.borrow().video {
-+                2
++                4
 +            } else {
 +                1
 +            };
