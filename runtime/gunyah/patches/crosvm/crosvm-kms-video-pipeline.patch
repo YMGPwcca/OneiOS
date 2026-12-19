@@ -173,7 +173,7 @@
 -        );
 +        f.flush()?;
 +        std::fs::rename(&tmp, &out)?;
-         Ok(())
++        Ok(())
 +    })();
 +    match result {
 +        Ok(()) => base::info!("kms: shot saved to {}", out.display()),
@@ -245,7 +245,7 @@
 +    // SAFETY: epoll and fd are valid descriptors for the duration of the call.
 +    let rc = unsafe { libc::epoll_ctl(epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event) };
 +    if rc == 0 {
-+        Ok(())
+         Ok(())
 +    } else {
 +        Err(std::io::Error::last_os_error())
 +    }
@@ -390,7 +390,7 @@
      }
      fn import(
          &mut self,
-@@ -649,33 +847,208 @@
+@@ -649,33 +847,215 @@
          );
          let file = unsafe { File::from_raw_fd(alloc.fd as i32) };
          let buffer = self.import(file.as_raw_fd(), width, height, width * 4, 0, fourcc)?;
@@ -535,18 +535,25 @@
 +        }
 +        Ok(())
 +    }
-+    /// Waits for every submitted commit's fence and for any queued frames to be committed
-+    /// (cursor uploads and teardown).
++    /// Waits for the submitted commits whose fences another commit can trigger, and for any
++    /// queued frames to be committed (cursor uploads and teardown). In video mode the newest
++    /// commit's fence only signals after the next commit's frame update; with nothing behind it,
++    /// leave that one commit in flight rather than poll it to its timeout.
 +    fn wait_all(&mut self) -> Result<()> {
          self.wait()?;
 +        loop {
 +            self.pump_commits();
-+            if self.in_flight.is_empty() {
-+                if self.queued.is_empty() {
++            if self.queued.is_empty() {
++                let wait = if self.video {
++                    self.in_flight.len().saturating_sub(1)
++                } else {
++                    self.in_flight.len()
++                };
++                if wait == 0 {
 +                    break;
 +                }
-+                // A queue left with no commit in flight means every commit attempt failed;
-+                // drop them rather than spin.
++            } else if self.in_flight.is_empty() {
++                // Every queued commit failed and pump_commits drained the queue on error.
 +                self.queued.clear();
 +                break;
 +            }
@@ -614,7 +621,7 @@
          let count = if self.split { 2 } else { 1 };
          ensure!(
              self.planes[..count]
-@@ -763,7 +1136,8 @@
+@@ -763,7 +1143,8 @@
              self.output_fence,
              (&mut output as *mut u64) as u64,
          );
@@ -624,7 +631,7 @@
          let fence = if output <= i32::MAX as u64 {
              // SAFETY: successful property handling returned a newly owned sync_file fd.
              Some(unsafe { SafeDescriptor::from_raw_descriptor(output as i32) })
-@@ -773,9 +1147,7 @@
+@@ -773,9 +1154,7 @@
          result?;
          self.current = Some(buffer);
          self.old_planes.clear();
@@ -635,7 +642,7 @@
      }
  }
  impl Drop for Device {
-@@ -785,7 +1157,9 @@
+@@ -785,7 +1164,9 @@
              self.gpu_frames,
              self.cpu_frames
          );
@@ -646,7 +653,7 @@
          let mut req = Request::default();
          for p in self.planes.iter().chain(self.old_planes.iter()) {
              p.off(&mut req);
-@@ -796,6 +1170,8 @@
+@@ -796,6 +1177,8 @@
          self.current = None;
          self.cursor = None;
          self.imports.clear();
@@ -655,7 +662,7 @@
          let _ = master(&self.file, false);
      }
  }
-@@ -806,54 +1182,111 @@
+@@ -806,54 +1189,111 @@
      width: u32,
      height: u32,
      fourcc: u32,
@@ -786,7 +793,7 @@
              }
              Ok(())
          })();
-@@ -877,8 +1310,8 @@
+@@ -877,8 +1317,8 @@
          self.completion = Some(dev.present(buffer)?);
          dev.gpu_frames += 1;
          if dev.gpu_frames == 1 {
@@ -797,7 +804,7 @@
          Ok(Waitable::signaled())
      }
      fn take_flip_completion_fence(&mut self) -> Option<SafeDescriptor> {
-@@ -946,13 +1379,16 @@
+@@ -946,13 +1386,16 @@
  
  pub struct DisplayKms {
      device: Rc<RefCell<Device>>,
@@ -815,7 +822,7 @@
          let (dim_sock, dim_sock_path) = match std::env::var_os("ONEOS_KMS_DIM_SOCK") {
              Some(p) if !p.is_empty() => {
                  let pb = std::path::PathBuf::from(p);
-@@ -975,11 +1411,16 @@
+@@ -975,11 +1418,16 @@
              }
              _ => (None, None),
          };
@@ -834,7 +841,7 @@
              dim_sock,
              dim_sock_path,
              _msm_prime: MsmPrime::enable(),
-@@ -995,39 +1436,30 @@
+@@ -995,39 +1443,30 @@
  }
  impl AsRawDescriptor for DisplayKms {
      fn as_raw_descriptor(&self) -> RawDescriptor {
@@ -890,7 +897,7 @@
      }
      fn create_surface(
          &mut self,
-@@ -1058,7 +1490,8 @@
+@@ -1058,7 +1497,8 @@
              width,
              height,
              fourcc: DRM_FORMAT_ARGB8888,
