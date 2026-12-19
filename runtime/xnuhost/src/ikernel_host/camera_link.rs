@@ -1490,6 +1490,28 @@ impl HeaderCandidate {
     }
 }
 
+/// What the first-frame loop does after trying the queued preview read.
+#[derive(Debug, PartialEq, Eq)]
+enum FirstFrameChoice {
+    /// The read produced a usable frame: it wins over any saved candidate.
+    Fresh,
+    /// The read failed or was invalid at the deadline: use the candidate from this start.
+    Candidate,
+    /// The read failed or was invalid at the deadline and nothing valid arrived: recycle the helper.
+    Recycle,
+    /// Keep waiting: the deadline has not expired yet.
+    Wait,
+}
+
+fn first_frame_choice(read_valid: bool, has_candidate: bool, deadline_expired: bool) -> FirstFrameChoice {
+    match (read_valid, has_candidate, deadline_expired) {
+        (true, _, _) => FirstFrameChoice::Fresh,
+        (false, true, true) => FirstFrameChoice::Candidate,
+        (false, _, true) => FirstFrameChoice::Recycle,
+        (false, _, false) => FirstFrameChoice::Wait,
+    }
+}
+
 /// One UI's 12 MP stills on the SM-S948 are 4000x3000 (portrait 3000x4000) on every lens.
 /// The 200 MP wide sensor and 3x telephoto advertise other 4:3 readouts in the HAL; the host
 /// stream uniformly scales the 3x 3648x2736 output to this geometry without cropping.
@@ -2190,23 +2212,42 @@ fn stream_peer(
                 continue;
             }
         }
-        if !notify.frame_ready.swap(false, Ordering::AcqRel) {
-            match candidate_frame.take() {
-                Some(candidate) => frame = candidate.restore(&mut tx.raw),
-                None => continue,
-            }
-        } else {
+        let deadline_expired =
+            !header_sent && first_frame_remaining(header_deadline, Instant::now()) == Some(Duration::ZERO);
+        if notify.frame_ready.swap(false, Ordering::AcqRel) {
             if !stream_started {
                 // Wait for Kind::State so negotiated still dimensions are known before emitting the header.
                 notify.frame_ready.store(true, Ordering::Release);
                 continue;
             }
-            if tx.read_preview(&session.camera, role, &mut frame).is_err() {
-                continue;
+            let read_valid =
+                tx.read_preview(&session.camera, role, &mut frame).is_ok() && frame.status == 0 && frame.bytes > 0;
+            match first_frame_choice(read_valid, candidate_frame.is_some(), deadline_expired) {
+                // A fresh frame wins: never replay a saved candidate afterwards.
+                FirstFrameChoice::Fresh => candidate_frame = None,
+                FirstFrameChoice::Candidate => {
+                    if let Some(candidate) = candidate_frame.take() {
+                        frame = candidate.restore(&mut tx.raw);
+                    }
+                }
+                FirstFrameChoice::Recycle => {
+                    loge!(
+                        "ikernel: camera: role {} has no usable preview frame at the deadline; recycling helper (helper pid {})",
+                        role,
+                        session.camera.pid()
+                    );
+                    recycle_helper = true;
+                    break;
+                }
+                FirstFrameChoice::Wait => continue,
             }
-            if frame.status != 0 || frame.bytes == 0 {
-                continue;
+        } else if deadline_expired {
+            match candidate_frame.take() {
+                Some(candidate) => frame = candidate.restore(&mut tx.raw),
+                None => continue,
             }
+        } else {
+            continue;
         }
         if let Some(expected) = pending_header_mode {
             let waited = header_wait.map_or(Duration::ZERO, |t| t.elapsed());
@@ -2240,6 +2281,7 @@ fn stream_peer(
             tx.prefix.extend_from_slice(&dims);
             header_sent = true;
             header_deadline = None;
+            candidate_frame = None;
             logi!(
                 "ikernel: camera: role {} streaming {}x{} NV12 (sensor {}°, rotate {}° -> preview {}x{}, still {}x{})",
                 role,
@@ -2891,6 +2933,15 @@ mod tests {
         assert!(header_mode_ready(acked, (1920, 1440, 30), Duration::ZERO));
         assert!(!header_mode_ready(acked, (1440, 1080, 30), Duration::ZERO));
         assert!(header_mode_ready(acked, (1440, 1080, 30), FIRST_FRAME_WAIT));
+    }
+
+    #[test]
+    fn first_frame_choice_prefers_fresh_frames_and_keeps_the_deadline() {
+        assert_eq!(first_frame_choice(true, true, false), FirstFrameChoice::Fresh);
+        assert_eq!(first_frame_choice(true, false, true), FirstFrameChoice::Fresh);
+        assert_eq!(first_frame_choice(false, true, false), FirstFrameChoice::Wait);
+        assert_eq!(first_frame_choice(false, true, true), FirstFrameChoice::Candidate);
+        assert_eq!(first_frame_choice(false, false, true), FirstFrameChoice::Recycle);
     }
 
     #[test]
