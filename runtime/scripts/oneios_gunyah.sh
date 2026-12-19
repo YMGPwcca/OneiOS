@@ -33,6 +33,7 @@ VCPUS=8                     # 8 (4E+4P) | 6 | 4
 CPU_AFFINITY=auto
 THERMAL=auto                # auto | cool | max
 PLANES=auto                 # auto (split on a panel 1440 or more pixels wide) | single | split
+SOC=auto                    # auto (from ro.soc.model) | sm8750 (S25 family) | sm8850 (S26 Ultra)
 GUEST_WIDTH=1179
 GUEST_HEIGHT=2556
 ENABLE_AUDIO=1
@@ -62,6 +63,7 @@ usage: oneios_gunyah.sh [options]
   --cpus 4|6|8              vCPUs (default: 8)
   --thermal auto|cool|max   CPU and GPU profile (default: auto)
   --planes auto|single|split
+  --soc auto|sm8750|sm8850  host SoC of the thermal and vCPU tables (default: auto from ro.soc.model)
   --guest-res WxH           guest canvas (default: 1179x2556)
   --no-audio | --no-media | --no-wifi | --camera | --direct
   --return-mode reboot|soft-reboot|fast
@@ -256,6 +258,7 @@ while [ $# -gt 0 ]; do
         --cpus)            VCPUS="$2"; shift 2 ;;
         --thermal)         THERMAL="$2"; shift 2 ;;
         --planes)          PLANES="$2"; shift 2 ;;
+        --soc)             SOC="$2"; shift 2 ;;
         --guest-res)       GUEST_WIDTH="${2%x*}"; GUEST_HEIGHT="${2#*x}"; shift 2 ;;
         --no-audio)        ENABLE_AUDIO=0; shift ;;
         --no-media)        ENABLE_MEDIA=0; shift ;;
@@ -321,9 +324,16 @@ if [ "${PLANES}" = "auto" ]; then
             if [ "${PANEL_WIDTH:-0}" -ge 1440 ] 2>/dev/null; then PLANES=split; fi ;;
     esac
 fi
+# The host SoC selects the thermal and vCPU tables (SM8750: the S25 family; SM8850: the S26 Ultra).
+if [ "${SOC}" = "auto" ]; then
+    case "$(getprop ro.soc.model 2>/dev/null)" in
+        SM8850) SOC=sm8850 ;;
+        *) SOC=sm8750 ;;
+    esac
+fi
 # The thermal and vCPU tables are oneios-gunyah's (runtime/gunyah/src/s25.rs), so this script and crosvm's command
 # line read the same numbers.
-PROFILE="$("${GUNYAH_BIN}" profile "${THERMAL}" "${VCPUS}")" || exit 2
+PROFILE="$("${GUNYAH_BIN}" profile "${THERMAL}" "${VCPUS}" "${SOC}")" || exit 2
 eval "${PROFILE}"
 [ "${CPU_AFFINITY}" = "auto" ] && CPU_AFFINITY="${CPU_AFFINITY_AUTO}"
 
@@ -1314,6 +1324,7 @@ echo "==> Launching crosvm (mem=${MEM_MIB} MiB, parcel=${PARCEL_MB} MiB, cpus=${
     --cpu-affinity "${CPU_AFFINITY:-none}" \
     --thermal "${THERMAL}" \
     --planes "${PLANES}" \
+    --soc "${SOC}" \
     --guest-size "${GUEST_WIDTH}x${GUEST_HEIGHT}" \
     --parcel-mb "${PARCEL_MB}" \
     --media-pool-mb "${MEDIA_POOL_MB}" \
