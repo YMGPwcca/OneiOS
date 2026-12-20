@@ -1,8 +1,8 @@
 version = 1
 
 [boot]
-# Show the menu for three seconds, then boot the default entry; 0 waited for a keypress.
-timeout = 3000
+# Show the menu for three seconds, then boot the default entry; the value is seconds; 0 waited for a keypress.
+timeout = 3
 
 [[driver]]
 path = "Payloads/DarwinBoot.efi"
