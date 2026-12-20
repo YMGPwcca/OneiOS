@@ -1357,7 +1357,12 @@ if [ -f "${STAGE}/kms-queue-depth" ]; then
     KMS_DEPTH="$(tr -dc '0-9' < "${STAGE}/kms-queue-depth" 2>/dev/null || true)"
     case "${KMS_DEPTH}" in 2|3|4) export ONEOS_KMS_QUEUE_DEPTH="${KMS_DEPTH}" ;; esac
 fi
-echo "==> Launching crosvm (mem=${MEM_MIB} MiB, parcel=${PARCEL_MB} MiB, cpus=${VCPUS}, thermal=${THERMAL}, planes=${PLANES}, touch=${TOUCH_DEV:-none}${KMS_DEPTH:+, kms-queue-depth=${KMS_DEPTH}})..."
+# The virtio-gpu worker serves the guest's SUBMIT_3D, RESOURCE_FLUSH copies and the KMS commit
+# queue on one thread. Promote it (and the KGSL fence sync threads it spawns) to SCHED_FIFO:
+# running as root gives CAP_SYS_NICE, and the worker blocks in KGSL/epoll rather than spinning.
+# CROSVM_GPU_RT_PRIO=0/off leaves it on CFS; an explicit value wins.
+export CROSVM_GPU_RT_PRIO="${CROSVM_GPU_RT_PRIO:-50}"
+echo "==> Launching crosvm (mem=${MEM_MIB} MiB, parcel=${PARCEL_MB} MiB, cpus=${VCPUS}, thermal=${THERMAL}, planes=${PLANES}, touch=${TOUCH_DEV:-none}${KMS_DEPTH:+, kms-queue-depth=${KMS_DEPTH}}, gpu-rt-prio=${CROSVM_GPU_RT_PRIO})..."
 # oneios-gunyah launch builds crosvm's command line (runtime/gunyah/src/s25.rs) and then becomes crosvm, so its pid is
 # crosvm's pid. ONEOS_KMS_SHOT_DIR lets a root shell capture the scanned-out frame safely from crosvm itself: touch
 # ${STAGE}/kms-shot.req and read ${STAGE}/kms-shot.ppm (no second DRM client while crosvm is master).

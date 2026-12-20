@@ -1,6 +1,6 @@
 --- a/gpu_display/src/gpu_display_kms.rs
 +++ b/gpu_display/src/gpu_display_kms.rs
-@@ -2,20 +2,30 @@
+@@ -2,20 +2,32 @@
  // Use of this source code is governed by a BSD-style license that can be
  // found in the LICENSE file.
  
@@ -19,7 +19,9 @@
 +//! output fences wakes the display event loop to commit the next queued frame. The
 +//! virtio-gpu worker keeps processing the guest's GPU submissions while the panel
 +//! paces them, and `ONEOS_KMS_QUEUE_DEPTH` (2..4) bounds how many commits may be
-+//! outstanding at the CRTC.
++//! outstanding at the CRTC. At most one copied frame waits in `queued` behind the
++//! in-flight commits: a newer frame replaces it (latest wins), so a burst bounds
++//! latency instead of filling the queue or blocking the worker on a fence.
  use std::cell::RefCell;
 -use std::collections::BTreeMap;
 +use std::collections::{BTreeMap, VecDeque};
@@ -37,18 +39,18 @@
  };
  use sync::Waitable;
  use vm_control::gpu::DisplayParameters;
-@@ -30,6 +40,10 @@
+@@ -30,6 +42,10 @@
  const PLANE: u32 = 0xeeeeeeee;
  const CRTC: u32 = 0xcccccccc;
  const CONNECTOR: u32 = 0xc0c0c0c0;
-+/// CPU scanout buffers a video-mode main surface rotates through: two in flight at the
-+/// CRTC by default plus one being copied and one queued behind it (or four outstanding
-+/// when `ONEOS_KMS_QUEUE_DEPTH=4`).
-+const VIDEO_CPU_BUFFERS: usize = 4;
++/// Highest `ONEOS_KMS_QUEUE_DEPTH` accepted: the number of commits allowed at the CRTC.
++const MAX_VIDEO_IN_FLIGHT: usize = 4;
++/// At most one copied frame waits behind the in-flight commits; a newer frame replaces it.
++const VIDEO_QUEUED_FRAMES: usize = 1;
  
  // Fixed-width DRM UAPI structures (64-bit Linux/Android). ioctl payloads contain only integers.
  macro_rules! uapi {
-@@ -340,44 +354,183 @@
+@@ -340,44 +356,229 @@
  }
  struct CpuBuffer {
      file: File,
@@ -125,32 +127,27 @@
 +    }
 +}
 +
-+/// Optional scanout capture, for diagnosing what the panel actually shows: when `ONEOS_KMS_SHOT_DIR`
-+/// names a directory and `<dir>/kms-shot.req` exists, this frame is written to `<dir>/kms-shot.ppm`
-+/// (binary PPM, top row first) and the request file is removed. Unset variable: one check-less call.
-+/// Runs on the display thread, so it only copies a frame the user explicitly asked for.
-+fn maybe_save_shot(bytes: &[u8], width: usize, height: usize, fourcc: u32) {
++/// One frame handed to the capture thread: the RGB conversion and disk write run off the
++/// display thread so a diagnostic shot never stalls scanout.
++struct Shot {
++    bytes: Vec<u8>,
++    width: usize,
++    height: usize,
++    fourcc: u32,
++    out: std::path::PathBuf,
++    tmp: std::path::PathBuf,
++}
++fn write_shot(shot: Shot) {
 +    use std::io::Write;
-+    static DIR: std::sync::LazyLock<Option<std::path::PathBuf>> = std::sync::LazyLock::new(|| {
-+        std::env::var_os("ONEOS_KMS_SHOT_DIR")
-+            .filter(|v| !v.is_empty())
-+            .map(std::path::PathBuf::from)
-+    });
-+    let Some(dir) = DIR.as_ref() else {
-+        return;
-+    };
-+    let req = dir.join("kms-shot.req");
-+    if !req.exists() {
-+        return;
-+    }
-+    let _ = std::fs::remove_file(&req);
-+    let out = dir.join("kms-shot.ppm");
-+    let tmp = dir.join("kms-shot.ppm.tmp");
++    let Shot {
++        bytes,
++        width,
++        height,
++        fourcc,
++        out,
++        tmp,
++    } = shot;
 +    let stride = width * 4;
-+    if bytes.len() < stride * height {
-+        base::warn!("kms: shot: short frame ({} for {width}x{height})", bytes.len());
-+        return;
-+    }
 +    let result = (|| -> std::io::Result<()> {
 +        let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
 +        write!(f, "P6\n{width} {height}\n255\n")?;
@@ -173,12 +170,63 @@
 -        );
 +        f.flush()?;
 +        std::fs::rename(&tmp, &out)?;
-+        Ok(())
+         Ok(())
 +    })();
 +    match result {
 +        Ok(()) => base::info!("kms: shot saved to {}", out.display()),
 +        Err(e) => base::warn!("kms: shot: {e}"),
 +    }
++}
++
++/// Optional scanout capture, for diagnosing what the panel actually shows: when `ONEOS_KMS_SHOT_DIR`
++/// names a directory and `<dir>/kms-shot.req` exists, this frame is handed to a writer thread
++/// that produces `<dir>/kms-shot.ppm` (binary PPM, top row first) and the request file is
++/// removed. Unset variable: one check-less call. Only the in-memory copy and channel send run
++/// on the display thread.
++fn maybe_save_shot(bytes: &[u8], width: usize, height: usize, fourcc: u32) {
++    static DIR: std::sync::LazyLock<Option<std::path::PathBuf>> = std::sync::LazyLock::new(|| {
++        std::env::var_os("ONEOS_KMS_SHOT_DIR")
++            .filter(|v| !v.is_empty())
++            .map(std::path::PathBuf::from)
++    });
++    static QUEUE: std::sync::LazyLock<Option<std::sync::mpsc::Sender<Shot>>> =
++        std::sync::LazyLock::new(|| {
++            let (tx, rx) = std::sync::mpsc::channel::<Shot>();
++            std::thread::Builder::new()
++                .name("kms-shot".into())
++                .spawn(move || {
++                    for shot in rx {
++                        write_shot(shot);
++                    }
++                })
++                .ok()
++                .map(|_| tx)
++        });
++    let Some(dir) = DIR.as_ref() else {
++        return;
++    };
++    let req = dir.join("kms-shot.req");
++    if !req.exists() {
++        return;
++    }
++    let _ = std::fs::remove_file(&req);
++    let stride = width * 4;
++    if bytes.len() < stride * height {
++        base::warn!("kms: shot: short frame ({} for {width}x{height})", bytes.len());
++        return;
++    }
++    let Some(tx) = QUEUE.as_ref() else {
++        base::warn!("kms: shot: writer thread unavailable");
++        return;
++    };
++    let _ = tx.send(Shot {
++        bytes: bytes.to_vec(),
++        width,
++        height,
++        fourcc,
++        out: dir.join("kms-shot.ppm"),
++        tmp: dir.join("kms-shot.ppm.tmp"),
++    });
 +}
 +
 +/// One pipelined video-mode commit: its read-completion fence and the framebuffer the
@@ -245,7 +293,7 @@
 +    // SAFETY: epoll and fd are valid descriptors for the duration of the call.
 +    let rc = unsafe { libc::epoll_ctl(epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event) };
 +    if rc == 0 {
-         Ok(())
++        Ok(())
 +    } else {
 +        Err(std::io::Error::last_os_error())
 +    }
@@ -263,7 +311,7 @@
      }
  }
  
-@@ -389,12 +542,30 @@
+@@ -389,12 +590,30 @@
      planes: Vec<Plane>,
      old_planes: Vec<Plane>,
      split: bool,
@@ -280,7 +328,8 @@
 +    /// Video mode: commits in flight in submission order, each with the buffer its fence
 +    /// still protects from reuse or release.
 +    in_flight: VecDeque<InFlight>,
-+    /// Video mode: copied frames waiting for an in-flight slot at the CRTC, oldest first.
++    /// Video mode: the newest copied frame waiting for an in-flight slot at the CRTC
++    /// (bounded to `VIDEO_QUEUED_FRAMES`; older queued frames are replaced).
 +    queued: VecDeque<Rc<Buffer>>,
 +    /// Epoll set over the in-flight fences and the dim socket; the display event loop wakes
 +    /// on it and commits queued frames as slots open.
@@ -288,13 +337,12 @@
 +    next_wake_key: u64,
 +    /// Video mode: how many commits may be outstanding before a frame waits in `queued`.
 +    max_in_flight: usize,
-+    /// Backpressure when all CPU scanout buffers are still queued or in flight.
-+    backpressure_waits: u64,
-+    backpressure_us: u128,
++    /// Video mode: copied frames superseded by a newer one while a slot was full.
++    frames_dropped: u64,
      cursor: Option<Rc<Buffer>>,
      cursor_xy: (i32, i32),
      cursor_visible: bool,
-@@ -402,10 +573,17 @@
+@@ -402,10 +621,17 @@
      cursor_surface: bool,
      gpu_frames: u64,
      cpu_frames: u64,
@@ -308,12 +356,12 @@
 +        let max_in_flight = std::env::var("ONEOS_KMS_QUEUE_DEPTH")
 +            .ok()
 +            .and_then(|value| value.trim().parse::<usize>().ok())
-+            .map(|value| value.clamp(2, VIDEO_CPU_BUFFERS))
++            .map(|value| value.clamp(2, MAX_VIDEO_IN_FLIGHT))
 +            .unwrap_or(2);
          let file = Rc::new(OpenOptions::new().read(true).write(true).open(path)?);
          ioctl(
              &file,
-@@ -474,12 +652,13 @@
+@@ -474,12 +700,13 @@
          ioctl(&file, 0xa1, &mut info)?;
          let mode_name = text(&info.mode.name);
          base::info!("kms: CRTC {} valid={} mode='{}'", crtc, info.valid, mode_name);
@@ -330,7 +378,7 @@
          let width = info.mode.hdisplay as u32;
          let height = info.mode.vdisplay as u32;
          ensure!(
-@@ -536,14 +715,16 @@
+@@ -536,14 +763,16 @@
              "not enough compatible scanout planes"
          );
          base::info!(
@@ -350,7 +398,7 @@
              file,
              crtc,
              width,
-@@ -551,12 +732,20 @@
+@@ -551,12 +780,19 @@
              planes,
              old_planes,
              split,
@@ -366,12 +414,11 @@
 +            wake,
 +            next_wake_key: 1,
 +            max_in_flight,
-+            backpressure_waits: 0,
-+            backpressure_us: 0,
++            frames_dropped: 0,
              cursor: None,
              cursor_xy: (0, 0),
              cursor_visible: false,
-@@ -564,8 +753,17 @@
+@@ -564,8 +800,17 @@
              cursor_surface: false,
              gpu_frames: 0,
              cpu_frames: 0,
@@ -383,14 +430,14 @@
 +            base::info!(
 +                "kms: video-mode commit queue depth {} (ONEOS_KMS_QUEUE_DEPTH, {} CPU buffers)",
 +                device.max_in_flight,
-+                VIDEO_CPU_BUFFERS
++                device.max_in_flight + 2
 +            );
 +        }
 +        Ok(device)
      }
      fn import(
          &mut self,
-@@ -649,33 +847,215 @@
+@@ -649,33 +894,206 @@
          );
          let file = unsafe { File::from_raw_fd(alloc.fd as i32) };
          let buffer = self.import(file.as_raw_fd(), width, height, width * 4, 0, fourcc)?;
@@ -503,37 +550,22 @@
 +            self.wait_oldest()?;
 +        }
 +    }
-+    /// Video mode: waits until `buffer` is neither queued nor held by an in-flight commit.
-+    fn wait_buffer(&mut self, buffer: &Rc<Buffer>) -> Result<()> {
-+        let begin = std::time::Instant::now();
-+        let mut waited = false;
-+        loop {
-+            self.pump_commits();
-+            let in_flight = self
-+                .in_flight
-+                .iter()
-+                .any(|entry| Rc::ptr_eq(&entry.buffer, buffer));
-+            let queued = self
-+                .queued
-+                .iter()
-+                .any(|queued| Rc::ptr_eq(queued, buffer));
-+            if !in_flight && !queued {
-+                break;
-+            }
-+            if !self.in_flight.is_empty() {
-+                waited = true;
-+                self.wait_oldest()?;
-+            } else if queued {
-+                // A slot is free, so pump_commits moves the queued frame into flight (or drops
-+                // it when its commit fails); either way the next pass re-checks both sets.
-+                self.pump_commits();
-+            }
++    /// Video mode: true while `buffer` is queued for the CRTC or held by an in-flight commit.
++    fn buffer_busy(&self, buffer: &Rc<Buffer>) -> bool {
++        self.in_flight
++            .iter()
++            .any(|entry| Rc::ptr_eq(&entry.buffer, buffer))
++            || self.queued.iter().any(|queued| Rc::ptr_eq(queued, buffer))
++    }
++    /// Video mode: forget the oldest queued frame (the caller is about to replace it with a
++    /// newer one), returning whether a frame was dropped.
++    fn drop_queued_oldest(&mut self) -> bool {
++        if self.queued.pop_front().is_some() {
++            self.frames_dropped += 1;
++            true
++        } else {
++            false
 +        }
-+        if waited {
-+            self.backpressure_waits += 1;
-+            self.backpressure_us += begin.elapsed().as_micros();
-+        }
-+        Ok(())
 +    }
 +    /// Waits for the submitted commits whose fences another commit can trigger, and for any
 +    /// queued frames to be committed (cursor uploads and teardown). In video mode the newest
@@ -587,10 +619,16 @@
 +    fn service_wake(&mut self) {
 +        self.pump_commits();
 +    }
-+    /// Video mode CPU path: queue the copied frame and commit as far as the CRTC allows.
-+    /// Returns at once when slots are full; the fence wake commits the rest.
++    /// Video mode CPU path: queue the copied frame (latest wins: replace an older queued
++    /// frame) and commit as far as the CRTC allows. Returns at once when slots are full;
++    /// the fence wake commits the rest.
 +    fn present_cpu(&mut self, buffer: Rc<Buffer>) -> Result<()> {
 +        if self.video {
++            while self.queued.len() >= VIDEO_QUEUED_FRAMES {
++                if !self.drop_queued_oldest() {
++                    break;
++                }
++            }
 +            self.queued.push_back(buffer);
 +            self.pump_commits();
 +            Ok(())
@@ -621,7 +659,7 @@
          let count = if self.split { 2 } else { 1 };
          ensure!(
              self.planes[..count]
-@@ -763,7 +1143,8 @@
+@@ -763,7 +1181,8 @@
              self.output_fence,
              (&mut output as *mut u64) as u64,
          );
@@ -631,7 +669,7 @@
          let fence = if output <= i32::MAX as u64 {
              // SAFETY: successful property handling returned a newly owned sync_file fd.
              Some(unsafe { SafeDescriptor::from_raw_descriptor(output as i32) })
-@@ -773,9 +1154,7 @@
+@@ -773,9 +1192,7 @@
          result?;
          self.current = Some(buffer);
          self.old_planes.clear();
@@ -642,7 +680,7 @@
      }
  }
  impl Drop for Device {
-@@ -785,7 +1164,9 @@
+@@ -785,7 +1202,9 @@
              self.gpu_frames,
              self.cpu_frames
          );
@@ -653,7 +691,7 @@
          let mut req = Request::default();
          for p in self.planes.iter().chain(self.old_planes.iter()) {
              p.off(&mut req);
-@@ -796,6 +1177,8 @@
+@@ -796,6 +1215,8 @@
          self.current = None;
          self.cursor = None;
          self.imports.clear();
@@ -662,7 +700,7 @@
          let _ = master(&self.file, false);
      }
  }
-@@ -806,54 +1189,111 @@
+@@ -806,54 +1227,137 @@
      width: u32,
      height: u32,
      fourcc: u32,
@@ -685,7 +723,8 @@
 -                    Ok(b) => Some(b),
 +        if self.cpus.is_empty() {
 +            let count = if !self.cursor && self.device.borrow().video {
-+                VIDEO_CPU_BUFFERS
++                // max commits at the CRTC + at most one queued frame + the one being written
++                self.device.borrow().max_in_flight + 2
 +            } else {
 +                1
 +            };
@@ -707,16 +746,42 @@
 +            self.cpu_index = 0;
 +        }
 +        if !self.cursor {
-+            // The frame is copied straight into this mapped dma-buf: make sure its previous
-+            // commit has finished before handing the mapping out.
-+            let buffer = self.cpus.get(self.cpu_index)?.buffer.clone();
++            // The frame is copied straight into this mapped dma-buf. In video mode pick a
++            // buffer no queued/in-flight commit references instead of waiting for a fence:
++            // the ring is sized for the depth, so a free buffer exists unless the guest
++            // outran every slot, in which case dropping the stale queued frame frees one.
 +            let mut dev = self.device.borrow_mut();
-+            let wait = if dev.video {
-+                dev.wait_buffer(&buffer)
-+            } else {
-+                dev.wait()
-+            };
-+            if let Err(e) = wait {
++            if dev.video {
++                dev.pump_commits();
++                let mut found = None;
++                for step in 0..self.cpus.len() {
++                    let idx = (self.cpu_index + step) % self.cpus.len();
++                    if !dev.buffer_busy(&self.cpus[idx].buffer) {
++                        found = Some(idx);
++                        break;
++                    }
++                }
++                if found.is_none() && dev.drop_queued_oldest() {
++                    for step in 0..self.cpus.len() {
++                        let idx = (self.cpu_index + step) % self.cpus.len();
++                        if !dev.buffer_busy(&self.cpus[idx].buffer) {
++                            found = Some(idx);
++                            break;
++                        }
++                    }
++                }
++                match found {
++                    Some(idx) => self.cpu_index = idx,
++                    None => {
++                        base::error!(
++                            "kms: CPU scanout has no free buffer ({} in flight, max {})",
++                            dev.in_flight.len(),
++                            dev.max_in_flight
++                        );
++                        return None;
++                    }
++                }
++            } else if let Err(e) = dev.wait() {
 +                base::error!("kms: CPU buffer wait: {e:#}");
 +                return None;
 +            }
@@ -774,15 +839,14 @@
 +                    if let Some(prev) = dev.cpu_report_at {
 +                        let us = now.duration_since(prev).as_micros().max(1);
 +                        base::info!(
-+                            "kms: CPU scanout {} frames, {} ms for the last 240 ({} fps), {} queued, {} in flight (max {}), backpressure {} waits {} ms",
++                            "kms: CPU scanout {} frames, {} ms for the last 240 ({} fps), {} queued, {} in flight (max {}), {} dropped",
 +                            dev.cpu_frames,
 +                            us / 1000,
 +                            (240u128 * 1_000_000) / us,
 +                            dev.queued.len(),
 +                            dev.in_flight.len(),
 +                            dev.max_in_flight,
-+                            dev.backpressure_waits,
-+                            dev.backpressure_us / 1000
++                            dev.frames_dropped
 +                        );
 +                    }
 +                    dev.cpu_report_at = Some(now);
@@ -793,7 +857,7 @@
              }
              Ok(())
          })();
-@@ -877,8 +1317,8 @@
+@@ -877,8 +1381,8 @@
          self.completion = Some(dev.present(buffer)?);
          dev.gpu_frames += 1;
          if dev.gpu_frames == 1 {
@@ -804,7 +868,7 @@
          Ok(Waitable::signaled())
      }
      fn take_flip_completion_fence(&mut self) -> Option<SafeDescriptor> {
-@@ -946,13 +1386,16 @@
+@@ -946,13 +1450,16 @@
  
  pub struct DisplayKms {
      device: Rc<RefCell<Device>>,
@@ -822,7 +886,7 @@
          let (dim_sock, dim_sock_path) = match std::env::var_os("ONEOS_KMS_DIM_SOCK") {
              Some(p) if !p.is_empty() => {
                  let pb = std::path::PathBuf::from(p);
-@@ -975,11 +1418,16 @@
+@@ -975,11 +1482,16 @@
              }
              _ => (None, None),
          };
@@ -841,7 +905,7 @@
              dim_sock,
              dim_sock_path,
              _msm_prime: MsmPrime::enable(),
-@@ -995,39 +1443,30 @@
+@@ -995,39 +1507,30 @@
  }
  impl AsRawDescriptor for DisplayKms {
      fn as_raw_descriptor(&self) -> RawDescriptor {
@@ -897,7 +961,7 @@
      }
      fn create_surface(
          &mut self,
-@@ -1058,7 +1497,8 @@
+@@ -1058,7 +1561,8 @@
              width,
              height,
              fourcc: DRM_FORMAT_ARGB8888,
