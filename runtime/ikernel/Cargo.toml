@@ -18,6 +18,8 @@ sha2 = "0.10"
 default = ["main"]
 # Compatibility feature kept so `--features main` stays valid now that main() is built by default.
 main = []
+# Include owner TID and acquisition site in long kevent-lock wait reports.
+kevent-lock-diagnostics = []
 
 [profile.dev]
 panic = "abort"

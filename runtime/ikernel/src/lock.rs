@@ -37,6 +37,11 @@ impl Lock {
         Self { s_: AtomicI32::new(0), tracked: true, owner_tid: AtomicI32::new(0), owner_site: AtomicU32::new(0) }
     }
 
+    /// Production kevent operations avoid gettid and owner stores unless explicitly requested.
+    pub const fn kevent() -> Self {
+        if cfg!(feature = "kevent-lock-diagnostics") { Self::tracked() } else { Self::new() }
+    }
+
     fn acquired(&self, site: u32) {
         if self.tracked {
             // SAFETY: gettid has no precondition.
@@ -173,6 +178,15 @@ mod tests {
         // SAFETY: every thread is done.
         assert_eq!(unsafe { *s.n.get() }, 8 * 20000);
         assert_eq!(s.lock.s_.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn kevent_owner_collection_matches_build_feature() {
+        let lock = Lock::kevent();
+        lock.lock_at(29);
+        assert_eq!(lock.owner_tid.load(Ordering::Relaxed) != 0, cfg!(feature = "kevent-lock-diagnostics"));
+        assert_eq!(lock.owner_site.load(Ordering::Relaxed), if cfg!(feature = "kevent-lock-diagnostics") { 29 } else { 0 });
+        lock.unlock();
     }
 
     #[test]
