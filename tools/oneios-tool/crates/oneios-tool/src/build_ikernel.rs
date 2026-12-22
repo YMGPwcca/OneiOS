@@ -81,7 +81,7 @@ pub enum GuestPart {
     MacInput,
 }
 
-const V54_PARTS: [GuestPart; 7] = [
+const V54_PARTS: [GuestPart; 8] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Dns,
@@ -89,6 +89,7 @@ const V54_PARTS: [GuestPart; 7] = [
     GuestPart::UltraIsland,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
+    GuestPart::Installer,
 ];
 
 /// The benchmark is built alongside the native stack but never copied to the runtime.
@@ -840,7 +841,7 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
         let ctx =
             Ctx::new(root, root.join("out/ikernel-cache/runtime"), jobs()?, None, vec![], V54_PARTS.to_vec(), false);
         crate::build_ikernel_guest::build(&ctx).map_err(|e| {
-            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,camera-zoom,oneios-app` outputs)", dir.display())
+            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer` outputs)", dir.display())
         })?;
         source = ctx.out.join("guest");
         raw = true;
@@ -879,7 +880,7 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
             fs::remove_dir(&stale).map_err(|e| format!("{}: {e}", stale.display()))?;
         }
     }
-    for optional in [pack::IKERNEL_ISLAND, pack::IKERNEL_CAMERA_ZOOM] {
+    for optional in [pack::IKERNEL_ISLAND, pack::IKERNEL_CAMERA_ZOOM, pack::IKERNEL_INSTALLER] {
         if source.join(optional).is_file() {
             continue;
         }
@@ -1254,6 +1255,7 @@ pub(crate) fn write_test_guest(guest: &Path, raw: bool) {
         ("System/Library/MediaCapture/ISP.mediacapture", "ISP.mediacapture", 6, "camera"),
         ("usr/libexec/idroid-dns", "idroid-dns", 2, oneios_phone::ikernel::DNS_UDP_MARKER),
         ("usr/libexec/ikernel-gpsd", "com.apple.gpsd", 2, "com.apple.gpsd.ikernel"),
+        (pack::IKERNEL_INSTALLER, "idroid-installd", 2, "installer"),
         (pack::IKERNEL_ISLAND, "org.oneios.UltraIsland", 6, "layout"),
         (pack::IKERNEL_CAMERA_ZOOM, "org.oneios.CameraZoom", 6, "camera zoom"),
         ("Applications/OneiOS.app/OneiOS", "org.oneios.ControlCenter", 2, "app"),
@@ -1574,6 +1576,7 @@ mod tests {
             ("lib/guest/reims-graphics.bundle/Info.plist", 0o644),
             ("lib/guest/reims-graphics.bundle/wire-version-3", 0o644),
             ("lib/guest/ikernel/24B156/usr/libexec/idroid-dns", 0o755),
+            ("lib/guest/ikernel/24B156/usr/libexec/idroid-installd", 0o755),
             ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-ultra-island.dylib", 0o755),
             ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-camera-zoom.dylib", 0o755),
             ("lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist", 0o644),
@@ -1585,7 +1588,7 @@ mod tests {
         }
 
         let kit = dst.join(pack::IKERNEL_GUEST);
-        assert_eq!(pack::files_of(&kit).unwrap().len(), 11);
+        assert_eq!(pack::files_of(&kit).unwrap().len(), 12);
         for (name, mode) in pack::IKERNEL_APP_FILES {
             let staged = kit.join(name);
             assert_eq!(
@@ -1604,8 +1607,10 @@ mod tests {
         fs::remove_dir_all(src.join("guest").join(pack::IKERNEL_APP)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_ISLAND)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_CAMERA_ZOOM)).unwrap();
+        fs::remove_file(src.join("guest").join(pack::IKERNEL_INSTALLER)).unwrap();
         stage_runtime_from_dir(&dir, &src, &dst).unwrap();
         assert_eq!(pack::files_of(&kit).unwrap().len(), 5);
+        assert!(!kit.join(pack::IKERNEL_INSTALLER).exists());
         assert!(!kit.join(pack::IKERNEL_ISLAND).exists());
         assert!(!kit.join(pack::IKERNEL_APP).exists());
         let dns = src.join("guest/usr/libexec/idroid-dns");

@@ -366,8 +366,8 @@ contains 'MODE OK hosted'
 cleanup
 echo 'native preflight test: pass (first install, prepared, incomplete, hosted)'
 
-# S26 thermal B1: the clock policy is picked only for an SM-S948B iKernel takeover; the boot ceilings and their
-# One UI rollback values are written, verified, and restored through the return script's own clocks_restore path.
+# S26 thermal B1: the clock policy is picked only for an SM-S948B iKernel takeover; full hardware CPU tops and
+# rollback values are written, verified, and restored through the return script's own clocks_restore path.
 new_fixture 350 300
 mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
 cat > "$FIXTURE/bin/xnuhost" <<'HOST_INFO'
@@ -396,6 +396,7 @@ pick_clocks() { # <engine> <host-info> <model>
 pick_clocks ikernel 'host-info: device=galaxy-s26-ultra takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S948B)' SM-S948B ||
     fail 'SM-S948B iKernel host-info failed'
 contains 'CPU clock ceiling: clocks-top=oneui'
+contains 'S26 clock policy: hardware CPU tops'
 contains 'S26_SOC_POLICY=1'
 pick_clocks ikernel 'host-info: device=galaxy-s26-ultra takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S948B)' SM-S948U ||
     fail 'non-SM-S948B S26 host-info failed'
@@ -449,7 +450,7 @@ echo 550 > "$FIXTURE/sys/class/power_supply/battery/temp"
 run_cap || fail 'S26 battery guard failed'
 grep -F 'battery limit: cell 55.0 C' "$stage/session/return.request" >/dev/null ||
     fail 'S26 junction cap masked the battery return'
-equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1500000
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1050000
 cleanup
 
 
@@ -496,9 +497,11 @@ contains 'S26_SOC: sensor_unavailable'
 contains 'S26_SOC_READY: 26 sensors, 30000 mC'
 equals_file "$stage/control/cpu-cap.level" 3
 equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1500000
+equals_file "$FIXTURE/sys/kernel/gpu/gpu_max_clock" 1200000000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 1200000000
 [ ! -e "$stage/session/return.request" ] || fail 'S26 sensor-unavailable requested return'
 cleanup
-echo 'S26 thermal test: pass (fewer than 27 sensors cap at 50% without return)'
+echo 'S26 thermal test: pass (fewer than 27 sensors cap at 50% without capping the GPU)'
 
 new_fixture 350 300
 mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
@@ -508,36 +511,101 @@ add_gpu_nodes
 : > "$FIXTURE/thermal-next"
 run_cap || fail 'S26 sensor-ready loop exited unsuccessfully'
 contains 'S26_SOC_READY: 27 sensors, 30000 mC'
+contains "level 1 (65 % of each policy's top; stricter cap from soc"
 equals_file "$stage/control/cpu-cap.soc-ready" 1
-equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1950000
 [ ! -e "$stage/session/return.request" ] || fail 'cool S26 sensors requested return'
 cleanup
-echo 'S26 thermal test: pass (27 valid sensors report ready without capping)'
+echo 'S26 thermal test: pass (27 valid sensors report ready on the 65% boot cap)'
 
 new_fixture 350 300
 mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
 add_soc_zones 27 71000
 printf '1\n' > "$stage/control/base/s26-soc-policy"
 add_gpu_nodes
-printf '350 300\n350 300\n350 300\n350 300\n' > "$FIXTURE/thermal-next"
-printf '79000\n86000\n30000\n30000\n' > "$FIXTURE/soc-next"
+i=0
+while [ "$i" -lt 30 ]; do
+    printf '350 300\n' >> "$FIXTURE/thermal-next"
+    i=$((i + 1))
+done
+i=0
+while [ "$i" -lt 24 ]; do
+    printf '71000\n' >> "$FIXTURE/soc-next"
+    i=$((i + 1))
+done
+printf '81000\n86000\n30000\n30000\n' >> "$FIXTURE/soc-next"
 run_cap || fail 'S26 threshold loop exited unsuccessfully'
-contains 'S26_SOC: 71000 mC (cpu-0-0), cap=80%'
-contains 'S26_SOC: 79000 mC (cpu-0-0), cap=60%'
-contains 'S26_SOC: 86000 mC (cpu-0-0), cap=50%'
-contains 'S26_SOC_GPU: 80% of top: /sys/kernel/gpu/gpu_max_clock=900000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=900000000'
-contains 'S26_SOC_GPU: 60% of top: /sys/kernel/gpu/gpu_max_clock=600000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=600000000'
-contains 'S26_SOC_GPU: 50% of top: /sys/kernel/gpu/gpu_max_clock=600000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=600000000'
+contains 'S26_SOC: 71000 mC (cpu-0-0), cap=75% (soft)'
+contains 'S26_SOC: 81000 mC (cpu-0-0), cap=50% (hard)'
+contains 'S26_SOC: 86000 mC (cpu-0-0), cap=35% (critical)'
+contains 'S26_SOC_GPU: 100% of top (normal): /sys/kernel/gpu/gpu_max_clock=1200000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=1200000000'
+contains 'S26_SOC_GPU: 50% of top (critical): /sys/kernel/gpu/gpu_max_clock=600000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=600000000'
 equals_file "$stage/control/cpu-cap.level" 3
-equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1500000
-equals_file "$FIXTURE/sys/kernel/gpu/gpu_max_clock" 600000000
-equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 600000000
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1050000
+equals_file "$FIXTURE/sys/kernel/gpu/gpu_max_clock" 1200000000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 1200000000
 [ ! -e "$stage/session/return.request" ] || fail 'S26 thermal limit requested return instead of capping'
 cleanup
-echo 'S26 thermal test: pass (80/60/50% thresholds cap CPU/GPU without return)'
+echo 'S26 thermal test: pass (68-77 C progressive soft CPU caps, 80 C hard 50% CPU, GPU full; 85 C emergency caps GPU)'
+
+# Progressive soft tiers: 68/71/74/77 C give 85/75/65/55 %, the 80 C hard band is 50 %, and only the 85 C
+# emergency caps the GPU. The CPU is reduced before the 80 C hard band on the way up.
+new_fixture 350 300
+mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
+add_soc_zones 27 30000
+printf '1\n' > "$stage/control/base/s26-soc-policy"
+add_gpu_nodes
+i=0
+while [ "$i" -lt 95 ]; do
+    printf '350 300\n' >> "$FIXTURE/thermal-next"
+    i=$((i + 1))
+done
+i=0
+while [ "$i" -lt 80 ]; do
+    printf '30000\n' >> "$FIXTURE/soc-next"
+    i=$((i + 1))
+done
+printf '68000\n71000\n74000\n77000\n80000\n86000\n' >> "$FIXTURE/soc-next"
+run_cap || fail 'S26 progressive soft loop exited unsuccessfully'
+contains 'S26_SOC: 68000 mC (cpu-0-0), cap=85% (soft)'
+contains 'S26_SOC: 71000 mC (cpu-0-0), cap=75% (soft)'
+contains 'S26_SOC: 74000 mC (cpu-0-0), cap=65% (soft)'
+contains 'S26_SOC: 77000 mC (cpu-0-0), cap=55% (soft)'
+contains 'S26_SOC: 80000 mC (cpu-0-0), cap=50% (hard)'
+contains 'S26_SOC: 86000 mC (cpu-0-0), cap=35% (critical)'
+contains 'S26_SOC_GPU: 100% of top (normal): /sys/kernel/gpu/gpu_max_clock=1200000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=1200000000'
+contains 'S26_SOC_GPU: 50% of top (critical): /sys/kernel/gpu/gpu_max_clock=600000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=600000000'
+equals_file "$stage/control/cpu-cap.level" 3
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1050000
+cleanup
+echo 'S26 thermal test: pass (68/71/74/77 C soft caps 85/75/65/55 %, 80 C hard 50 %, GPU full through hard)'
+
+# Soft recovery: after 77 C (55 %), each cool 6 s reading steps one soft tier back up (65 -> 75 -> 85 -> 100 %);
+# the CPU does not jump straight back to hardware tops while cooler than the next threshold.
+new_fixture 350 300
+mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
+add_soc_zones 27 77000
+printf '1\n' > "$stage/control/base/s26-soc-policy"
+add_gpu_nodes
+i=0
+while [ "$i" -lt 130 ]; do
+    printf '350 300\n' >> "$FIXTURE/thermal-next"
+    printf '30000\n' >> "$FIXTURE/soc-next"
+    i=$((i + 1))
+done
+run_cap || fail 'S26 soft recovery loop exited unsuccessfully'
+contains 'S26_SOC: 77000 mC (cpu-0-0), cap=55% (soft)'
+contains 'S26_SOC: 30000 mC (cpu-0-0), cap=65% (soft)'
+contains 'S26_SOC: 30000 mC (cpu-0-0), cap=75% (soft)'
+contains 'S26_SOC: 30000 mC (cpu-0-0), cap=85% (soft)'
+contains 'S26_SOC: 30000 mC (cpu-0-0), cap=100% (nominal)'
+equals_file "$stage/control/cpu-cap.level" 0
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+cleanup
+echo 'S26 thermal test: pass (soft tiers recover 55/65/75/85/100 % one 6 s step at a time)'
 
 # A hot SoC that cools goes back up one cap level after 24 quarter-second ticks (3 x 2 s readings):
-# 50 % -> 60 % at <=83 C, 60 % -> 80 % at <=76 C, and 80 % -> 100 % at <=68 C, with GPU clocks restored.
+# 35 % -> 50 % at <=82 C, 50 % -> 85 % at <=76 C, and 85 % -> 100 % at <=64 C, GPU restored when not critical.
 new_fixture 350 300
 mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
 add_soc_zones 27 86000
@@ -550,23 +618,21 @@ while [ "$i" -lt 72 ]; do
     i=$((i + 1))
 done
 run_cap || fail 'S26 recovery loop exited unsuccessfully'
-contains 'S26_SOC: 86000 mC (cpu-0-0), cap=50%'
-contains 'S26_SOC: 30000 mC (cpu-0-0), cap=60%'
-contains 'S26_SOC: 30000 mC (cpu-0-0), cap=80%'
-contains 'S26_SOC: 30000 mC (cpu-0-0), cap=100%'
-contains 'S26_SOC_GPU: 50% of top: /sys/kernel/gpu/gpu_max_clock=600000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=600000000'
-contains 'S26_SOC_GPU: 60% of top: /sys/kernel/gpu/gpu_max_clock=600000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=600000000'
-contains 'S26_SOC_GPU: 80% of top: /sys/kernel/gpu/gpu_max_clock=900000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=900000000'
-contains 'S26_SOC_GPU: 100% of top: /sys/kernel/gpu/gpu_max_clock=1200000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=1200000000'
+contains 'S26_SOC: 86000 mC (cpu-0-0), cap=35% (critical)'
+contains 'S26_SOC: 30000 mC (cpu-0-0), cap=50% (hard)'
+contains 'S26_SOC: 30000 mC (cpu-0-0), cap=85% (soft)'
+contains 'S26_SOC: 30000 mC (cpu-0-0), cap=100% (nominal)'
+contains 'S26_SOC_GPU: 50% of top (critical): /sys/kernel/gpu/gpu_max_clock=600000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=600000000'
+contains 'S26_SOC_GPU: 100% of top (normal): /sys/kernel/gpu/gpu_max_clock=1200000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=1200000000'
 equals_file "$stage/control/cpu-cap.level" 0
 equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
 equals_file "$FIXTURE/sys/kernel/gpu/gpu_max_clock" 1200000000
 equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 1200000000
 [ ! -e "$stage/session/return.request" ] || fail 'S26 recovery requested return'
 cleanup
-echo 'S26 thermal test: pass (50/60/80% caps recover to 100% CPU/GPU after cooling)'
+echo 'S26 thermal test: pass (85 C emergency recovers CPU 35/50/85/100% and GPU 50/100%)'
 
-# 84 C is above the 2 C hysteresis release threshold (83 C): 50 % holds even after 30 hotter samples.
+# 84 C is above the 2 C hysteresis release threshold (82 C): 35 % holds even after 30 hotter samples.
 new_fixture 350 300
 mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
 add_soc_zones 27 86000
@@ -579,14 +645,82 @@ while [ "$i" -lt 30 ]; do
     i=$((i + 1))
 done
 run_cap || fail 'S26 hysteresis loop exited unsuccessfully'
-contains 'S26_SOC: 86000 mC (cpu-0-0), cap=50%'
+contains 'S26_SOC: 86000 mC (cpu-0-0), cap=35% (critical)'
 equals_file "$stage/control/cpu-cap.level" 3
-equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1500000
-equals_file "$FIXTURE/sys/kernel/gpu/gpu_max_clock" 600000000
-equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 600000000
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1050000
+equals_file "$FIXTURE/sys/kernel/gpu/gpu_max_clock" 1200000000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 1200000000
 [ ! -e "$stage/session/return.request" ] || fail 'S26 hysteresis test requested return'
 cleanup
-echo 'S26 thermal test: pass (84 C does not release the 83 C hysteresis)'
+echo 'S26 thermal test: pass (84 C does not release the 85 C emergency CPU cap; GPU stays full)'
+
+# Active UI keeps the GPU at full clock even when KGSL busy is low and the SoC is in a CPU cap band.
+new_fixture 350 300
+mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
+add_soc_zones 27 81000
+printf '1\n' > "$stage/control/base/s26-soc-policy"
+add_gpu_nodes
+date +%s > "$stage/session/ui-active"
+printf '1 %%\n' > "$FIXTURE/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage"
+printf '350 300\n' > "$FIXTURE/thermal-next"
+run_cap || fail 'S26 active touch loop exited unsuccessfully'
+contains 'S26_SOC: 81000 mC (cpu-0-0), cap=50% (hard)'
+contains 'S26_SOC_GPU: 100% of top (normal): /sys/kernel/gpu/gpu_max_clock=1200000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=1200000000'
+equals_file "$FIXTURE/sys/kernel/gpu/gpu_max_clock" 1200000000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 1200000000
+cleanup
+echo 'S26 thermal test: pass (recent touch holds GPU at 100% despite light GPU load)'
+
+# A very light render (GPU busy <= 15% for 8 quarter-second ticks) lowers the GPU to 80%; active touch is absent.
+new_fixture 350 300
+mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
+add_soc_zones 27 30000
+printf '1\n' > "$stage/control/base/s26-soc-policy"
+add_gpu_nodes
+printf '5 %%\n' > "$FIXTURE/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage"
+i=0
+while [ "$i" -lt 8 ]; do
+    printf '350 300\n' >> "$FIXTURE/thermal-next"
+    printf '30000\n' >> "$FIXTURE/soc-next"
+    i=$((i + 1))
+done
+run_cap || fail 'S26 light-render loop exited unsuccessfully'
+contains 'S26_SOC_GPU: 80% of top (light): /sys/kernel/gpu/gpu_max_clock=900000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=900000000'
+equals_file "$FIXTURE/sys/kernel/gpu/gpu_max_clock" 900000000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 900000000
+cleanup
+echo 'S26 thermal test: pass (very light render lowers GPU to 80%)'
+
+# Static screen (no touch for 12 s and GPU busy <= 25%) lowers the GPU to 50%.
+new_fixture 350 300
+mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
+add_soc_zones 27 30000
+printf '1\n' > "$stage/control/base/s26-soc-policy"
+add_gpu_nodes
+printf '%s\n' "$(($(date +%s) - 20))" > "$stage/session/ui-active"
+printf '5 %%\n' > "$FIXTURE/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage"
+printf '350 300\n' > "$FIXTURE/thermal-next"
+run_cap || fail 'S26 static-screen loop exited unsuccessfully'
+contains 'S26_SOC_GPU: 50% of top (static): /sys/kernel/gpu/gpu_max_clock=600000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=600000000'
+equals_file "$FIXTURE/sys/kernel/gpu/gpu_max_clock" 600000000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 600000000
+cleanup
+echo 'S26 thermal test: pass (static screen lowers GPU to 50%)'
+
+# No touch for 12 s but a busy GPU is active rendering, not a static screen: the GPU stays at 100%.
+new_fixture 350 300
+mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
+add_soc_zones 27 30000
+printf '1\n' > "$stage/control/base/s26-soc-policy"
+add_gpu_nodes
+printf '%s\n' "$(($(date +%s) - 20))" > "$stage/session/ui-active"
+printf '90 %%\n' > "$FIXTURE/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage"
+printf '350 300\n' > "$FIXTURE/thermal-next"
+run_cap || fail 'S26 busy-idle loop exited unsuccessfully'
+contains 'S26_SOC_GPU: 100% of top (normal): /sys/kernel/gpu/gpu_max_clock=1200000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=1200000000'
+equals_file "$FIXTURE/sys/kernel/gpu/gpu_max_clock" 1200000000
+cleanup
+echo 'S26 thermal test: pass (busy GPU without touch stays at 100%)'
 
 new_fixture 350 300
 mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
@@ -612,28 +746,30 @@ ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_CLOCKS_TOP=hardware S26_SOC_POLICY=0 "$T
 ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_CLOCKS_TOP=hardware S26_SOC_POLICY=1 "$TEST_SH" "$SWITCH" --clocks-save \
     > "$FIXTURE/clocks-save-s26.log" 2>&1 || fail 'S26 clocks_save (S26) failed'
 equals_file "$stage/control/base/s26-soc-policy" 1
-[ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 3)" = 2112000 ] ||
-    fail 'S26 clocks_save did not cap policy0 at 2112000'
-[ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 3)" = 2438400 ] ||
-    fail 'S26 clocks_save did not cap policy6 at 2438400'
+[ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 3)" = 3000000 ] ||
+    fail 'S26 clocks_save did not keep the hardware policy0 top 3000000'
+[ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 3)" = 3200000 ] ||
+    fail 'S26 clocks_save did not keep the hardware policy6 top 3200000'
 [ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq 3)" = 2600000 ] ||
     fail 'S26 clocks_save changed an unrelated policy'
 [ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2)" = 3000000 ] ||
     fail 'S26 clocks_save did not preserve policy0 One UI value'
 ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --clocks-tops > "$FIXTURE/clocks-tops.log" 2>&1 ||
     fail 'S26 clocks_tops failed'
-equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 2112000
-equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq" 2438400
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1950000
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq" 2080000
 equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq" 2600000
+grep -F 'S26 65% boot cap, target 3000000' "$FIXTURE/clocks-tops.log" >/dev/null ||
+    fail 'S26 clocks_tops did not log the 65% policy0 boot cap'
 [ -e "$stage/control/clocks.set" ] || fail 'clocks_tops did not mark clocks.set'
 OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --s26-verify-clocks 2>&1) ||
     fail 'S26 boot ceiling readback verification failed'
 contains 'S26_SOC_BOOT_CLOCKS=VERIFIED'
-echo 2500000 > "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
+echo 3300000 > "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
 if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --s26-verify-clocks 2>&1); then
     fail 'S26 boot ceiling readback accepted an over-limit policy6 clock'
 fi
-echo 2438400 > "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
+echo 2080000 > "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
 OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$ROOT/runtime/scripts/oneios_return.sh" --clocks-restore 2>&1) ||
     fail 'return clocks restore failed'
 equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
@@ -706,9 +842,9 @@ cleanup
 echo 'thermal-cap test: pass (cpufreq_max_limit not released during battery cap or 55 C safeguard)'
 
 # S26 Ultra boot ceiling & thermal cap fallback when per-policy scaling_max_freq is Permission denied (#451):
-# (a) Preserved Samsung global cpufreq_max_limit (2112000) + denied per-policy scaling_max_freq -> boot ceiling
-#     verifies without ever releasing cpufreq_max_limit to -1, and --cpu-cap enforces SoC/battery caps via
-#     cpufreq_max_limit fallback without releasing it at level 0.
+# (a) Full hardware tops + denied per-policy scaling_max_freq -> cpufreq_max_limit fallback raises Samsung's
+#     global ceiling to the full hardware minimum, verifies, and --cpu-cap enforces SoC/battery caps via
+#     cpufreq_max_limit fallback.
 new_fixture 350 300
 mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup" "$FIXTURE/sys/devices/system/cpu/cpufreq_limit"
 for spec in '0 384000 3628800 2112000' '6 768000 4339200 2112000'; do
@@ -724,29 +860,40 @@ echo 2112000 > "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
 echo -1 > "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit"
 ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_CLOCKS_TOP=oneui S26_SOC_POLICY=1 "$TEST_SH" "$SWITCH" --clocks-save \
     > "$FIXTURE/s26-fallback-save.log" 2>&1 || fail 'S26 fallback clocks_save failed'
+grep -F '/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2112000 -1' "$stage/control/base/clocks" >/dev/null ||
+    fail 'S26 clocks_save did not schedule releasing cpufreq_max_limit'
 chmod 400 "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq" \
     "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" \
     "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq" \
     "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
 OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --clocks-tops 2>&1) ||
     fail 'S26 fallback clocks_tops failed'
-contains 'cpufreq_max_limit 2112000 kept (reads 2112000; S26 per-policy scaling_max_freq not writable)'
-equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" 2112000
-equals_file "$stage/control/base/s26-cpufreq-limit" 2112000
+contains 'cpufreq_max_limit 2112000 -> 3628800 (reads 3628800; S26 global ceiling fallback)'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" 3628800
+equals_file "$stage/control/base/s26-cpufreq-limit" 3628800
 OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --s26-verify-clocks 2>&1) ||
     fail 'S26 fallback boot ceiling verification failed with preserved cpufreq_max_limit'
 contains 'S26_SOC_BOOT_CLOCKS=VERIFIED'
-# Thermal cap loop with denied per-policy nodes: preserves 2112000 at level 0 and scales cpufreq_max_limit on SoC heat.
+# Thermal cap loop with denied per-policy nodes: raises the cpufreq_max_limit fallback and scales it on SoC heat.
 add_soc_zones 27 30000
 add_gpu_nodes
-printf '350 300\n350 300\n350 300\n350 300\n' > "$FIXTURE/thermal-next"
-printf '30000\n71000\n86000\n86000\n' > "$FIXTURE/soc-next"
+i=0
+while [ "$i" -lt 30 ]; do
+    printf '350 300\n' >> "$FIXTURE/thermal-next"
+    i=$((i + 1))
+done
+i=0
+while [ "$i" -lt 26 ]; do
+    printf '71000\n' >> "$FIXTURE/soc-next"
+    i=$((i + 1))
+done
+printf '86000\n86000\n' >> "$FIXTURE/soc-next"
 run_cap || fail 'S26 cpufreq_max_limit fallback thermal loop failed'
-contains 'S26_SOC: 71000 mC (cpu-0-0), cap=80%'
-contains 'cpufreq_max_limit=1689600'
-contains 'S26_SOC: 86000 mC (cpu-0-0), cap=50%'
-contains 'cpufreq_max_limit=1056000'
-equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" 1056000
+contains 'S26_SOC: 71000 mC (cpu-0-0), cap=75% (soft)'
+contains 'cpufreq_max_limit=2721600'
+contains 'S26_SOC: 86000 mC (cpu-0-0), cap=35% (critical)'
+contains 'cpufreq_max_limit=1270080'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" 1270080
 equals_file "$stage/control/cpu-cap.level" 3
 # Battery >= 55 C with denied per-policy nodes still enforces 60% via cpufreq_max_limit and requests return.
 printf 'running\n' > "$stage/control/state"
@@ -758,19 +905,19 @@ printf '350 400\n350 400\n350 400\n350 400\n' > "$FIXTURE/thermal-next"
 rm -f "$FIXTURE/soc-next" "$stage/session/return.request"
 run_cap || fail 'S26 cpufreq_max_limit fallback 55 C battery guard failed'
 contains 'battery level 3: a return to One UI is asked'
-contains 'cpufreq_max_limit=1267200'
-equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" 1267200
+contains 'cpufreq_max_limit=2177280'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" 2177280
 equals_file "$stage/control/cpu-cap.level" 3
 grep -F 'battery limit: cell 55.0 C' "$stage/session/return.request" >/dev/null ||
     fail 'S26 cpufreq_max_limit fallback did not request return at 55 C'
 cleanup
 echo 'S26 thermal test: pass (denied per-policy scaling_max_freq uses cpufreq_max_limit ceiling and thermal fallback)'
 
-# (b) Uncapped cpufreq_max_limit (-1) + denied per-policy scaling_max_freq writes 2112000 fallback, and if
-#     policy readbacks stay above boot ceilings (ineffective or unwritable fallback), verification still fails safely.
+# (b) Uncapped cpufreq_max_limit (-1) + denied per-policy scaling_max_freq writes the full hardware fallback;
+#     an over-limit policy readback (above cpuinfo_max) fails verification safely, as does an unwritable fallback.
 new_fixture 350 300
 mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup" "$FIXTURE/sys/devices/system/cpu/cpufreq_limit"
-for spec in '0 384000 3628800 3628800' '6 768000 4339200 4339200'; do
+for spec in '0 384000 3628800 3700000' '6 768000 4339200 4339200'; do
     set -- $spec
     d="$FIXTURE/sys/devices/system/cpu/cpufreq/policy$1"
     mkdir -p "$d"
@@ -786,8 +933,8 @@ chmod 400 "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" \
     "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
 OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --clocks-tops 2>&1) ||
     fail 'S26 ineffective fallback clocks_tops failed'
-contains 'cpufreq_max_limit -1 -> 2112000 (reads 2112000; S26 global ceiling fallback)'
-equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" 2112000
+contains 'cpufreq_max_limit -1 -> 3628800 (reads 3628800; S26 global ceiling fallback)'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" 3628800
 if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --s26-verify-clocks 2>&1); then
     fail 'S26 boot ceiling verification passed despite policies remaining above boot limits'
 fi
@@ -797,7 +944,7 @@ echo -1 > "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
 chmod 400 "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
 OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --clocks-tops 2>&1) ||
     fail 'S26 unwritable fallback clocks_tops failed'
-contains 'cpufreq_max_limit -1 -> 2112000 not written (left at -1; S26 global ceiling fallback)'
+contains 'cpufreq_max_limit -1 -> 3628800 not written (left at -1; S26 global ceiling fallback)'
 if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --s26-verify-clocks 2>&1); then
     fail 'S26 boot ceiling verification passed with unwritable cpufreq_max_limit and over-limit policies'
 fi

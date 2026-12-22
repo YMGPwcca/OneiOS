@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreMedia/CoreMedia.h>
 #include <assert.h>
+#include "preview_select.inc"
 
 struct StreamState {
   NSArray *supportedFormats;
@@ -229,12 +230,140 @@ static void test_legacy_photo_key_uses_video_preset_fallback(void) {
   assert([state.properties[@"MaximumFrameRate"] intValue] == 24);
 }
 
+static void test_photo_preview_prefers_hd_class_over_4k(void) {
+  NSDictionary *formats = @{
+    @"4000x3000": mode(4000, 3000, 30),
+    @"720p30": mode(1280, 720, 30),
+    @"1080p30": mode(1920, 1080, 30),
+    @"2160p24": mode(3840, 2160, 24),
+    @"2160p30": mode(3840, 2160, 30)
+  };
+  NSDictionary *deviceFormats = @{
+    @"Photo": @{@"CaptureStreamFormat": @"4000x3000", @"Width": @4000, @"Height": @3000},
+    @"VGA": @{@"CaptureStreamFormat": @"4000x3000", @"Width": @640, @"Height": @480},
+    @"720p30": @{@"CaptureStreamFormat": @"720p30", @"Width": @1280, @"Height": @720,
+                  @"MaxFrameRateOverride": @30},
+    @"1080p30": @{@"CaptureStreamFormat": @"1080p30", @"Width": @1920, @"Height": @1080,
+                   @"MaxFrameRateOverride": @30},
+    @"2160p30": @{@"CaptureStreamFormat": @"2160p30", @"Width": @3840, @"Height": @2160,
+                   @"MaxFrameRateOverride": @30},
+    @"unsupported": @{@"CaptureStreamFormat": @"2160p60", @"Width": @3840, @"Height": @2160,
+                       @"MaxFrameRateOverride": @60}
+  };
+  NSDictionary *presets = @{
+    @"AVCaptureSessionPresetPhoto": @{@"DeviceFormat": @"Photo"},
+    @"AVCaptureSessionPreset640x480": @{@"DeviceFormat": @"VGA"},
+    @"AVCaptureSessionPreset1280x720": @{@"DeviceFormat": @"720p30"},
+    @"AVCaptureSessionPreset1920x1080": @{@"DeviceFormat": @"1080p30"},
+    @"AVCaptureSessionPreset3840x2160": @{@"DeviceFormat": @"2160p30"},
+    @"AVCaptureSessionPreset2160x60": @{@"DeviceFormat": @"unsupported"}
+  };
+  NSSet *videoNames = nil;
+  int fallbackWidth, fallbackHeight, fallbackFps;
+  NSArray *supported = oneios_supported_formats(formats, deviceFormats, presets, 4000, 3000, &videoNames,
+                                                  &fallbackWidth, &fallbackHeight, &fallbackFps);
+  assert(fallbackWidth == 1920 && fallbackHeight == 1080 && fallbackFps == 30);
+  assert(videoNames.count == 3);
+  NSDictionary *photo = supported[[supported indexOfObjectPassingTest:^BOOL(NSDictionary *format, NSUInteger idx, BOOL *stop) {
+    (void)idx; (void)stop;
+    return [format[@"FormatName"] isEqualToString:@"4000x3000"];
+  }]];
+  assert([photo[@"SupportedOutputs"][@"PrimaryScaler"][@"NativeWidth"] intValue] == 1920);
+  assert([photo[@"SupportedOutputs"][@"PrimaryScaler"][@"NativeHeight"] intValue] == 1080);
+  assert([photo[@"SupportedOutputs"][@"StillImage"][@"NativeWidth"] intValue] == 4000);
+  assert([photo[@"SupportedOutputs"][@"StillImage"][@"NativeHeight"] intValue] == 3000);
+  struct StreamState state = {.supportedFormats = supported, .videoFormatNames = videoNames,
+                              .fallbackVideoWidth = fallbackWidth, .fallbackVideoHeight = fallbackHeight,
+                              .fallbackVideoFPS = fallbackFps, .properties = [NSMutableDictionary dictionary],
+                              .width = 4000, .height = 3000};
+  NSUInteger photoIndex = [supported indexOfObjectPassingTest:^BOOL(NSDictionary *format, NSUInteger idx, BOOL *stop) {
+    (void)idx; (void)stop;
+    return [format[@"FormatName"] isEqualToString:@"4000x3000"];
+  }];
+  assert(photoIndex != NSNotFound && oneios_select_format_locked(&state, (int)photoIndex));
+  assert(state.videoWidth == 1920 && state.videoHeight == 1080 && state.videoFPS == 30);
+  NSDictionary *outputs = state.properties[@"VideoOutputConfigurations"];
+  assert([outputs[@"PrimaryScaler"][@"Width"] intValue] == 1920);
+  assert([outputs[@"PrimaryScaler"][@"Height"] intValue] == 1080);
+  assert([outputs[@"StillImage"][@"Width"] intValue] == 4000);
+  assert([outputs[@"StillImage"][@"Height"] intValue] == 3000);
+  assert(state.properties[@"MinimumFrameRate"] == nil);
+  assert([state.properties[@"MaximumFrameRate"] intValue] == 30);
+}
+
+static void test_photo_preview_only_4k_falls_back_to_supported_4k(void) {
+  NSDictionary *formats = @{
+    @"4000x3000": mode(4000, 3000, 30),
+    @"2160p24": mode(3840, 2160, 24),
+    @"2160p30": mode(3840, 2160, 30)
+  };
+  NSDictionary *deviceFormats = @{
+    @"Photo": @{@"CaptureStreamFormat": @"4000x3000", @"Width": @4000, @"Height": @3000},
+    @"2160p30": @{@"CaptureStreamFormat": @"2160p30", @"Width": @3840, @"Height": @2160,
+                   @"MaxFrameRateOverride": @30}
+  };
+  NSDictionary *presets = @{
+    @"AVCaptureSessionPresetPhoto": @{@"DeviceFormat": @"Photo"},
+    @"AVCaptureSessionPreset3840x2160": @{@"DeviceFormat": @"2160p30", @"MaxFrameRate": @30}
+  };
+  int fallbackWidth, fallbackHeight, fallbackFps;
+  NSArray *supported = oneios_supported_formats(formats, deviceFormats, presets, 4000, 3000, NULL,
+                                                  &fallbackWidth, &fallbackHeight, &fallbackFps);
+  assert(fallbackWidth == 3840 && fallbackHeight == 2160 && fallbackFps == 30);
+  assert([supported[0][@"SupportedOutputs"][@"StillImage"][@"NativeWidth"] intValue] == 4000);
+  assert([supported[0][@"SupportedOutputs"][@"StillImage"][@"NativeHeight"] intValue] == 3000);
+}
+
+static void test_photo_preview_prefers_actual_matching_aspect_preview(void) {
+  NSDictionary *formats = @{
+    @"4000x3000": mode(4000, 3000, 30),
+    @"1080p30": mode(1920, 1080, 30),
+    @"1440x1080p30": mode(1440, 1080, 30),
+    @"2160p30": mode(3840, 2160, 30)
+  };
+  NSDictionary *deviceFormats = @{
+    @"Photo": @{@"CaptureStreamFormat": @"4000x3000", @"Width": @4000, @"Height": @3000},
+    @"1080p30": @{@"CaptureStreamFormat": @"1080p30", @"Width": @1920, @"Height": @1080,
+                   @"MaxFrameRateOverride": @30},
+    @"1440x1080p30": @{@"CaptureStreamFormat": @"1440x1080p30", @"Width": @1440, @"Height": @1080,
+                        @"MaxFrameRateOverride": @30},
+    @"2160p30": @{@"CaptureStreamFormat": @"2160p30", @"Width": @3840, @"Height": @2160,
+                   @"MaxFrameRateOverride": @30}
+  };
+  NSDictionary *presets = @{
+    @"AVCaptureSessionPresetPhoto": @{@"DeviceFormat": @"Photo"},
+    @"AVCaptureSessionPreset1920x1080": @{@"DeviceFormat": @"1080p30"},
+    @"AVCaptureSessionPreset1440x1080": @{@"DeviceFormat": @"1440x1080p30"},
+    @"AVCaptureSessionPreset3840x2160": @{@"DeviceFormat": @"2160p30"}
+  };
+  int fallbackWidth, fallbackHeight, fallbackFps;
+  (void)oneios_supported_formats(formats, deviceFormats, presets, 4000, 3000, NULL,
+                                  &fallbackWidth, &fallbackHeight, &fallbackFps);
+  assert(fallbackWidth == 1440 && fallbackHeight == 1080 && fallbackFps == 30);
+}
+
+static void test_photo_preview_without_supported_preset_keeps_photo_geometry(void) {
+  NSDictionary *formats = @{@"4000x3000": mode(4000, 3000, 30)};
+  NSDictionary *deviceFormats = @{@"Photo": @{@"CaptureStreamFormat": @"4000x3000"}};
+  NSDictionary *presets = @{@"AVCaptureSessionPresetPhoto": @{@"DeviceFormat": @"Photo"}};
+  int fallbackWidth, fallbackHeight, fallbackFps;
+  NSArray *supported = oneios_supported_formats(formats, deviceFormats, presets, 4000, 3000, NULL,
+                                                  &fallbackWidth, &fallbackHeight, &fallbackFps);
+  assert(fallbackWidth == 4000 && fallbackHeight == 3000 && fallbackFps == 0);
+  assert([supported[0][@"SupportedOutputs"][@"PrimaryScaler"][@"NativeWidth"] intValue] == 4000);
+  assert([supported[0][@"SupportedOutputs"][@"PrimaryScaler"][@"NativeHeight"] intValue] == 3000);
+}
+
 int main(void) {
   @autoreleasepool {
     test_all_named_modes_and_lower_rate();
     test_fold5_graph(3648, 2736);
     test_fold5_graph(4080, 3060);
     test_legacy_photo_key_uses_video_preset_fallback();
+    test_photo_preview_prefers_hd_class_over_4k();
+    test_photo_preview_without_supported_preset_keeps_photo_geometry();
+    test_photo_preview_only_4k_falls_back_to_supported_4k();
+    test_photo_preview_prefers_actual_matching_aspect_preview();
   }
   return 0;
 }

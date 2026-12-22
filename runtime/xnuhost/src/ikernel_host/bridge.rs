@@ -407,7 +407,8 @@ impl Bridge {
         };
         *self.brightness_link.lock().unwrap_or_else(|e| e.into_inner()) = bright_srv.clone();
         let br = self.bright.clone();
-        let on_power_key = Box::new(move || {
+         let on_power_key = Box::new(move || {
+            crate::session::note_ui_activity();
             if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 b.key();
             }
@@ -418,6 +419,7 @@ impl Bridge {
         if self.paths.pen_enabled {
             let kg_pen = boost;
             let on_pen_touch = Box::new(move || {
+                crate::session::note_ui_activity();
                 if let Some(k) = &kg_pen {
                     k.on_touch();
                 }

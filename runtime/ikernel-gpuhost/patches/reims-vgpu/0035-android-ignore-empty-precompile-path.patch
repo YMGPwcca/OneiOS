@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 20 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Android: treat empty precompile path as disabled
+
+The precompile journal is opt-in. Treat an explicitly empty environment
+value like an unset value instead of opening relative `entries/` and
+`blobs/` directories in the process working directory. Preserve nonempty
+relative paths supplied by the launcher.
+
+---
+ crates/reims-vgpu/src/graphics/precompile.rs | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
+--- a/crates/reims-vgpu/src/graphics/precompile.rs
++++ b/crates/reims-vgpu/src/graphics/precompile.rs
+@@ -186,6 +186,10 @@ fn store() -> Option<&'static Store> {
+     STORE
+-        .get_or_init(|| open(PathBuf::from(std::env::var_os(ENV_VAR)?)))
++        .get_or_init(|| open(configured_dir(std::env::var_os(ENV_VAR))?))
+         .as_ref()
+ }
+ 
++fn configured_dir(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
++    value.filter(|path| !path.is_empty()).map(PathBuf::from)
++}
++
+ /// Whether the host keeps entries.
+@@ -1006,1 +1010,18 @@ mod tests {
+ }
++
++#[cfg(test)]
++mod configured_dir_tests {
++    use super::*;
++
++    #[test]
++    fn unset_and_empty_disable_but_relative_path_is_preserved() {
++        use std::ffi::OsString;
++
++        assert_eq!(configured_dir(None), None);
++        assert_eq!(configured_dir(Some(OsString::new())), None);
++        assert_eq!(
++            configured_dir(Some(OsString::from("relative/precompile"))),
++            Some(PathBuf::from("relative/precompile"))
++        );
++    }
++}
+-- 
+2.43.0

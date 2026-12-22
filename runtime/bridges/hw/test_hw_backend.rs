@@ -157,6 +157,9 @@ fn host_device() {
     );
     // Galaxy S25 Ultra: keeps metal2vulkan-rt / camera / pen=auto / encoder=auto / 1440x3120@120 + oneios-fault-around=8;
     // since 2026-12-08 the cooler @3x frame (1179x2556 @3x subtype 2556 corner-radius 19 at 60 Hz, gpu-level=deadline) and the earlier step.
+    // Galaxy S26 Ultra: enable the same native S Pen reader by default as the S24/S25 Ultra.
+    let s26u = host_find("galaxy-s26-ultra").unwrap();
+    assert!(s26u.config.contains(&"pen=auto") && s26u.takeover);
     let s25u = host_find("galaxy-s25-ultra").unwrap();
     assert!(
         s25u.config.contains(&"panel-fallback=1440x3120@120")

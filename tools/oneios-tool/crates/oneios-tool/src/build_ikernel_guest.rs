@@ -374,6 +374,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         &out,
         "static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,\n                       CFTypeRef *out) {",
         concat!(
+            include_str!("../../../../../userland/ikernel-camera/preview_select.inc"),
+            "\n",
             include_str!("../../../../../userland/ikernel-camera/formats.inc"),
             "\n",
             "static int stop_stream(CFTypeRef stream);\n",
@@ -3326,12 +3328,14 @@ pub(crate) fn plan_units(
                 let upstream_provider = require_file(&idroid_src.join("guest/camera/provider.m"))?;
                 let provider = prepare_camera_provider(cache, &upstream_provider)?;
                 let preview = require_file(&idroid_src.join("guest/camera/preview-layer.m"))?;
+                let preview_selector = require_file(&repo_root.join("userland/ikernel-camera/preview_select.inc"))?;
                 units.push(GuestUnit {
                     cache_key: "camera".into(),
                     label: "ISP.mediacapture".into(),
                     sources: vec![provider, preview],
                     extra_inputs: std::iter::once(upstream_provider.clone())
                         .chain(Some(upstream_provider.with_file_name("base.h")).filter(|h| h.is_file()))
+                        .chain(std::iter::once(preview_selector))
                         .collect(),
                     entitlements: None,
                     plist_copy: None,
@@ -4869,6 +4873,10 @@ int main(void) {
                 ),
             ),
             ("guest/camera/preview-layer.m", "void preview(void) {}\n"),
+            (
+                "userland/ikernel-camera/preview_select.inc",
+                include_str!("../../../../../userland/ikernel-camera/preview_select.inc"),
+            ),
             ("guest/clipboard/main.m", "int main(void) { return 0; }\n"),
             (
                 "guest/clipboard/Info.plist",
@@ -5140,6 +5148,8 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert!(patched_provider.contains("oneios_disable_ane_smartstyle"));
         assert!(patched_provider.contains("ModuleInfo"));
         assert!(patched_provider.contains("WhiteBalanceGain"));
+        assert!(patched_provider.contains("oneios_preview_candidate_better"));
+        assert!(camera.extra_inputs.contains(&dir.join("userland/ikernel-camera/preview_select.inc")));
         assert!(!patched_provider.contains("CMCapture.framework/D27/AVCaptureSession.plist"));
 
         let clip = by_key("clipboard");

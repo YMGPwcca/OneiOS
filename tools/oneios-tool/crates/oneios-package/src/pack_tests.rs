@@ -54,6 +54,19 @@ fn optional_camera_zoom_member_is_included_only_when_built() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn optional_installer_member_is_included_only_when_built() {
+    let root = stage("installer-member", &[]);
+    let guest = root.join(IKERNEL_GUEST);
+    assert!(!ikernel_guest_files_in(&guest).any(|(name, _)| name == IKERNEL_INSTALLER));
+
+    let member = guest.join(IKERNEL_INSTALLER);
+    std::fs::create_dir_all(member.parent().unwrap()).unwrap();
+    std::fs::write(&member, b"signed installer").unwrap();
+    assert!(ikernel_guest_files_in(&guest).any(|(name, mode)| name == IKERNEL_INSTALLER && mode == 0o755));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// The good record of a kernel, with `change` applied to its text.
 fn record(kernel: &[u8], change: impl Fn(String) -> String) -> Vec<u8> {
     use sha2::{Digest, Sha256};

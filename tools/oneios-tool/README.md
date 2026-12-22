@@ -2704,10 +2704,9 @@ both kernel rollback files and verify them against the staged manifest.
 
 ### Native V54 update and rollback files
 
-OneOS handles ordinary updates on the next iKernel switch. `build package --with-ikernel`
-includes the signed DNS, audio, camera, GPS, Ultra layout, Camera zoom and OneiOS companion files under `lib/guest/ikernel/24B156/`.
+OneOS handles ordinary updates on the next iKernel switch. `build package --with-ikernel` includes the signed DNS, audio, camera, GPS, installer, Ultra layout, Camera zoom and OneiOS companion files under `lib/guest/ikernel/24B156/`.
 For prebuilt inputs, supply the guest files from
-`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,camera-zoom,oneios-app`.
+`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer`.
 The Camera zoom shim is prepared automatically only on verified `SM-S948*` devices; unsupported models do not receive it. Older kits can omit the Ultra helper or the companion. New releases require both.
 On SM-S928 the optional helper
 corrects the compact Home grid without changing Island preferences.
@@ -2715,7 +2714,7 @@ Use `oneios-tool phone conf set ikernel-home-grid=0` to opt out or
 `oneios-tool phone conf unset ikernel-home-grid` to restore automatic selection.
 The change takes effect at the next V54 switch. A separately installed Island
 library remains owner-managed.
-An older prebuilt with none of them requires the guest build tools. Manual
+An older prebuilt with none of them requires the guest build tools; installer and other optional members remain absent from legacy kits until rebuilt. Manual
 `sync-v54` remains available for development and optional Island controls.
 
 `oneios-tool phone --serial SERIAL ikernel prepare-v54 --check` checks the takeover
@@ -2992,6 +2991,7 @@ oneios-tool phone ikernel storage [--json]                 # measure while stopp
 oneios-tool phone ikernel storage --gib 32                 # total including iOS, change while stopped
 oneios-tool phone ikernel storage --auto                   # use shared space above the 2 GiB reserve
 oneios-tool phone ikernel sync-v54 [FILE OPTIONS] # refresh policy and optionally install guest components
+oneios-tool phone ikernel repair-companion # one-time layout-only OneiOS placement and LaunchServices repair
 oneios-tool phone ikernel netbench [--from DIR] # Android and guest loopback with iOS stopped
 oneios-tool phone ikernel aiocheck [--from DIR] # asynchronous file I/O with iOS stopped
 oneios-tool phone ikernel ipccheck [--from DIR] # semaphore permits and Mach rights with iOS stopped
@@ -5069,8 +5069,10 @@ The terminal includes the last one-second thread sample from Android top.
 Match TIDs with the GPU host stacks in the saved log to identify hot workers.
 
 For a cold GPU comparison, run `oneios-tool phone ikernel cold-gpu-cache`
-while iOS is stopped. The command parks the default Mesa and Reims caches.
-After the test and return to Android, run
+while iOS is stopped. The command parks the default Mesa and Reims caches
+without requesting replay. Use `cold-gpu-cache --replay` to request replay of
+previously recorded pipeline inputs; a GPU identity change can independently
+request replay. After the test and return to Android, run
 `oneios-tool phone ikernel cold-gpu-cache --restore` to restore both.
 Trial files remain in the directory printed by the command.
 

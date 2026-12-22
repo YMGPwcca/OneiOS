@@ -1,0 +1,731 @@
+From 3130333fb6e819665005ae0c0176d9e78a1e6fb2 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 21 Dec 2026 19:22:50 +0700
+Subject: [PATCH] Android: adaptive poster pacing, boot replay and per-client
+ pass diagnostics
+
+---
+ .../src/rt_platform/device.rs                 | 191 +++++++++++++++---
+ .../reims-vgpu-vulkan/src/rt_platform/diag.rs |   1 +
+ crates/reims-vgpu/src/graphics.rs             | 119 ++++++-----
+ crates/reims-vgpu/src/graphics/decode/lane.rs | 171 +++++++++++++---
+ crates/reims-vgpu/src/graphics/precompile.rs  |  22 +-
+ 5 files changed, 395 insertions(+), 109 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 5af7fff..be50c34 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -642,6 +642,7 @@
+ //! entries as they are at each of its events (`super::command`), at most one each 50 ms while
+ //! command buffers commit or complete, so a traced run shows them over time.
+ 
++use std::collections::BTreeMap;
+ use std::sync::{Arc, OnceLock};
+ 
+ use ash::vk;
+@@ -2401,6 +2402,11 @@ pub(super) fn metrics() -> Option<rt::Metrics> {
+     (COUNTERS.lock().as_ref()).map(|(counters, ..)| counters.metrics())
+ }
+ 
++/// rt's cumulative per-context pass metrics of the process's device now; `None` before it is made.
++fn context_metrics() -> Option<Vec<rt::ContextMetrics>> {
++    (COUNTERS.lock().as_ref()).map(|(counters, ..)| counters.context_metrics())
++}
++
+ /// The render-pass figures of the last [`write_pass_line`], with when it read them.
+ static PASS_LINE_LAST: crate::core::sync::Mutex<Option<(std::time::Instant, [u64; PASS_FIGURES])>> =
+     crate::core::sync::Mutex::new(None);
+@@ -2425,48 +2431,185 @@ fn pass_figures(m: &rt::Metrics) -> [u64; PASS_FIGURES] {
+     ]
+ }
+ 
+-/// Writes on stderr, where a line was written before, what rt's render passes cost since
+-/// then: `reims-vgpu: passes over <s> s: <n> passes, <n> restarts (<n> skipped), <n> in-pass
+-/// barriers, <n> in-place reads, <n> shadow copies (<MiB>), <n> plane copies (<MiB>), <n>
+-/// resolves, GPU <ms> ms`. Each restart (`rendering_interrupts`) stores and loads every attachment
+-/// of its pass over the whole render area; `fetch_restarts_skipped` are those metal2vulkan left
+-/// out before split framebuffer-fetch draws. `passes` is rt's [`rt::Metrics::passes`]: every
+-/// encoder's, compute and blit ones too, not render passes alone. A diagnostic, written beside
+-/// the counts by their periodic write (`write_changed_counts`, every minute) and by
+-/// `write_counts` (a reset, the process's exit, a host's ask); the first call only takes the
+-/// figures it compares the next with.
+-pub fn write_pass_line() {
+-    let Some(m) = metrics() else {
++/// The per-context pass figures of the last [`write_client_passes_line`].
++static CLIENT_PASS_LINE_LAST: crate::core::sync::Mutex<
++    Option<(std::time::Instant, Vec<rt::ContextMetrics>)>,
++> = crate::core::sync::Mutex::new(None);
++
++/// The pipeline figures of the last [`write_pipeline_line`]: the metrics' deltas and the
++/// cumulative longest first-use wait.
++static PIPELINE_LINE_LAST: crate::core::sync::Mutex<Option<(std::time::Instant, [u64; 14])>> =
++    crate::core::sync::Mutex::new(None);
++
++fn pipeline_figures(m: &rt::Metrics) -> [u64; 14] {
++    [
++        m.pipelines_created,
++        m.pipelines_linked,
++        m.libraries_made,
++        m.first_use_waits,
++        m.first_use_wait_nanos,
++        m.first_use_wait_max_nanos,
++        m.first_use_variant_waits,
++        m.render_records_read,
++        m.render_records_stale,
++        m.translations,
++        m.translations_loaded,
++        m.pipeline_cache_writes_skipped,
++        m.pipeline_creation_nanos,
++        m.translation_nanos,
++    ]
++}
++
++/// Writes per-context pass/restart costs since the previous call, so a log can say which client
++/// caused render-pass restarts and first-use waits. Context ids are logged by `gpu-host` when it
++/// creates a context.
++fn write_client_passes_line(now: std::time::Instant) {
++    let Some(metrics) = context_metrics() else {
+         return;
+     };
+-    let now = (std::time::Instant::now(), pass_figures(&m));
+-    let before = PASS_LINE_LAST.lock().replace(now);
+-    let Some((then, was)) = before else {
++    let previous = CLIENT_PASS_LINE_LAST.lock().replace((now, metrics.clone()));
++    let Some((then, was)) = previous else {
+         return;
+     };
+-    let d: Vec<u64> = (now.1.iter())
++    let before: BTreeMap<u32, rt::ContextMetrics> =
++        was.into_iter().map(|m| (m.context, m)).collect();
++    let mut rows = Vec::new();
++    for m in &metrics {
++        let old = before.get(&m.context).copied().unwrap_or_default();
++        let delta = |a: u64, b: u64| a.saturating_sub(b);
++        let passes = delta(m.passes, old.passes);
++        let restarts = delta(m.rendering_interrupts, old.rendering_interrupts);
++        let skipped = delta(m.fetch_restarts_skipped, old.fetch_restarts_skipped);
++        let in_pass = delta(m.in_pass_barriers, old.in_pass_barriers);
++        let in_place = delta(m.attachment_in_place_reads, old.attachment_in_place_reads);
++        let loops = delta(m.attachment_loop_reads, old.attachment_loop_reads);
++        let copies = delta(m.attachment_read_copies, old.attachment_read_copies);
++        let bytes = delta(m.attachment_read_copy_bytes, old.attachment_read_copy_bytes);
++        let resolves = delta(m.resolves, old.resolves);
++        let first_use = delta(m.first_use_waits, old.first_use_waits);
++        let first_use_ns = delta(m.first_use_wait_nanos, old.first_use_wait_nanos);
++        if passes == 0
++            && restarts == 0
++            && skipped == 0
++            && in_pass == 0
++            && in_place == 0
++            && loops == 0
++            && copies == 0
++            && resolves == 0
++            && first_use == 0
++        {
++            continue;
++        }
++        rows.push((
++            passes + restarts,
++            format!(
++                "reims-vgpu: client-passes over {:.1} s: context {} passes {} restarts {} ({} skipped), {} in-pass, {} in-place, {} loop, {} shadow copies ({:.2} MiB), {} resolves, first-use {} ({:.2} ms)",
++                now.duration_since(then).as_secs_f64(),
++                m.context,
++                passes,
++                restarts,
++                skipped,
++                in_pass,
++                in_place,
++                loops,
++                copies,
++                bytes as f64 / 1048576.0,
++                resolves,
++                first_use,
++                first_use_ns as f64 / 1e6,
++            ),
++        ));
++    }
++    rows.sort_unstable_by(|a, b| b.0.cmp(&a.0));
++    let more = rows.len().saturating_sub(24);
++    for (_, line) in rows.into_iter().take(24) {
++        let mut line = line;
++        line.push('\n');
++        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
++    }
++    if more != 0 {
++        let line = format!("reims-vgpu: client-passes: {more} more context(s) with work\n");
++        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
++    }
++}
++
++/// Writes global pipeline first-use and lowerings deltas since the previous call.
++fn write_pipeline_line(now: std::time::Instant, m: &rt::Metrics) {
++    let figures = pipeline_figures(m);
++    let previous = PIPELINE_LINE_LAST.lock().replace((now, figures));
++    let Some((then, was)) = previous else {
++        return;
++    };
++    let d: Vec<u64> = figures
++        .iter()
+         .zip(was.iter())
+         .map(|(a, b)| a.saturating_sub(*b))
+         .collect();
+-    let mib = |b: u64| b as f64 / 1048576.0;
+     let line = format!(
+-        "reims-vgpu: passes over {:.1} s: {} passes, {} restarts ({} skipped), {} in-pass barriers, {} in-place reads, {} shadow copies ({:.1} MiB), {} plane copies ({:.1} MiB), {} resolves, GPU {:.1} ms\n",
+-        now.0.duration_since(then).as_secs_f64(),
++        "reims-vgpu: pipelines over {:.1} s: {} created, {} linked, {} libraries; first-use {} waits ({:.2} ms, max {:.2} ms), {} variant; records {} read, {} stale; translations {} ({:.2} ms), {} loaded; cache-writes-skipped {}; makes {:.2} ms\n",
++        now.duration_since(then).as_secs_f64(),
+         d[0],
+         d[1],
+         d[2],
+         d[3],
+-        d[4],
+-        d[5],
+-        mib(d[6]),
++        d[4] as f64 / 1e6,
++        figures[5] as f64 / 1e6,
++        d[6],
+         d[7],
+-        mib(d[8]),
++        d[8],
+         d[9],
+-        d[10] as f64 / 1e6,
++        d[13] as f64 / 1e6,
++        d[10],
++        d[11],
++        d[12] as f64 / 1e6,
+     );
+     let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+ }
+ 
++/// Writes on stderr, where a line was written before, what rt's render passes cost since
++/// then: `reims-vgpu: passes over <s> s: <n> passes, <n> restarts (<n> skipped), <n> in-pass
++/// barriers, <n> in-place reads, <n> shadow copies (<MiB>), <n> plane copies (<MiB>), <n>
++/// resolves, GPU <ms> ms`. Each restart (`rendering_interrupts`) stores and loads every attachment
++/// of its pass over the whole render area; `fetch_restarts_skipped` are those metal2vulkan left
++/// out before split framebuffer-fetch draws. `passes` is rt's [`rt::Metrics::passes`]: every
++/// encoder's, compute and blit ones too, not render passes alone. A diagnostic, written beside
++/// the counts by their periodic write (`write_changed_counts`, every minute) and by
++/// `write_counts` (a reset, the process's exit, a host's ask); the first call only takes the
++/// figures it compares the next with. Also writes the per-context pass lines and the pipeline
++/// first-use/lowering line.
++pub fn write_pass_line() {
++    let Some(m) = metrics() else {
++        return;
++    };
++    let now = (std::time::Instant::now(), pass_figures(&m));
++    let before = PASS_LINE_LAST.lock().replace(now);
++    if let Some((then, was)) = before {
++        let d: Vec<u64> = (now.1.iter())
++            .zip(was.iter())
++            .map(|(a, b)| a.saturating_sub(*b))
++            .collect();
++        let mib = |b: u64| b as f64 / 1048576.0;
++        let line = format!(
++            "reims-vgpu: passes over {:.1} s: {} passes, {} restarts ({} skipped), {} in-pass barriers, {} in-place reads, {} shadow copies ({:.1} MiB), {} plane copies ({:.1} MiB), {} resolves, GPU {:.1} ms\n",
++            now.0.duration_since(then).as_secs_f64(),
++            d[0],
++            d[1],
++            d[2],
++            d[3],
++            d[4],
++            d[5],
++            mib(d[6]),
++            d[7],
++            mib(d[8]),
++            d[9],
++            d[10] as f64 / 1e6,
++        );
++        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
++    }
++    write_client_passes_line(now.0);
++    write_pipeline_line(now.0, &m);
++}
++
+ /// rt's gauges of the process's device now (`super::diag`); `None` before it is made.
+ pub(super) fn gauges() -> Option<rt::Gauges> {
+     (COUNTERS.lock().as_ref()).map(|(counters, ..)| counters.gauges())
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs b/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
+index 9a03f55..a1092b8 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
+@@ -764,6 +764,7 @@ pub fn message(r#type: u32) {
+ /// The decoder walks a command buffer of `context` on this thread.
+ pub fn walk_context(context: Option<u32>) {
+     CONTEXT.set(context);
++    metal2vulkan_runtime::set_metric_context(context.unwrap_or(0));
+ }
+ 
+ /// Where a block was imported: the selector, the decoder's message carried out on the thread
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index c4afbeb..868fe7d 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -5466,7 +5466,14 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         } else {
+             0
+         };
++        let pace_lane = lane.clone();
+         let job = move || {
++            // The poster queue is paced here rather than in the lane's service loop: short poster
++            // buffers are walked inline on the service thread (`here`), which never enters the
++            // lane's service loop. A compositor job notes UI activity first so the poster sees it.
++            if let Some(lane) = &pace_lane {
++                lane.pace_job();
++            }
+             // Its job's start on its lane, where the presents' late-show lines are on: the
+             // walk's, the wait for the pipelines it names among it (`present`).
+             let walked = control.presents.late_now();
+@@ -5743,13 +5750,13 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 reims_vgpu_vulkan::os::lower_this_thread();
+                 precompile::progress("idle", 0, 0, 0);
+                 loop {
+-                    std::thread::sleep(Duration::from_secs(2));
+                     if weak.strong_count() == 0 {
+                         return;
+                     }
+                     if let Some(precompile::Request::Force) = precompile::take_request() {
+                         Self::precompile(&weak);
+                     }
++                    std::thread::sleep(Duration::from_millis(200));
+                 }
+             });
+     }
+@@ -5759,9 +5766,13 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+     /// lowerings and the driver's cache.
+     fn precompile(weak: &Weak<Self>) {
+         const BATCH: usize = 32;
++        // Two passes per boot: the first warms the driver's cache, the second verifies that every
++        // kept pipeline is served from it (and retries any first-pass miss without another boot).
++        const PASSES: usize = 2;
+         let entries = precompile::entries();
+-        let total = entries.len();
+-        log::warn!(target: "reims_vgpu::graphics", "precompile: {total} entries");
++        let per_pass = entries.len();
++        let total = per_pass * PASSES;
++        eprintln!("reims-vgpu: precompile: {per_pass} entries, {PASSES} passes");
+         let started = Instant::now();
+         let (mut done, mut made, mut skipped, mut last) = (0, 0, 0, Instant::now());
+         let mut libraries: HashMap<decode::LibraryKey, u64> = HashMap::new();
+@@ -5769,52 +5780,65 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         let base = u64::from(precompile::CONTEXT) << RGFX_CONTEXT_OBJ_ID_SHIFT;
+         let mut stopped = false;
+         precompile::progress("running", 0, total, 0);
+-        for kept in &entries {
+-            if matches!(precompile::take_request(), Some(precompile::Request::Stop)) {
+-                stopped = true;
+-                break;
+-            }
+-            let Some(me) = weak.upgrade() else { return };
+-            if !wait_for_precompile_pool(
+-                || me.pool.busy(),
+-                precompile::stop_requested,
+-                std::thread::sleep,
+-            ) {
+-                stopped = true;
+-                break;
+-            }
+-            // The marker is written and cleared inside the admitted entry: a host that is
+-            // quiescing for its exit waits for both, and one that refuses the entry writes none.
+-            let outcome = entry::run(|_| {
+-                precompile::making(Some(&kept.hash));
+-                let decoder = me
+-                    .decoders
+-                    .sender(Some(precompile::CONTEXT), Sinks::default());
+-                let outcome = me.precompile_one(&decoder, kept, &mut libraries, base, &mut next_id);
+-                precompile::making(None);
+-                outcome
+-            });
+-            match outcome {
+-                Ok(Replayed::Made) => made += 1,
+-                // The driver's finish failed: kept, as a later replay may make it.
+-                Ok(Replayed::Unfinished) => skipped += 1,
+-                Ok(Replayed::Unmade) | Err(_) => {
+-                    skipped += 1;
+-                    precompile::remove(&kept.hash);
++        'passes: for pass in 0..PASSES {
++            for kept in &entries {
++                if matches!(precompile::take_request(), Some(precompile::Request::Stop)) {
++                    stopped = true;
++                    break 'passes;
++                }
++                let Some(me) = weak.upgrade() else { return };
++                if !wait_for_precompile_pool(
++                    || me.pool.busy(),
++                    precompile::stop_requested,
++                    std::thread::sleep,
++                ) {
++                    stopped = true;
++                    break 'passes;
++                }
++                // The marker is written and cleared inside the admitted entry: a host that is
++                // quiescing for its exit waits for both, and one that refuses the entry writes none.
++                let outcome = entry::run(|_| {
++                    precompile::making(Some(&kept.hash));
++                    let decoder = me
++                        .decoders
++                        .sender(Some(precompile::CONTEXT), Sinks::default());
++                    let outcome =
++                        me.precompile_one(&decoder, kept, &mut libraries, base, &mut next_id);
++                    precompile::making(None);
++                    outcome
++                });
++                match outcome {
++                    Ok(Replayed::Made) => made += 1,
++                    // The driver's finish failed: kept, as a later replay may make it.
++                    Ok(Replayed::Unfinished) => skipped += 1,
++                    Ok(Replayed::Unmade) | Err(_) => {
++                        skipped += 1;
++                        precompile::remove(&kept.hash);
++                    }
++                }
++                done += 1;
++                if done % BATCH == 0 {
++                    me.precompile_let_go();
++                    libraries.clear();
++                }
++                if last.elapsed() >= Duration::from_secs(2) {
++                    precompile::progress("running", done, total, skipped);
++                    eprintln!(
++                        "reims-vgpu: precompile: pass {}/{PASSES} running {done}/{total} ({made} made, {skipped} skipped)",
++                        pass + 1
++                    );
++                    last = Instant::now();
+                 }
+             }
+-            done += 1;
+-            if done % BATCH == 0 {
++            if let Some(me) = weak.upgrade() {
+                 me.precompile_let_go();
+-                libraries.clear();
+-            }
+-            if last.elapsed() >= Duration::from_secs(1) {
+-                precompile::progress("running", done, total, skipped);
+-                last = Instant::now();
+             }
+-        }
+-        if let Some(me) = weak.upgrade() {
+-            me.precompile_let_go();
++            libraries.clear();
++            eprintln!(
++                "reims-vgpu: precompile: pass {}/{PASSES} done at {done}/{total} in {:.1} s",
++                pass + 1,
++                started.elapsed().as_secs_f64()
++            );
+         }
+         precompile::progress(
+             if stopped { "stopped" } else { "done" },
+@@ -5822,9 +5846,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             total,
+             skipped,
+         );
+-        log::warn!(
+-            target: "reims_vgpu::graphics",
+-            "precompile: {done} of {total} done in {:.1} s: {made} made, {skipped} skipped{}",
++        eprintln!(
++            "reims-vgpu: precompile: {done} of {total} done in {:.1} s: {made} made, {skipped} skipped{}",
+             started.elapsed().as_secs_f64(),
+             if stopped { ", stopped" } else { "" }
+         );
+diff --git a/crates/reims-vgpu/src/graphics/decode/lane.rs b/crates/reims-vgpu/src/graphics/decode/lane.rs
+index 0792f39..ee5ee84 100644
+--- a/crates/reims-vgpu/src/graphics/decode/lane.rs
++++ b/crates/reims-vgpu/src/graphics/decode/lane.rs
+@@ -87,7 +87,8 @@ use std::cell::Cell;
+ use std::collections::{BTreeSet, HashMap, VecDeque};
+ use std::rc::Rc;
+ use std::sync::Arc;
+-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::sync::LazyLock;
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+ use std::time::{Duration, Instant};
+ 
+ use reims_vgpu_vulkan::core::platform::device::METAL_MAX_COMMAND_BUFFER_COUNT;
+@@ -122,28 +123,75 @@ pub(crate) const DEFAULT_LANE_MOST: usize = METAL_MAX_COMMAND_BUFFER_COUNT as us
+ /// m3-max-30453; measured).
+ pub(crate) const EXPECT_SPIN: Duration = Duration::from_micros(50);
+ 
+-/// Minimum interval between command-buffer jobs started on the Android wallpaper-poster queue
+-/// (`0x4f49_0002`). At 30 fps the poster still animates, but no longer takes ~75% of the GPU time
+-/// away from the compositor and Liquid Glass while the user swipes.
+-pub(crate) const POSTER_INTERVAL: Duration = Duration::from_millis(33);
++/// The Android host queue priority tag of the compositor (`0x4f49_0001`).
++pub(crate) const QUEUE_COMPOSITOR: u32 = 0x4f49_0001;
++/// The Android host queue priority tag of the wallpaper poster (`0x4f49_0002`).
++pub(crate) const QUEUE_POSTER: u32 = 0x4f49_0002;
+ 
+-/// Spaces the poster queue's command-buffer jobs by [`POSTER_INTERVAL`].
++/// Minimum interval between poster command-buffer jobs while the compositor has been active
++/// recently: 10 fps leaves the GPU to BackBoard/Liquid Glass during swipes and transitions.
++pub(crate) const POSTER_ACTIVE_INTERVAL: Duration = Duration::from_millis(100);
++/// Minimum interval between poster command-buffer jobs while the compositor is idle: 30 fps.
++pub(crate) const POSTER_IDLE_INTERVAL: Duration = Duration::from_millis(33);
++/// How long after a compositor command buffer the poster stays on its active interval.
++pub(crate) const COMPOSITOR_ACTIVE_WINDOW: Duration = Duration::from_millis(250);
++
++static LAST_COMPOSITOR_NS: AtomicU64 = AtomicU64::new(0);
++static START: LazyLock<Instant> = LazyLock::new(Instant::now);
++
++fn monotonic_ns() -> u64 {
++    START.elapsed().as_nanos() as u64
++}
++
++/// Notes that a compositor queue is about to walk a command buffer: the poster paces itself down
++/// while the user is moving the UI.
++pub(crate) fn note_compositor_job() {
++    LAST_COMPOSITOR_NS.store(monotonic_ns(), Ordering::Relaxed);
++}
++
++/// Spaces the poster queue's command-buffer jobs by the active or idle interval.
+ struct PosterPacer {
+     next: Option<Instant>,
+-    gap: Duration,
++    active_gap: Duration,
++    idle_gap: Duration,
++    active_window_ns: u64,
++    last_active: Option<bool>,
+ }
+ 
+ impl PosterPacer {
+-    fn new(gap: Duration) -> Self {
+-        Self { next: None, gap }
++    fn new(active_gap: Duration, idle_gap: Duration, active_window: Duration) -> Self {
++        Self {
++            next: None,
++            active_gap,
++            idle_gap,
++            active_window_ns: active_window.as_nanos() as u64,
++            last_active: None,
++        }
+     }
+ 
+-    /// Reserves the next slot, returning how long the caller must wait before starting.
+-    fn reserve(&mut self, now: Instant) -> Option<Duration> {
++    /// Reserves the next slot, returning how long the caller must wait before starting and the
++    /// pacing mode when it changed (`true`: compositor active; `false`: idle).
++    fn reserve(
++        &mut self,
++        now: Instant,
++        now_ns: u64,
++        compositor_last_ns: u64,
++    ) -> (Option<Duration>, Option<bool>) {
++        let active = compositor_last_ns != 0
++            && now_ns.saturating_sub(compositor_last_ns) <= self.active_window_ns;
++        let mode = (self.last_active != Some(active)).then(|| {
++            self.last_active = Some(active);
++            active
++        });
++        let gap = if active {
++            self.active_gap
++        } else {
++            self.idle_gap
++        };
+         let wait = self.next.and_then(|next| (next > now).then(|| next - now));
+         let start = now + wait.unwrap_or(Duration::ZERO);
+-        self.next = Some(start + self.gap);
+-        wait
++        self.next = Some(start + gap);
++        (wait, mode)
+     }
+ }
+ 
+@@ -288,8 +336,8 @@ pub(crate) struct Lane {
+     /// failure.
+     most: usize,
+     /// Native Android host queue priority tag (`0x4f49_0001` compositor, `0x4f49_0002` poster,
+-    /// `0x4f49_0003` background), used only to set distinct Linux thread `comm` + CFS niceness.
+-    #[allow(dead_code)]
++    /// `0x4f49_0003` background), used to set distinct Linux thread `comm` + CFS niceness and the
++    /// compositor/poster pacing policy.
+     android_priority: u32,
+     /// The wallpaper poster's command-buffer pacing; `None` for every other queue.
+     poster_pace: Option<Mutex<PosterPacer>>,
+@@ -361,8 +409,13 @@ impl Lane {
+             queue,
+             most,
+             android_priority,
+-            poster_pace: (android_priority == 0x4f49_0002)
+-                .then(|| Mutex::new(PosterPacer::new(POSTER_INTERVAL))),
++            poster_pace: (android_priority == QUEUE_POSTER).then(|| {
++                Mutex::new(PosterPacer::new(
++                    POSTER_ACTIVE_INTERVAL,
++                    POSTER_IDLE_INTERVAL,
++                    COMPOSITOR_ACTIVE_WINDOW,
++                ))
++            }),
+             budget,
+             idle_for: keep,
+             spin: reims_vgpu_graphics::keep::Keep::new(EXPECT_SPIN),
+@@ -587,6 +640,45 @@ impl Lane {
+         wait()
+     }
+ 
++    /// Whether this is the compositor queue (BackBoard/SpringBoard), whose jobs tell the poster
++    /// pacer that the UI is active.
++    pub(crate) fn is_compositor(&self) -> bool {
++        self.android_priority == QUEUE_COMPOSITOR
++    }
++
++    /// Notes a compositor job and spaces a poster job by the current compositor activity. Called
++    /// for every path that walks a command buffer (inline on the service thread or on a lane
++    /// thread), so the poster queue is paced wherever its buffers go.
++    pub(crate) fn pace_job(&self) {
++        if self.is_compositor() {
++            note_compositor_job();
++        }
++        if let Some(pace) = &self.poster_pace {
++            let now = Instant::now();
++            let now_ns = monotonic_ns();
++            let last = LAST_COMPOSITOR_NS.load(Ordering::Relaxed);
++            let (wait, mode) = {
++                let mut pacer = pace.lock();
++                pacer.reserve(now, now_ns, last)
++            };
++            if let Some(active) = mode {
++                let gap = if active {
++                    POSTER_ACTIVE_INTERVAL
++                } else {
++                    POSTER_IDLE_INTERVAL
++                };
++                eprintln!(
++                    "reims-vgpu: poster pacing {} ({} ms)",
++                    if active { "compositor-active" } else { "idle" },
++                    gap.as_millis()
++                );
++            }
++            if let Some(wait) = wait {
++                std::thread::sleep(wait);
++            }
++        }
++    }
++
+     /// A lane thread: the walk hints, then the jobs, in the order they came, each once fewer
+     /// than [`LANE_THREADS`] of the lane's threads walk, until the lane closes with none left or
+     /// none comes for the lane's `idle_for`. It goes as one of the budget's where the lane has
+@@ -621,12 +713,6 @@ impl Lane {
+                     }
+                 }
+                 drop(state);
+-                if let Some(pace) = &self.poster_pace {
+-                    let wait = pace.lock().reserve(Instant::now());
+-                    if let Some(wait) = wait {
+-                        std::thread::sleep(wait);
+-                    }
+-                }
+                 WALKING.set(lane);
+                 job();
+                 WALKING.set(0);
+@@ -810,16 +896,39 @@ mod tests {
+ 
+     use super::*;
+ 
+-    /// Poster command-buffer slots are spaced by the interval, and a later job takes the next
+-    /// free slot instead of catching up in a burst.
++    /// Poster command-buffer slots are spaced by the idle interval, a later job takes the next
++    /// free slot instead of catching up in a burst, and recent compositor work switches them to
++    /// the active interval.
+     #[test]
+-    fn poster_pacer_spaces_slots() {
++    fn poster_pacer_spaces_slots_and_throttles_for_the_compositor() {
+         let t0 = Instant::now();
+-        let mut pacer = PosterPacer::new(Duration::from_millis(33));
+-        assert_eq!(pacer.reserve(t0), None);
+-        assert_eq!(pacer.reserve(t0 + Duration::from_millis(5)), Some(Duration::from_millis(28)));
+-        assert_eq!(pacer.reserve(t0 + Duration::from_millis(40)), Some(Duration::from_millis(26)));
+-        assert_eq!(pacer.reserve(t0 + Duration::from_millis(100)), None);
++        let mut pacer = PosterPacer::new(
++            Duration::from_millis(100),
++            Duration::from_millis(33),
++            Duration::from_millis(250),
++        );
++        let (wait, mode) = pacer.reserve(t0, 1_000_000_000, 0);
++        assert_eq!(wait, None);
++        assert_eq!(mode, Some(false));
++        let (wait, mode) = pacer.reserve(t0 + Duration::from_millis(5), 1_005_000_000, 0);
++        assert_eq!(wait, Some(Duration::from_millis(28)));
++        assert_eq!(mode, None);
++        let (wait, mode) =
++            pacer.reserve(t0 + Duration::from_millis(40), 1_040_000_000, 900_000_000);
++        assert_eq!(wait, Some(Duration::from_millis(26)));
++        assert_eq!(mode, Some(true));
++        let (wait, mode) = pacer.reserve(
++            t0 + Duration::from_millis(120),
++            1_120_000_000,
++            1_000_000_000,
++        );
++        assert_eq!(wait, Some(Duration::from_millis(20)));
++        assert_eq!(mode, None);
++        // Past the active window, the next slot uses the idle interval.
++        let (wait, mode) =
++            pacer.reserve(t0 + Duration::from_millis(220), 1_220_000_000, 900_000_000);
++        assert_eq!(wait, None);
++        assert_eq!(mode, Some(false));
+     }
+ 
+     /// A turn is next once every turn before it has passed, whichever order they pass in.
+diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
+index 79bf81c..9a1c80d 100644
+--- a/crates/reims-vgpu/src/graphics/precompile.rs
++++ b/crates/reims-vgpu/src/graphics/precompile.rs
+@@ -21,8 +21,8 @@
+ use std::collections::{HashMap, HashSet};
+ use std::fs;
+ use std::path::{Path, PathBuf};
+-use std::sync::mpsc::{Sender, channel};
+ use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::mpsc::{Sender, channel};
+ use std::sync::{Arc, Mutex, OnceLock};
+ use std::time::{Duration, Instant, SystemTime};
+ 
+@@ -216,7 +216,10 @@ fn open(dir: PathBuf) -> Option<Store> {
+         let list: String = quarantined.iter().map(|h| hex(h) + "\n").collect();
+         let _ = write_whole(&dir.join("quarantine"), list.as_bytes());
+         let _ = fs::remove_file(dir.join("current"));
+-        log::warn!(target: "reims_vgpu::graphics", "precompile: entry {} ended the host, quarantined", hex(&hash));
++        eprintln!(
++            "reims-vgpu: precompile: entry {} ended the host, quarantined",
++            hex(&hash)
++        );
+     }
+     let index = Arc::new(Mutex::new(Index {
+         seen: HashSet::new(),
+@@ -343,7 +346,10 @@ fn write_all(
+     let prune_here = |index: &Mutex<Index>| prune(dir, limits, index);
+     let mut total = prune_here(index);
+     for queued in queue {
+-        let QueuedWrite { write, _reservation } = queued;
++        let QueuedWrite {
++            write,
++            _reservation,
++        } = queued;
+         match write {
+             Write::Blob(key, bytes) => {
+                 let path = dir.join("blobs").join(hex(&key));
+@@ -470,8 +476,7 @@ pub(crate) fn take_request() -> Option<Request> {
+ 
+ /// Takes only a stop request, leaving a force request for the replay loop.
+ pub(crate) fn stop_requested() -> bool {
+-    store()
+-        .is_some_and(|store| fs::remove_file(store.dir.join("stop")).is_ok())
++    store().is_some_and(|store| fs::remove_file(store.dir.join("stop")).is_ok())
+ }
+ 
+ pub(crate) fn progress(state: &str, done: usize, total: usize, skipped: usize) {
+@@ -717,7 +722,12 @@ mod tests {
+         charge: usize,
+     ) {
+         let reservation = budget.reserve(charge).expect("test queue budget");
+-        writes.send(QueuedWrite { write, _reservation: reservation }).unwrap();
++        writes
++            .send(QueuedWrite {
++                write,
++                _reservation: reservation,
++            })
++            .unwrap();
+     }
+ 
+     #[test]
+-- 
+2.56.1
+

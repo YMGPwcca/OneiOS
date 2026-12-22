@@ -2184,7 +2184,7 @@ const kCooldownCap: usize = 512;
 const kCooldownNs: i64 = 20_000_000_000;
 static g_shed_last_ns: AtomicI64 = AtomicI64::new(0);
 struct ShedHistory([ShedEntry; kCooldownCap]);
-static SHED: std::sync::Mutex<ShedHistory> = std::sync::Mutex::new(ShedHistory::new());
+static g_shed: Global<ShedHistory> = Global::new(ShedHistory::new());
 
 impl ShedHistory {
     const fn new() -> Self {
@@ -2232,7 +2232,6 @@ impl ShedHistory {
         self.0[oldest] = ShedEntry { hash, at_ns: now, again: 0 };
     }
 }
-
 thread_local! {
     static t_victims: RefCell<Vec<Victim>> = const { RefCell::new(Vec::new()) };
 }
@@ -2371,8 +2370,9 @@ fn shed_under_pressure() {
         // A delayed scan can overlap the next second, so guard the table too.
         let budget = if severe { 16 } else { 8 };
         let mut killed = 0;
+        // SAFETY: pid 1's single proc_main thread is the only production caller.
+        let history = unsafe { &mut *g_shed.get() };
         order_victims(&mut victims);
-        let mut history = SHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (tier, fallback) in [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)] {
             if killed >= budget {
                 break;

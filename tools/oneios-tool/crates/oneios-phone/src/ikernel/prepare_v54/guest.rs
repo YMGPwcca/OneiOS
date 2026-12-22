@@ -205,10 +205,13 @@ impl Payload {
         if fs::read_to_string(stamp)? != self.stamp {
             return Ok(false);
         }
-        // A restored System tree can retain the stamp without the companion.
-        // Legacy kits have no app members, so leave their manual installs alone.
+        // A restored System tree can retain the stamp without its managed helpers.
+        // Legacy kits omit optional members, so leave their manual installs alone.
         for (src, rel, mode) in &self.files {
-            if Path::new(rel).starts_with(pack::IKERNEL_APP) || rel == pack::IKERNEL_CAMERA_ZOOM {
+            if Path::new(rel).starts_with(pack::IKERNEL_APP)
+                || rel == pack::IKERNEL_CAMERA_ZOOM
+                || rel == pack::IKERNEL_INSTALLER
+            {
                 let Some(installed) = optional(&root.join(rel))? else { return Ok(false) };
                 if !installed.is_file()
                     || installed.len() != regular(src)?
@@ -661,6 +664,30 @@ mod tests {
         assert!(merged.contains("role=front"));
         assert!(merge_video_probe_record(inventory, &probe.replace("id_hex=30", "id_hex=32"), "wide").is_err());
         assert!(merge_video_probe_record(inventory, probe, "tele3").is_err());
+    }
+
+    #[test]
+    fn missing_or_changed_installer_invalidates_guest_stamp() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let guest = legacy_kit(&stage);
+        let legacy = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
+        member(&guest, pack::IKERNEL_INSTALLER, b"installer");
+        let payload = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        member(&root, STAMP, payload.stamp.as_bytes());
+        assert!(legacy.current(&root).unwrap());
+        assert!(!payload.current(&root).unwrap());
+
+        member(&root, pack::IKERNEL_INSTALLER, b"installer");
+        let installed = root.join(pack::IKERNEL_INSTALLER);
+        fs::set_permissions(&installed, Permissions::from_mode(0o755)).unwrap();
+        assert!(payload.current(&root).unwrap());
+        fs::write(&installed, b"altered!!").unwrap();
+        assert!(!payload.current(&root).unwrap());
+        fs::write(&installed, b"installer").unwrap();
+        fs::set_permissions(&installed, Permissions::from_mode(0o644)).unwrap();
+        assert!(!payload.current(&root).unwrap());
     }
 
     #[test]

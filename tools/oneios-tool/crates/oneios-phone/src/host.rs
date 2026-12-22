@@ -160,6 +160,7 @@ pub const TABLE: &[HostDevice] = &[
         socs: &["SM8850"],
         platforms: &["canoe"],
         config: &[
+            "pen=auto",
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",
@@ -826,7 +827,7 @@ mod tests {
         assert!(line(&f).contains("oneios-fault-around=8"));
         assert!(line(&f).ends_with("thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,47, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_CPU_ALL_P=1"));
         let f = parse("ro.product.model=SM-S948B\nro.soc.model=SM8850\n");
-        assert!(line(&f).contains("defaults: encoder=auto, session-mode=takeover, display-ack=send"));
+        assert!(line(&f).contains("defaults: pen=auto, encoder=auto, session-mode=takeover, display-ack=send"));
         assert!(line(&f).contains("hw-backend-haptics=treble"));
         assert!(line(&f).contains("touch-rim-mm=5"));
         assert!(line(&f).ends_with(

@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Android: honor precompile stop while waiting for graphics pool
+
+A replay checked stop before waiting for the graphics pool, then slept until
+that pool became idle without checking again. A persistent guest workload
+could therefore delay cancellation indefinitely. Poll only the stop marker
+at the existing 50 ms cadence; do not consume a queued force request and do
+not skip entries merely because the pool is busy.
+
+Add deterministic tests for stop during a persistent busy period and normal
+busy-to-idle continuation.
+---
+ crates/reims-vgpu/src/graphics.rs            | 26 ++++++++++++++++++++++++++--
+ crates/reims-vgpu/src/graphics/precompile.rs |  6 ++++++
+ crates/reims-vgpu/src/graphics/tests.rs      | 40 ++++++++++++++++++++++++++++
+ 3 files changed, 72 insertions(+), 3 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -235,6 +235,24 @@ enum Replayed {
+     Unmade,
+ }
+ 
++/// Wait for guest graphics work to drain, remaining cancellable while it does.
++/// The wait never admits a replayed entry while the pool is busy.
++fn wait_for_precompile_pool(
++    mut busy: impl FnMut() -> bool,
++    mut stop_requested: impl FnMut() -> bool,
++    mut sleep: impl FnMut(Duration),
++) -> bool {
++    loop {
++        if stop_requested() {
++            return false;
++        }
++        if !busy() {
++            return !stop_requested();
++        }
++        sleep(Duration::from_millis(50));
++    }
++}
++
+ /// Keeps a pipeline create's form (taken when it was prepared) for the precompile replay, once
+ /// every library it names has a key; a create one of whose libraries was refused or has no key
+ /// is not kept.
+@@ -5266,8 +5284,13 @@ impl<P: Platform> GraphicsControl<P> {
+                 break;
+             }
+             let Some(me) = weak.upgrade() else { return };
+-            while me.pool.busy() {
+-                std::thread::sleep(Duration::from_millis(50));
++            if !wait_for_precompile_pool(
++                || me.pool.busy(),
++                precompile::stop_requested,
++                std::thread::sleep,
++            ) {
++                stopped = true;
++                break;
+             }
+             // The marker is written and cleared inside the admitted entry: a host that is
+             // quiescing for its exit waits for both, and one that refuses the entry writes none.
+diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
+--- a/crates/reims-vgpu/src/graphics/precompile.rs
++++ b/crates/reims-vgpu/src/graphics/precompile.rs
+@@ -471,2 +471,8 @@
++/// Takes only a stop request, leaving a force request for the replay loop.
++pub(crate) fn stop_requested() -> bool {
++    store()
++        .is_some_and(|store| fs::remove_file(store.dir.join("stop")).is_ok())
++}
++
+ pub(crate) fn progress(state: &str, done: usize, total: usize, skipped: usize) {
+     if let Some(store) = store() {
+diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
+--- a/crates/reims-vgpu/src/graphics/tests.rs
++++ b/crates/reims-vgpu/src/graphics/tests.rs
+@@ -28,4 +28,45 @@ use super::*;
+ mod trail;
+ 
++#[test]
++fn precompile_wait_stops_while_the_pool_stays_busy() {
++    let mut busy_checks = 0;
++    let mut stop_checks = 0;
++    let mut sleeps = 0;
++    let continued = wait_for_precompile_pool(
++        || {
++            busy_checks += 1;
++            true
++        },
++        || {
++            stop_checks += 1;
++            stop_checks == 3
++        },
++        |delay| {
++            assert_eq!(delay, Duration::from_millis(50));
++            sleeps += 1;
++        },
++    );
++    assert!(!continued);
++    assert_eq!(busy_checks, 2);
++    assert_eq!(sleeps, 2);
++}
++
++#[test]
++fn precompile_wait_continues_when_the_pool_becomes_idle() {
++    let mut busy_checks = 0;
++    let mut sleeps = 0;
++    let continued = wait_for_precompile_pool(
++        || {
++            busy_checks += 1;
++            busy_checks < 3
++        },
++        || false,
++        |_| sleeps += 1,
++    );
++    assert!(continued);
++    assert_eq!(busy_checks, 3);
++    assert_eq!(sleeps, 2);
++}
++
+ /// A graphics device on the testkit's platform, with no window, raising through `raised`.
+ fn headless(raised: &Arc<AtomicU32>) -> GraphicsDevice<FakePlatform> {

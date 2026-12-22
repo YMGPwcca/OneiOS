@@ -444,6 +444,8 @@ pub const IKERNEL_GUEST: &str = "lib/guest/ikernel/24B156";
 pub const IKERNEL_ISLAND: &str = "usr/local/lib/liboneios-ultra-island.dylib";
 /// Camera.app zoom stops shim, automatically prepared only for verified SM-S948 models.
 pub const IKERNEL_CAMERA_ZOOM: &str = "usr/local/lib/liboneios-camera-zoom.dylib";
+/// iDroid's ad-hoc-signed installer daemon. Older guest kits may omit it.
+pub const IKERNEL_INSTALLER: &str = "usr/libexec/idroid-installd";
 /// The runtime importers accept '-' but not '@'. Only the two UIKit icon names
 /// change between the installed bundle and the transport paths below.
 pub const IKERNEL_APP: &str = "Applications/OneiOS.app";
@@ -480,6 +482,7 @@ pub fn ikernel_guest_files_in(dir: &Path) -> impl Iterator<Item = (&'static str,
     ikernel_guest_files()
         .chain(present(IKERNEL_ISLAND).then_some((IKERNEL_ISLAND, 0o755)))
         .chain(present(IKERNEL_CAMERA_ZOOM).then_some((IKERNEL_CAMERA_ZOOM, 0o755)))
+        .chain(present(IKERNEL_INSTALLER).then_some((IKERNEL_INSTALLER, 0o755)))
         .chain(present(IKERNEL_APP).then_some(IKERNEL_APP_FILES).into_iter().flatten())
 }
 
@@ -500,7 +503,9 @@ fn check_guest_layout(dir: &Path, name: fn(&'static str) -> &'static str) -> Res
         if !path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
             return refused(format!("{}: missing or invalid iKernel guest file", path.display()));
         }
-        if relative == IKERNEL_ISLAND {
+        if relative == IKERNEL_INSTALLER {
+            own_guest_code(dir, relative, Some((2, "idroid-installd")))?;
+        } else if relative == IKERNEL_ISLAND {
             own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.UltraIsland")))?;
         } else if relative == IKERNEL_CAMERA_ZOOM {
             own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.CameraZoom")))?;

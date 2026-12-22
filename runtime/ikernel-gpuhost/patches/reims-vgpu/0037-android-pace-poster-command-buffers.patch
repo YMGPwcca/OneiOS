@@ -1,0 +1,115 @@
+From e02c106be01a2a1966ddd8d8ea8e2feb3a2167e2 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 21 Dec 2026 16:31:52 +0700
+Subject: [PATCH] Android: pace wallpaper poster command buffers at 30 fps
+
+---
+ crates/reims-vgpu/src/graphics/decode/lane.rs | 50 ++++++++++++++++++-
+ 1 file changed, 49 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/lane.rs b/crates/reims-vgpu/src/graphics/decode/lane.rs
+index 34972b6..0792f39 100644
+--- a/crates/reims-vgpu/src/graphics/decode/lane.rs
++++ b/crates/reims-vgpu/src/graphics/decode/lane.rs
+@@ -88,7 +88,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
+ use std::rc::Rc;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ 
+ use reims_vgpu_vulkan::core::platform::device::METAL_MAX_COMMAND_BUFFER_COUNT;
+ use reims_vgpu_vulkan::core::platform::os::Threads;
+@@ -122,6 +122,31 @@ pub(crate) const DEFAULT_LANE_MOST: usize = METAL_MAX_COMMAND_BUFFER_COUNT as us
+ /// m3-max-30453; measured).
+ pub(crate) const EXPECT_SPIN: Duration = Duration::from_micros(50);
+ 
++/// Minimum interval between command-buffer jobs started on the Android wallpaper-poster queue
++/// (`0x4f49_0002`). At 30 fps the poster still animates, but no longer takes ~75% of the GPU time
++/// away from the compositor and Liquid Glass while the user swipes.
++pub(crate) const POSTER_INTERVAL: Duration = Duration::from_millis(33);
++
++/// Spaces the poster queue's command-buffer jobs by [`POSTER_INTERVAL`].
++struct PosterPacer {
++    next: Option<Instant>,
++    gap: Duration,
++}
++
++impl PosterPacer {
++    fn new(gap: Duration) -> Self {
++        Self { next: None, gap }
++    }
++
++    /// Reserves the next slot, returning how long the caller must wait before starting.
++    fn reserve(&mut self, now: Instant) -> Option<Duration> {
++        let wait = self.next.and_then(|next| (next > now).then(|| next - now));
++        let start = now + wait.unwrap_or(Duration::ZERO);
++        self.next = Some(start + self.gap);
++        wait
++    }
++}
++
+ thread_local! {
+     /// The address of the lane whose job the thread runs and walks; 0 while the job waits
+     /// ([`Lane::waiting`]), and on a thread that runs no lane's job.
+@@ -266,6 +291,8 @@ pub(crate) struct Lane {
+     /// `0x4f49_0003` background), used only to set distinct Linux thread `comm` + CFS niceness.
+     #[allow(dead_code)]
+     android_priority: u32,
++    /// The wallpaper poster's command-buffer pacing; `None` for every other queue.
++    poster_pace: Option<Mutex<PosterPacer>>,
+     /// The device's budget of extra threads.
+     budget: Arc<Budget>,
+     /// How long a thread of the lane's stays with no job before it goes:
+@@ -334,6 +361,8 @@ impl Lane {
+             queue,
+             most,
+             android_priority,
++            poster_pace: (android_priority == 0x4f49_0002)
++                .then(|| Mutex::new(PosterPacer::new(POSTER_INTERVAL))),
+             budget,
+             idle_for: keep,
+             spin: reims_vgpu_graphics::keep::Keep::new(EXPECT_SPIN),
+@@ -348,6 +377,7 @@ impl Lane {
+             queue,
+             most: DEFAULT_LANE_MOST,
+             android_priority: 0,
++            poster_pace: None,
+             budget,
+             idle_for: reims_vgpu_graphics::keep::Keep::new(reims_vgpu_graphics::keep::KEEP),
+             spin: reims_vgpu_graphics::keep::Keep::new(spin),
+@@ -591,6 +621,12 @@ impl Lane {
+                     }
+                 }
+                 drop(state);
++                if let Some(pace) = &self.poster_pace {
++                    let wait = pace.lock().reserve(Instant::now());
++                    if let Some(wait) = wait {
++                        std::thread::sleep(wait);
++                    }
++                }
+                 WALKING.set(lane);
+                 job();
+                 WALKING.set(0);
+@@ -774,6 +810,18 @@ mod tests {
+ 
+     use super::*;
+ 
++    /// Poster command-buffer slots are spaced by the interval, and a later job takes the next
++    /// free slot instead of catching up in a burst.
++    #[test]
++    fn poster_pacer_spaces_slots() {
++        let t0 = Instant::now();
++        let mut pacer = PosterPacer::new(Duration::from_millis(33));
++        assert_eq!(pacer.reserve(t0), None);
++        assert_eq!(pacer.reserve(t0 + Duration::from_millis(5)), Some(Duration::from_millis(28)));
++        assert_eq!(pacer.reserve(t0 + Duration::from_millis(40)), Some(Duration::from_millis(26)));
++        assert_eq!(pacer.reserve(t0 + Duration::from_millis(100)), None);
++    }
++
+     /// A turn is next once every turn before it has passed, whichever order they pass in.
+     #[test]
+     fn a_turn_is_next_once_every_turn_before_it_has_passed() {
+-- 
+2.56.1
+

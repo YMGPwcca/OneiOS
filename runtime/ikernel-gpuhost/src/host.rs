@@ -711,6 +711,9 @@ struct Client {
     lat_sum_ms: u64,
     lat_max_ms: u64,
     lat_run_ns: u64,
+    run_longest_ns: u64,
+    run_over_8ms: u64,
+    run_over_16ms: u64,
     lat_rejected: u32,
     lat_first_ns: u64,
     calls_noted: BTreeMap<u64, (u64, u64)>,
@@ -2224,6 +2227,9 @@ impl Host {
             lat_sum_ms: 0,
             lat_max_ms: 0,
             lat_run_ns: 0,
+            run_longest_ns: 0,
+            run_over_8ms: 0,
+            run_over_16ms: 0,
             lat_rejected: 0,
             lat_first_ns: 0,
             calls_noted: BTreeMap::new(),
@@ -2537,7 +2543,10 @@ impl Host {
                     cl.context = ctx;
                     cl.context_created_ns = record_now_ns();
                     cl.has_context = true;
-                    self.verbose(&format!("client {}: context {ctx} at unit {first} ({want} units)", c.id));
+                    self.say(&format!(
+                        "client {}: context {ctx} at unit {first} ({want} units)",
+                        c.name
+                    ));
                 }
                 let Some(cl) = st.clients.get(&c.id) else { return K_IO_RETURN_NOT_OPEN };
                 let span = (cl.units as u64) * RGFX_CONTEXT_VA_UNIT;
@@ -4722,6 +4731,13 @@ impl Host {
             c.lat_sum_ms += gap_ms;
             c.lat_max_ms = c.lat_max_ms.max(gap_ms);
             c.lat_ms[gap_ms.min(255) as usize] += 1;
+            c.run_longest_ns = c.run_longest_ns.max(run);
+            if run > 8_333_333 {
+                c.run_over_8ms += 1;
+            }
+            if run > 16_666_667 {
+                c.run_over_16ms += 1;
+            }
         }
         if c.lat_first_ns == 0 {
             c.lat_first_ns = now;
@@ -4756,7 +4772,8 @@ impl Host {
         self.say(&format!(
             "delivery (an upper bound: a buffer split between encoders counts its later parts): {}: {} completions \
              over a {:.1} s window, the GPU ran {:.1} ms, placed samples seen this long after the GPU ended it: p50 \
-             {} ms, p95 {} ms, p99 {} ms, max {} ms, mean {} ms; {} placements rejected",
+             {} ms, p95 {} ms, p99 {} ms, max {} ms, mean {} ms; longest run {:.1} ms, runs over 8.3 ms {}, over \
+             16.7 ms {}; {} placements rejected",
             c.shared.name,
             c.lat_count,
             (now - c.lat_first_ns) as f64 / 1e9,
@@ -4766,6 +4783,9 @@ impl Host {
             p99,
             c.lat_max_ms,
             c.lat_sum_ms / c.lat_count.max(1),
+            c.run_longest_ns as f64 / 1e6,
+            c.run_over_8ms,
+            c.run_over_16ms,
             c.lat_rejected
         ));
         c.lat_first_ns = now;
@@ -4774,6 +4794,9 @@ impl Host {
         c.lat_sum_ms = 0;
         c.lat_max_ms = 0;
         c.lat_run_ns = 0;
+        c.run_longest_ns = 0;
+        c.run_over_8ms = 0;
+        c.run_over_16ms = 0;
         c.lat_rejected = 0;
     }
 
@@ -6741,6 +6764,9 @@ mod tests {
             lat_sum_ms: 0,
             lat_max_ms: 0,
             lat_run_ns: 0,
+            run_longest_ns: 0,
+            run_over_8ms: 0,
+            run_over_16ms: 0,
             lat_rejected: 0,
             lat_first_ns: 0,
             calls_noted: BTreeMap::new(),
@@ -6798,7 +6824,8 @@ mod tests {
             lines[0],
             "delivery (an upper bound: a buffer split between encoders counts its later parts): SpringBoard: 4 \
              completions over a 1.0 s window, the GPU ran 14.0 ms, placed samples seen this long after the GPU ended \
-             it: p50 0 ms, p95 255 ms, p99 255 ms, max 400 ms, mean 101 ms; 1 placements rejected"
+             it: p50 0 ms, p95 255 ms, p99 255 ms, max 400 ms, mean 101 ms; longest run 4.0 ms, runs over 8.3 ms 0, \
+             over 16.7 ms 0; 1 placements rejected"
         );
         // Window reset retains lat_first_ns = now and zeros counters/buckets.
         assert_eq!(client.lat_first_ns, t1);
@@ -6806,6 +6833,9 @@ mod tests {
         assert_eq!(client.lat_sum_ms, 0);
         assert_eq!(client.lat_max_ms, 0);
         assert_eq!(client.lat_run_ns, 0);
+        assert_eq!(client.run_longest_ns, 0);
+        assert_eq!(client.run_over_8ms, 0);
+        assert_eq!(client.run_over_16ms, 0);
         assert!(client.lat_ms.iter().all(|&b| b == 0));
     }
 

@@ -673,6 +673,7 @@ static TABLE: [HostDevice; 22] = [
         socs: &["SM8850"],
         platforms: &["canoe"],
         config: &[
+            "pen=auto",
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",

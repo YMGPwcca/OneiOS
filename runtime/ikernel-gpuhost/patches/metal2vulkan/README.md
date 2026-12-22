@@ -168,3 +168,13 @@ After the update, the [combined tree](../../../../docs/port-handoff/gpu-patches.
 passed 91 Vulkan tests on lavapipe and 91 in the desktop GPU run. The build
 tool also checks the order and contents of all eight userland patches that
 follow this series.
+
+## OneiOS runtime optimization overlays
+
+[0043](0043-diagnose-fetched-attachment-refusals.patch) names the predicate that
+rejected a fetched colour attachment once per process without changing draw
+decisions. [0053](0053-report-per-context-pass-metrics.patch) reports
+per-context pass and restart counters. The reaper wake coalescing, framebuffer
+cache release, raised stage/kernel-map/render-pass caches, stack sampler writes
+and recycled render tables from the earlier local 0045-0052 series are in the
+`e57bd01c` Metal2Vulkan base.

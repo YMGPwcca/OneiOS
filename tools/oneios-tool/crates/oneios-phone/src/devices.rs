@@ -206,6 +206,7 @@ mod tests {
         assert_eq!(s23["takeover"], true);
         assert_eq!(s23["tested"], false);
         assert!(s23["note"].as_str().is_some_and(|n| n.contains("Galaxy S23")));
+        assert_eq!(s23["images"][0], "24C69");
         assert_eq!(v["images"].as_array().unwrap().len(), 4);
         assert_eq!(v["images"][0]["build"], "24C69");
     }

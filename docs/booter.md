@@ -3511,3 +3511,22 @@ For SM-S948 iKernel capture, xnuhost preserves a fixed-rate wide camera
 request for 1920x1080 during start, restart and lens switch. Telephoto
 and variable-rate preview keep the 4:3 HAL workaround. The capture
 wire protocol is unchanged. See [rear video](hardware.md#ikernel-rear-video-and-43-capture).
+
+The GPU child also defaults `REIMS_VGPU_PRECOMPILE` to
+`<session data>/gpu-precompile`, separate from the output caches. Reims records
+pipeline creates and library bytes from the guest on the phone, not in the
+runtime package. An existing journal is replayed in the background when the
+GPU build identity changes or the journal is first enabled. An interrupted
+replay is requested again on the next start; a completed or explicitly stopped
+replay is not repeated for the same identity. Empty journals do not request
+replay. An explicitly set `REIMS_VGPU_PRECOMPILE` is preserved; an empty value
+disables recording. On Android, the build fingerprint is read from the property
+service when it is absent from the build-property files. Identity-read failures
+leave the previous identity and replay request intact.
+
+Replay covers previously recorded creates, not unseen pipelines or render
+variants first selected during drawing. On Android it warms compute translations,
+not the deferred compute Vulkan pipelines. Normal immediate return is unchanged:
+a forced GPU-host exit can lose changes since the last cache checkpoint and can
+leave a replay entry to be quarantined on the next start. These changes have not
+been validated on the S26 Ultra.

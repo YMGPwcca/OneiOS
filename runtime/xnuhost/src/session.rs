@@ -15,8 +15,9 @@ mod memory;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use xh_core::text::truncate;
 use xh_core::time::monotonic_ms;
@@ -309,6 +310,27 @@ static SESSION_DIR: OnceLock<String> = OnceLock::new();
 static VERSIONS: OnceLock<String> = OnceLock::new();
 /// ready-content-wait, set at the start.
 static READY_WAIT: AtomicU32 = AtomicU32::new(READY_CONTENT_WAIT);
+/// Last monotonic millisecond [`note_ui_activity`] wrote `session/ui-active`.
+static LAST_UI_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Records that the user touched the screen or pressed a key, for the takeover's GPU clock policy.
+/// Writes `session/ui-active` (Unix seconds) at most every 250 ms; `cpu-cap` reads it to tell an
+/// active UI from a static or very light render.
+pub(crate) fn note_ui_activity() {
+    let now = monotonic_ms();
+    let prev = LAST_UI_ACTIVITY_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < 250 {
+        return;
+    }
+    if LAST_UI_ACTIVITY_MS
+        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    session_file("ui-active", &format!("{secs}\n"));
+}
 
 /// Writes `<session>/<name>` (0600, replaced whole); nothing without a session folder.
 fn session_file(name: &str, content: &str) {
@@ -693,6 +715,7 @@ pub fn main() -> i32 {
     xh_core::log::open(None, config.log_level);
     let _ = SESSION_DIR.set(config.session.clone());
     READY_WAIT.store(config.ready_content_wait, Ordering::Relaxed);
+    note_ui_activity();
     logi!("xnuhost: session ABI {}, mode {}, pid {}", config.session_abi, config.mode, std::process::id());
     for warning in &config.conf_warnings {
         loge!("config: warning: {}", warning);
