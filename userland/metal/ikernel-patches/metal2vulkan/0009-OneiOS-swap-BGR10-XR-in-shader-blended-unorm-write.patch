@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS contributors <akshaynexus@users.noreply.github.com>
+Date: Mon, 22 Dec 2026 12:30:00 +0000
+Subject: [PATCH] Swap BGR10_XR red and blue lanes in shader-blended writes
+
+BGR10_XR images use A2B10G10R10 with a sampled view that exchanges red
+and blue. The fixed-function blend path and the BGRA10_XR shader path
+both write the image's red lane from the blue field, but the early return
+for shader-blended BGR10_XR writes returned fractions unchanged, so every
+such pass inverted red and blue. Exchange [2,1,0,7] for BGR10_XR, with
+the source alpha where the blend reads it and ones otherwise, matching
+the non-shader path.
+---
+diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+index dc87c6c..3645b4c 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+@@ -332,11 +332,18 @@ pub(super) fn encode(
+         if four {
+             return fb.vector_shuffle(fractions, fractions, &[2, 1, 0, 3]);
+         }
+-        let alpha_val = match e.plane.is_some() {
+-            true => per_lane_f(fb, [0.0; 4])?,
+-            false => per_lane_f(fb, [1.0; 4])?,
+-        };
+-        return fb.vector_shuffle(fractions, alpha_val, &[0, 1, 2, 7]);
++        if e.plane.is_some() {
++            let alpha_val = per_lane_f(fb, [0.0; 4])?;
++            return fb.vector_shuffle(fractions, alpha_val, &[0, 1, 2, 7]);
++        }
++        // `BGR10_XR`, blue in the image's red lane: exchange red and blue as the
++        // other path writes it; its alpha is the clamped source's where the blend
++        // reads it, else one.
++        if e.blend.is_some_and(|b| lane_alpha(e.pixel_format, &b)) {
++            return fb.vector_shuffle(fractions, v, &[2, 1, 0, 7]);
++        }
++        let one = per_lane_f(fb, [1.0; 4])?;
++        return fb.vector_shuffle(fractions, one, &[2, 1, 0, 7]);
+     }
+     if e.blend.is_some_and(|b| plane_multiply(e.pixel_format, &b)) {
+         let one = per_lane_f(fb, [1.0; 4])?;

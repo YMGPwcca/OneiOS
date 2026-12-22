@@ -1664,6 +1664,14 @@ int main() {}
                 "fn every_device_fetches_a_surface_s_two_plane_alpha_through_inputs_or_feedback",
             ),
             ("0008-reset-recorded-submissions-on-device-reuse.patch", "fresh.submitted.remove(&handle)"),
+            (
+                "0009-OneiOS-swap-BGR10-XR-in-shader-blended-unorm-write.patch",
+                "its alpha is the clamped source's where the blend",
+            ),
+            (
+                "0010-OneiOS-swap-BGR10-XR-shader-blend-destination-and-read-order.patch",
+                "the destination in Metal's order",
+            ),
         ];
         assert_eq!(m2v.len(), expected.len());
         for (patch, (name, marker)) in m2v.iter().zip(expected) {
