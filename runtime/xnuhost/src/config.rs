@@ -1159,6 +1159,9 @@ pub struct Config {
     pub host_root: String,
     pub host: Option<Host>,
     pub host_line: String,
+    /// Automatic profiles require iKernel's hardware Metal path. Also latched
+    /// by the switch preflight across the transition to the session namespace.
+    pub require_metal: bool,
     // The camera CPU-spin workaround is not safe to infer from an SM8650/board fallback.
     confirmed_s24_ultra_b: bool,
     native_touch_wake_host: bool,
@@ -1577,6 +1580,7 @@ impl Config {
             host_root: String::new(),
             host: None,
             host_line: String::new(),
+            require_metal: false,
             confirmed_s24_ultra_b: false,
             native_touch_wake_host: false,
             s24_motion_coalesce_host: false,
@@ -2018,6 +2022,7 @@ impl Config {
 
     /// [`Config::args`] with the environment read through `env` (the tests).
     pub fn args_with_env(&mut self, argv: &[String], env: impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
+        self.require_metal |= env("ONEIOS_REQUIRE_METAL").as_deref() == Some("1");
         const ENVS: &[(&str, &str)] = &[
             ("ONEIOS_SESSION_ABI", "session-abi"),
             ("ONEIOS_MODE", "mode"),
@@ -2181,6 +2186,21 @@ impl Config {
         }
         // The host phone's defaults (onebridges::hw), under both: the command line > the image set > the table > built in.
         let (device, auto_backend) = self.host_device_layer(&image)?;
+        if self.require_metal {
+            if self.mode != Mode::Takeover
+                || (self.given("engine") || image.given("engine")) && self.engine != Engine::Ikernel
+            {
+                return Err(ConfigError::new("automatic profiles require engine=ikernel with hardware Metal"));
+            }
+            self.engine = Engine::Ikernel;
+            if self.given("session-mode") || image.given("session-mode") {
+                if self.session_mode != SessionMode::Takeover {
+                    return Err(ConfigError::new("automatic profiles require session-mode=takeover"));
+                }
+            } else {
+                self.session_mode = SessionMode::Takeover;
+            }
+        }
         // session-mode= of the host device table (under CLI and image/user xnuhost.conf): a device default of
         // takeover applies only in a OneOS session with input enabled (mode=takeover, input=1) so bench and
         // --no-input runs stay hosted unless session-mode=takeover was explicitly requested.
@@ -2219,6 +2239,9 @@ impl Config {
         }
         if !self.given("gpu") {
             self.gpu = if image.given("gpu") { image.gpu } else { device.gpu };
+        }
+        if self.require_metal && self.gpu == Gpu::TwoD {
+            return Err(ConfigError::new("automatic profiles require hardware Metal, remove gpu=2d"));
         }
         if self.host.is_some_and(|host| host.0.name == "galaxy-a35") {
             if self.gpu == Gpu::ThreeD {
@@ -2584,7 +2607,7 @@ impl Config {
         }
         // engine=ikernel: no kernel, no disks, no guest RAM (finish_ikernel).
         if self.engine == Engine::Ikernel {
-            return self.finish_ikernel(&image);
+            return self.finish_ikernel(&image, &device);
         }
         if self.kernel.is_empty() {
             match exists(&self.image, "kernel.kc").or_else(|| exists(&self.image, "kernel.macho")) {
@@ -2605,10 +2628,25 @@ impl Config {
     /// command line's, the paths filled, the panel driven by DRM takeover at its own mode. Nothing of the hosted
     /// machine: no kernel, no disks and no guest RAM block (finish_ram does not run: ram=, ram-percent=, the fit, the
     /// lock and the prefault size a block this mode does not have; iOS's processes allocate like any Linux process).
-    fn finish_ikernel(&mut self, image: &Config) -> Result<(), ConfigError> {
+    fn finish_ikernel(&mut self, image: &Config, device: &Config) -> Result<(), ConfigError> {
         self.ikernel.merge_under(&image.ikernel);
+        take!(self, image, "ram-session-reserve", ram_session_reserve);
+        if !self.given("ram-session-reserve")
+            && !image.given("ram-session-reserve")
+            && device.given("ram-session-reserve")
+        {
+            self.ram_session_reserve = device.ram_session_reserve;
+        }
+        if self.require_metal && self.ikernel.gpu_host != "auto" {
+            return Err(ConfigError::new("automatic profiles require ikernel-gpu-host=auto"));
+        }
         let (runtime, image_dir, data) = (self.runtime.clone(), self.image.clone(), self.data.clone());
         self.ikernel.resolve(&runtime, &image_dir, &data, &|p| Path::new(p).is_file());
+        if self.require_metal && self.ikernel.gpu_host().is_none() {
+            return Err(ConfigError::new(
+                "automatic profiles need the bundled bin/ikernel-gpuhost and ikernel-gpu-host=auto",
+            ));
+        }
         if !self.given("display") && !image.given("display") {
             self.display = DisplayBackend::Drm;
         }
@@ -2904,6 +2942,31 @@ impl Config {
                         device.hw.fallback = Some(true);
                     }
                 }
+                if let Some(profile) = facts.automatic_profile(&self.host_root) {
+                    self.require_metal = true;
+                    let mut taken = Vec::new();
+                    for pair in profile.safe_config_defaults() {
+                        let Some((key, value)) = pair.split_once('=').filter(|(k, _)| k.len() < 64) else {
+                            continue;
+                        };
+                        if !device_key(key) || device.set(key, value).is_err() {
+                            continue;
+                        }
+                        if self.given_above(image, &over, key, value) {
+                            taken.push(format!("{pair} not taken (the command line or the image set gives it)"));
+                        } else {
+                            taken.push(pair);
+                        }
+                    }
+                    let defaults = if taken.is_empty() { "none (today's)".to_owned() } else { taken.join(", ") };
+                    self.host_line = format!(
+                        "host: automatic (untested), engine=ikernel metal=required {}; defaults: {}; read: {}",
+                        profile.summary(),
+                        defaults,
+                        bhw::host_describe(&facts)
+                    );
+                    return Ok((device, auto_backend));
+                }
                 let defaults = if haptics_default {
                     "today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1"
                 } else {
@@ -3029,7 +3092,15 @@ impl Config {
                     if oneui { " clocks-top=oneui" } else { "" }
                 )
             }
-            None => format!("host-info: device=none takeover=untested ({why}; read: {})", bhw::host_describe(&facts)),
+            None => match facts.automatic_profile(&self.host_root) {
+                Some(profile) => format!(
+                    "host-info: device=automatic takeover=untested engine=ikernel metal=required {}",
+                    profile.summary()
+                ),
+                None => {
+                    format!("host-info: device=none takeover=untested ({why}; read: {})", bhw::host_describe(&facts))
+                }
+            },
         })
     }
 
