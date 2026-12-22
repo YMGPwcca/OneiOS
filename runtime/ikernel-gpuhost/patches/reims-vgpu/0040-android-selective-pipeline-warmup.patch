@@ -22,7 +22,7 @@ index cd1c242..46c4bea 100644
  # and the lines a fault writes (`faults.rs`): its exception handler, the loader's and the unwind's
  # queries, the thread's name and stderr.
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 01410c7..c3de953 100644
+index 01410c7..e0733e6 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
 @@ -246,24 +246,63 @@ enum Replayed {
@@ -218,7 +218,7 @@ index 01410c7..c3de953 100644
              return;
          }
          let weak = Arc::downgrade(control);
-@@ -5750,121 +5837,122 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5750,121 +5837,151 @@ impl<P: ApiPlatform> GraphicsControl<P> {
              .spawn(move || {
                  reims_vgpu_vulkan::pacing::name_this_thread();
                  reims_vgpu_vulkan::os::lower_this_thread();
@@ -271,6 +271,8 @@ index 01410c7..c3de953 100644
 -                if *removed {
 -                    continue;
 -                }
++        // Emit per-key results after the terminal ACK, not on the replay admission path.
++        let mut outcomes = Vec::new();
 +        let current = std::cell::RefCell::new(None);
 +        let (done, deadline_partial, overrun_ns) = replay_until_deadline(
 +            &warmup.entries,
@@ -306,8 +308,10 @@ index 01410c7..c3de953 100644
 +                    .take()
 +                    .expect("admitted precompile device");
 +                let mut driver_overrun_ns = 0;
++                let mut expired_before_admit = false;
                  let outcome = entry::run(|_| {
 +                    if precompile::monotonic_ns() >= warmup.deadline_ns {
++                        expired_before_admit = true;
 +                        return None;
 +                    }
                      precompile::making(Some(&kept.hash));
@@ -329,35 +333,46 @@ index 01410c7..c3de953 100644
 -                    outcome
 +                    Some(outcome)
                  });
+-                match outcome {
+-                    Ok(Replayed::Made) => made += 1,
+-                    // The driver's finish failed: kept, as a later replay may make it.
+-                    Ok(Replayed::Unfinished) => skipped += 1,
+-                    Ok(Replayed::Unmade) | Err(_) => {
 +                let outcome = match outcome {
 +                    Some(outcome) => outcome,
 +                    None => {
++                        let result = if expired_before_admit { "deadline" } else { "not_admitted" };
++                        outcomes.push((kept.hash, result, driver_overrun_ns));
 +                        return ReplayAttempt {
 +                            continue_pass: false,
 +                            driver_overrun_ns,
 +                        };
 +                    }
 +                };
-                 match outcome {
--                    Ok(Replayed::Made) => made += 1,
--                    // The driver's finish failed: kept, as a later replay may make it.
--                    Ok(Replayed::Unfinished) => skipped += 1,
--                    Ok(Replayed::Unmade) | Err(_) => {
--                        skipped += 1;
--                        precompile::remove(&kept.hash);
--                        *removed = true;
--                        total -= PASSES - pass - 1;
++                let result = match outcome {
 +                    Ok(Replayed::NotStarted) => {
++                        outcomes.push((kept.hash, "deadline", driver_overrun_ns));
 +                        return ReplayAttempt {
 +                            continue_pass: false,
 +                            driver_overrun_ns,
 +                        };
++                    }
++                    Ok(Replayed::Made) => {
++                        made += 1;
++                        "made"
++                    }
++                    Ok(Replayed::Unfinished | Replayed::Unmade) | Err(_) => {
+                         skipped += 1;
+-                        precompile::remove(&kept.hash);
+-                        *removed = true;
+-                        total -= PASSES - pass - 1;
++                        "skipped"
                      }
-+                    Ok(Replayed::Made) => made += 1,
-+                    Ok(Replayed::Unfinished | Replayed::Unmade) | Err(_) => skipped += 1,
-                 }
+-                }
 -                done += 1;
 -                if done % BATCH == 0 {
++                };
++                outcomes.push((kept.hash, result, driver_overrun_ns));
 +                if (made + skipped) % BATCH == 0 {
                      me.precompile_let_go();
                      libraries.clear();
@@ -408,19 +423,34 @@ index 01410c7..c3de953 100644
              total,
              skipped,
          );
++        let reported = outcomes.len();
++        for (key, result, overrun_ns) in outcomes {
++            eprintln!("{}", precompile::warmup_result_line(&warmup.id, &key, result, overrun_ns));
++        }
++        for kept in &warmup.entries[reported..] {
++            eprintln!("{}", precompile::warmup_result_line(&warmup.id, &kept.hash, "not_attempted", 0));
++        }
++        let result = if partial {
++            "partial"
++        } else if total == 0 {
++            "no_work"
++        } else if made == 0 {
++            "no_pipeline_made"
++        } else {
++            "completed"
++        };
          eprintln!(
 -            "reims-vgpu: precompile: {done} of {total} done in {:.1} s: {made} made, {skipped} skipped{}",
-+            "reims-vgpu: precompile request {}: {done}/{total} done in {:.1} s: {made} made, {skipped} skipped{}",
++            "reims-vgpu: precompile request {}: {done}/{total} done in {:.1} s: {made} made, {skipped} skipped; result={result}",
 +            warmup.id,
              started.elapsed().as_secs_f64(),
 -            if stopped { ", stopped" } else { "" }
-+            if partial { ", partial" } else { "" }
          );
 -        precompile::prune_now();
      }
  
      /// Lets go of everything the replay made: its pipelines, and its libraries into the cache.
-@@ -5886,28 +5974,51 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5886,28 +6003,51 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          libraries: &mut HashMap<decode::LibraryKey, u64>,
          base: u64,
          next_id: &mut u64,
@@ -474,7 +504,7 @@ index 01410c7..c3de953 100644
          }
          let ids = entry
              .libraries
-@@ -5917,7 +6028,16 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5917,7 +6057,16 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          let job = decoder
              .prepare_pipeline(&message)
              .map_err(|e| format!("{e:?}"))?;
@@ -491,7 +521,7 @@ index 01410c7..c3de953 100644
          // As `store_made`: a handle whose finish failed is kept, and its draws make what it left
          // at their encode, so it is no warm pipeline.
          let outcome = match (compiled.is_made(), compiled.is_made() && compiled.finish(0)) {
-@@ -5927,6 +6047,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5927,6 +6076,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          };
          let _carried = self.reset_gate.read();
          decoder.finish_pipeline_if(compiled, None, || true);
@@ -550,7 +580,7 @@ index 69bd67b..aa14cc5 100644
      /// Ends the threads once nothing waits; later compiles run where they are handed over.
      fn close(&self) {
 diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
-index 9a1c80d..e33a55e 100644
+index 9a1c80d..a378a28 100644
 --- a/crates/reims-vgpu/src/graphics/precompile.rs
 +++ b/crates/reims-vgpu/src/graphics/precompile.rs
 @@ -32,6 +32,9 @@ use sha2::{Digest, Sha256};
@@ -611,7 +641,7 @@ index 9a1c80d..e33a55e 100644
          }
          drop(_reservation);
          if total > limits.cap {
-@@ -401,18 +405,156 @@ pub(crate) fn note_pipeline(form: &[u8], libraries: &[(u32, LibraryKey)]) {
+@@ -401,18 +405,160 @@ pub(crate) fn note_pipeline(form: &[u8], libraries: &[(u32, LibraryKey)]) {
      let _ = store.queue_pipeline(form, libraries);
  }
  
@@ -729,6 +759,10 @@ index 9a1c80d..e33a55e 100644
 +    });
 +}
 +
++pub(crate) fn warmup_result_line(id: &str, hash: &Hash, result: &str, overrun_ns: u64) -> String {
++    format!("pipeline-warmup request={id} key={} result={result} overrun_ns={overrun_ns}", hex(hash))
++}
++
 +pub(crate) fn request_progress(id: &str, state: &str, done: usize, total: usize, skipped: usize) {
 +    if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) {
 +        if let Some(store) = store() {
@@ -779,7 +813,7 @@ index 9a1c80d..e33a55e 100644
  }
  
  fn parse(hash: Hash, bytes: &[u8]) -> Option<Entry> {
-@@ -457,44 +599,6 @@ pub(crate) fn making(hash: Option<&Hash>) {
+@@ -457,44 +603,6 @@ pub(crate) fn making(hash: Option<&Hash>) {
      };
  }
  
@@ -824,7 +858,7 @@ index 9a1c80d..e33a55e 100644
  /// Removes blobs no entry names that were not used for a week. Then, while the directory holds
  /// more than `limits.cap` ([`CAP_BYTES`]), down to `limits.keep` ([`KEEP_BYTES`]): the other
  /// blobs no entry names, the oldest first, but for the youngest of those younger than
-@@ -656,6 +760,74 @@ mod tests {
+@@ -656,6 +764,86 @@ mod tests {
          bytes[9] ^= 1;
          assert!(parse(hash, &bytes).is_none());
      }
@@ -888,6 +922,18 @@ index 9a1c80d..e33a55e 100644
 +        );
 +        assert_eq!(fs::read(entry_path(&dir, &unrun)).unwrap(), unrun_bytes);
 +        let _ = fs::remove_dir_all(dir);
++    }
++
++    #[test]
++    fn warmup_result_identifies_exact_key_and_distinguishes_outcomes() {
++        let key = [0x42; 32];
++        let full = "42".repeat(32);
++        for (result, overrun_ns) in [("made", 0), ("made", 7), ("skipped", 0), ("deadline", 9), ("not_attempted", 0)] {
++            assert_eq!(
++                warmup_result_line("123", &key, result, overrun_ns),
++                format!("pipeline-warmup request=123 key={full} result={result} overrun_ns={overrun_ns}"),
++            );
++        }
 +    }
 +
 +    #[test]
