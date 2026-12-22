@@ -104,6 +104,8 @@ pub const IPSW_MEMBERS: [&str; 3] =
     ["Firmware/all_flash/DeviceTree.d27ap.im4p", "141-09773-235.dmg.aea", "141-10327-223.dmg.aea"];
 /// The default models: the Galaxy S24 Ultra (SM-S928B, SM-S928U, ...).
 const DEFAULT_MODELS: &str = "SM-S928";
+/// The Galaxy S26 Ultra is supported only by the Control Center transition probe.
+const TRANSITION_ONLY_MODELS: &str = "SM-S948B";
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CameraLenses {
@@ -553,6 +555,10 @@ fn ikernel_args(opts: &RunOpts) -> Result<String> {
 /// The phone, named and checked: a serial given (never "the only one attached"), not denied, adb ready, root, the
 /// model one of ONEIOS_IKERNEL_MODELS (prefixes; default SM-S928).
 pub fn connect(serial: Option<&str>) -> Result<Adb> {
+    connect_with_transition_models(serial, false)
+}
+
+fn connect_with_transition_models(serial: Option<&str>, transitions: bool) -> Result<Adb> {
     let wanted = serial
         .map(str::to_string)
         .or_else(|| std::env::var("ANDROID_SERIAL").ok().filter(|s| !s.trim().is_empty()))
@@ -566,12 +572,25 @@ pub fn connect(serial: Option<&str>) -> Result<Adb> {
     let adb = Adb::connect(Some(&wanted))?;
     adb.need_root()?;
     let model = adb.shell("getprop ro.product.model")?.out.trim().to_string();
-    let models = std::env::var("ONEIOS_IKERNEL_MODELS").ok().filter(|m| !m.trim().is_empty());
-    let models = models.as_deref().unwrap_or(DEFAULT_MODELS);
-    if !model_allowed(&model, models) {
-        bail!(
-            "{wanted} says it is \"{model}\", not one of {models} (ONEIOS_IKERNEL_MODELS names other models): nothing was done"
-        );
+    let configured = std::env::var("ONEIOS_IKERNEL_MODELS").ok().filter(|m| !m.trim().is_empty());
+    let configured = configured.as_deref().unwrap_or(DEFAULT_MODELS);
+    let models = if transitions {
+        format!("{DEFAULT_MODELS},{TRANSITION_ONLY_MODELS}")
+    } else {
+        configured.to_owned()
+    };
+    let allowed = if transitions {
+        model_allowed(&model, DEFAULT_MODELS) || model == TRANSITION_ONLY_MODELS
+    } else {
+        model_allowed(&model, &models)
+    };
+    if !allowed {
+        let reason = if transitions {
+            "Control Center only supports these models"
+        } else {
+            "ONEIOS_IKERNEL_MODELS names other models"
+        };
+        bail!("{wanted} says it is \"{model}\", not one of {models} ({reason}): nothing was done");
     }
     Ok(adb)
 }
@@ -2343,7 +2362,10 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
     } else {
         None
     };
-    let adb = connect(serial)?;
+    let adb = connect_with_transition_models(
+        serial,
+        matches!(&command, Command::Transitions(opts) if matches!(opts.scenario, transitions::Scenario::ControlCenter)),
+    )?;
     match command {
         Command::UpdateV54 { .. } => unreachable!("on-device update handled before connecting to adb"),
         Command::OldV54 { .. } => unreachable!("on-device cleanup handled before connecting to adb"),
@@ -4197,6 +4219,98 @@ mod tests {
         assert!(!model_allowed("iPhone", "SM-S928"));
         assert!(!model_allowed("", "SM-S928"));
         assert!(!model_allowed("SM-S918B", "SM-S928"));
+        assert!(model_allowed("SM-S948B", "SM-S928,SM-S948B"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_center_model_gate_uses_only_the_explicit_fake_adb() {
+        use std::{
+            fs,
+            os::unix::fs::PermissionsExt,
+            process::Command as ProcessCommand,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        if std::env::var_os("ONEIOS_FAKE_ADB_CHILD").is_some() {
+            let options = || transitions::Options {
+                scenario: transitions::Scenario::ControlCenter,
+                icon: Vec::new(),
+                cycles: 1,
+                period_ms: 850,
+                unlock: false,
+                save: None,
+            };
+            let log = std::env::var_os("FAKE_ADB_LOG").unwrap();
+            for model in ["SM-S948B", "SM-S928B"] {
+                std::env::set_var("FAKE_ADB_MODEL", model);
+                let result = main(Some("fake-serial"), Command::Transitions(options()));
+                assert!(result.is_err());
+                let calls = fs::read_to_string(&log).unwrap();
+                assert!(
+                    calls.contains("event*"),
+                    "transition pre-gesture probe was not reached for {model}: {result:?}; calls: {calls}"
+                );
+                assert!(!calls.contains("exec 3>"), "a gesture injector started for {model}");
+                fs::remove_file(&log).unwrap();
+            }
+
+            for model in ["SM-S918B", "SM-S948BX"] {
+                std::env::set_var("FAKE_ADB_MODEL", model);
+                assert!(main(Some("fake-serial"), Command::Transitions(options())).is_err());
+                let calls = fs::read_to_string(&log).unwrap();
+                assert!(calls.contains("getprop ro.product.model"));
+                assert!(!calls.contains("event*"), "{model} reached transition probing");
+                assert!(!calls.contains("exec 3>"), "{model} reached gesture injection");
+                fs::remove_file(&log).unwrap();
+            }
+            return;
+        }
+
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("oneios-fake-adb-{}-{unique}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let adb = dir.join("adb");
+        let log = dir.join("calls");
+        fs::write(
+            &adb,
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_ADB_LOG"
+case "$*" in
+  devices) printf 'List of devices attached\nfake-serial device\n';;
+  *"getprop ro.product.model"*) printf '%s\n' "$FAKE_ADB_MODEL";;
+  *"su -c 'id -u'"*) printf '0\n';;
+  *"sh -s'"*)
+    script=$(cat)
+    printf '%s\n' "$script" >> "$FAKE_ADB_LOG"
+    case "$script" in
+      *"ikernel: scanout: first flip committed"*) printf '/dev/input/event4\n';;
+      *"tail -c 262144"*) exit 1;;
+      *"stat -c"*) printf '42 100\n2026-12-23T00:00:00.000000000Z\n';;
+      *"xnuhost.pid"*) printf 'open\n';;
+      *) exit 1;;
+    esac;;
+  *) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&adb).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&adb, permissions).unwrap();
+
+        let status = ProcessCommand::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ikernel::tests::control_center_model_gate_uses_only_the_explicit_fake_adb", "--nocapture"])
+            .env_clear()
+            .env("ONEIOS_FAKE_ADB_CHILD", "1")
+            .env("ADB", &adb)
+            .env("ONEIOS_IKERNEL_MODELS", "SM-S918")
+            .env("FAKE_ADB_LOG", &log)
+            .env("FAKE_ADB_MODEL", "SM-S948B")
+            .status()
+            .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(status.success(), "isolated mock adb dispatch failed");
     }
 
     #[test]

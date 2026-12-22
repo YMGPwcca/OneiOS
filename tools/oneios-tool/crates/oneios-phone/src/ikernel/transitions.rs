@@ -7,7 +7,7 @@ use anyhow::{ensure, Context, Result};
 use std::{
     io::{Read, Write},
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -20,22 +20,22 @@ pub enum Scenario {
 #[derive(clap::Args, Debug, Clone)]
 pub struct Options {
     #[arg(value_enum)]
-    scenario: Scenario,
+    pub(super) scenario: Scenario,
     /// Home icon center in raw X,Y (0..4095). Repeat to alternate visible apps.
     #[arg(long,value_parser=icon)]
-    icon: Vec<(i32, i32)>,
+    pub(super) icon: Vec<(i32, i32)>,
     /// Number of open and close pairs.
     #[arg(long,default_value_t=6,value_parser=clap::value_parser!(u32).range(1..=30))]
-    cycles: u32,
+    pub(super) cycles: u32,
     /// Time from one touch-down to the next. The first 600 ms are scored.
     #[arg(long,default_value_t=850,value_parser=clap::value_parser!(u64).range(650..=3000))]
-    period_ms: u64,
+    pub(super) period_ms: u64,
     /// Swipe up from the lock screen before beginning.
     #[arg(long)]
-    unlock: bool,
+    pub(super) unlock: bool,
     /// Save the complete native session log.
     #[arg(long)]
-    save: Option<PathBuf>,
+    pub(super) save: Option<PathBuf>,
 }
 
 fn icon(s: &str) -> Result<(i32, i32), String> {
@@ -259,8 +259,9 @@ exit 1
     check_cycle(adb)?;
     println!("capture begins {utc}");
     let remote=format!("su -c 'p=$(cat /data/local/tmp/oneios/session/xnuhost.pid) || exit 1; exec 3>{dev} || exit 2; printf ready; while IFS= read -r f; do [ -d /proc/$p ] || exit 3; print -nu3 \"$f\" || exit 4; done'");
-    let mut child = Command::new("adb")
-        .args(["-s", &adb.serial, "shell", &remote])
+    let mut child = adb
+        .adb()
+        .args(["shell", &remote])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
