@@ -12,11 +12,10 @@
 //!    the signalfd and the graceful timer (supervisor::wait).
 //! 6. The end, always: every descendant killed and reaped, the panel given back, the exit code (supervisor.rs).
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use onebridges::hw::host_device::host_read;
 use xh_core::{loge, logi};
@@ -249,403 +248,268 @@ fn configured_precompile_dir(env: &mut Vec<String>, data: &str, enabled: bool) -
     Some(path)
 }
 
-fn read_build_fingerprint(host_props: &str, host_root: &str) -> io::Result<String> {
-    read_build_fingerprint_with(host_props, host_root, android_build_fingerprint)
+fn valid_pipeline_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn read_build_fingerprint_with(
-    host_props: &str,
-    host_root: &str,
-    property_fallback: impl FnOnce() -> Option<String>,
-) -> io::Result<String> {
-    let mut paths = Vec::with_capacity(5);
-    if !host_props.is_empty() {
-        paths.push(PathBuf::from(host_props));
-    }
-    let root = Path::new(if host_root.is_empty() { "/" } else { host_root });
-    for relative in ["system/build.prop", "vendor/build.prop", "product/build.prop", "odm/build.prop"] {
-        paths.push(root.join(relative));
-    }
-
-    for path in paths {
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        if let Some(value) = text.lines().find_map(|line| {
-            let (key, value) = line.trim().split_once('=')?;
-            (key == "ro.build.fingerprint" && !value.trim().is_empty()).then(|| value.trim().to_owned())
-        }) {
-            return Ok(value);
-        }
-    }
-    property_fallback()
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| value.trim().to_owned())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Android build fingerprint unavailable"))
-}
-
-#[cfg(target_os = "android")]
-fn android_build_fingerprint() -> Option<String> {
-    use std::ffi::{c_char, c_void, CStr, CString};
-
-    #[repr(C)]
-    struct PropInfo {
-        _opaque: [u8; 0],
-    }
-
-    extern "C" {
-        fn __system_property_find(name: *const c_char) -> *const PropInfo;
-        fn __system_property_read_callback(
-            pi: *const PropInfo,
-            callback: extern "C" fn(cookie: *mut c_void, name: *const c_char, value: *const c_char, serial: u32),
-            cookie: *mut c_void,
-        );
-    }
-
-    extern "C" fn read_value(cookie: *mut c_void, _name: *const c_char, value: *const c_char, _serial: u32) {
-        // SAFETY: cookie points to the String passed to the synchronous Bionic callback.
-        unsafe { *(cookie as *mut String) = CStr::from_ptr(value).to_string_lossy().into_owned() };
-    }
-
-    let name = CString::new("ro.build.fingerprint").ok()?;
-    // SAFETY: name is NUL-terminated; the property record remains valid for process lifetime.
-    let property = unsafe { __system_property_find(name.as_ptr()) };
-    if property.is_null() {
-        return None;
-    }
-    let mut value = String::new();
-    // SAFETY: property was found and value outlives the synchronous callback.
-    unsafe { __system_property_read_callback(property, read_value, &mut value as *mut String as *mut c_void) };
-    Some(value)
-}
-
-#[cfg(not(target_os = "android"))]
-fn android_build_fingerprint() -> Option<String> {
-    None
-}
-
-fn hash_identity_file(hash: &mut crate::imageset::Sha256, label: &str, path: &Path) -> io::Result<()> {
-    let mut file = File::open(path)?;
-    let length = file.metadata()?.len();
-    hash.update(label.as_bytes());
-    hash.update(&[0]);
-    hash.update(&length.to_le_bytes());
-
-    let mut bytes = [0u8; 64 * 1024];
-    let mut read = 0u64;
-    loop {
-        let count = file.read(&mut bytes)?;
-        if count == 0 {
-            break;
-        }
-        read += count as u64;
-        hash.update(&bytes[..count]);
-    }
-    if read != length {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "GPU file changed while hashing"));
-    }
-    hash.update(&[0xff]);
-    Ok(())
-}
-
-fn is_gpu_driver_library(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.starts_with("libvulkan")
-        || name.starts_with("libidroid_vulkan")
-        || name.starts_with("libadrenotools")
-        || name.starts_with("libadreno")
-        || name.starts_with("libfreedreno")
-        || name.starts_with("libllvm")
-        || name.starts_with("libdrm")
-}
-
-fn gpu_driver_files(driver: &str, runtime: &str) -> io::Result<Vec<PathBuf>> {
-    let directory = Path::new(driver);
-    let runtime_lib = Path::new(runtime).join("lib");
-    let limit_to_gpu_names = directory == runtime_lib;
-    let mut files = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let path = entry.path();
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if !name.contains(".so") || (limit_to_gpu_names && !is_gpu_driver_library(name)) || !path.is_file() {
-            continue;
-        }
-        files.push(path);
-    }
-    files.sort();
-    if files.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "GPU driver libraries unavailable"));
-    }
-    Ok(files)
-}
-
-fn hash_optional_identity_file(hash: &mut crate::imageset::Sha256, label: &str, path: &Path) -> io::Result<()> {
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => hash_identity_file(hash, label, path),
-        Ok(_) => {
-            hash.update(label.as_bytes());
-            hash.update(b"\\0absent\\0");
-            Ok(())
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            hash.update(label.as_bytes());
-            hash.update(b"\\0absent\\0");
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn guest_graphics_binary(root: &str) -> io::Result<Option<PathBuf>> {
-    for path in [
-        Path::new(root).join("System/Library/Extensions/reims-graphics.bundle/reims-graphics"),
-        Path::new(root).join("System/Library/Extensions/reims-graphics.bundle/Contents/MacOS/reims-graphics"),
-    ] {
-        match fs::metadata(&path) {
-            Ok(metadata) if metadata.is_file() => return Ok(Some(path)),
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(None)
-}
-
-fn gpu_cache_identity(
-    runtime: &str,
-    gpu_host: &str,
-    driver: Option<&str>,
-    guest_root: &str,
-    build_fingerprint: &str,
-) -> io::Result<String> {
-    let mut hash = crate::imageset::Sha256::new();
-    hash.update(b"oneios-native-gpu-cache-v1\0");
-    hash.update(&(build_fingerprint.len() as u64).to_le_bytes());
-    hash.update(build_fingerprint.as_bytes());
-    hash_identity_file(&mut hash, "ikernel-gpuhost", Path::new(gpu_host))?;
-
-    let runtime_path = Path::new(runtime);
-    let reims = [runtime_path.join("lib/libreims_vgpu.so"), runtime_path.join("lib/ikernel-gpu/libreims_vgpu.so")]
-        .into_iter()
-        .find(|path| path.is_file())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Reims library unavailable"))?;
-    hash_identity_file(&mut hash, "libreims_vgpu.so", &reims)?;
-    let compiler = runtime_path.join("bin/reims-vgpu-compile");
-    hash_optional_identity_file(&mut hash, "reims-vgpu-compile", &compiler)?;
-    if let Some(bundle) = guest_graphics_binary(guest_root)? {
-        hash_identity_file(&mut hash, "guest-reims-graphics", &bundle)?;
-    } else {
-        hash.update(b"guest-reims-graphics\\0absent\\0");
-    }
-
-    if let Some(driver) = driver {
-        for path in gpu_driver_files(driver, runtime)? {
-            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("GPU driver library");
-            hash_identity_file(&mut hash, name, &path)?;
-        }
-    }
-    Ok(crate::imageset::hex(&hash.finalize()))
-}
-
-fn has_precompile_entries(directory: &Path) -> io::Result<bool> {
-    let entries = directory.join("entries");
-    let metadata = match fs::symlink_metadata(&entries) {
+fn has_valid_hot_list(directory: &Path) -> io::Result<bool> {
+    let path = directory.join("hot.list");
+    let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    if !metadata.file_type().is_dir() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "precompile entries is not a directory"));
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "precompile hot.list is not a file"));
     }
-    for entry in fs::read_dir(entries)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if name.len() != 64 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) || !entry.file_type()?.is_file() {
-            continue;
+    let contents = fs::read_to_string(path)?;
+    let mut keys = contents.lines();
+    let Some(first) = keys.next() else { return Ok(false) };
+    if !valid_pipeline_key(first) {
+        return Ok(false);
+    }
+    let entries = directory.join("entries");
+    for key in std::iter::once(first).chain(keys) {
+        if !valid_pipeline_key(key) {
+            return Ok(false);
         }
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn request_precompile_replay(directory: &Path) -> io::Result<()> {
-    let force = directory.join("force");
-    match OpenOptions::new().write(true).create_new(true).open(&force) {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            if fs::symlink_metadata(force)?.file_type().is_file() {
-                Ok(())
-            } else {
-                Err(io::Error::new(io::ErrorKind::InvalidData, "precompile force is not a file"))
-            }
+        let entry = entries.join(key);
+        match fs::symlink_metadata(entry) {
+            Ok(metadata) if metadata.file_type().is_file() => {}
+            _ => return Ok(false),
         }
-        Err(error) => Err(error),
     }
+    Ok(true)
 }
 
-fn precompile_identity_path(data: &str, directory: &Path) -> PathBuf {
-    let mut hash = crate::imageset::Sha256::new();
-    hash.update(b"oneios-precompile-directory-v1\0");
-    hash.update(directory.to_string_lossy().as_bytes());
-    Path::new(data).join(format!(".gpu-precompile-{}.identity", crate::imageset::hex(&hash.finalize())))
-}
-
-fn precompile_pending_identity_path(identity_path: &Path) -> PathBuf {
-    identity_path.with_extension("pending")
-}
-
-fn read_precompile_state(directory: &Path) -> io::Result<Option<String>> {
-    let path = directory.join("progress");
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_file() => {
-            let text = fs::read_to_string(path)?;
-            Ok(text.split_whitespace().next().map(str::to_owned))
-        }
-        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "precompile progress is not a file")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn read_precompile_identity(path: &Path) -> io::Result<Option<String>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() => Ok(Some(fs::read_to_string(path)?)),
-        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "precompile identity is not a file")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn write_precompile_identity(path: &Path, identity: &str) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "precompile identity has no parent"))?;
-    fs::create_dir_all(parent)?;
-    fs::write(path, identity)
-}
-fn clear_precompile_progress(directory: &Path) -> io::Result<()> {
-    let path = directory.join("progress");
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_file() => fs::remove_file(path),
-        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "precompile progress is not a file")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-fn sync_precompile_identity(identity_path: &Path, directory: &Path, identity: &str) -> io::Result<bool> {
-    let expected = format!("oneios-gpu-cache-v1:{identity}\n");
-    let pending_path = precompile_pending_identity_path(identity_path);
-    let previous = read_precompile_identity(identity_path)?;
-    let entries = has_precompile_entries(directory)?;
-
-    if entries {
-        // Replay the kept creates on every boot, not only when the identity changes: this warms
-        // the in-process and driver pipeline caches before the guest can hit a first-use compile.
-        // Clear stale status before publishing the request so a previous terminal state cannot
-        // make the host stop waiting before this replay starts.
-        clear_precompile_progress(directory)?;
-        write_precompile_identity(&pending_path, &expected)?;
-        request_precompile_replay(directory)?;
-        return Ok(true);
-    }
-
-    if previous.as_deref() != Some(expected.as_str()) {
-        write_precompile_identity(identity_path, &expected)?;
-    }
-    if let Some(_) = fs::symlink_metadata(&pending_path).ok().filter(|m| m.file_type().is_file()) {
-        fs::remove_file(&pending_path)?;
-    }
-    Ok(false)
-}
-
-fn configure_gpu_precompile(
-    env: &mut Vec<String>,
-    data: &str,
-    runtime: &str,
-    gpu_host: &str,
-    driver: Option<&str>,
-    guest_root: &str,
-    host_props: &str,
-    host_root: &str,
-) -> Option<PathBuf> {
+fn configure_gpu_precompile(env: &mut Vec<String>, data: &str) -> Option<PathBuf> {
     let Some(directory) = configured_precompile_dir(env, data, GPU_PRECOMPILE_BUILD) else {
-        logi!("ikernel: custom GPU pipeline replay disabled");
+        logi!("ikernel: custom GPU pipeline warmup disabled");
         return None;
     };
-    logi!("ikernel: custom GPU pipeline replay enabled ({})", directory.display());
-    if !Path::new(data).is_absolute() || data == "/" || !directory.is_absolute() {
+    if !directory.is_absolute() {
         return None;
     }
-
-    let fingerprint = match read_build_fingerprint(host_props, host_root) {
-        Ok(fingerprint) => fingerprint,
-        Err(error) => {
-            logi!("ikernel: GPU pipeline replay identity unavailable ({}); recording remains enabled", error.kind());
-            return None;
-        }
-    };
-    let identity = match gpu_cache_identity(runtime, gpu_host, driver, guest_root, &fingerprint) {
-        Ok(identity) => identity,
-        Err(error) => {
-            logi!("ikernel: GPU pipeline replay identity unavailable ({}); recording remains enabled", error.kind());
-            return None;
-        }
-    };
-    let identity_path = precompile_identity_path(data, &directory);
-    match sync_precompile_identity(&identity_path, &directory, &identity) {
+    match has_valid_hot_list(&directory) {
         Ok(true) => {
-            logi!("ikernel: GPU pipeline replay scheduled; boot will wait for it before the guest");
+            logi!("ikernel: selective GPU pipeline warmup enabled ({})", directory.display());
             Some(directory)
         }
         Ok(false) => None,
         Err(error) => {
-            logi!("ikernel: GPU pipeline replay identity unavailable ({}); recording remains enabled", error.kind());
+            logi!("ikernel: GPU pipeline warmup unavailable ({}); continuing boot", error.kind());
             None
         }
     }
 }
 
-/// Waits until the precompile thread has written a terminal `progress` state (`done` or `stopped`).
-/// A timeout keeps a broken replay from blocking boot forever.
-fn wait_for_precompile_replay(directory: &Path, timeout: Duration) -> bool {
-    let started = Instant::now();
-    let mut last_log = Instant::now();
-    logi!("ikernel: waiting for GPU pipeline replay ({})", directory.display());
+const GPU_WARMUP_ID_ENV: &str = "REIMS_VGPU_WARMUP_ID";
+const GPU_WARMUP_DEADLINE_ENV: &str = "REIMS_VGPU_WARMUP_DEADLINE_NS";
+const GPU_WARMUP_BUDGET_NS: u64 = 1_000_000_000;
+const GPU_WARMUP_ID_ATTEMPTS: u64 = 16;
+static GPU_WARMUP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn monotonic_ns() -> io::Result<u64> {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `time` is a valid writable timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let seconds = u64::try_from(time.tv_sec)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative monotonic clock"))?;
+    let nanoseconds = u64::try_from(time.tv_nsec)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative monotonic clock"))?;
+    seconds
+        .checked_mul(GPU_WARMUP_BUDGET_NS)
+        .and_then(|ns| ns.checked_add(nanoseconds))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "monotonic clock overflow"))
+}
+
+fn warmup_request_id(pid: u32, monotonic_ns: u64, sequence: u64) -> io::Result<String> {
+    if sequence > 9_999_999_999 {
+        return Err(io::Error::new(io::ErrorKind::Other, "warmup request ID space exhausted"));
+    }
+    Ok(format!("{pid:010}{monotonic_ns:020}{sequence:010}"))
+}
+
+fn reserve_warmup_id(directory: &Path, pid: u32, timestamp: u64, first_sequence: u64) -> io::Result<(String, PathBuf)> {
+    for offset in 0..GPU_WARMUP_ID_ATTEMPTS {
+        let sequence = first_sequence
+            .checked_add(offset)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "warmup request ID space exhausted"))?;
+        let id = warmup_request_id(pid, timestamp, sequence)?;
+        let path = directory.join(format!("progress.{id}"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut marker) => {
+                if let Err(error) = writeln!(marker, "{id} pending") {
+                    drop(marker);
+                    let _ = fs::remove_file(&path);
+                    return Err(error);
+                }
+                return Ok((id, path));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "warmup request ID collisions exhausted"))
+}
+
+fn warmup_request(
+    env: &mut Vec<String>,
+    directory: &Path,
+    mut clock: impl FnMut() -> io::Result<u64>,
+) -> io::Result<(String, u64)> {
+    let timestamp = clock()?;
+    let sequence = GPU_WARMUP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (id, marker_path) = reserve_warmup_id(directory, std::process::id(), timestamp, sequence)?;
+    let deadline = match clock().and_then(|now| {
+        now.checked_add(GPU_WARMUP_BUDGET_NS)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "warmup deadline overflow"))
+    }) {
+        Ok(deadline) => deadline,
+        Err(error) => {
+            let _ = fs::remove_file(marker_path);
+            return Err(error);
+        }
+    };
+    set_env_var(env, GPU_WARMUP_ID_ENV, &id);
+    set_env_var(env, GPU_WARMUP_DEADLINE_ENV, &deadline.to_string());
+    Ok((id, deadline))
+}
+
+fn read_warmup_status(directory: &Path, id: &str) -> io::Result<Option<&'static str>> {
+    let path = directory.join(format!("progress.{id}"));
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            let contents = fs::read_to_string(directory.join(format!("progress.{id}")))?;
+            let mut fields = contents.split_whitespace();
+            let Some(status_id) = fields.next() else { return Ok(None) };
+            let Some(state) = fields.next() else { return Ok(None) };
+            if status_id != id {
+                return Ok(None);
+            }
+            Ok(match state {
+                "done" => Some("done"),
+                "partial" => Some("partial"),
+                _ => None,
+            })
+        }
+        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "warmup progress is not a file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn wait_for_gpu_warmup_with(
+    directory: &Path,
+    id: &str,
+    deadline_ns: u64,
+    mut clock: impl FnMut() -> io::Result<u64>,
+    mut wait_event: impl FnMut(u64) -> io::Result<()>,
+) -> bool {
     loop {
-        match read_precompile_state(directory) {
-            Ok(Some(state)) if matches!(state.as_str(), "done" | "stopped") => {
-                logi!(
-                    "ikernel: GPU pipeline replay {} after {:.1} s",
-                    state,
-                    started.elapsed().as_secs_f64()
+        let now = match clock() {
+            Ok(now) => now,
+            Err(error) => {
+                loge!(
+                    "ikernel: GPU pipeline warmup partial (request {id}); clock unavailable ({}), continuing boot",
+                    error.kind()
                 );
+                return false;
+            }
+        };
+        if now >= deadline_ns {
+            loge!("ikernel: GPU pipeline warmup partial (request {id}); deadline reached, continuing boot");
+            return false;
+        }
+        match read_warmup_status(directory, id) {
+            Ok(Some(status)) => {
+                logi!("ikernel: GPU pipeline warmup {status} (request {id})");
                 return true;
             }
-            Ok(Some(state)) if last_log.elapsed() >= Duration::from_secs(2) => {
-                logi!("ikernel: GPU pipeline replay {state} after {:.1} s", started.elapsed().as_secs_f64());
-                last_log = Instant::now();
-            }
-            Ok(_) => {}
+            Ok(None) => {}
             Err(error) => {
-                loge!("ikernel: GPU pipeline replay progress unavailable ({}); continuing boot", error.kind());
+                loge!(
+                    "ikernel: GPU pipeline warmup partial (request {id}); progress unavailable ({}), continuing boot",
+                    error.kind()
+                );
                 return false;
             }
         }
-        if started.elapsed() >= timeout {
+        if let Err(error) = wait_event(deadline_ns - now) {
             loge!(
-                "ikernel: GPU pipeline replay timed out after {:.1} s; continuing boot",
-                started.elapsed().as_secs_f64()
+                "ikernel: GPU pipeline warmup partial (request {id}); watcher unavailable ({}), continuing boot",
+                error.kind()
             );
             return false;
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn wait_for_gpu_warmup(directory: &Path, id: &str, deadline_ns: u64) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = match std::ffi::CString::new(directory.as_os_str().as_bytes()) {
+        Ok(path) => path,
+        Err(_) => {
+            loge!("ikernel: GPU pipeline warmup directory path is invalid; continuing boot");
+            return false;
+        }
+    };
+    // SAFETY: no pointers are retained; the descriptor is closed below.
+    let watcher = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    if watcher < 0 {
+        loge!(
+            "ikernel: GPU pipeline warmup partial (request {id}); watcher unavailable ({}), continuing boot",
+            io::Error::last_os_error()
+        );
+        return false;
+    }
+    let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE;
+    // SAFETY: `path` is NUL-terminated and watcher is a valid inotify descriptor.
+    if unsafe { libc::inotify_add_watch(watcher, path.as_ptr(), mask) } < 0 {
+        loge!(
+            "ikernel: GPU pipeline warmup partial (request {id}); watcher unavailable ({}), continuing boot",
+            io::Error::last_os_error()
+        );
+        // SAFETY: watcher was opened above and is still owned here.
+        unsafe { libc::close(watcher) };
+        return false;
+    }
+
+    let result = wait_for_gpu_warmup_with(directory, id, deadline_ns, monotonic_ns, |remaining_ns| {
+        let timeout = libc::timespec {
+            tv_sec: (remaining_ns / GPU_WARMUP_BUDGET_NS) as libc::time_t,
+            tv_nsec: (remaining_ns % GPU_WARMUP_BUDGET_NS) as libc::c_long,
+        };
+        let mut descriptor = libc::pollfd { fd: watcher, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd and a live relative timeout.
+        let polled = unsafe { libc::ppoll(&mut descriptor, 1, &timeout, std::ptr::null()) };
+        if polled < 0 {
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::Interrupted { Ok(()) } else { Err(error) };
+        }
+        if polled == 0 {
+            return Ok(());
+        }
+        let mut events = [0u8; 4096];
+        // SAFETY: events is writable for its full length; watcher is nonblocking. Drain one bounded batch so
+        // continuous unrelated directory activity cannot keep this callback from returning to the deadline check.
+        let count = unsafe { libc::read(watcher, events.as_mut_ptr().cast(), events.len()) };
+        if count >= 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    });
+    // SAFETY: watcher was opened above and is still owned here.
+    unsafe { libc::close(watcher) };
+    result
 }
 
 /// Child environment for `ikernel-gpuhost`:
@@ -1168,17 +1032,7 @@ fn run_children(
         if gpu_driver.is_some() {
             gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
         }
-        let host_root = if config.host_root.is_empty() { "/" } else { &config.host_root };
-        let precompile_wait = configure_gpu_precompile(
-            &mut gpu_env,
-            &config.data,
-            &config.runtime,
-            path,
-            gpu_driver,
-            &s.root,
-            &config.host_props,
-            host_root,
-        );
+        let precompile_wait = configure_gpu_precompile(&mut gpu_env, &config.data);
         queue_display_env(&mut gpu_env, s);
         if bridge.is_s24_ultra()
             && gpu_driver.is_some()
@@ -1191,6 +1045,14 @@ fn run_children(
         // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
         // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).
         let gpu_policy = policy.cfs_only();
+        let warmup_request = precompile_wait.as_ref().and_then(|directory| {
+            warmup_request(&mut gpu_env, directory, monotonic_ns)
+                .map_err(|error| {
+                    loge!("ikernel: GPU pipeline warmup request unavailable ({}); continuing boot", error.kind());
+                    error
+                })
+                .ok()
+        });
         match supervisor::spawn(&argv, &gpu_env, &gpu_policy) {
             Ok(gpu) => {
                 gpu_pid = Some(gpu.pid);
@@ -1208,8 +1070,8 @@ fn run_children(
                     on_event.clone(),
                     Some(Box::new(move || panel_on_exit.set_scanout_active(false))),
                 );
-                if let Some(directory) = precompile_wait.as_deref() {
-                    wait_for_precompile_replay(directory, Duration::from_secs(120));
+                if let (Some(directory), Some((id, deadline_ns))) = (precompile_wait.as_deref(), warmup_request) {
+                    wait_for_gpu_warmup(directory, &id, deadline_ns);
                 }
             }
             Err(e) => {
@@ -1582,266 +1444,150 @@ mod tests {
     }
 
     #[test]
-    fn gpu_cache_identity_uses_gpu_contents_and_ignores_unrelated_runtime_files() {
-        use std::fs;
-
-        let root = std::env::temp_dir().join(format!("oneios-gpu-identity-{}", std::process::id()));
-        let runtime = root.join("runtime");
-        let driver = runtime.join("lib");
-        let gpu_host = runtime.join("bin/ikernel-gpuhost");
-        fs::create_dir_all(&driver).unwrap();
-        fs::create_dir_all(gpu_host.parent().unwrap()).unwrap();
-        fs::write(&gpu_host, b"host").unwrap();
-        fs::write(runtime.join("lib/libreims_vgpu.so"), b"reims").unwrap();
-        fs::write(driver.join("libvulkan_freedreno.so"), b"turnip").unwrap();
-        fs::write(driver.join("libidroid_vulkan.so"), b"shim").unwrap();
-        fs::write(driver.join("libadrenotools.so"), b"hook").unwrap();
-        let guest_root = root.join("guest");
-        let bundle = guest_root.join("System/Library/Extensions/reims-graphics.bundle/reims-graphics");
-        fs::create_dir_all(bundle.parent().unwrap()).unwrap();
-        fs::write(&bundle, b"bundle").unwrap();
-        let runtime_text = runtime.to_string_lossy().into_owned();
-        let host_text = gpu_host.to_string_lossy().into_owned();
-        let driver_text = driver.to_string_lossy().into_owned();
-        let guest_text = guest_root.to_string_lossy().into_owned();
-
-        let first = gpu_cache_identity(&runtime_text, &host_text, Some(&driver_text), &guest_text, "build-a").unwrap();
-        fs::write(runtime.join("bin/reims-vgpu-compile"), b"compute").unwrap();
-        let updated_compiler =
-            gpu_cache_identity(&runtime_text, &host_text, Some(&driver_text), &guest_text, "build-a").unwrap();
-        assert_ne!(first, updated_compiler);
-
-        fs::write(&bundle, b"bundlE").unwrap();
-        let updated_bundle =
-            gpu_cache_identity(&runtime_text, &host_text, Some(&driver_text), &guest_text, "build-a").unwrap();
-        assert_ne!(updated_compiler, updated_bundle);
-
-        fs::write(runtime.join("bin/xnuhost"), b"unrelated").unwrap();
-        let unrelated =
-            gpu_cache_identity(&runtime_text, &host_text, Some(&driver_text), &guest_text, "build-a").unwrap();
-        assert_eq!(updated_bundle, unrelated);
-
-        fs::write(driver.join("libvulkan_freedreno.so"), b"turnup").unwrap();
-        let updated_driver =
-            gpu_cache_identity(&runtime_text, &host_text, Some(&driver_text), &guest_text, "build-a").unwrap();
-        assert_ne!(updated_bundle, updated_driver);
-
-        fs::write(driver.join("libidroid_vulkan.so"), b"shIm").unwrap();
-        let updated_shim =
-            gpu_cache_identity(&runtime_text, &host_text, Some(&driver_text), &guest_text, "build-a").unwrap();
-        assert_ne!(updated_driver, updated_shim);
-
-        fs::write(driver.join("libadrenotools.so"), b"hOok").unwrap();
-        let updated_hook =
-            gpu_cache_identity(&runtime_text, &host_text, Some(&driver_text), &guest_text, "build-a").unwrap();
-        assert_ne!(updated_shim, updated_hook);
-
-        let updated_build =
-            gpu_cache_identity(&runtime_text, &host_text, Some(&driver_text), &guest_text, "build-b").unwrap();
-        assert_ne!(updated_hook, updated_build);
-        fs::write(driver.join("libvulkan_freedreno.so"), b"turnup-again").unwrap();
-        let changed_driver =
-            gpu_cache_identity(&runtime_text, &host_text, Some(&driver_text), &guest_text, "build-b").unwrap();
-        assert_ne!(updated_build, changed_driver);
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn gpu_precompile_replays_every_boot_and_clears_stale_progress() {
-        use std::fs;
-
-        let root = std::env::temp_dir().join(format!("oneios-gpu-precompile-pending-{}", std::process::id()));
-        let directory = root.join("data/gpu-precompile");
-        let identity_path = precompile_identity_path(root.join("data").to_str().unwrap(), &directory);
-        let pending_path = precompile_pending_identity_path(&identity_path);
+    fn gpu_warmup_requires_a_nonempty_valid_hot_list_of_existing_entries() {
+        let root = std::env::temp_dir().join(format!("oneios-gpu-warmup-list-{}", std::process::id()));
+        let directory = root.join("gpu-precompile");
         let entries = directory.join("entries");
         fs::create_dir_all(&entries).unwrap();
-        fs::write(entries.join("a".repeat(64)), b"entry").unwrap();
-
-        assert!(sync_precompile_identity(&identity_path, &directory, "gpu-a").unwrap());
-        assert!(directory.join("force").is_file());
-        assert_eq!(fs::read_to_string(&pending_path).unwrap(), "oneios-gpu-cache-v1:gpu-a\n");
-        assert!(!directory.join("progress").exists());
-
-        // Even after a completed boot with the same identity, the next boot replays again and
-        // clears the stale terminal progress so the host cannot return before the new replay runs.
-        fs::remove_file(directory.join("force")).unwrap();
-        fs::write(directory.join("progress"), "done 3632 3632 0\n").unwrap();
-        fs::write(&identity_path, "oneios-gpu-cache-v1:gpu-a\n").unwrap();
-        assert!(sync_precompile_identity(&identity_path, &directory, "gpu-a").unwrap());
-        assert!(directory.join("force").is_file());
-        assert!(!directory.join("progress").exists());
-        assert_eq!(fs::read_to_string(&pending_path).unwrap(), "oneios-gpu-cache-v1:gpu-a\n");
-
-        fs::remove_file(directory.join("force")).unwrap();
-        fs::write(directory.join("progress"), "running 7 1816 0\n").unwrap();
-        assert!(sync_precompile_identity(&identity_path, &directory, "gpu-a").unwrap());
-        assert!(directory.join("force").is_file());
-        assert!(!directory.join("progress").exists());
-
+        let key = "a".repeat(64);
+        fs::write(entries.join(&key), b"pipeline").unwrap();
+        assert!(!has_valid_hot_list(&directory).unwrap());
+        fs::write(directory.join("hot.list"), format!("{key}\n{key}\n")).unwrap();
+        assert!(has_valid_hot_list(&directory).unwrap());
+        fs::write(directory.join("hot.list"), format!("{}\n", "A".repeat(64))).unwrap();
+        assert!(!has_valid_hot_list(&directory).unwrap());
+        fs::write(directory.join("hot.list"), format!("{}\n", "b".repeat(64))).unwrap();
+        assert!(!has_valid_hot_list(&directory).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn gpu_precompile_replays_again_after_stopped_previous_pass() {
-        use std::fs;
-
-        let root = std::env::temp_dir().join(format!("oneios-gpu-precompile-stop-{}", std::process::id()));
-        let directory = root.join("gpu-precompile");
-        let identity_path = root.join("identity");
-        let pending_path = precompile_pending_identity_path(&identity_path);
-        let entries = directory.join("entries");
-        fs::create_dir_all(&entries).unwrap();
-        fs::write(entries.join("c".repeat(64)), b"entry").unwrap();
-        fs::write(&pending_path, "oneios-gpu-cache-v1:gpu-a\n").unwrap();
-        fs::write(directory.join("progress"), "stopped 9 1816 0\n").unwrap();
-
-        assert!(sync_precompile_identity(&identity_path, &directory, "gpu-a").unwrap());
-        assert!(directory.join("force").is_file());
-        assert!(!directory.join("progress").exists());
-        assert_eq!(fs::read_to_string(&pending_path).unwrap(), "oneios-gpu-cache-v1:gpu-a\n");
-
-        fs::write(&pending_path, "oneios-gpu-cache-v1:gpu-b\n").unwrap();
-        fs::write(directory.join("progress"), "stopped 9 1816 0\n").unwrap();
-        fs::write(directory.join("force"), b"").unwrap();
-        assert!(sync_precompile_identity(&identity_path, &directory, "gpu-b").unwrap());
-        assert!(directory.join("force").is_file());
-        assert_eq!(fs::read_to_string(&pending_path).unwrap(), "oneios-gpu-cache-v1:gpu-b\n");
-
+    fn gpu_warmup_no_acknowledgement_ends_at_the_deadline() {
+        let root = std::env::temp_dir().join(format!("oneios-gpu-warmup-no-ack-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let now = std::cell::Cell::new(100);
+        let deadline = 130;
+        let completed = wait_for_gpu_warmup_with(
+            &root,
+            "123",
+            deadline,
+            || Ok(now.get()),
+            |remaining| {
+                now.set(now.get() + remaining.min(10));
+                Ok(())
+            },
+        );
+        assert!(!completed);
+        assert_eq!(now.get(), deadline);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn gpu_precompile_wait_ends_only_on_done_or_stopped() {
-        use std::fs;
-
-        let root = std::env::temp_dir().join(format!("oneios-gpu-precompile-wait-{}", std::process::id()));
-        let directory = root.join("gpu-precompile");
-        fs::create_dir_all(&directory).unwrap();
-        let deadline = Duration::from_millis(30);
-        fs::write(directory.join("progress"), "running 7 1816 0\n").unwrap();
-        assert!(!wait_for_precompile_replay(&directory, deadline));
-        fs::write(directory.join("progress"), "done 1816 1816 0\n").unwrap();
-        assert!(wait_for_precompile_replay(&directory, deadline));
-        fs::write(directory.join("progress"), "stopped 7 1816 0\n").unwrap();
-        assert!(wait_for_precompile_replay(&directory, deadline));
+    fn gpu_warmup_ignores_stale_request_markers() {
+        let root = std::env::temp_dir().join(format!("oneios-gpu-warmup-stale-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("progress.111"), "111 done\n").unwrap();
+        fs::write(root.join("progress.222"), "111 done\n").unwrap();
+        let now = std::cell::Cell::new(10);
+        let completed = wait_for_gpu_warmup_with(
+            &root,
+            "222",
+            20,
+            || Ok(now.get()),
+            |remaining| {
+                now.set(now.get() + remaining);
+                Ok(())
+            },
+        );
+        assert!(!completed);
+        assert!(root.join("progress.111").exists());
+        assert!(root.join("progress.222").exists());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn gpu_precompile_keeps_empty_journal_and_identity_read_failures_safe() {
-        use std::fs;
-
-        let root = std::env::temp_dir().join(format!("oneios-gpu-precompile-empty-{}", std::process::id()));
-        let directory = root.join("gpu-precompile");
-        let identity_path = root.join("identity");
-        fs::create_dir_all(&directory).unwrap();
-        assert!(!sync_precompile_identity(&identity_path, &directory, "gpu-a").unwrap());
-        assert!(!directory.join("force").exists());
-        assert_eq!(fs::read_to_string(&identity_path).unwrap(), "oneios-gpu-cache-v1:gpu-a\n");
-        assert!(!precompile_pending_identity_path(&identity_path).exists());
-
-        let blocked = root.join("blocked-identity");
-        fs::create_dir_all(&blocked).unwrap();
-        fs::create_dir_all(directory.join("entries")).unwrap();
-        fs::write(directory.join("entries").join("b".repeat(64)), b"entry").unwrap();
-        assert!(sync_precompile_identity(&blocked, &directory, "gpu-b").is_err());
-        assert!(!directory.join("force").exists());
-
+    fn gpu_warmup_deadline_includes_host_spawn_time() {
+        let mut env = Vec::new();
+        let clock = std::cell::Cell::new(500);
+        let root = std::env::temp_dir().join(format!("oneios-gpu-warmup-request-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let (id, deadline) = warmup_request(&mut env, &root, || Ok(clock.get())).unwrap();
+        assert_eq!(deadline, 500 + GPU_WARMUP_BUDGET_NS);
+        clock.set(deadline);
+        assert!(!wait_for_gpu_warmup_with(&root, &id, deadline, || Ok(clock.get()), |_| unreachable!()));
+        assert!(env.iter().any(|entry| entry == &format!("{GPU_WARMUP_ID_ENV}={id}")));
+        assert!(env.iter().any(|entry| entry == &format!("{GPU_WARMUP_DEADLINE_ENV}={deadline}")));
+        assert_eq!(fs::read_to_string(root.join(format!("progress.{id}"))).unwrap(), format!("{id} pending\n"));
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn gpu_precompile_clears_stale_done_before_publishing_changed_identity() {
-        use std::fs;
+    fn gpu_warmup_ids_include_timestamp_pid_and_sequence() {
+        let first = warmup_request_id(42, 1_234, 7).unwrap();
+        let next_request_time = warmup_request_id(42, 1_235, 7).unwrap();
+        let next_sequence = warmup_request_id(42, 1_234, 8).unwrap();
+        assert_eq!(first.len(), 40);
+        assert!(first.bytes().all(|byte| byte.is_ascii_digit()));
+        assert_ne!(first, next_request_time);
+        assert_ne!(first, next_sequence);
+    }
 
-        let root = std::env::temp_dir().join(format!("oneios-gpu-precompile-order-{}", std::process::id()));
-        let directory = root.join("gpu-precompile");
-        let identity_path = root.join("identity");
-        let pending_path = precompile_pending_identity_path(&identity_path);
-        fs::create_dir_all(directory.join("entries")).unwrap();
-        fs::write(directory.join("entries").join("d".repeat(64)), b"entry").unwrap();
-        fs::write(&identity_path, "oneios-gpu-cache-v1:gpu-old\n").unwrap();
-        fs::write(directory.join("progress"), "done 1816 1816 0\n").unwrap();
+    #[test]
+    fn gpu_warmup_reserves_a_new_marker_when_an_old_id_collides() {
+        let root = std::env::temp_dir().join(format!("oneios-gpu-warmup-collision-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let old_id = warmup_request_id(42, 1_234, 7).unwrap();
+        let old_path = root.join(format!("progress.{old_id}"));
+        fs::write(&old_path, format!("{old_id} done\n")).unwrap();
 
-        assert!(sync_precompile_identity(&identity_path, &directory, "gpu-new").unwrap());
-        assert!(!directory.join("progress").exists());
-        assert_eq!(fs::read_to_string(&pending_path).unwrap(), "oneios-gpu-cache-v1:gpu-new\n");
-
-        // Model interruption after pending is durable but before a force marker exists.
-        fs::remove_file(directory.join("force")).unwrap();
-        assert!(sync_precompile_identity(&identity_path, &directory, "gpu-new").unwrap());
-        assert!(directory.join("force").is_file());
-        assert!(pending_path.is_file());
-
+        let (new_id, new_path) = reserve_warmup_id(&root, 42, 1_234, 7).unwrap();
+        assert_ne!(new_id, old_id);
+        assert_eq!(new_id, warmup_request_id(42, 1_234, 8).unwrap());
+        assert_eq!(fs::read_to_string(&old_path).unwrap(), format!("{old_id} done\n"));
+        assert_eq!(fs::read_to_string(new_path).unwrap(), format!("{new_id} pending\n"));
+        assert_eq!(read_warmup_status(&root, &new_id).unwrap(), None);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn gpu_precompile_rejects_non_file_progress_before_publishing_new_identity() {
-        use std::fs;
-
-        let root = std::env::temp_dir().join(format!("oneios-gpu-precompile-unsafe-progress-{}", std::process::id()));
-        let directory = root.join("gpu-precompile");
-        let identity_path = root.join("identity");
-        fs::create_dir_all(directory.join("entries")).unwrap();
-        fs::write(directory.join("entries").join("e".repeat(64)), b"entry").unwrap();
-        fs::write(directory.join("progress"), b"").unwrap();
-        fs::remove_file(directory.join("progress")).unwrap();
-        fs::create_dir(directory.join("progress")).unwrap();
-
-        assert!(sync_precompile_identity(&identity_path, &directory, "gpu-new").is_err());
-        assert!(!precompile_pending_identity_path(&identity_path).exists());
-        assert!(!directory.join("force").exists());
-
+    fn gpu_warmup_marker_collisions_are_bounded() {
+        let root = std::env::temp_dir().join(format!("oneios-gpu-warmup-collision-limit-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        for sequence in 0..GPU_WARMUP_ID_ATTEMPTS {
+            let id = warmup_request_id(42, 1_234, sequence).unwrap();
+            fs::write(root.join(format!("progress.{id}")), format!("{id} done\n")).unwrap();
+        }
+        assert_eq!(reserve_warmup_id(&root, 42, 1_234, 0).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), GPU_WARMUP_ID_ATTEMPTS as usize);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn gpu_build_fingerprint_reads_the_host_build_not_runtime_mtimes() {
-        use std::fs;
-
-        let root = std::env::temp_dir().join(format!("oneios-gpu-fingerprint-{}", std::process::id()));
-        fs::create_dir_all(root.join("system")).unwrap();
-        fs::write(root.join("system/build.prop"), "ro.build.fingerprint=test/device/build\n").unwrap();
-        assert_eq!(read_build_fingerprint("", root.to_str().unwrap()).unwrap(), "test/device/build");
+    fn gpu_warmup_clock_failure_does_not_schedule_or_wait() {
+        let mut env = Vec::new();
+        let root = std::env::temp_dir().join(format!("oneios-gpu-warmup-clock-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        assert!(warmup_request(&mut env, &root, || Err(io::Error::from(io::ErrorKind::Unsupported))).is_err());
+        assert!(env.is_empty());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn gpu_build_fingerprint_falls_back_to_android_property_when_build_props_are_empty_or_missing() {
-        use std::fs;
-
-        let root = std::env::temp_dir().join(format!("oneios-gpu-fingerprint-fallback-{}", std::process::id()));
-        fs::create_dir_all(root.join("system")).unwrap();
-        fs::write(root.join("system/build.prop"), "ro.build.fingerprint= \n").unwrap();
-        let fallback =
-            || Some("samsung/m3qxxx/m3q:17/CP2A.260605.016/S948BXXS4BZIG_OXM4BZIG:user/release-keys".to_owned());
-        let fingerprint = read_build_fingerprint_with("", root.to_str().unwrap(), fallback).unwrap();
-        assert_eq!(fingerprint, "samsung/m3qxxx/m3q:17/CP2A.260605.016/S948BXXS4BZIG_OXM4BZIG:user/release-keys");
-
-        let missing_root = root.join("missing");
-        let fingerprint =
-            read_build_fingerprint_with("", missing_root.to_str().unwrap(), || Some("live/device/build".to_owned()))
-                .unwrap();
-        assert_eq!(fingerprint, "live/device/build");
-
-        let empty = read_build_fingerprint_with("", missing_root.to_str().unwrap(), || Some("  ".to_owned()));
-        assert_eq!(empty.unwrap_err().kind(), io::ErrorKind::NotFound);
+    fn gpu_warmup_accepts_partial_for_the_current_request() {
+        let root = std::env::temp_dir().join(format!("oneios-gpu-warmup-partial-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("progress.123"), "123 partial\n").unwrap();
+        assert_eq!(read_warmup_status(&root, "123").unwrap(), Some("partial"));
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn gpu_build_fingerprint_prefers_explicit_dump_to_live_property() {
-        use std::fs;
-
-        let root = std::env::temp_dir().join(format!("oneios-gpu-fingerprint-explicit-{}", std::process::id()));
-        fs::write(&root, "ro.build.fingerprint=override/device/build\n").unwrap();
-        let fingerprint =
-            read_build_fingerprint_with(root.to_str().unwrap(), "/", || Some("live/device/build".to_owned())).unwrap();
-        assert_eq!(fingerprint, "override/device/build");
-        fs::remove_file(root).unwrap();
+    fn gpu_precompile_nopre_path_does_not_add_warmup_request() {
+        let mut env = vec!["PATH=/system/bin".to_owned()];
+        assert_eq!(configured_precompile_dir(&mut env, "/data/oneios", false), None);
+        assert_eq!(env, ["PATH=/system/bin", "REIMS_VGPU_PRECOMPILE="]);
+        assert!(!env.iter().any(|entry| entry.starts_with("REIMS_VGPU_WARMUP_")));
     }
 
     #[test]

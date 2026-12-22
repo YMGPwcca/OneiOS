@@ -4,7 +4,7 @@
 [Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1).
 The GPU builder enables Linux configuration sites for Android, applies all 56 patches
 in [iDroid manifest order](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/patches/reims-vgpu/series),
-then the 31 numbered patches here, then the three
+then the 32 numbered patches here, then the three
 [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
 The gaps in the numbering keep earlier patch references stable.
 
@@ -73,6 +73,15 @@ paces wallpaper poster command buffers at 30 fps. Patch
 adds adaptive poster pacing, boot replay and per-client metrics. Patch
 [0039](0039-keep-poster-pacing-off-service-and-clean-up-replay.patch) keeps paced jobs off the inline service path,
 cleans up on replay cancellation and does not retry entries removed during the first pass.
+
+Patch [0040](0040-android-selective-pipeline-warmup.patch) replaces journal-wide replay with one
+request-scoped pass over the lower-case keys in `hot.list`, in listed order and deduplicated.
+`REIMS_VGPU_WARMUP_ID` scopes the atomically replaced `progress.<id>` marker; the worker
+stops admitting driver calls at `REIMS_VGPU_WARMUP_DEADLINE_NS` (absolute `CLOCK_MONOTONIC`
+nanoseconds), while an in-flight call may finish and report an overrun. No request or list means
+no replay. Opt-in `REIMS_VGPU_PIPELINE_TRACE` writes monotonic `pipeline-trace` lines only for
+singleton pipeline waits causally matched from object ID to journal key; `cache_scope=journal`
+does not claim driver-cache state (`driver_cache=unknown`).
 
 Patch 0003 of the [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu) keeps one
 OneiOS choice on top of [iDroid #3422](https://github.com/tiann/iDroid/pull/3422). Upstream shows a

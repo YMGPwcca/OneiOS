@@ -3520,16 +3520,36 @@ from the ordinary driver and pipeline caches. An explicit empty value disables
 recording and replay. Reims records previously used pipeline creates and library
 bytes on the phone; there is no pre-seeded journal in the runtime package.
 
-When the journal has entries and the build identity can be read, the host clears
-stale progress and requests replay on every boot of the opted-in variant. It
-waits before starting the guest for at most 120 seconds and continues on
-`done`, `stopped`, a progress error or timeout. An empty journal only records
-future usage. On Android the fingerprint can fall back to the property service.
-Identity-read failures leave recording enabled but do not schedule a new replay.
+Selective replay requires `hot.list` in the precompile directory: one lowercase
+64-digit pipeline key per line in priority order. The list must be derived from
+observed first-use waits, not made up from a journal. No list, an empty list or
+an invalid list schedules no replay; there is no fallback to replaying the whole
+journal. Duplicate keys are admitted only once. Recording can still collect
+future creates without a hot list.
 
-Replay covers previously recorded creates, not unseen pipelines or render
+The launcher reserves request-scoped progress before spawning the GPU host and
+passes one absolute `CLOCK_MONOTONIC` deadline one second after spawn preparation.
+GPU-host startup consumes that budget. The launcher waits only for this request's
+`done` or `partial` status, and continues at the deadline even without an ACK.
+The worker stops admitting new entries at that same deadline; a driver call
+already admitted finishes safely, and an overrun and partial result are logged.
+Other progress markers and unrun journal entries are not consumed. No remaining
+warmup continues in the background.
+
+Set `REIMS_VGPU_PIPELINE_TRACE=1` in the supervisor environment for opt-in
+pipeline tracing. Trace records identify the journal key and context and report
+whether the journal entry file is present, absent or unknown. This is not a
+driver pipeline-cache hit/miss; that outcome is logged as unknown. A first-use
+wait is reported only when its dependency can be tied to that key. The existing
+`guest ready: first frame` log is the guest-ready marker. A frame or scanout ID
+is reported only when an actual causal ID is available; timestamps alone do not
+establish a relationship. Trace is off by default and adds no render-path I/O
+when disabled. `oneios-tool warmup-select LOG --max-keys 32` emits a priority
+list from observed nonzero waits; redirect it to a local `hot.list` after reviewing
+the trace. An empty trace emits no keys. No production hot list is shipped.
+
+Replay covers only selected recorded creates, not unseen pipelines or render
 variants first selected during drawing. On Android it warms compute translations,
-not the deferred compute Vulkan pipelines. Normal immediate return is unchanged:
-a forced GPU-host exit can lose changes since the last cache checkpoint and can
-leave a replay entry to be quarantined on the next start. These changes have not
-been validated on the S26 Ultra.
+not the deferred compute Vulkan pipelines. Normal immediate return is unchanged.
+These changes have only been host-tested; device behavior, timing, cache
+effectiveness and the impact on frame delivery remain to be measured.

@@ -1,0 +1,1078 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 22 Dec 2026 12:00:00 +0000
+Subject: [PATCH] Android: selective pipeline warmup
+
+Replay request-scoped hot-list keys once before an absolute monotonic deadline.
+Trace only causally matched singleton first-use waits.
+
+---
+diff --git a/crates/reims-vgpu/Cargo.toml b/crates/reims-vgpu/Cargo.toml
+index cd1c242..46c4bea 100644
+--- a/crates/reims-vgpu/Cargo.toml
++++ b/crates/reims-vgpu/Cargo.toml
+@@ -45,6 +45,9 @@ reims-vgpu-vulkan.workspace = true
+ # The platform's runtime, metal2vulkan-runtime: the pool's block source over it (`pool::rt_blocks`).
+ metal2vulkan-runtime.workspace = true
+ 
++[target.'cfg(unix)'.dependencies]
++libc.workspace = true
++
+ # On Windows, a file's ID and times, which name the library's build (`graphics/answers/windows.rs`),
+ # and the lines a fault writes (`faults.rs`): its exception handler, the loader's and the unwind's
+ # queries, the thread's name and stderr.
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 01410c7..c3de953 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -246,24 +246,63 @@ enum Replayed {
+     Unfinished,
+     /// Not made.
+     Unmade,
++    /// The deadline passed before a driver call began.
++    NotStarted,
++}
++
++struct ReplayAttempt {
++    continue_pass: bool,
++    driver_overrun_ns: u64,
++}
++
++fn replay_until_deadline<T>(
++    entries: &[T],
++    deadline_ns: u64,
++    mut now_ns: impl FnMut() -> u64,
++    mut ready: impl FnMut() -> bool,
++    mut replay: impl FnMut(&T) -> ReplayAttempt,
++) -> (usize, bool, u64) {
++    let mut done = 0;
++    let mut overrun_ns = 0;
++    for entry in entries {
++        if now_ns() >= deadline_ns || !ready() {
++            return (done, true, overrun_ns);
++        }
++        let attempt = replay(entry);
++        overrun_ns = overrun_ns.max(attempt.driver_overrun_ns);
++        if !attempt.continue_pass {
++            return (done, true, overrun_ns);
++        }
++        done += 1;
++        if now_ns() >= deadline_ns {
++            return (done, true, overrun_ns);
++        }
++    }
++    (done, false, overrun_ns)
+ }
+ 
+ /// Wait for guest graphics work to drain, remaining cancellable while it does.
+ /// The wait never admits a replayed entry while the pool is busy.
+-fn wait_for_precompile_pool(
+-    mut busy: impl FnMut() -> bool,
+-    mut stop_requested: impl FnMut() -> bool,
+-    mut sleep: impl FnMut(Duration),
++fn take_pipeline_trace_key(
++    keys: &Mutex<HashMap<u64, (precompile::Hash, Option<bool>)>>,
++    awaited: &[u64],
++) -> Option<(u64, (precompile::Hash, Option<bool>))> {
++    let [obj_id] = awaited else {
++        return None;
++    };
++    keys.lock().remove(obj_id).map(|trace| (*obj_id, trace))
++}
++
++fn wait_for_precompile_pool_until(
++    deadline_ns: u64,
++    mut now_ns: impl FnMut() -> u64,
++    mut wait_idle: impl FnMut(Duration) -> bool,
+ ) -> bool {
+-    loop {
+-        if stop_requested() {
+-            return false;
+-        }
+-        if !busy() {
+-            return !stop_requested();
+-        }
+-        sleep(Duration::from_millis(50));
++    let now = now_ns();
++    if now >= deadline_ns {
++        return false;
+     }
++    wait_idle(Duration::from_nanos(deadline_ns - now)) && now_ns() < deadline_ns
+ }
+ 
+ /// Keeps a pipeline create's form (taken when it was prepared) for the precompile replay, once
+@@ -1510,6 +1549,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                 colors: (0..count).map(|_| Mutex::default()).collect(),
+                 pool,
+                 pending: Pending::default(),
++                pipeline_trace_keys: Mutex::default(),
+                 answers,
+                 region: Arc::clone(&region),
+                 icb_worker: Worker::new("reims-vgpu.icb-create"),
+@@ -2664,6 +2704,8 @@ struct GraphicsControl<P: ApiPlatform> {
+     /// The pipelines being compiled, from their create's hand-over to the pool to their store,
+     /// which a command buffer naming one waits for.
+     pending: Pending,
++    /// Journal keys awaiting their first causally-associated lane wait, by pipeline object id.
++    pipeline_trace_keys: Mutex<HashMap<u64, (precompile::Hash, Option<bool>)>>,
+     /// The answers it gave keyed pipeline creates, kept from one run of the host to the next
+     /// (`answers`): learnt as each make finishes ([`Self::store_made`]), handed to the kext on
+     /// `PIPELINE_ANSWERS` ([`Self::pipeline_answers`]).
+@@ -3922,6 +3964,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             let decoder = self.decoder();
+             // Its compiles first, so none stores a pipeline in the table its close empties.
+             self.pending.cancel_context(context);
++            if precompile::trace_enabled() {
++                self.pipeline_trace_keys
++                    .lock()
++                    .retain(|&obj_id, _| decode::context_of(obj_id) != context);
++            }
+             let (dropped, closed) = decoder.close_tables(&self.device, context);
+             self.pool.context_closed(context);
+             self.presents.context_gone(context);
+@@ -4158,6 +4205,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 self.pending.resetting();
+                 let _alone = self.reset_gate.write();
+                 self.pending.reset();
++                if precompile::trace_enabled() {
++                    self.pipeline_trace_keys.lock().clear();
++                }
+                 let decoder = self.decoder();
+                 // After the closes before it let go of their objects, as the guest's next creates
+                 // may take the texture resource ids and GPU addresses they held.
+@@ -5042,6 +5092,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 if r#type == RGFX_CMD_OBJECT_DESTROY {
+                     let (_, _, obj_id) = message_identity(message);
+                     self.pending.cancel(obj_id);
++                    if precompile::trace_enabled() {
++                        self.pipeline_trace_keys.lock().remove(&obj_id);
++                    }
+                     // A queue's destroy: nothing more of it finishes for a present to wait for,
+                     // and no more of its buffers is begun.
+                     self.presents.queue_gone(obj_id);
+@@ -5492,8 +5545,22 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 // of the lane's walks; its views then name those stored since.
+                 if matches!(&begun, Ok(Ok(_))) && !awaited.is_empty() {
+                     control.pool.prioritize(&awaited);
++                    let trace_wait = precompile::trace_enabled()
++                        .then(|| take_pipeline_trace_key(&control.pipeline_trace_keys, &awaited))
++                        .flatten()
++                        .map(|(obj_id, trace)| (obj_id, trace, precompile::monotonic_ns()));
+                     let from = compile::made_line_on().then(|| control.pool.now());
+                     decoder.waiting(|| control.pending.wait_on_lane(&awaited));
++                    if let Some((obj_id, (hash, cache), start_ns)) = trace_wait {
++                        let end_ns = precompile::monotonic_ns();
++                        precompile::trace_pipeline(
++                            &hash,
++                            (obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) as u32,
++                            cache,
++                            start_ns,
++                            end_ns.saturating_sub(start_ns),
++                        );
++                    }
+                     if let Some(from) = from {
+                         let waited = control.pool.now().saturating_duration_since(from);
+                         compile::lane_waited(&awaited, waited);
+@@ -5679,9 +5746,27 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             let prepared = decoder.prepare_pipeline(message).map(|job| {
+                 // Its libraries as its ids name them now: the guest may release one once it has
+                 // its reply, before the compile below is done.
+-                let kept = precompile::on()
++                let kept = (precompile::on() || precompile::trace_enabled())
+                     .then(|| decoder.precompile_form(message))
+                     .flatten();
++                let trace = if precompile::trace_enabled() {
++                    kept.as_ref().and_then(|(form, libraries)| {
++                        let keys: Option<Vec<(u32, decode::LibraryKey)>> = libraries
++                            .iter()
++                            .map(|(at, library)| Some((*at, library.key()?)))
++                            .collect();
++                        keys.map(|keys| {
++                            let hash = precompile::pipeline_form_hash(form, &keys);
++                            let cache = precompile::journal_contains(&hash);
++                            (hash, cache)
++                        })
++                    })
++                } else {
++                    None
++                };
++                if let Some(trace) = trace {
++                    self.pipeline_trace_keys.lock().insert(job.obj_id, trace);
++                }
+                 (self.pending.begin(job.obj_id), job, kept)
+             });
+             // One the bundle posted unanswered stands refused: its draws are dropped, and the
+@@ -5738,10 +5823,12 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         }
+     }
+ 
+-    /// Starts the thread that waits for the app's `force` and replays the kept creates
+-    /// ([`Self::precompile`]), where the host keeps them.
++    /// Starts request-scoped warmup in the background, independent of the ready handshake.
+     fn start_precompile(control: &Arc<Self>) {
+-        if !precompile::on() {
++        if !precompile::on()
++            || std::env::var_os(precompile::WARMUP_ID_ENV).is_none()
++            || std::env::var_os(precompile::WARMUP_DEADLINE_ENV).is_none()
++        {
+             return;
+         }
+         let weak = Arc::downgrade(control);
+@@ -5750,121 +5837,122 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             .spawn(move || {
+                 reims_vgpu_vulkan::pacing::name_this_thread();
+                 reims_vgpu_vulkan::os::lower_this_thread();
+-                precompile::progress("idle", 0, 0, 0);
+-                loop {
+-                    if weak.strong_count() == 0 {
+-                        return;
+-                    }
+-                    if let Some(precompile::Request::Force) = precompile::take_request() {
+-                        Self::precompile(&weak);
+-                    }
+-                    std::thread::sleep(Duration::from_millis(200));
+-                }
++                let Some(warmup) = precompile::warmup() else {
++                    return;
++                };
++                Self::precompile(&weak, warmup);
+             });
+     }
+ 
+-    /// Makes every kept create again, one at a time, in the context no guest process has, while
+-    /// no compile of the guest's waits; then lets go of what it made. What stays is the store's
+-    /// lowerings and the driver's cache.
+-    fn precompile(weak: &Weak<Self>) {
++    /// Replays only the request's ordered journal keys, once, until its monotonic deadline.
++    fn precompile(weak: &Weak<Self>, warmup: precompile::Warmup) {
+         const BATCH: usize = 32;
+-        // Replay journaled pipelines twice; a successful create is not evidence of a cache hit.
+-        const PASSES: usize = 2;
+-        let entries = precompile::entries();
+-        let per_pass = entries.len();
+-        let mut total = per_pass * PASSES;
+-        let mut removed = vec![false; per_pass];
+-        eprintln!("reims-vgpu: precompile: {per_pass} entries, {PASSES} passes");
++        let total = warmup.entries.len();
+         let started = Instant::now();
+-        let (mut done, mut made, mut skipped, mut last) = (0, 0, 0, Instant::now());
++        let (mut made, mut skipped) = (0, 0);
+         let mut libraries: HashMap<decode::LibraryKey, u64> = HashMap::new();
+         let mut next_id: u64 = 1;
+         let base = u64::from(precompile::CONTEXT) << RGFX_CONTEXT_OBJ_ID_SHIFT;
+-        let mut stopped = false;
+-        precompile::progress("running", 0, total, 0);
+-        for pass in 0..PASSES {
+-            for (kept, removed) in entries.iter().zip(&mut removed) {
+-                if matches!(precompile::take_request(), Some(precompile::Request::Stop)) {
+-                    stopped = true;
+-                    break;
+-                }
+-                if *removed {
+-                    continue;
+-                }
++        let current = std::cell::RefCell::new(None);
++        let (done, deadline_partial, overrun_ns) = replay_until_deadline(
++            &warmup.entries,
++            warmup.deadline_ns,
++            precompile::monotonic_ns,
++            || {
+                 let Some(me) = weak.upgrade() else {
+-                    stopped = true;
+-                    break;
++                    return false;
+                 };
+-                if !wait_for_precompile_pool(
+-                    || me.pool.busy(),
+-                    precompile::stop_requested,
+-                    std::thread::sleep,
++                if !wait_for_precompile_pool_until(
++                    warmup.deadline_ns,
++                    precompile::monotonic_ns,
++                    |timeout| me.pool.wait_idle_for(timeout),
+                 ) {
+-                    stopped = true;
+-                    break;
++                    return false;
+                 }
+-                // The marker is written and cleared inside the admitted entry: a host that is
+-                // quiescing for its exit waits for both, and one that refuses the entry writes none.
++                *current.borrow_mut() = Some(me);
++                true
++            },
++            |kept| {
++                let me = current
++                    .borrow_mut()
++                    .take()
++                    .expect("admitted precompile device");
++                let mut driver_overrun_ns = 0;
+                 let outcome = entry::run(|_| {
++                    if precompile::monotonic_ns() >= warmup.deadline_ns {
++                        return None;
++                    }
+                     precompile::making(Some(&kept.hash));
+                     let decoder = me
+                         .decoders
+                         .sender(Some(precompile::CONTEXT), Sinks::default());
+-                    let outcome =
+-                        me.precompile_one(&decoder, kept, &mut libraries, base, &mut next_id);
++                    let outcome = me.precompile_one(
++                        &decoder,
++                        kept,
++                        &mut libraries,
++                        base,
++                        &mut next_id,
++                        warmup.deadline_ns,
++                        &mut driver_overrun_ns,
++                    );
+                     precompile::making(None);
+-                    outcome
++                    Some(outcome)
+                 });
++                let outcome = match outcome {
++                    Some(outcome) => outcome,
++                    None => {
++                        return ReplayAttempt {
++                            continue_pass: false,
++                            driver_overrun_ns,
++                        };
++                    }
++                };
+                 match outcome {
+-                    Ok(Replayed::Made) => made += 1,
+-                    // The driver's finish failed: kept, as a later replay may make it.
+-                    Ok(Replayed::Unfinished) => skipped += 1,
+-                    Ok(Replayed::Unmade) | Err(_) => {
+-                        skipped += 1;
+-                        precompile::remove(&kept.hash);
+-                        *removed = true;
+-                        total -= PASSES - pass - 1;
++                    Ok(Replayed::NotStarted) => {
++                        return ReplayAttempt {
++                            continue_pass: false,
++                            driver_overrun_ns,
++                        };
+                     }
++                    Ok(Replayed::Made) => made += 1,
++                    Ok(Replayed::Unfinished | Replayed::Unmade) | Err(_) => skipped += 1,
+                 }
+-                done += 1;
+-                if done % BATCH == 0 {
++                if (made + skipped) % BATCH == 0 {
+                     me.precompile_let_go();
+                     libraries.clear();
+                 }
+-                if last.elapsed() >= Duration::from_secs(2) {
+-                    precompile::progress("running", done, total, skipped);
+-                    eprintln!(
+-                        "reims-vgpu: precompile: pass {}/{PASSES} running {done}/{total} ({made} made, {skipped} skipped)",
+-                        pass + 1
+-                    );
+-                    last = Instant::now();
++                ReplayAttempt {
++                    continue_pass: true,
++                    driver_overrun_ns,
+                 }
+-            }
+-            if let Some(me) = weak.upgrade() {
+-                me.precompile_let_go();
+-            }
+-            libraries.clear();
+-            if stopped {
+-                break;
+-            }
++            },
++        );
++        let mut partial = warmup.partial || deadline_partial;
++        if overrun_ns > 0 {
+             eprintln!(
+-                "reims-vgpu: precompile: pass {}/{PASSES} done at {done}/{total} in {:.1} s",
+-                pass + 1,
+-                started.elapsed().as_secs_f64()
++                "reims-vgpu: precompile request {}: in-flight work overran deadline by {overrun_ns} ns",
++                warmup.id
+             );
+         }
+-        precompile::progress(
+-            if stopped { "stopped" } else { "done" },
++        if let Some(me) = weak.upgrade() {
++            me.precompile_let_go();
++        }
++        if done < total {
++            partial = true;
++        }
++        precompile::request_progress(
++            &warmup.id,
++            if partial { "partial" } else { "done" },
+             done,
+             total,
+             skipped,
+         );
+         eprintln!(
+-            "reims-vgpu: precompile: {done} of {total} done in {:.1} s: {made} made, {skipped} skipped{}",
++            "reims-vgpu: precompile request {}: {done}/{total} done in {:.1} s: {made} made, {skipped} skipped{}",
++            warmup.id,
+             started.elapsed().as_secs_f64(),
+-            if stopped { ", stopped" } else { "" }
++            if partial { ", partial" } else { "" }
+         );
+-        precompile::prune_now();
+     }
+ 
+     /// Lets go of everything the replay made: its pipelines, and its libraries into the cache.
+@@ -5886,28 +5974,51 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         libraries: &mut HashMap<decode::LibraryKey, u64>,
+         base: u64,
+         next_id: &mut u64,
++        deadline_ns: u64,
++        driver_overrun_ns: &mut u64,
+     ) -> Result<Replayed, String> {
+         let mut take_id = || {
+             *next_id += 1;
+             base | (*next_id & ((1 << RGFX_CONTEXT_OBJ_ID_SHIFT) - 1))
+         };
+         for (_, key) in &entry.libraries {
++            if precompile::monotonic_ns() >= deadline_ns {
++                return Ok(Replayed::NotStarted);
++            }
+             if libraries.contains_key(key) {
+                 continue;
+             }
+             let bytes = precompile::blob(key).ok_or("no bytes kept")?;
+             let id = take_id();
+             let job = decoder.prepare_library_bytes(id, bytes, Some(*key));
+-            let made =
+-                refusing(|| make_library::<P>(&self.device, &job)).map_err(|r| r.to_string())?;
++            if precompile::monotonic_ns() >= deadline_ns {
++                return Ok(Replayed::NotStarted);
++            }
++            let started_ns = precompile::monotonic_ns();
++            if started_ns >= deadline_ns {
++                return Ok(Replayed::NotStarted);
++            }
++            let made_result = refusing(|| make_library::<P>(&self.device, &job));
++            let ended_ns = precompile::monotonic_ns();
++            *driver_overrun_ns = (*driver_overrun_ns).max(ended_ns.saturating_sub(deadline_ns));
++            let made = match made_result {
++                Ok(made) => made,
++                Err(_) if ended_ns >= deadline_ns => return Ok(Replayed::NotStarted),
++                Err(refused) => return Err(refused.to_string()),
++            };
+             let status = {
+                 let _carried = self.reset_gate.read();
+                 decoder.finish_library(made)
+             };
++            *driver_overrun_ns =
++                (*driver_overrun_ns).max(precompile::monotonic_ns().saturating_sub(deadline_ns));
+             if status != RGFX_STATUS_OK {
+                 return Err(format!("library refused ({status})"));
+             }
+             libraries.insert(*key, id);
++            if ended_ns >= deadline_ns {
++                return Ok(Replayed::NotStarted);
++            }
+         }
+         let ids = entry
+             .libraries
+@@ -5917,7 +6028,16 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         let job = decoder
+             .prepare_pipeline(&message)
+             .map_err(|e| format!("{e:?}"))?;
++        if precompile::monotonic_ns() >= deadline_ns {
++            return Ok(Replayed::NotStarted);
++        }
++        let started_ns = precompile::monotonic_ns();
++        if started_ns >= deadline_ns {
++            return Ok(Replayed::NotStarted);
++        }
+         let (compiled, _) = stage::making(|| compile_refusing::<P>(&self.device, job));
++        let ended_ns = precompile::monotonic_ns();
++        *driver_overrun_ns = (*driver_overrun_ns).max(ended_ns.saturating_sub(deadline_ns));
+         // As `store_made`: a handle whose finish failed is kept, and its draws make what it left
+         // at their encode, so it is no warm pipeline.
+         let outcome = match (compiled.is_made(), compiled.is_made() && compiled.finish(0)) {
+@@ -5927,6 +6047,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         };
+         let _carried = self.reset_gate.read();
+         decoder.finish_pipeline_if(compiled, None, || true);
++        *driver_overrun_ns =
++            (*driver_overrun_ns).max(precompile::monotonic_ns().saturating_sub(deadline_ns));
+         Ok(outcome)
+     }
+ 
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 69bd67b..aa14cc5 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -679,12 +679,6 @@ impl CompilePool {
+         self.threads.max(1)
+     }
+ 
+-    /// Whether any compile is queued or running.
+-    pub(crate) fn busy(&self) -> bool {
+-        let state = self.shared.state.lock();
+-        state.waiting() > 0 || !state.running.is_empty() || state.prepasses_running > 0
+-    }
+-
+     /// Hands `job`, the compile of `of`, to the threads, or gives it back where the pool has
+     /// none.
+     pub(crate) fn submit(&self, of: CompileOf, job: CompileJob) -> Result<(), CompileJob> {
+@@ -850,6 +844,31 @@ impl CompilePool {
+             self.shared.waiting.wait(&mut state);
+         }
+     }
++    /// Waits for the pool to idle, returning false if `timeout` expires first.
++    pub(crate) fn wait_idle_for(&self, timeout: Duration) -> bool {
++        let started = std::time::Instant::now();
++        let mut state = self.shared.state.lock();
++        loop {
++            if state.waiting() == 0
++                && state.running.values().copied().sum::<usize>() == 0
++                && state.prepasses_running == 0
++            {
++                return true;
++            }
++            let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
++                return false;
++            };
++            if remaining.is_zero()
++                || self
++                    .shared
++                    .waiting
++                    .wait_for(&mut state, remaining)
++                    .timed_out()
++            {
++                return false;
++            }
++        }
++    }
+ 
+     /// Ends the threads once nothing waits; later compiles run where they are handed over.
+     fn close(&self) {
+diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
+index 9a1c80d..e33a55e 100644
+--- a/crates/reims-vgpu/src/graphics/precompile.rs
++++ b/crates/reims-vgpu/src/graphics/precompile.rs
+@@ -32,6 +32,9 @@ use sha2::{Digest, Sha256};
+ use super::decode::LibraryKey;
+ 
+ pub(crate) const ENV_VAR: &str = "REIMS_VGPU_PRECOMPILE";
++pub(crate) const WARMUP_ID_ENV: &str = "REIMS_VGPU_WARMUP_ID";
++pub(crate) const WARMUP_DEADLINE_ENV: &str = "REIMS_VGPU_WARMUP_DEADLINE_NS";
++pub(crate) const PIPELINE_TRACE_ENV: &str = "REIMS_VGPU_PIPELINE_TRACE";
+ 
+ /// The context the replay's objects live in, which no guest process is given.
+ pub(crate) const CONTEXT: u32 = (1 << (64 - RGFX_CONTEXT_OBJ_ID_SHIFT)) - 1;
+@@ -65,6 +68,7 @@ struct Limits {
+     in_flight: u64,
+ }
+ 
++#[derive(Clone)]
+ pub(crate) struct Entry {
+     pub(crate) hash: Hash,
+     pub(crate) form: Vec<u8>,
+@@ -72,9 +76,11 @@ pub(crate) struct Entry {
+     first_seen: u64,
+ }
+ 
+-pub(crate) enum Request {
+-    Force,
+-    Stop,
++pub(crate) struct Warmup {
++    pub(crate) id: String,
++    pub(crate) deadline_ns: u64,
++    pub(crate) entries: Vec<Entry>,
++    pub(crate) partial: bool,
+ }
+ 
+ enum Write {
+@@ -85,7 +91,6 @@ enum Write {
+         bytes: Vec<u8>,
+         keys: Vec<LibraryKey>,
+     },
+-    Prune,
+ }
+ 
+ /// The queue reservation lives through the writer's disk operation, so the
+@@ -322,7 +327,7 @@ fn entry_queue_charge(form: usize, libraries: usize) -> Option<(usize, usize)> {
+     Some((capacity, charge))
+ }
+ 
+-fn pipeline_form_hash(form: &[u8], libraries: &[(u32, LibraryKey)]) -> Hash {
++pub(crate) fn pipeline_form_hash(form: &[u8], libraries: &[(u32, LibraryKey)]) -> Hash {
+     let mut hasher = Sha256::new();
+     hasher.update(MAGIC);
+     hasher.update((form.len() as u32).to_le_bytes());
+@@ -380,7 +385,6 @@ fn write_all(
+                     }
+                 }
+             }
+-            Write::Prune => total = prune_here(index),
+         }
+         drop(_reservation);
+         if total > limits.cap {
+@@ -401,18 +405,156 @@ pub(crate) fn note_pipeline(form: &[u8], libraries: &[(u32, LibraryKey)]) {
+     let _ = store.queue_pipeline(form, libraries);
+ }
+ 
+-/// Every entry kept, the first seen first.
+-pub(crate) fn entries() -> Vec<Entry> {
+-    let Some(store) = store() else {
+-        return Vec::new();
++/// A request-scoped, one-pass selection. No request, invalid request, or absent list means no work.
++pub(crate) fn warmup() -> Option<Warmup> {
++    let id = std::env::var(WARMUP_ID_ENV).ok()?;
++    let deadline_ns = std::env::var(WARMUP_DEADLINE_ENV).ok()?.parse().ok()?;
++    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
++        return None;
++    }
++    let store = store()?;
++    if monotonic_ns() >= deadline_ns {
++        return Some(Warmup {
++            id,
++            deadline_ns,
++            entries: Vec::new(),
++            partial: true,
++        });
++    }
++    let hot_list = read_hot_list(&store.dir.join("hot.list"));
++    let (selected, partial) = load_hot_entries(
++        &store.dir,
++        &store.quarantined,
++        &hot_list,
++        deadline_ns,
++        monotonic_ns,
++    );
++    Some(Warmup {
++        id,
++        deadline_ns,
++        entries: selected,
++        partial,
++    })
++}
++
++fn read_hot_list(path: &Path) -> String {
++    fs::read_to_string(path).unwrap_or_default()
++}
++fn load_hot_entries(
++    dir: &Path,
++    quarantined: &HashSet<Hash>,
++    hot_list: &str,
++    deadline_ns: u64,
++    mut now_ns: impl FnMut() -> u64,
++) -> (Vec<Entry>, bool) {
++    let mut selected = Vec::new();
++    let mut seen = HashSet::new();
++    let mut partial = false;
++    for line in hot_list.lines() {
++        if now_ns() >= deadline_ns {
++            return (selected, true);
++        }
++        let Some(hash) = parse_hot_key(line) else {
++            continue;
++        };
++        if !seen.insert(hash) || quarantined.contains(&hash) {
++            continue;
++        }
++        if let Ok(bytes) = fs::read(entry_path(dir, &hash)) {
++            if let Some(entry) = parse(hash, &bytes) {
++                selected.push(entry);
++            }
++        }
++        partial |= now_ns() >= deadline_ns;
++    }
++    partial |= now_ns() >= deadline_ns;
++    (selected, partial)
++}
++
++fn parse_hot_key(line: &str) -> Option<Hash> {
++    if line.len() != 64
++        || !line
++            .bytes()
++            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
++    {
++        return None;
++    }
++    unhex(line)
++}
++
++pub(crate) fn trace_enabled() -> bool {
++    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
++        std::env::var_os(PIPELINE_TRACE_ENV).is_some_and(|value| value != "0" && !value.is_empty())
++    });
++    *ENABLED
++}
++
++fn emit_trace(enabled: bool, emit: impl FnOnce()) {
++    if enabled {
++        emit();
++    }
++}
++
++pub(crate) fn trace_pipeline(
++    hash: &Hash,
++    context: u32,
++    cache: Option<bool>,
++    wait_start_ns: u64,
++    wait_ns: u64,
++) {
++    emit_trace(trace_enabled(), || {
++        eprintln!(
++            "pipeline-trace at_ns={} key={} context={} cache={} cache_scope=journal_file driver_cache=unknown first_use_wait_start_ns={} first_use_wait_ns={}",
++            monotonic_ns(),
++            hex(hash),
++            context,
++            cache.map_or("unknown", |hit| if hit { "hit" } else { "miss" }),
++            wait_start_ns,
++            wait_ns
++        );
++    });
++}
++
++pub(crate) fn request_progress(id: &str, state: &str, done: usize, total: usize, skipped: usize) {
++    if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) {
++        if let Some(store) = store() {
++            let mut line = format!("{id} {state} {done} {total} {skipped}");
++            line.push('\n');
++            let _ = write_whole(&store.dir.join(format!("progress.{id}")), line.as_bytes());
++        }
++    }
++}
++
++pub(crate) fn journal_contains(hash: &Hash) -> Option<bool> {
++    let store = store()?;
++    journal_entry_present(&entry_path(&store.dir, hash))
++}
++
++fn journal_entry_present(path: &Path) -> Option<bool> {
++    match fs::symlink_metadata(path) {
++        Ok(metadata) if metadata.file_type().is_file() => Some(true),
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
++        _ => None,
++    }
++}
++
++#[cfg(unix)]
++pub(crate) fn monotonic_ns() -> u64 {
++    let mut now = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
+     };
+-    let mut out: Vec<Entry> = names(&store.dir.join("entries"))
+-        .into_iter()
+-        .filter(|h| !store.quarantined.contains(h))
+-        .filter_map(|h| parse(h, &fs::read(entry_path(&store.dir, &h)).ok()?))
+-        .collect();
+-    out.sort_by_key(|e| e.first_seen);
+-    out
++    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
++        return u64::MAX;
++    }
++    (now.tv_sec as u64)
++        .saturating_mul(1_000_000_000)
++        .saturating_add(now.tv_nsec as u64)
++}
++
++#[cfg(not(unix))]
++pub(crate) fn monotonic_ns() -> u64 {
++    u64::MAX
+ }
+ 
+ fn parse(hash: Hash, bytes: &[u8]) -> Option<Entry> {
+@@ -457,44 +599,6 @@ pub(crate) fn making(hash: Option<&Hash>) {
+     };
+ }
+ 
+-pub(crate) fn remove(hash: &Hash) {
+-    if let Some(store) = store() {
+-        remove_entry(&store.dir, &store.index, hash);
+-    }
+-}
+-
+-/// The app's `force` or `stop`, taken.
+-pub(crate) fn take_request() -> Option<Request> {
+-    let dir = &store()?.dir;
+-    if fs::remove_file(dir.join("stop")).is_ok() {
+-        return Some(Request::Stop);
+-    }
+-    fs::remove_file(dir.join("force"))
+-        .ok()
+-        .map(|_| Request::Force)
+-}
+-
+-/// Takes only a stop request, leaving a force request for the replay loop.
+-pub(crate) fn stop_requested() -> bool {
+-    store().is_some_and(|store| fs::remove_file(store.dir.join("stop")).is_ok())
+-}
+-
+-pub(crate) fn progress(state: &str, done: usize, total: usize, skipped: usize) {
+-    if let Some(store) = store() {
+-        let line = format!("{state} {done} {total} {skipped}\n");
+-        let _ = write_whole(&store.dir.join("progress"), line.as_bytes());
+-    }
+-}
+-
+-/// Asks the writer to prune, after what it has queued.
+-pub(crate) fn prune_now() {
+-    if let Some(store) = store() {
+-        if let Some(reservation) = store.queue_budget.reserve(QUEUE_OVERHEAD_BYTES) {
+-            let _ = store.enqueue(Write::Prune, reservation);
+-        }
+-    }
+-}
+-
+ /// Removes blobs no entry names that were not used for a week. Then, while the directory holds
+ /// more than `limits.cap` ([`CAP_BYTES`]), down to `limits.keep` ([`KEEP_BYTES`]): the other
+ /// blobs no entry names, the oldest first, but for the youngest of those younger than
+@@ -656,6 +760,74 @@ mod tests {
+         bytes[9] ^= 1;
+         assert!(parse(hash, &bytes).is_none());
+     }
++    #[test]
++    fn hot_list_preserves_order_deduplicates_and_ignores_missing_keys() {
++        let dir = scratch("hot-order");
++        let (first, first_bytes) = entry_bytes(&[1], &[]);
++        let (second, second_bytes) = entry_bytes(&[2], &[]);
++        fs::write(entry_path(&dir, &first), &first_bytes).unwrap();
++        fs::write(entry_path(&dir, &second), &second_bytes).unwrap();
++        let list = [hex(&second), hex(&first), hex(&second), hex(&[0x33; 32])].join("\n");
++        let (selected, partial) = load_hot_entries(&dir, &HashSet::new(), &list, u64::MAX, || 0);
++        assert!(!partial);
++        assert_eq!(
++            selected.iter().map(|entry| entry.hash).collect::<Vec<_>>(),
++            vec![second, first]
++        );
++        let _ = fs::remove_dir_all(dir);
++    }
++
++    #[test]
++    fn journal_hit_miss_does_not_guess_for_nonfiles() {
++        let dir = scratch("journal-presence");
++        let path = entry_path(&dir, &[0x42; 32]);
++        assert_eq!(journal_entry_present(&path), Some(false));
++        fs::write(&path, b"entry").unwrap();
++        assert_eq!(journal_entry_present(&path), Some(true));
++        fs::remove_file(&path).unwrap();
++        fs::create_dir(&path).unwrap();
++        assert_eq!(journal_entry_present(&path), None);
++        let _ = fs::remove_dir_all(dir);
++    }
++
++    #[test]
++    fn missing_hot_list_file_selects_no_entries() {
++        let dir = scratch("missing-hot-list");
++        let list = read_hot_list(&dir.join("hot.list"));
++        let (selected, partial) = load_hot_entries(&dir, &HashSet::new(), &list, u64::MAX, || 0);
++        assert!(selected.is_empty());
++        assert!(!partial);
++        let _ = fs::remove_dir_all(dir);
++    }
++
++    #[test]
++    fn an_unrun_selected_entry_is_unchanged_after_deadline_cutoff() {
++        let dir = scratch("partial-preserves");
++        let (first, first_bytes) = entry_bytes(&[1], &[]);
++        let (unrun, unrun_bytes) = entry_bytes(&[2], &[]);
++        fs::write(entry_path(&dir, &first), &first_bytes).unwrap();
++        fs::write(entry_path(&dir, &unrun), &unrun_bytes).unwrap();
++        let list = [hex(&first), hex(&unrun)].join("\n");
++        let mut clock_calls = 0;
++        let (selected, partial) = load_hot_entries(&dir, &HashSet::new(), &list, 10, || {
++            clock_calls += 1;
++            if clock_calls == 1 { 0 } else { 10 }
++        });
++        assert!(partial);
++        assert_eq!(
++            selected.iter().map(|entry| entry.hash).collect::<Vec<_>>(),
++            vec![first]
++        );
++        assert_eq!(fs::read(entry_path(&dir, &unrun)).unwrap(), unrun_bytes);
++        let _ = fs::remove_dir_all(dir);
++    }
++
++    #[test]
++    fn disabled_trace_does_not_call_its_writer() {
++        let mut wrote = false;
++        emit_trace(false, || wrote = true);
++        assert!(!wrote);
++    }
+ 
+     /// A fresh directory with `entries` and `blobs`, removed by the caller.
+     fn scratch(name: &str) -> PathBuf {
+diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
+index 5cc37d8..789f037 100644
+--- a/crates/reims-vgpu/src/graphics/tests.rs
++++ b/crates/reims-vgpu/src/graphics/tests.rs
+@@ -28,44 +28,144 @@ mod stage;
+ mod trail;
+ 
+ #[test]
+-fn precompile_wait_stops_while_the_pool_stays_busy() {
+-    let mut busy_checks = 0;
+-    let mut stop_checks = 0;
+-    let mut sleeps = 0;
+-    let continued = wait_for_precompile_pool(
+-        || {
+-            busy_checks += 1;
++fn precompile_wait_stops_while_the_pool_stays_busy_until_deadline() {
++    let now = std::cell::Cell::new(10);
++    let continued = wait_for_precompile_pool_until(
++        60,
++        || now.get(),
++        |timeout| {
++            assert_eq!(timeout, Duration::from_nanos(50));
++            now.set(now.get() + timeout.as_nanos() as u64);
++            false
++        },
++    );
++    assert!(!continued);
++    assert_eq!(now.get(), 60);
++}
++
++#[test]
++fn precompile_wait_continues_when_the_pool_becomes_idle_before_deadline() {
++    let now = std::cell::Cell::new(10);
++    let continued = wait_for_precompile_pool_until(
++        100,
++        || now.get(),
++        |timeout| {
++            now.set(now.get() + timeout.as_nanos() as u64 / 2);
+             true
+         },
+-        || {
+-            stop_checks += 1;
+-            stop_checks == 3
++    );
++    assert!(continued);
++    assert_eq!(now.get(), 55);
++}
++
++#[test]
++fn a_late_final_driver_call_is_partial_and_reports_overrun() {
++    let entries = [1];
++    let now = std::cell::Cell::new(0);
++    let (done, partial, overrun_ns) = replay_until_deadline(
++        &entries,
++        100,
++        || now.get(),
++        || true,
++        |_| {
++            now.set(150);
++            ReplayAttempt {
++                continue_pass: true,
++                driver_overrun_ns: 50,
++            }
+         },
+-        |delay| {
+-            assert_eq!(delay, Duration::from_millis(50));
+-            sleeps += 1;
++    );
++    assert_eq!(done, 1);
++    assert!(partial);
++    assert_eq!(overrun_ns, 50);
++}
++
++#[test]
++fn late_driver_does_not_start_the_second_entry() {
++    let entries = [1, 2];
++    let now = std::cell::Cell::new(0);
++    let mut started = Vec::new();
++    let (done, partial, overrun_ns) = replay_until_deadline(
++        &entries,
++        100,
++        || now.get(),
++        || true,
++        |entry| {
++            started.push(*entry);
++            now.set(150);
++            ReplayAttempt {
++                continue_pass: true,
++                driver_overrun_ns: 50,
++            }
+         },
+     );
+-    assert!(!continued);
+-    assert_eq!(busy_checks, 2);
+-    assert_eq!(sleeps, 2);
++    assert_eq!(started, [1]);
++    assert_eq!(done, 1);
++    assert!(partial);
++    assert_eq!(overrun_ns, 50);
+ }
+ 
+ #[test]
+-fn precompile_wait_continues_when_the_pool_becomes_idle() {
+-    let mut busy_checks = 0;
+-    let mut sleeps = 0;
+-    let continued = wait_for_precompile_pool(
+-        || {
+-            busy_checks += 1;
+-            busy_checks < 3
++fn a_late_library_driver_call_does_not_start_its_pipeline() {
++    let entries = [1, 2];
++    let now = std::cell::Cell::new(0);
++    let mut library_started = false;
++    let mut pipeline_started = false;
++    let mut next_entry_started = false;
++    let (done, partial, overrun_ns) = replay_until_deadline(
++        &entries,
++        100,
++        || now.get(),
++        || true,
++        |entry| {
++            if *entry == 1 {
++                library_started = true;
++                now.set(150);
++                ReplayAttempt {
++                    continue_pass: false,
++                    driver_overrun_ns: 50,
++                }
++            } else {
++                pipeline_started = true;
++                next_entry_started = true;
++                ReplayAttempt {
++                    continue_pass: true,
++                    driver_overrun_ns: 0,
++                }
++            }
+         },
+-        || false,
+-        |_| sleeps += 1,
+     );
+-    assert!(continued);
+-    assert_eq!(busy_checks, 3);
+-    assert_eq!(sleeps, 2);
++    assert!(library_started);
++    assert!(!pipeline_started);
++    assert!(!next_entry_started);
++    assert_eq!(done, 0);
++    assert!(partial);
++    assert_eq!(overrun_ns, 50);
++}
++
++#[test]
++fn singleton_wait_trace_uses_its_pipeline_key_and_context() {
++    let context = 7u64;
++    let obj_id = (context << RGFX_CONTEXT_OBJ_ID_SHIFT) | 9;
++    let key = [0xab; 32];
++    let traces = Mutex::new(HashMap::from([(obj_id, (key, Some(true)))]));
++    let (id, (traced_key, cache)) =
++        take_pipeline_trace_key(&traces, &[obj_id]).expect("singleton trace");
++    assert_eq!(id >> RGFX_CONTEXT_OBJ_ID_SHIFT, context);
++    assert_eq!(traced_key, key);
++    assert_eq!(cache, Some(true));
++}
++
++#[test]
++fn multi_pipeline_wait_is_not_attributed_to_one_key() {
++    let first = (1u64 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 3;
++    let second = first + 1;
++    let traces = Mutex::new(HashMap::from([
++        (first, ([1; 32], Some(false))),
++        (second, ([2; 32], Some(true))),
++    ]));
++    assert!(take_pipeline_trace_key(&traces, &[first, second]).is_none());
++    assert_eq!(traces.lock().len(), 2);
+ }
+ 
+ /// A graphics device on the testkit's platform, with no window, raising through `raised`.

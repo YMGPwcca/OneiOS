@@ -3349,15 +3349,18 @@ guest presentation events and KMS intervals independently. The
 The [iDroid pipeline recorder and replay](https://github.com/tiann/iDroid/pull/3139)
 is separate from both persistent caches and requires the opt-in native iKernel
 build (`ONEIOS_IKERNEL_PRECOMPILE=1` while building `xnuhost`). It records
-pipelines used on this phone and can replay a nonempty journal before the guest
-on each subsequent boot. A bounded writer queue limits pending journal data
-without blocking rendering. It does not replay animations or warm unseen
-pipelines, Android compute Vulkan pipelines or draw-time variants. A
-`done` marker is terminal progress, not proof of a full cache hit: check the
-entry count and made/skipped totals. Compare ON/OFF from matching journal and
-driver-cache snapshots; measure first-interaction frame time and boot time
-separately. No S26 Ultra A/B has established the effect on Control Center,
-app transitions or sustained motion.
+pipeline creates and can replay only the ordered keys in an observed `hot.list`
+before the guest, for one pass within the launcher's one-second monotonic
+budget. A bounded writer queue limits pending journal data without blocking
+rendering. No list means no replay, even with an existing journal. An admitted
+driver call may finish after the deadline; the remaining entries are not
+started. See [selective replay](booter.md) for tracing and request status.
+
+It does not replay animations or warm unseen pipelines, Android compute Vulkan
+pipelines or draw-time variants. A `done` marker is terminal progress, not proof
+of a full driver-cache hit. Compare ON/OFF from matching guest binaries, journal
+and driver-cache snapshots; measure verified user-visible transitions and boot
+time separately. The selective implementation has not been tested on a phone.
 
 S24 Ultra, 24B156, motion-l (2026-12-15): the Turnip cache was absent
 before boot and occupied 5,325 KiB after returning to One UI. Reims had

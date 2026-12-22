@@ -1647,9 +1647,9 @@ persistence but do not establish cache hits or faster launches.
 For a cold compilation comparison with iOS stopped, run
 `oneios-tool phone ikernel cold-gpu-cache` before switching. It parks the
 default Mesa and Reims directories in `data/.cache/.oneios-warm` and refuses
-a second park. The default requests no journal replay; an independent GPU
-identity change can still request one. Use `cold-gpu-cache --replay` to request
-replay of existing recorded pipelines for the comparison. After returning to
+a second park. Selective replay uses the opted-in runtime's `hot.list` and
+request-scoped deadline; the older `--replay` force marker does not select
+entries for it. Without a valid hot list, no replay runs. After returning to
 Android, run `oneios-tool phone ikernel cold-gpu-cache --restore` to recover
 the originals. The new cache files remain in the printed trial directory.
 The command does not clear guest wallpaper thumbnails, recorded pipeline
