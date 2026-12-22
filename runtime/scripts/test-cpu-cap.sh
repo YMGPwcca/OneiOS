@@ -497,11 +497,33 @@ contains 'S26_SOC: sensor_unavailable'
 contains 'S26_SOC_READY: 26 sensors, 30000 mC'
 equals_file "$stage/control/cpu-cap.level" 3
 equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1500000
-equals_file "$FIXTURE/sys/kernel/gpu/gpu_max_clock" 1200000000
-equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 1200000000
+equals_file "$FIXTURE/sys/kernel/gpu/gpu_max_clock" 600000000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 600000000
 [ ! -e "$stage/session/return.request" ] || fail 'S26 sensor-unavailable requested return'
 cleanup
-echo 'S26 thermal test: pass (fewer than 27 sensors cap at 50% without capping the GPU)'
+echo 'S26 thermal test: pass (fewer than 27 sensors cap at 50% on both CPU and GPU)'
+
+# Exercise the real loop with active touch throughout: critical -> no sensors ->
+# 26 cool sensors -> 27 cool sensors. Observe both ceilings after every tick.
+gpu_failure_fixture
+printf '350 300\n350 300\n350 300\n' > "$FIXTURE/thermal-next"
+date +%s > "$stage/session/ui-active"
+cat >> "$FIXTURE/bin/sleep" <<'GPU_SENSOR_SEQUENCE'
+date +%s > "$t/data/local/tmp/oneios/session/ui-active"
+printf '%s %s\n' "$(cat "$t/sys/kernel/gpu/gpu_max_clock")" "$(cat "$t/sys/class/kgsl/kgsl-3d0/max_gpuclk")" >> "$t/gpu-history"
+case "$s" in
+    1) for z in "$t"/sys/class/thermal/thermal_zone*; do echo invalid > "$z/temp"; done ;;
+    2) for z in "$t"/sys/class/thermal/thermal_zone*; do echo 30000 > "$z/temp"; done
+       echo invalid > "$t/sys/class/thermal/thermal_zone0/temp" ;;
+    3) echo 30000 > "$t/sys/class/thermal/thermal_zone0/temp" ;;
+esac
+GPU_SENSOR_SEQUENCE
+run_cap || fail 'S26 GPU sensor recovery loop failed'
+[ "$(cat "$FIXTURE/gpu-history")" = '600000000 600000000
+600000000 600000000
+600000000 600000000
+1200000000 1200000000' ] || fail "wrong GPU ceilings across telemetry loss/recovery: $(cat "$FIXTURE/gpu-history")"
+cleanup
 
 new_fixture 350 300
 mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
