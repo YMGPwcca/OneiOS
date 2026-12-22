@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS contributors <akshaynexus@users.noreply.github.com>
+Subject: [PATCH] Test single- and two-plane XR shader lane routing
+
+Keep the selectors used by the SPIR-V builder directly testable with asymmetric inputs.
+---
+diff --git a/crates/metal2vulkan/src/lower/mod.rs b/crates/metal2vulkan/src/lower/mod.rs
+--- a/crates/metal2vulkan/src/lower/mod.rs
++++ b/crates/metal2vulkan/src/lower/mod.rs
+@@ -35,6 +35,7 @@
+ pub mod select;
+ pub mod simd;
+ pub mod stage_io;
++mod xr10_lanes;
+ pub mod strategy;
+ pub mod sync;
+ pub mod tessellation;
+diff --git a/crates/metal2vulkan/src/lower/fragment/input.rs b/crates/metal2vulkan/src/lower/fragment/input.rs
+--- a/crates/metal2vulkan/src/lower/fragment/input.rs
++++ b/crates/metal2vulkan/src/lower/fragment/input.rs
+@@ -191,14 +191,12 @@
+             .interface
+             .extended_unorm_colors
+             .get(&color);
+-        // `BGRA10_XR` exchanges red and blue through `SwapRb` below; exchanging here too would
+-        // swap them back. Every other XR code image is corrected here alone.
+-        let t = if !matches!(swizzle, super::InPlaceSwizzle::SwapRb)
+-            && xr.is_some_and(|e| {
+-                crate::metal::format::ExtendedRange::of_codes(e.pixel_format).is_some()
+-            })
+-        {
+-            fb.vector_shuffle(t, t, &[2, 1, 0, 3])?
++        use crate::lower::xr10_lanes::{swap_in_place, SWAP_RB};
++        let code_image = xr.is_some_and(|e| {
++            crate::metal::format::ExtendedRange::of_codes(e.pixel_format).is_some()
++        });
++        let t = if swap_in_place(code_image, matches!(swizzle, super::InPlaceSwizzle::SwapRb)) {
++            fb.vector_shuffle(t, t, SWAP_RB)?
+         } else {
+             t
+         };
+@@ -207,7 +205,7 @@
+             false => t,
+         };
+         let t = match swizzle {
+-            super::InPlaceSwizzle::Identity => t,
++            super::InPlaceSwizzle::Identity | super::InPlaceSwizzle::SwapRb => t,
+             super::InPlaceSwizzle::AlphaInRed => {
+                 let f32_ = fb.module().ty(SType::Float { width: 32 })?;
+                 let zero = fb.module().constant(Constant::Null { ty: f32_ })?;
+@@ -216,7 +214,6 @@
+                 let vec4 = fb.module().ty(SType::Vector { elem: f32_, len: 4 })?;
+                 fb.composite_construct(vec4, &[zero, zero, zero, a])?
+             }
+-            super::InPlaceSwizzle::SwapRb => fb.vector_shuffle(t, t, &[2, 1, 0, 3])?,
+         };
+         Ok(ArmEnd::FallThrough(vec![t]))
+     });
+diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+--- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+@@ -283,9 +283,11 @@
+         let dst = crate::lower::texture::extended_unorm::fetched(fb, sb.fields, raw_dst)?;
+         // A single-plane XR image (`BGR10_XR`, `BGRA10_XR`) holds Metal's blue and red exchanged:
+         // the destination in Metal's order, as the source is. `RGB10A8_2P_XR10` does not.
+-        let dst = match e.plane {
+-            None => fb.vector_shuffle(dst, dst, &[2, 1, 0, 3])?,
+-            Some(_) => dst,
++        use crate::lower::xr10_lanes::{self, Alpha, SWAP_RB};
++        let dst = if xr10_lanes::swap_destination(e.plane.is_some()) {
++            fb.vector_shuffle(dst, dst, SWAP_RB)?
++        } else {
++            dst
+         };
+         let dst = match sb.plane_input {
+             Some(slot) => {
+@@ -329,21 +331,16 @@
+         let fields = fb.binary(BinOp::FAdd, fields, offset)?;
+         let k = per_lane_f(fb, [1.0 / max; 4])?;
+         let fractions = fb.binary(BinOp::FMul, fields, k)?;
+-        if four {
+-            return fb.vector_shuffle(fractions, fractions, &[2, 1, 0, 3]);
+-        }
+-        if e.plane.is_some() {
+-            let alpha_val = per_lane_f(fb, [0.0; 4])?;
+-            return fb.vector_shuffle(fractions, alpha_val, &[0, 1, 2, 7]);
+-        }
+-        // `BGR10_XR`, blue in the image's red lane: exchange red and blue as the
+-        // other path writes it; its alpha is the clamped source's where the blend
+-        // reads it, else one.
+-        if e.blend.is_some_and(|b| lane_alpha(e.pixel_format, &b)) {
+-            return fb.vector_shuffle(fractions, v, &[2, 1, 0, 7]);
+-        }
+-        let one = per_lane_f(fb, [1.0; 4])?;
+-        return fb.vector_shuffle(fractions, one, &[2, 1, 0, 7]);
++        let two_plane = e.plane.is_some();
++        let reads_alpha = !four && !two_plane && lane_alpha(e.pixel_format, &b);
++        let (alpha, indices) = xr10_lanes::output(four, two_plane, reads_alpha);
++        let second = match alpha {
++            Alpha::Encoded => fractions,
++            Alpha::Source => v,
++            Alpha::Zero => per_lane_f(fb, [0.0; 4])?,
++            Alpha::One => per_lane_f(fb, [1.0; 4])?,
++        };
++        return fb.vector_shuffle(fractions, second, indices);
+     }
+     if e.blend.is_some_and(|b| plane_multiply(e.pixel_format, &b)) {
+         let one = per_lane_f(fb, [1.0; 4])?;
+diff --git a/crates/metal2vulkan/src/lower/xr10_lanes.rs b/crates/metal2vulkan/src/lower/xr10_lanes.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/metal2vulkan/src/lower/xr10_lanes.rs
+@@ -0,0 +1,93 @@
++//! Channel routing for shader-emulated XR targets. These indices are SPIR-V
++//! OpVectorShuffle selectors: 0..=3 name the first operand, 4..=7 the second.
++pub(super) const SWAP_RB: &[u32; 4] = &[2, 1, 0, 3];
++
++pub(super) fn swap_in_place(code_image: bool, view_swaps_rb: bool) -> bool {
++    // Both flags describe the same exchange; applying both would undo it.
++    code_image || view_swaps_rb
++}
++
++pub(super) fn swap_destination(two_plane: bool) -> bool {
++    !two_plane
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(super) enum Alpha {
++    Encoded,
++    Source,
++    Zero,
++    One,
++}
++
++pub(super) fn output(four: bool, two_plane: bool, reads_source_alpha: bool) -> (Alpha, &'static [u32; 4]) {
++    if four {
++        (Alpha::Encoded, SWAP_RB)
++    } else if two_plane {
++        (Alpha::Zero, &[0, 1, 2, 7])
++    } else {
++        (if reads_source_alpha { Alpha::Source } else { Alpha::One }, &[2, 1, 0, 7])
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    type Rgba = [i32; 4];
++
++    fn shuffle(a: Rgba, b: Rgba, lanes: &[u32; 4]) -> Rgba {
++        lanes.map(|i| if i < 4 { a[i as usize] } else { b[i as usize - 4] })
++    }
++
++    fn store(four: bool, two: bool, reads_alpha: bool, blended: Rgba, src: Rgba) -> Rgba {
++        let (alpha, indices) = output(four, two, reads_alpha);
++        let b = match alpha {
++            Alpha::Encoded => blended,
++            Alpha::Zero => [0; 4],
++            Alpha::One => [1; 4],
++            Alpha::Source => src,
++        };
++        shuffle(blended, b, indices)
++    }
++
++    #[test]
++    fn asymmetric_blend_checks_destination_and_store_independently() {
++        let raw = [7, 11, 19, 5];
++        let src = [2, 3, 5, 13];
++        // ReverseSubtract with both factors One: dst - src. A round trip
++        // alone would let a missing input swap cancel a missing output swap.
++        for (four, two, expected_dst, expected_raw) in [
++            (false, false, [19, 11, 7, 5], [2, 8, 17, 1]),
++            (true, false, [19, 11, 7, 5], [2, 8, 17, -8]),
++            (false, true, [7, 11, 19, 5], [5, 8, 14, 0]),
++        ] {
++            let dst = if swap_destination(two) { shuffle(raw, raw, SWAP_RB) } else { raw };
++            assert_eq!(dst, expected_dst);
++            let blended = std::array::from_fn(|i| dst[i] - src[i]);
++            assert_eq!(store(four, two, false, blended, src), expected_raw);
++        }
++    }
++
++    #[test]
++    fn single_plane_padding_reads_source_alpha_only_when_requested() {
++        let src = [17, 16, 2, 9];
++        let blended = [5, 8, 14, 3];
++        assert_eq!(store(false, false, true, blended, src), [14, 8, 5, 9]);
++        assert_eq!(store(false, false, false, blended, src), [14, 8, 5, 1]);
++        assert_eq!(store(false, true, true, blended, src), [5, 8, 14, 0]);
++    }
++
++    #[test]
++    fn explicit_view_and_code_image_do_not_double_swap_in_place() {
++        let raw = [31, 19, 7, 2];
++        for (code, view, want) in [
++            (false, false, raw),
++            (true, false, [7, 19, 31, 2]),
++            (false, true, [7, 19, 31, 2]),
++            (true, true, [7, 19, 31, 2]),
++        ] {
++            let got = if swap_in_place(code, view) { shuffle(raw, raw, SWAP_RB) } else { raw };
++            assert_eq!(got, want, "code={code} view={view}");
++        }
++    }
++}
+diff --git a/crates/metal2vulkan/src/pipeline/link/tests.rs b/crates/metal2vulkan/src/pipeline/link/tests.rs
+--- a/crates/metal2vulkan/src/pipeline/link/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tests.rs
+@@ -1409,7 +1409,7 @@
+ #[test]
+ fn second_plane_budgets_include_the_occupancy_buffer_without_native_nulls() {
+     use crate::device::requirements::VkFeature;
+-    let fits = |stage, pool, native| {
++    let fits = |stage, pool, native: bool| {
+         let mut d = crate::pipeline::testing::description("amd-780m-radv").expect("profile");
+         if !native {
+             d.features.remove(&VkFeature::NullDescriptor);

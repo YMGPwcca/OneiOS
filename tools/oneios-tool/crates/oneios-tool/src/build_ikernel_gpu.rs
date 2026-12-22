@@ -1672,6 +1672,7 @@ int main() {}
                 "0010-OneiOS-swap-BGR10-XR-shader-blend-destination-and-read-order.patch",
                 "the destination in Metal's order",
             ),
+            ("0011-test-xr10-blend-lane-routing.patch", "fn asymmetric_blend_checks_destination_and_store_independently"),
         ];
         assert_eq!(m2v.len(), expected.len());
         for (patch, (name, marker)) in m2v.iter().zip(expected) {
