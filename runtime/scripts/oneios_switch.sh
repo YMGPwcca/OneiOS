@@ -1452,6 +1452,12 @@ gpu_policy_step() { # GPU stays at full clock for active UI and for 70/80 C SoC 
         GPU_LIGHT_SEEN=0
         return 0
     fi
+    # Missing junction readings must not release the emergency ceiling, even on touch.
+    if [ "$SOC_COUNT" -lt 27 ]; then
+        GPU_WANT_PCT=$GPU_EMERGENCY_PCT GPU_REASON=sensor_unavailable
+        GPU_LIGHT_SEEN=0
+        return 0
+    fi
     gpu_activity_age
     if [ -n "$GPU_TOUCH_AGE" ] && [ "$GPU_TOUCH_AGE" -le "$GPU_TOUCH_HOLD" ]; then
         GPU_LIGHT_SEEN=0
