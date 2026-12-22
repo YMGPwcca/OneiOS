@@ -322,7 +322,7 @@ static g_state: Global<State> = Global::new(State {
 /// Per-knote sync-wait futexes so NOTE_WL_SYNC_WAKE wakes only its own waiter instead of
 /// thundering-herding every thread sleeping on any workloop in the process.
 static g_wl_seq: [AtomicU32; kMaxKnotes] = [const { AtomicU32::new(0) }; kMaxKnotes];
-static g_lock: Lock = Lock::tracked();
+static g_lock: Lock = Lock::kevent();
 static g_timer_seq: AtomicU32 = AtomicU32::new(0);
 static g_busy_seq: AtomicU32 = AtomicU32::new(0);
 // Sticky across exec. A forked child has a different guest pid, so it starts parked.

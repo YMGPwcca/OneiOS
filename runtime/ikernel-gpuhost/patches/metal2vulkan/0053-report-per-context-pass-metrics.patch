@@ -97,16 +97,17 @@ index d850f7e..0e75030 100644
  /// The upper bounds, in milliseconds, of [`Metrics::idle_frees_by_age`]'s buckets but the last.
  const FREE_AGES_MS: [u64; 5] = [250, 275, 350, 500, 1000];
  
-@@ -1088,6 +1157,8 @@ pub(crate) mod event_step {
+@@ -1088,6 +1157,9 @@ pub(crate) mod event_step {
  struct Atomics {
      /// [`Gauges::threads`]: each slot a running thread's id, 0 where none holds it.
      threads: [AtomicU64; THREADS],
 +    /// Per-context pass counters, indexed by `context & (CONTEXT_SLOTS - 1)`.
 +    contexts: Box<[ContextAtomics]>,
++    context_collision_updates: AtomicU64,
      submissions: AtomicU64,
      submit_infos: AtomicU64,
      submit_call_nanos: AtomicU64,
-@@ -1513,19 +1584,25 @@ fn lock_images(a: &Atomics) -> MutexGuard<'_, HashMap<vk::Image, u64>> {
+@@ -1513,19 +1585,25 @@ fn lock_images(a: &Atomics) -> MutexGuard<'_, HashMap<vk::Image, u64>> {
  impl Counters {
      /// Counters at zero, for a new device.
      pub(crate) fn new() -> Counters {
@@ -133,7 +134,7 @@ index d850f7e..0e75030 100644
      }
  
      /// Adds what `tally` counted, and leaves it at zero: one atomic add for each metric it
-@@ -1537,7 +1614,71 @@ impl Counters {
+@@ -1537,7 +1615,78 @@ impl Counters {
              let count = tally.counts[at];
              tally.counts[at] = 0;
              self.metric(METRIC_ORDER[at]).fetch_add(count, Relaxed);
@@ -148,15 +149,17 @@ index d850f7e..0e75030 100644
 +        }
 +        let entry = &self.atomics.contexts[context as usize & (CONTEXT_SLOTS - 1)];
 +        let known = entry.context.load(Relaxed);
-+        if known == 0 {
-+            if entry
-+                .context
-+                .compare_exchange(0, context, Relaxed, Relaxed)
-+                .is_err()
-+            {
-+                return;
-+            }
-+        } else if known != context {
++        self.note_observed_context(entry, known, context, field, n);
++    }
++
++    fn note_observed_context(&self, entry: &ContextAtomics, known: u32, context: u32, field: usize, n: u64) {
++        let owner = if known == 0 {
++            entry.context.compare_exchange(0, context, Relaxed, Relaxed).err().unwrap_or(context)
++        } else {
++            known
++        };
++        if owner != context {
++            self.atomics.context_collision_updates.fetch_add(1, Relaxed);
 +            return;
          }
 +        entry.counts[field].fetch_add(n, Relaxed);
@@ -178,6 +181,11 @@ index d850f7e..0e75030 100644
 +
 +    /// The cumulative per-context pass metrics, sorted by context id.
 +    pub fn context_metrics(&self) -> Vec<ContextMetrics> {
++        let skipped = self.atomics.context_collision_updates.load(Relaxed);
++        if skipped != 0 {
++            use std::io::Write as _;
++            let _ = writeln!(std::io::stderr().lock(), "metal2vulkan: per-context metrics incomplete: {skipped} nonzero metric updates untracked due to slot collisions (cumulative; excludes unset context)");
++        }
 +        let mut out = Vec::new();
 +        for entry in self.atomics.contexts.iter() {
 +            let context = entry.context.load(Relaxed);
@@ -205,7 +213,7 @@ index d850f7e..0e75030 100644
      }
  
      /// The atomic of `metric`.
-@@ -1692,6 +1833,8 @@ impl Counters {
+@@ -1692,6 +1841,8 @@ impl Counters {
          count.fetch_add(1, Relaxed);
          total.fetch_add(nanos, Relaxed);
          longest.fetch_max(nanos, Relaxed);
@@ -214,7 +222,7 @@ index d850f7e..0e75030 100644
      }
  
      /// One more make of a kernel's pipeline on a
-@@ -2398,6 +2541,8 @@ impl Counters {
+@@ -2398,6 +2549,8 @@ impl Counters {
              .fetch_add(copied.after_barrier, Relaxed);
          a.attachment_read_copy_bytes_beyond_held
              .fetch_add(copied.beyond_held, Relaxed);
@@ -223,7 +231,7 @@ index d850f7e..0e75030 100644
      }
  
      /// A copy between a marked surface plane and its stand-in, of `bytes`, into the stand-in
-@@ -5921,3 +6066,31 @@ pub struct Gauges {
+@@ -5921,3 +6074,45 @@ pub struct Gauges {
      /// rest; zero once the device is dropped.
      pub preprocess_idle_bytes: u64,
  }
@@ -231,6 +239,20 @@ index d850f7e..0e75030 100644
 +#[cfg(test)]
 +mod context_tests {
 +    use super::*;
++
++    #[test]
++    fn concurrent_claim_of_same_context_counts_both_updates() {
++        let counters = Counters::new();
++        let slot = &counters.atomics.contexts[7];
++        // Reproduce two writers which both observed an empty slot before either CAS.
++        for _ in 0..2 {
++            counters.note_observed_context(slot, 0, 7, CONTEXT_PASSES, 1);
++        }
++        counters.note_observed_context(slot, 0, 263, CONTEXT_PASSES, 5);
++        counters.note_observed_context(slot, 7, 263, CONTEXT_PASSES, 8);
++        assert_eq!(slot.counts[CONTEXT_PASSES].load(Relaxed), 2);
++        assert_eq!(counters.atomics.context_collision_updates.load(Relaxed), 2);
++    }
 +
 +    #[test]
 +    fn context_metrics_attribute_passes_and_first_use_waits() {
