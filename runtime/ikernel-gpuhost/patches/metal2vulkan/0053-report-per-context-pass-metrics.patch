@@ -1,4 +1,4 @@
-From e822291274b2874b9928b71655f6bd018508528c Mon Sep 17 00:00:00 2001
+From 3839e9b99c94a1a6fb427c4a0881f85bd7764c72 Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Mon, 21 Dec 2026 19:22:51 +0700
 Subject: [PATCH] Runtime: report per-context pass metrics
@@ -9,7 +9,7 @@ Subject: [PATCH] Runtime: report per-context pass metrics
  2 files changed, 177 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
-index 66315fb..427997a 100644
+index d850f7e..0e75030 100644
 --- a/crates/metal2vulkan-runtime/src/counters.rs
 +++ b/crates/metal2vulkan-runtime/src/counters.rs
 @@ -7,14 +7,83 @@ use crate::pipeline::DispatchVariant;
@@ -97,7 +97,7 @@ index 66315fb..427997a 100644
  /// The upper bounds, in milliseconds, of [`Metrics::idle_frees_by_age`]'s buckets but the last.
  const FREE_AGES_MS: [u64; 5] = [250, 275, 350, 500, 1000];
  
-@@ -1070,6 +1139,8 @@ pub(crate) mod event_step {
+@@ -1088,6 +1157,8 @@ pub(crate) mod event_step {
  struct Atomics {
      /// [`Gauges::threads`]: each slot a running thread's id, 0 where none holds it.
      threads: [AtomicU64; THREADS],
@@ -106,7 +106,7 @@ index 66315fb..427997a 100644
      submissions: AtomicU64,
      submit_infos: AtomicU64,
      submit_call_nanos: AtomicU64,
-@@ -1481,19 +1552,25 @@ fn lock_images(a: &Atomics) -> MutexGuard<'_, HashMap<vk::Image, u64>> {
+@@ -1513,19 +1584,25 @@ fn lock_images(a: &Atomics) -> MutexGuard<'_, HashMap<vk::Image, u64>> {
  impl Counters {
      /// Counters at zero, for a new device.
      pub(crate) fn new() -> Counters {
@@ -133,7 +133,7 @@ index 66315fb..427997a 100644
      }
  
      /// Adds what `tally` counted, and leaves it at zero: one atomic add for each metric it
-@@ -1505,7 +1582,71 @@ impl Counters {
+@@ -1537,7 +1614,71 @@ impl Counters {
              let count = tally.counts[at];
              tally.counts[at] = 0;
              self.metric(METRIC_ORDER[at]).fetch_add(count, Relaxed);
@@ -205,7 +205,7 @@ index 66315fb..427997a 100644
      }
  
      /// The atomic of `metric`.
-@@ -1657,6 +1798,8 @@ impl Counters {
+@@ -1692,6 +1833,8 @@ impl Counters {
          count.fetch_add(1, Relaxed);
          total.fetch_add(nanos, Relaxed);
          longest.fetch_max(nanos, Relaxed);
@@ -214,7 +214,7 @@ index 66315fb..427997a 100644
      }
  
      /// One more make of a kernel's pipeline on a
-@@ -2318,6 +2461,8 @@ impl Counters {
+@@ -2398,6 +2541,8 @@ impl Counters {
              .fetch_add(copied.after_barrier, Relaxed);
          a.attachment_read_copy_bytes_beyond_held
              .fetch_add(copied.beyond_held, Relaxed);
@@ -223,7 +223,7 @@ index 66315fb..427997a 100644
      }
  
      /// A copy between a marked surface plane and its stand-in, of `bytes`, into the stand-in
-@@ -5729,3 +5874,31 @@ pub struct Gauges {
+@@ -5921,3 +6066,31 @@ pub struct Gauges {
      /// rest; zero once the device is dropped.
      pub preprocess_idle_bytes: u64,
  }
@@ -256,10 +256,10 @@ index 66315fb..427997a 100644
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
-index 971f62d..65ac004 100644
+index ab9703e..188f3b7 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
 +++ b/crates/metal2vulkan-runtime/src/lib.rs
-@@ -88,8 +88,8 @@ pub use block::Block;
+@@ -89,8 +89,8 @@ pub use block::Block;
  pub use buffer::{Buffer, MAX_BUFFER_LENGTH};
  pub use command::{CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss};
  pub use counters::{

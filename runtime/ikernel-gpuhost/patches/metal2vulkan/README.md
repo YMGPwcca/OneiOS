@@ -171,17 +171,8 @@ follow this series.
 
 [0043](0043-diagnose-fetched-attachment-refusals.patch) names the predicate that
 rejected a fetched colour attachment once per process without changing draw
-decisions. [0045](0045-wake-the-reaper-only-while-it-sleeps.patch) wakes the
-reaper only while it sleeps and drains its full queue.
-[0046](0046-drop-pass-framebuffers-outside-the-pass-lock.patch) releases retired
-pass framebuffers outside the pass lock.
-[0047](0047-raise-stage-entries-decode-cache.patch),
-[0048](0048-raise-render-pass-framebuffer-cache.patch) and
-[0049](0049-raise-kernel-map-entry-cache.patch) raise the cold decode and
-framebuffer caches.
-[0050](0050-stack-allocate-sampler-descriptor-writes.patch) and
-[0051](0051-avoid-shadow-planning-vec-allocation.patch) remove per-draw
-allocations. [0052](0052-recycle-render-tables-and-stack-allocate-pass-arrays.patch)
-recycles render tables and stack-allocates pass arrays.
-[0053](0053-report-per-context-pass-metrics.patch) reports per-context pass and
-restart counters.
+decisions. [0053](0053-report-per-context-pass-metrics.patch) reports
+per-context pass and restart counters. The reaper wake coalescing, framebuffer
+cache release, raised stage/kernel-map/render-pass caches, stack sampler writes
+and recycled render tables from the earlier local 0045-0052 series are in the
+`e57bd01c` Metal2Vulkan base.

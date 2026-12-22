@@ -1,22 +1,22 @@
-From 3457c05df5e7a358dff29499cd526388caa12c28 Mon Sep 17 00:00:00 2001
+From 3130333fb6e819665005ae0c0176d9e78a1e6fb2 Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Mon, 21 Dec 2026 19:22:50 +0700
 Subject: [PATCH] Android: adaptive poster pacing, boot replay and per-client
  pass diagnostics
 
 ---
- .../src/rt_platform/device.rs                 | 185 ++++++++++++++++--
+ .../src/rt_platform/device.rs                 | 191 +++++++++++++++---
  .../reims-vgpu-vulkan/src/rt_platform/diag.rs |   1 +
  crates/reims-vgpu/src/graphics.rs             | 119 ++++++-----
  crates/reims-vgpu/src/graphics/decode/lane.rs | 171 +++++++++++++---
- crates/reims-vgpu/src/graphics/precompile.rs  |  22 ++-
- 5 files changed, 399 insertions(+), 99 deletions(-)
+ crates/reims-vgpu/src/graphics/precompile.rs  |  22 +-
+ 5 files changed, 395 insertions(+), 109 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index 76987a7..03748f6 100644
+index 5af7fff..be50c34 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -610,6 +610,7 @@
+@@ -642,6 +642,7 @@
  //! entries as they are at each of its events (`super::command`), at most one each 50 ms while
  //! command buffers commit or complete, so a traced run shows them over time.
  
@@ -24,7 +24,7 @@ index 76987a7..03748f6 100644
  use std::sync::{Arc, OnceLock};
  
  use ash::vk;
-@@ -2271,6 +2272,11 @@ pub(super) fn metrics() -> Option<rt::Metrics> {
+@@ -2401,6 +2402,11 @@ pub(super) fn metrics() -> Option<rt::Metrics> {
      (COUNTERS.lock().as_ref()).map(|(counters, ..)| counters.metrics())
  }
  
@@ -36,10 +36,22 @@ index 76987a7..03748f6 100644
  /// The render-pass figures of the last [`write_pass_line`], with when it read them.
  static PASS_LINE_LAST: crate::core::sync::Mutex<Option<(std::time::Instant, [u64; PASS_FIGURES])>> =
      crate::core::sync::Mutex::new(None);
-@@ -2295,6 +2301,141 @@ fn pass_figures(m: &rt::Metrics) -> [u64; PASS_FIGURES] {
+@@ -2425,48 +2431,185 @@ fn pass_figures(m: &rt::Metrics) -> [u64; PASS_FIGURES] {
      ]
  }
  
+-/// Writes on stderr, where a line was written before, what rt's render passes cost since
+-/// then: `reims-vgpu: passes over <s> s: <n> passes, <n> restarts (<n> skipped), <n> in-pass
+-/// barriers, <n> in-place reads, <n> shadow copies (<MiB>), <n> plane copies (<MiB>), <n>
+-/// resolves, GPU <ms> ms`. Each restart (`rendering_interrupts`) stores and loads every attachment
+-/// of its pass over the whole render area; `fetch_restarts_skipped` are those metal2vulkan left
+-/// out before split framebuffer-fetch draws. `passes` is rt's [`rt::Metrics::passes`]: every
+-/// encoder's, compute and blit ones too, not render passes alone. A diagnostic, written beside
+-/// the counts by their periodic write (`write_changed_counts`, every minute) and by
+-/// `write_counts` (a reset, the process's exit, a host's ask); the first call only takes the
+-/// figures it compares the next with.
+-pub fn write_pass_line() {
+-    let Some(m) = metrics() else {
 +/// The per-context pass figures of the last [`write_client_passes_line`].
 +static CLIENT_PASS_LINE_LAST: crate::core::sync::Mutex<
 +    Option<(std::time::Instant, Vec<rt::ContextMetrics>)>,
@@ -74,12 +86,16 @@ index 76987a7..03748f6 100644
 +/// creates a context.
 +fn write_client_passes_line(now: std::time::Instant) {
 +    let Some(metrics) = context_metrics() else {
-+        return;
-+    };
+         return;
+     };
+-    let now = (std::time::Instant::now(), pass_figures(&m));
+-    let before = PASS_LINE_LAST.lock().replace(now);
+-    let Some((then, was)) = before else {
 +    let previous = CLIENT_PASS_LINE_LAST.lock().replace((now, metrics.clone()));
 +    let Some((then, was)) = previous else {
-+        return;
-+    };
+         return;
+     };
+-    let d: Vec<u64> = (now.1.iter())
 +    let before: BTreeMap<u32, rt::ContextMetrics> =
 +        was.into_iter().map(|m| (m.context, m)).collect();
 +    let mut rows = Vec::new();
@@ -151,58 +167,55 @@ index 76987a7..03748f6 100644
 +    };
 +    let d: Vec<u64> = figures
 +        .iter()
-+        .zip(was.iter())
-+        .map(|(a, b)| a.saturating_sub(*b))
-+        .collect();
-+    let line = format!(
+         .zip(was.iter())
+         .map(|(a, b)| a.saturating_sub(*b))
+         .collect();
+-    let mib = |b: u64| b as f64 / 1048576.0;
+     let line = format!(
+-        "reims-vgpu: passes over {:.1} s: {} passes, {} restarts ({} skipped), {} in-pass barriers, {} in-place reads, {} shadow copies ({:.1} MiB), {} plane copies ({:.1} MiB), {} resolves, GPU {:.1} ms\n",
+-        now.0.duration_since(then).as_secs_f64(),
 +        "reims-vgpu: pipelines over {:.1} s: {} created, {} linked, {} libraries; first-use {} waits ({:.2} ms, max {:.2} ms), {} variant; records {} read, {} stale; translations {} ({:.2} ms), {} loaded; cache-writes-skipped {}; makes {:.2} ms\n",
 +        now.duration_since(then).as_secs_f64(),
-+        d[0],
-+        d[1],
-+        d[2],
-+        d[3],
+         d[0],
+         d[1],
+         d[2],
+         d[3],
+-        d[4],
+-        d[5],
+-        mib(d[6]),
 +        d[4] as f64 / 1e6,
 +        figures[5] as f64 / 1e6,
 +        d[6],
-+        d[7],
+         d[7],
+-        mib(d[8]),
 +        d[8],
-+        d[9],
+         d[9],
+-        d[10] as f64 / 1e6,
 +        d[13] as f64 / 1e6,
 +        d[10],
 +        d[11],
 +        d[12] as f64 / 1e6,
-+    );
-+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-+}
-+
- /// Writes on stderr, where a line was written before, what rt's render passes cost since
- /// then: `reims-vgpu: passes over <s> s: <n> passes, <n> restarts (<n> skipped), <n> in-pass
- /// barriers, <n> in-place reads, <n> shadow copies (<MiB>), <n> plane copies (<MiB>), <n>
-@@ -2304,25 +2445,39 @@ fn pass_figures(m: &rt::Metrics) -> [u64; PASS_FIGURES] {
- /// encoder's, compute and blit ones too, not render passes alone. A diagnostic, written beside
- /// the counts by their periodic write (`write_changed_counts`, every minute) and by
- /// `write_counts` (a reset, the process's exit, a host's ask); the first call only takes the
--/// figures it compares the next with.
+     );
+     let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+ }
+ 
++/// Writes on stderr, where a line was written before, what rt's render passes cost since
++/// then: `reims-vgpu: passes over <s> s: <n> passes, <n> restarts (<n> skipped), <n> in-pass
++/// barriers, <n> in-place reads, <n> shadow copies (<MiB>), <n> plane copies (<MiB>), <n>
++/// resolves, GPU <ms> ms`. Each restart (`rendering_interrupts`) stores and loads every attachment
++/// of its pass over the whole render area; `fetch_restarts_skipped` are those metal2vulkan left
++/// out before split framebuffer-fetch draws. `passes` is rt's [`rt::Metrics::passes`]: every
++/// encoder's, compute and blit ones too, not render passes alone. A diagnostic, written beside
++/// the counts by their periodic write (`write_changed_counts`, every minute) and by
++/// `write_counts` (a reset, the process's exit, a host's ask); the first call only takes the
 +/// figures it compares the next with. Also writes the per-context pass lines and the pipeline
 +/// first-use/lowering line.
- pub fn write_pass_line() {
-     let Some(m) = metrics() else {
-         return;
-     };
-     let now = (std::time::Instant::now(), pass_figures(&m));
-     let before = PASS_LINE_LAST.lock().replace(now);
--    let Some((then, was)) = before else {
--        return;
--    };
--    let d: Vec<u64> = (now.1.iter()).zip(was.iter()).map(|(a, b)| a.saturating_sub(*b)).collect();
--    let mib = |b: u64| b as f64 / 1048576.0;
--    let line = format!(
--        "reims-vgpu: passes over {:.1} s: {} passes, {} restarts ({} skipped), {} in-pass barriers, {} in-place reads, {} shadow copies ({:.1} MiB), {} plane copies ({:.1} MiB), {} resolves, GPU {:.1} ms\n",
--        now.0.duration_since(then).as_secs_f64(),
--        d[0], d[1], d[2], d[3], d[4], d[5], mib(d[6]), d[7], mib(d[8]), d[9],
--        d[10] as f64 / 1e6,
--    );
--    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
++pub fn write_pass_line() {
++    let Some(m) = metrics() else {
++        return;
++    };
++    let now = (std::time::Instant::now(), pass_figures(&m));
++    let before = PASS_LINE_LAST.lock().replace(now);
 +    if let Some((then, was)) = before {
 +        let d: Vec<u64> = (now.1.iter())
 +            .zip(was.iter())
@@ -228,25 +241,16 @@ index 76987a7..03748f6 100644
 +    }
 +    write_client_passes_line(now.0);
 +    write_pipeline_line(now.0, &m);
- }
- 
++}
++
  /// rt's gauges of the process's device now (`super::diag`); `None` before it is made.
-@@ -4026,7 +4181,9 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
-         // SAFETY: the instance and physical device are rt's, read only, while the device lives.
-         let driver = unsafe {
-             let raw = self.rt.raw();
--            (raw.instance).get_physical_device_properties(raw.physical_device).driver_version
-+            (raw.instance)
-+                .get_physical_device_properties(raw.physical_device)
-+                .driver_version
-         };
-         out.extend_from_slice(&driver.to_le_bytes());
-         Some(out)
+ pub(super) fn gauges() -> Option<rt::Gauges> {
+     (COUNTERS.lock().as_ref()).map(|(counters, ..)| counters.gauges())
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs b/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
-index d7e4708..5e91cfa 100644
+index 9a03f55..a1092b8 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
-@@ -745,6 +745,7 @@ pub fn message(r#type: u32) {
+@@ -764,6 +764,7 @@ pub fn message(r#type: u32) {
  /// The decoder walks a command buffer of `context` on this thread.
  pub fn walk_context(context: Option<u32>) {
      CONTEXT.set(context);
@@ -255,10 +259,10 @@ index d7e4708..5e91cfa 100644
  
  /// Where a block was imported: the selector, the decoder's message carried out on the thread
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 28a26ff..0636820 100644
+index c4afbeb..868fe7d 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -4974,7 +4974,14 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5466,7 +5466,14 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          } else {
              0
          };
@@ -273,7 +277,7 @@ index 28a26ff..0636820 100644
              // Its job's start on its lane, where the presents' late-show lines are on: the
              // walk's, the wait for the pipelines it names among it (`present`).
              let walked = control.presents.late_now();
-@@ -5252,13 +5259,13 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5743,13 +5750,13 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                  reims_vgpu_vulkan::os::lower_this_thread();
                  precompile::progress("idle", 0, 0, 0);
                  loop {
@@ -288,7 +292,7 @@ index 28a26ff..0636820 100644
                  }
              });
      }
-@@ -5268,9 +5275,13 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5759,9 +5766,13 @@ impl<P: ApiPlatform> GraphicsControl<P> {
      /// lowerings and the driver's cache.
      fn precompile(weak: &Weak<Self>) {
          const BATCH: usize = 32;
@@ -304,7 +308,7 @@ index 28a26ff..0636820 100644
          let started = Instant::now();
          let (mut done, mut made, mut skipped, mut last) = (0, 0, 0, Instant::now());
          let mut libraries: HashMap<decode::LibraryKey, u64> = HashMap::new();
-@@ -5278,52 +5289,65 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5769,52 +5780,65 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          let base = u64::from(precompile::CONTEXT) << RGFX_CONTEXT_OBJ_ID_SHIFT;
          let mut stopped = false;
          precompile::progress("running", 0, total, 0);
@@ -412,7 +416,7 @@ index 28a26ff..0636820 100644
          }
          precompile::progress(
              if stopped { "stopped" } else { "done" },
-@@ -5331,9 +5355,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5822,9 +5846,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
              total,
              skipped,
          );
