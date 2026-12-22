@@ -872,6 +872,7 @@ fn read_main(
                         let double = taps.forward(t, e, eligible, &mut || resync(raw), |frame| {
                             let sent = panel.send(frame);
                             if sent && mode == DisplayPower::On {
+                                crate::session::note_ui_activity();
                                 if let Some(k) = &boost {
                                     k.on_touch();
                                 }
@@ -896,6 +897,9 @@ fn read_main(
                     };
                     if action.wake_tsp {
                         taps = AodTaps::Idle;
+                    }
+                    if action.is_dt2w || action.is_power_key {
+                        crate::session::note_ui_activity();
                     }
                     let sent = wake.send(
                         &action,

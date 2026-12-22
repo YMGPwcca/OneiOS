@@ -6,9 +6,10 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
                                          int stillWidth, int stillHeight, NSSet **outVideoNames,
                                          int *outFallbackWidth, int *outFallbackHeight, int *outFallbackFps) {
   if (outVideoNames) *outVideoNames = nil;
-  __block int fallbackWidth = stillWidth > 1920 ? 1920 : stillWidth;
-  __block int fallbackHeight = stillHeight > 1080 ? 1080 : stillHeight;
+  __block int fallbackWidth = stillWidth;
+  __block int fallbackHeight = stillHeight;
   __block int fallbackFps = 0;
+  __block BOOL hasPresetPreview = NO;
   if (outFallbackWidth) *outFallbackWidth = fallbackWidth;
   if (outFallbackHeight) *outFallbackHeight = fallbackHeight;
   if (outFallbackFps) *outFallbackFps = 0;
@@ -52,15 +53,16 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
       NSDictionary *deviceFormat = [deviceFormatName isKindOfClass:[NSString class]] ? deviceFormats[deviceFormatName] : nil;
       id streamName = [deviceFormat isKindOfClass:[NSDictionary class]] ? deviceFormat[@"CaptureStreamFormat"] : nil;
       if (![deviceFormatName isKindOfClass:[NSString class]] ||
-          ![streamName isKindOfClass:[NSString class]] || ![streamName isEqualToString:photoStreamName] ||
+          ![streamName isKindOfClass:[NSString class]] || ![formats[streamName] isKindOfClass:[NSDictionary class]] ||
           [deviceFormatName isEqualToString:photoDeviceFormatName]) return;
       int width = [deviceFormat[@"Width"] intValue], height = [deviceFormat[@"Height"] intValue];
       if (width <= 0 || height <= 0 || width > 4096 || height > 3072) return;
-      id rate = value[@"MaxFrameRate"] ?: deviceFormat[@"MaxFrameRateOverride"];
+      id rate = value[@"MaxFrameRate"] ?: deviceFormat[@"MaxFrameRateOverride"] ?: formats[streamName][@"MaxFrameRate"];
       int fps = [rate isKindOfClass:[NSNumber class]] ? [rate intValue] : 0;
-      long long area = (long long)width * height;
-      if (area > bestArea || (area == bestArea && fps > fallbackFps)) {
-        bestArea = area;
+      if (oneios_preview_candidate_better(width, height, fps, hasPresetPreview,
+                                           fallbackWidth, fallbackHeight, fallbackFps,
+                                           stillWidth, stillHeight)) {
+        hasPresetPreview = YES;
         fallbackWidth = width;
         fallbackHeight = height;
         fallbackFps = fps;

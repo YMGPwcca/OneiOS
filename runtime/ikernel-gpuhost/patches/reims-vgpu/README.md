@@ -4,7 +4,7 @@
 [Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817).
 The GPU builder rewrites 286 Linux configuration sites for Android, applies all 62 patches
 in [iDroid manifest order](https://github.com/tiann/iDroid/blob/225b97ce92c0cef265729273909509a414094b5b/gpu/patches/reims-vgpu/series),
-then the 22 numbered patches here, then the three
+then the 30 numbered patches here, then the three
 [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
 The gaps in the numbering keep earlier patch references stable.
 
@@ -49,6 +49,20 @@ full-viewport pass with turned texture coordinates, adding no pass, copy or CPU
 work. The host sets the turn with `rvg_android_set_panel_turn` before it
 creates the device, and the window's layout and the mode offered the guest
 exchange their sides. Without a turn every path is as before.
+
+Patch [0029](0029-android-bound-precompile-journal-queue.patch) bounds pending
+pipeline-recording data, including the item being written, to 128 MiB.
+Recording never waits for disk space in the queue; work that cannot be queued
+can be recorded again on a later sighting. This does not limit the GPU driver's
+compiler memory. Patch [0030](0030-android-ignore-empty-precompile-path.patch) treats an empty `REIMS_VGPU_PRECOMPILE` as disabled instead of using a directory
+relative to the host's working directory. Patch [0031](0031-android-cancel-precompile-pool-wait.patch)
+checks for `stop` while replay waits for guest graphics work to drain, polling at the existing
+50 ms interval. Busy work does not skip an entry, and a queued `force` request
+is left untouched. Tests cover persistent-busy cancellation and normal
+busy-to-idle continuation. Patch [0032](0032-android-pace-poster-command-buffers.patch)
+paces wallpaper poster command buffers at 30 fps. Patch
+[0033](0033-android-adaptive-poster-pacing-replay-and-client-metrics.patch)
+adds adaptive poster pacing, boot replay and per-client metrics.
 
 Patch 0003 of the [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu) keeps one
 OneiOS choice on top of [iDroid #3422](https://github.com/tiann/iDroid/pull/3422). Upstream shows a

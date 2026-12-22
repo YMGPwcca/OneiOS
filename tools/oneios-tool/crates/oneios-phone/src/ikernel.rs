@@ -41,6 +41,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 mod backup;
 mod clockcheck;
+mod companion_repair;
 mod home;
 mod mercury_cache;
 mod netbench;
@@ -117,11 +118,15 @@ pub enum CameraLenses {
 pub enum Command {
     /// Quarantine the generated ambient ClockPoster cache after repeated missing-descriptor crashes (iOS stopped).
     RepairAmbientClock,
-    /// Park takeover Mesa and Reims caches for a cold boot, or restore them after return.
+    /// Park takeover Mesa and Reims caches for a cold boot (no replay by default).
+    /// `--replay` opts into background replay; `--restore` restores after return.
     ColdGpuCache {
         /// Put the original caches back and retain the test caches separately.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "replay")]
         restore: bool,
+        /// Request background replay of recorded pipelines during the cold-cache trial.
+        #[arg(long, conflicts_with = "restore")]
+        replay: bool,
     },
     /// Park generated pair previews for saved iOS 27 Mercury wallpapers while iOS is stopped.
     ColdMercuryCache {
@@ -129,6 +134,8 @@ pub enum Command {
         #[arg(long)]
         restore: bool,
     },
+    /// One-time repair of OneiOS placement and LaunchServices in a stopped, verified V54 root.
+    RepairCompanion,
     /// Find specific app identifiers in the saved native Dock and Home Screen. Slots are one-based.
     Home {
         #[arg(required = true, value_name = "BUNDLE_ID")]
@@ -791,7 +798,7 @@ pub fn run(adb: &Adb, opts: &RunOpts, program: &[String], timeout: u64) -> Resul
 
 /// The gpu-host socket and the guest options of iDroid's scripts/boot-gpu.sh (why each: that script).
 const GPU_SOCKET: &str = "@oneios-ikernel-gpu";
-const GPU_OPTIONS: &str = "--gpu-not cameracaptured --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --guest-env RB_DISABLE_GPU=1 --guest-env CA_DISABLE_COMPUTE_BLUR=1 --guest-env CA_DISABLE_BACKDROP_COMPUTE=1";
+const GPU_OPTIONS: &str = "--gpu-not cameracaptured --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --guest-env RB_DISABLE_GPU=1 --guest-env CA_DISABLE_COMPUTE_BLUR=1 --guest-env CA_DISABLE_BACKDROP_COMPUTE=1 --guest-env CA_DISABLE_COMPUTE_COPY_BASE_MIP=1 --guest-env CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1";
 
 /// Root's script for a boot: launchd under ikernel, detached, its log logs/boot.log (the last one kept as
 /// boot.prev.log). With `gpu`, gpu-host first in the same cgroup, waited for (10 s) until it listens.
@@ -938,26 +945,43 @@ dmesg 2>/dev/null | awk '
 // Each rename stays on the same filesystem. Restore is resumable after either move.
 const COLD_GPU_CACHE: &str = r#"
 set -eu
+replay=${replay:-0}
 umask 077
 cd /data/local/tmp/oneios
 [ ! -L data ] && [ ! -L data/.cache ] || exit 1
-cd data/.cache
+precompile="$PWD/data/gpu-precompile"
+[ ! -L "$precompile" ] && [ ! -L "$precompile/entries" ] && [ ! -L "$precompile/force" ] || exit 1
+cache=data/.cache
+cache_was_absent=0
+if [ "$restore" = 0 ]; then
+    if [ ! -e "$cache" ]; then
+        mkdir "$cache"
+        cache_was_absent=1
+    elif [ ! -d "$cache" ]; then
+        exit 1
+    fi
+else
+    [ -d "$cache" ] || exit 1
+fi
+cd "$cache"
 saved=.oneios-warm
 [ ! -L "$saved" ] || exit 1
 if [ "$restore" = 0 ]; then
     mkdir "$saved"
+    if [ "$cache_was_absent" = 1 ]; then : > "$saved/.cache-was-absent"; fi
 else
     [ -d "$saved" ] || exit 1
     trial=.oneios-trial-$(date +%s)-$$
     mkdir "$trial"
 fi
 for name in mesa_shader_cache reims-vgpu-rt; do
-    [ ! -L "$name" ] && [ ! -L "$saved/$name" ] || exit 1
+    absent="$saved/.absent-$name"
+    [ ! -L "$name" ] && [ ! -L "$saved/$name" ] && [ ! -L "$absent" ] || exit 1
     if [ "$restore" = 0 ]; then
         if [ -d "$name" ]; then
             mv "$name" "$saved/$name"
         elif [ ! -e "$name" ]; then
-            mkdir "$saved/$name"
+            mkdir "$absent"
         else
             exit 1
         fi
@@ -967,13 +991,59 @@ for name in mesa_shader_cache reims-vgpu-rt; do
             mv "$name" "$trial/$name"
         fi
         mv "$saved/$name" "$name"
+    elif [ -d "$absent" ]; then
+        if [ -e "$name" ]; then
+            [ -d "$name" ] || exit 1
+            mv "$name" "$trial/$name"
+        fi
+        rmdir "$absent"
     fi
 done
 if [ "$restore" = 1 ]; then
+    if [ -f "$saved/force-created" ]; then
+        if [ -f "$precompile/force" ] && [ ! -L "$precompile/force" ] &&
+           [ "$(cat "$precompile/force")" = "oneios-cold-gpu-cache" ]; then
+            rm "$precompile/force"
+        fi
+        rm "$saved/force-created"
+    fi
+    cache_was_absent=0
+    if [ -f "$saved/.cache-was-absent" ]; then
+        rm "$saved/.cache-was-absent"
+        cache_was_absent=1
+    fi
     rmdir "$saved"
-    echo "Original GPU caches restored. Test caches in data/.cache/$trial"
+    if [ "$cache_was_absent" = 1 ] && rmdir "$trial" 2>/dev/null; then
+        cd ../..
+        rmdir "$cache"
+        echo "Original GPU cache directory was absent; no cache output was produced"
+    else
+        echo "Original GPU caches restored. Test caches in data/.cache/$trial"
+    fi
 else
-    echo "GPU caches parked. After returning run phone ikernel cold-gpu-cache --restore"
+    has_entry=0
+    if [ -d "$precompile/entries" ]; then
+        for entry in "$precompile/entries"/*; do
+            [ -f "$entry" ] && [ ! -L "$entry" ] || continue
+            key=${entry##*/}
+            case "$key" in *[!0-9a-f]*) continue ;; esac
+            [ "${#key}" = 64 ] || continue
+            has_entry=1
+            break
+        done
+    fi
+    if [ "$replay" = 1 ] && [ "$has_entry" = 1 ] && [ ! -e "$precompile/force" ]; then
+        mkdir -p "$precompile"
+        printf 'oneios-cold-gpu-cache\n' > "$saved/force-created"
+        printf 'oneios-cold-gpu-cache\n' > "$precompile/force"
+    fi
+    if [ "$replay" = 1 ] && [ "$has_entry" = 1 ]; then
+        echo "GPU caches parked; recorded pipeline replay requested. After return run phone ikernel cold-gpu-cache --restore"
+    elif [ "$replay" = 1 ]; then
+        echo "GPU caches parked; no recorded pipelines exist to replay"
+    else
+        echo "GPU caches parked for a cold boot without replay. After return run phone ikernel cold-gpu-cache --restore"
+    fi
 fi
 "#;
 
@@ -2230,6 +2300,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             Ok(0)
         }
         Command::Home { bundles } => home::run(&adb, &bundles).map(|_| 0),
+        Command::RepairCompanion => companion_repair::run(&adb).map(|_| 0),
         Command::PrepareRoot { ipsw, rust, min_free_gb, force } => {
             prepare_root(&adb, ipsw.as_deref(), rust, min_free_gb, force).map(|_| 0)
         }
@@ -2242,9 +2313,9 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             println!("{}", reply.trim());
             Ok(0)
         }
-        Command::ColdGpuCache { restore } => {
+        Command::ColdGpuCache { restore, replay } => {
             adb.refuse_in_session()?;
-            let script = format!("restore={}\n{COLD_GPU_CACHE}", u8::from(restore));
+            let script = format!("restore={} replay={}\n{COLD_GPU_CACHE}", u8::from(restore), u8::from(replay));
             println!("{}", adb.root_ok(&script, "switching GPU caches")?.trim());
             Ok(0)
         }
@@ -3419,9 +3490,86 @@ mod tests {
         assert!(run("1"));
         assert_eq!(fs::read(mesa.join("warm")).unwrap(), b"old");
         assert!(fs::read_dir(&base).unwrap().flatten().any(|e| e.path().join("mesa_shader_cache/trial").is_file()));
+        assert!(!root.join("data/gpu-precompile/force").exists());
         assert!(!run("1"));
         fs::remove_dir_all(root).unwrap();
     }
+    #[cfg(unix)]
+    #[test]
+    fn cold_gpu_cache_requests_replay_for_recorded_pipelines_and_cancels_pending_force_on_restore() {
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!("oneios-cold-replay-{}", std::process::id()));
+        let data = root.join("data");
+        let cache = data.join(".cache");
+        let reims = cache.join("reims-vgpu-rt");
+        let entries = data.join("gpu-precompile/entries");
+        fs::create_dir_all(&reims).unwrap();
+        fs::write(reims.join("warm"), "old").unwrap();
+        fs::create_dir_all(&entries).unwrap();
+        fs::write(entries.join("c".repeat(64)), b"recorded entry").unwrap();
+        let run = |restore, replay| {
+            let script = super::COLD_GPU_CACHE.replace("/data/local/tmp/oneios", ".");
+            std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("restore", restore)
+                .env("replay", replay)
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+
+        assert!(run("0", "0"));
+        let force = data.join("gpu-precompile/force");
+        assert!(!force.exists());
+        assert!(run("1", "0"));
+        assert_eq!(fs::read(reims.join("warm")).unwrap(), b"old");
+
+        assert!(run("0", "1"));
+        assert_eq!(fs::read(&force).unwrap(), b"oneios-cold-gpu-cache\n");
+        assert!(run("1", "0"));
+        assert!(!force.exists());
+        assert_eq!(fs::read(reims.join("warm")).unwrap(), b"old");
+
+        assert!(run("0", "1"));
+        fs::remove_file(&force).unwrap(); // Reims consumed the one-shot request.
+        assert!(run("1", "0"));
+        assert!(!force.exists());
+        assert_eq!(fs::read(reims.join("warm")).unwrap(), b"old");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_gpu_cache_preserves_an_absent_cache_root() {
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!("oneios-cold-absent-{}", std::process::id()));
+        fs::create_dir_all(root.join("data")).unwrap();
+        let cache = root.join("data/.cache");
+        let run = |restore, replay| {
+            let script = super::COLD_GPU_CACHE.replace("/data/local/tmp/oneios", ".");
+            std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("restore", restore)
+                .env("replay", replay)
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+
+        assert!(run("0", "1"));
+        assert!(cache.is_dir());
+        assert!(!root.join("data/gpu-precompile/force").exists());
+        assert!(run("1", "0"));
+        assert!(!cache.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn module_id_decodes_only_the_gnu_descriptor() {
         use super::module_build_id;
@@ -3947,6 +4095,14 @@ mod tests {
         }
         let g = boot_script(&RunOpts { reference: true, log: None }, true, &[]).unwrap();
         assert!(g.contains("--gpu @oneios-ikernel-gpu --gpu-not cameracaptured"));
+        for setting in [
+            "CA_DISABLE_COMPUTE_BLUR=1",
+            "CA_DISABLE_BACKDROP_COMPUTE=1",
+            "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1",
+            "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1",
+        ] {
+            assert!(g.contains(&format!("--guest-env {setting}")), "{setting}");
+        }
         assert!(g.contains("gpu-host -v @oneios-ikernel-gpu"));
         assert!(boot_script(&RunOpts::default(), false, &["a;b".into()]).is_err());
     }

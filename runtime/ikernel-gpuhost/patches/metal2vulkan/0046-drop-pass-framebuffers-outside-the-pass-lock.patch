@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Runtime: drop the framebuffers a pass stops keeping outside the pass lock
+
+A pass's begin holds the device's lock over its kept render passes and
+framebuffers, and a framebuffer it stopped keeping there (one whose pass
+or view was gone, or the least recently used past KEPT) dropped under
+that lock. Its drop gives the reaper a job, which takes the reaper's
+lock and may wake it, so every other lane's pass begin waited behind
+that.
+
+Kept::retain and Kept::keep now hand back what they stop keeping, and
+the begin drops them once it has let go of the lock.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 209076e..24be551 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -501,23 +501,37 @@ impl<K, V: Clone> Kept<K, V> {
+         Some(value.clone())
+     }
+ 
+-    /// Forgets every value whose key `keep` does not take.
+-    fn retain(&mut self, keep: impl Fn(&K) -> bool) {
+-        self.entries.retain(|(k, _, _)| keep(k));
++    /// Forgets every value whose key `keep` does not take, and answers them: the caller drops
++    /// them, so a value whose drop does work (a framebuffer's, given to the reaper) does it
++    /// outside any lock the caller holds over the values.
++    pub(crate) fn retain(&mut self, keep: impl Fn(&K) -> bool) -> Vec<V> {
++        let mut gone = Vec::new();
++        let mut at = 0;
++        while at < self.entries.len() {
++            if keep(&self.entries[at].0) {
++                at += 1;
++            } else {
++                gone.push(self.entries.swap_remove(at).1);
++            }
++        }
++        gone
+     }
+ 
+-    /// Keeps `value` under `key`, in place of the least recently used past [`KEPT`].
+-    pub(crate) fn keep(&mut self, key: K, value: V) {
++    /// Keeps `value` under `key`, in place of the least recently used past [`KEPT`], whose value
++    /// it answers, for the caller to drop as [`Kept::retain`]'s.
++    pub(crate) fn keep(&mut self, key: K, value: V) -> Option<V> {
++        let mut evicted = None;
+         if self.entries.len() >= KEPT {
+             let least = (self.entries.iter().enumerate())
+                 .min_by_key(|(_, (_, _, used))| *used)
+                 .map(|(at, _)| at);
+             if let Some(at) = least {
+-                self.entries.swap_remove(at);
++                evicted = Some(self.entries.swap_remove(at).1);
+             }
+         }
+         self.uses += 1;
+         self.entries.push((key, value, self.uses));
++        evicted
+     }
+ 
+     #[cfg(test)]
+@@ -586,7 +600,8 @@ impl Keeps {
+             return Ok(kept);
+         }
+         let made = shape.make(core)?;
+-        self.passes.keep(shape.clone(), Arc::clone(&made));
++        // A render pass object's drop frees nothing at once; it goes here.
++        drop(self.passes.keep(shape.clone(), Arc::clone(&made)));
+         Ok(made)
+     }
+ 
+@@ -594,7 +609,10 @@ impl Keeps {
+     /// ([`Framed::matches`]), else a new one, which it keeps in place of every one it keeps whose
+     /// object or a view is gone. Where a view is held by no texture's list, a new one of the
+     /// pass's alone: such a view may be freed while the framebuffer lives, and its handle given
+-    /// to another view.
++    /// to another view. The framebuffers it stops keeping go into `gone`, for the caller to
++    /// drop once it no longer holds the device's lock over them: each drop gives the reaper a
++    /// job, and a lane that did that under the lock held every other lane's pass begins behind
++    /// the reaper's lock and its wake.
+     ///
+     /// Err: [`Error::Vulkan`] where it cannot be made.
+     fn framebuffer(
+@@ -603,6 +621,7 @@ impl Keeps {
+         pass: &Arc<Object>,
+         p: &Pass,
+         laid: &[Laid],
++        gone: &mut Vec<Arc<Framebuffer>>,
+     ) -> Result<Arc<Framebuffer>, Error> {
+         if laid.iter().any(|l| l.held.is_none()) {
+             return framebuffer(core, pass, laid, p);
+@@ -611,7 +630,7 @@ impl Keeps {
+             return Ok(kept);
+         }
+         let made = framebuffer(core, pass, laid, p)?;
+-        self.framebuffers.retain(Framed::lives);
++        gone.extend(self.framebuffers.retain(Framed::lives));
+         let framed = Framed {
+             pass: Arc::downgrade(pass),
+             reach: p.reach,
+@@ -620,7 +639,7 @@ impl Keeps {
+                 .filter_map(|l| l.held.map(Arc::downgrade))
+                 .collect(),
+         };
+-        self.framebuffers.keep(framed, Arc::clone(&made));
++        gone.extend(self.framebuffers.keep(framed, Arc::clone(&made)));
+         Ok(made)
+     }
+ }
+@@ -1159,6 +1178,8 @@ fn begun_form(
+     // Of the own inputs form, each colour attachment (and second plane) below the bound is its own input.
+     let bound = colors.len().min(IN_PLACE_COLORS as usize);
+     let input_refs = inputs.then(|| colors[..bound].to_vec());
++    // Declared before the lock, so they drop after it, on every way out.
++    let mut gone = Vec::new();
+     let mut kept = lock(&passes.kept);
+     let shape = Shape {
+         attachments: laid.iter().map(|l| l.described).collect(),
+@@ -1169,7 +1190,7 @@ fn begun_form(
+         depth_stencil_resolve,
+     };
+     let begin = kept.pass(core, &shape)?;
+-    let framebuffer = kept.framebuffer(core, &begin, pass, &laid)?;
++    let framebuffer = kept.framebuffer(core, &begin, pass, &laid, &mut gone)?;
+     let mask = if allow_discard {
+         pass.discard
+     } else {
+@@ -1184,6 +1205,7 @@ fn begun_form(
+         None
+     };
+     drop(kept);
++    drop(gone);
+     Ok(Begun {
+         held: Arc::new(BegunHeld {
+             begin,
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index 86315c5..0cb7164 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -315,6 +315,38 @@ fn the_device_keeps_the_last_sixty_four() {
+     assert_eq!(kept.len(), KEPT);
+ }
+ 
++/// What the device stops keeping it hands back, for the caller to drop once it has let go of the
++/// lock over what it keeps: a framebuffer's drop gives the reaper a job. The 65th value kept hands
++/// back the least recently used, and a retain the values it forgets; none is dropped inside.
++#[test]
++fn the_device_hands_back_what_it_stops_keeping() {
++    let values: Vec<std::sync::Arc<u32>> = (0..=KEPT as u32).map(std::sync::Arc::new).collect();
++    let mut kept: Kept<u32, std::sync::Arc<u32>> = Kept::new();
++    for key in 0..KEPT as u32 {
++        assert!(
++            kept.keep(key, std::sync::Arc::clone(&values[key as usize]))
++                .is_none(),
++            "nothing goes out below {KEPT}"
++        );
++    }
++    let out = kept.keep(KEPT as u32, std::sync::Arc::clone(&values[KEPT]));
++    let out = out.expect("the 65th hands one back");
++    assert_eq!(*out, 0, "the least recently used");
++    assert_eq!(
++        std::sync::Arc::strong_count(&values[0]),
++        2,
++        "not dropped inside"
++    );
++    drop(out);
++    let gone = kept.retain(|key| key % 2 == 0);
++    assert_eq!(gone.len(), KEPT / 2, "the odd keys");
++    assert!(gone.iter().all(|value| **value % 2 == 1));
++    assert!(gone
++        .iter()
++        .all(|value| std::sync::Arc::strong_count(value) == 2));
++    assert_eq!(kept.len(), KEPT / 2, "the even keys, 2 to 64");
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod on_device {
+     use crate::device::Core;

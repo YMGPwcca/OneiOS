@@ -1,0 +1,275 @@
+From e822291274b2874b9928b71655f6bd018508528c Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 21 Dec 2026 19:22:51 +0700
+Subject: [PATCH] Runtime: report per-context pass metrics
+
+---
+ crates/metal2vulkan-runtime/src/counters.rs | 177 +++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/lib.rs      |   4 +-
+ 2 files changed, 177 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 66315fb..427997a 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -7,14 +7,83 @@ use crate::pipeline::DispatchVariant;
+ use crate::shadow::Copied;
+ use crate::{MemoryClass, PixelFormat, TextureUsage};
+ use ash::vk;
++use std::cell::Cell;
+ use std::collections::{HashMap, VecDeque};
+-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+ 
+ /// The most threads a device runs at once: its reaper, block-maker, submit and completion
+ /// threads, and its cache directory's removal thread while one runs.
+ const THREADS: usize = 5;
+ 
++/// How many client contexts per-context pass counters keep: contexts are numbered from 1 and a
++/// slot is `context & (CONTEXT_SLOTS - 1)`; a collision leaves the later context untracked.
++const CONTEXT_SLOTS: usize = 256;
++const CONTEXT_FIELDS: usize = 11;
++const CONTEXT_PASSES: usize = 0;
++const CONTEXT_RENDERING_INTERRUPTS: usize = 1;
++const CONTEXT_FETCH_RESTARTS_SKIPPED: usize = 2;
++const CONTEXT_IN_PASS_BARRIERS: usize = 3;
++const CONTEXT_ATTACHMENT_IN_PLACE_READS: usize = 4;
++const CONTEXT_ATTACHMENT_LOOP_READS: usize = 5;
++const CONTEXT_ATTACHMENT_READ_COPIES: usize = 6;
++const CONTEXT_ATTACHMENT_READ_COPY_BYTES: usize = 7;
++const CONTEXT_RESOLVES: usize = 8;
++const CONTEXT_FIRST_USE_WAITS: usize = 9;
++const CONTEXT_FIRST_USE_WAIT_NANOS: usize = 10;
++
++thread_local! {
++    /// The client context whose command buffer the current thread encodes, 0 for none. Set by
++    /// `reims-vgpu-vulkan`'s command-buffer walk so pass and restart counters can name the process
++    /// that caused them.
++    static METRIC_CONTEXT: Cell<u32> = const { Cell::new(0) };
++}
++
++/// Sets the client context of the current thread for per-context pass counters; 0 disables them.
++pub fn set_metric_context(context: u32) {
++    METRIC_CONTEXT.set(context);
++}
++
++fn metric_context() -> u32 {
++    METRIC_CONTEXT.with(Cell::get)
++}
++
++#[derive(Default)]
++struct ContextAtomics {
++    context: AtomicU32,
++    counts: [AtomicU64; CONTEXT_FIELDS],
++}
++
++/// Cumulative pass-related metrics of one guest context, for attributing GPU work to a process.
++/// Counters are attributed while `reims-vgpu-vulkan` walks a command buffer of that context.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct ContextMetrics {
++    /// The guest context id this entry attributes work to.
++    pub context: u32,
++    /// Encoder passes of this context, including compute and blit encoders.
++    pub passes: u64,
++    /// Render passes restarted for this context.
++    pub rendering_interrupts: u64,
++    /// Split framebuffer-fetch restarts left out for this context.
++    pub fetch_restarts_skipped: u64,
++    /// In-pass barriers recorded for this context.
++    pub in_pass_barriers: u64,
++    /// Colour-attachment in-place reads for this context.
++    pub attachment_in_place_reads: u64,
++    /// Colour-attachment feedback-loop reads for this context.
++    pub attachment_loop_reads: u64,
++    /// Attachment-shadow copies for this context.
++    pub attachment_read_copies: u64,
++    /// Bytes copied into attachment shadows for this context.
++    pub attachment_read_copy_bytes: u64,
++    /// Resolves of multisampled attachments for this context.
++    pub resolves: u64,
++    /// First-use pipeline waits during a draw or dispatch of this context.
++    pub first_use_waits: u64,
++    /// Nanoseconds spent in those first-use waits.
++    pub first_use_wait_nanos: u64,
++}
++
+ /// The upper bounds, in milliseconds, of [`Metrics::idle_frees_by_age`]'s buckets but the last.
+ const FREE_AGES_MS: [u64; 5] = [250, 275, 350, 500, 1000];
+ 
+@@ -1070,6 +1139,8 @@ pub(crate) mod event_step {
+ struct Atomics {
+     /// [`Gauges::threads`]: each slot a running thread's id, 0 where none holds it.
+     threads: [AtomicU64; THREADS],
++    /// Per-context pass counters, indexed by `context & (CONTEXT_SLOTS - 1)`.
++    contexts: Box<[ContextAtomics]>,
+     submissions: AtomicU64,
+     submit_infos: AtomicU64,
+     submit_call_nanos: AtomicU64,
+@@ -1481,19 +1552,25 @@ fn lock_images(a: &Atomics) -> MutexGuard<'_, HashMap<vk::Image, u64>> {
+ impl Counters {
+     /// Counters at zero, for a new device.
+     pub(crate) fn new() -> Counters {
++        let mut atomics = Atomics::default();
++        atomics.contexts = (0..CONTEXT_SLOTS)
++            .map(|_| ContextAtomics::default())
++            .collect();
+         Counters {
+-            atomics: Arc::default(),
++            atomics: Arc::new(atomics),
+         }
+     }
+ 
+     /// Counts one more of `metric`.
+     pub(crate) fn count(&self, metric: Metric) {
+         self.metric(metric).fetch_add(1, Relaxed);
++        self.note_context_metric(metric, 1);
+     }
+ 
+     /// Counts `n` more of `metric`.
+     pub(crate) fn count_by(&self, metric: Metric, n: u64) {
+         self.metric(metric).fetch_add(n, Relaxed);
++        self.note_context_metric(metric, n);
+     }
+ 
+     /// Adds what `tally` counted, and leaves it at zero: one atomic add for each metric it
+@@ -1505,7 +1582,71 @@ impl Counters {
+             let count = tally.counts[at];
+             tally.counts[at] = 0;
+             self.metric(METRIC_ORDER[at]).fetch_add(count, Relaxed);
++            self.note_context_metric(METRIC_ORDER[at], count);
++        }
++    }
++
++    fn note_context(&self, field: usize, n: u64) {
++        let context = metric_context();
++        if context == 0 || n == 0 {
++            return;
++        }
++        let entry = &self.atomics.contexts[context as usize & (CONTEXT_SLOTS - 1)];
++        let known = entry.context.load(Relaxed);
++        if known == 0 {
++            if entry
++                .context
++                .compare_exchange(0, context, Relaxed, Relaxed)
++                .is_err()
++            {
++                return;
++            }
++        } else if known != context {
++            return;
+         }
++        entry.counts[field].fetch_add(n, Relaxed);
++    }
++
++    fn note_context_metric(&self, metric: Metric, n: u64) {
++        let field = match metric {
++            Metric::Passes => CONTEXT_PASSES,
++            Metric::RenderingInterrupts => CONTEXT_RENDERING_INTERRUPTS,
++            Metric::FetchRestartsSkipped => CONTEXT_FETCH_RESTARTS_SKIPPED,
++            Metric::InPassBarriers => CONTEXT_IN_PASS_BARRIERS,
++            Metric::AttachmentInPlaceReads => CONTEXT_ATTACHMENT_IN_PLACE_READS,
++            Metric::AttachmentLoopReads => CONTEXT_ATTACHMENT_LOOP_READS,
++            Metric::Resolves => CONTEXT_RESOLVES,
++            _ => return,
++        };
++        self.note_context(field, n);
++    }
++
++    /// The cumulative per-context pass metrics, sorted by context id.
++    pub fn context_metrics(&self) -> Vec<ContextMetrics> {
++        let mut out = Vec::new();
++        for entry in self.atomics.contexts.iter() {
++            let context = entry.context.load(Relaxed);
++            if context == 0 {
++                continue;
++            }
++            let c = &entry.counts;
++            out.push(ContextMetrics {
++                context,
++                passes: c[CONTEXT_PASSES].load(Relaxed),
++                rendering_interrupts: c[CONTEXT_RENDERING_INTERRUPTS].load(Relaxed),
++                fetch_restarts_skipped: c[CONTEXT_FETCH_RESTARTS_SKIPPED].load(Relaxed),
++                in_pass_barriers: c[CONTEXT_IN_PASS_BARRIERS].load(Relaxed),
++                attachment_in_place_reads: c[CONTEXT_ATTACHMENT_IN_PLACE_READS].load(Relaxed),
++                attachment_loop_reads: c[CONTEXT_ATTACHMENT_LOOP_READS].load(Relaxed),
++                attachment_read_copies: c[CONTEXT_ATTACHMENT_READ_COPIES].load(Relaxed),
++                attachment_read_copy_bytes: c[CONTEXT_ATTACHMENT_READ_COPY_BYTES].load(Relaxed),
++                resolves: c[CONTEXT_RESOLVES].load(Relaxed),
++                first_use_waits: c[CONTEXT_FIRST_USE_WAITS].load(Relaxed),
++                first_use_wait_nanos: c[CONTEXT_FIRST_USE_WAIT_NANOS].load(Relaxed),
++            });
++        }
++        out.sort_unstable_by_key(|m| m.context);
++        out
+     }
+ 
+     /// The atomic of `metric`.
+@@ -1657,6 +1798,8 @@ impl Counters {
+         count.fetch_add(1, Relaxed);
+         total.fetch_add(nanos, Relaxed);
+         longest.fetch_max(nanos, Relaxed);
++        self.note_context(CONTEXT_FIRST_USE_WAITS, 1);
++        self.note_context(CONTEXT_FIRST_USE_WAIT_NANOS, nanos);
+     }
+ 
+     /// One more make of a kernel's pipeline on a
+@@ -2318,6 +2461,8 @@ impl Counters {
+             .fetch_add(copied.after_barrier, Relaxed);
+         a.attachment_read_copy_bytes_beyond_held
+             .fetch_add(copied.beyond_held, Relaxed);
++        self.note_context(CONTEXT_ATTACHMENT_READ_COPIES, copies);
++        self.note_context(CONTEXT_ATTACHMENT_READ_COPY_BYTES, bytes);
+     }
+ 
+     /// A copy between a marked surface plane and its stand-in, of `bytes`, into the stand-in
+@@ -5729,3 +5874,31 @@ pub struct Gauges {
+     /// rest; zero once the device is dropped.
+     pub preprocess_idle_bytes: u64,
+ }
++
++#[cfg(test)]
++mod context_tests {
++    use super::*;
++
++    #[test]
++    fn context_metrics_attribute_passes_and_first_use_waits() {
++        let counters = Counters::new();
++        set_metric_context(7);
++        counters.count(Metric::Passes);
++        counters.count_by(Metric::RenderingInterrupts, 2);
++        counters.first_use_wait(FirstUse::Variant, 3_000_000);
++        set_metric_context(8);
++        counters.count(Metric::Passes);
++        set_metric_context(0);
++        counters.count(Metric::Passes);
++        let metrics = counters.context_metrics();
++        assert_eq!(metrics.len(), 2);
++        assert_eq!(metrics[0].context, 7);
++        assert_eq!(metrics[0].passes, 1);
++        assert_eq!(metrics[0].rendering_interrupts, 2);
++        assert_eq!(metrics[0].first_use_waits, 1);
++        assert_eq!(metrics[0].first_use_wait_nanos, 3_000_000);
++        assert_eq!(metrics[1].context, 8);
++        assert_eq!(metrics[1].passes, 1);
++        set_metric_context(0);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 971f62d..65ac004 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -88,8 +88,8 @@ pub use block::Block;
+ pub use buffer::{Buffer, MAX_BUFFER_LENGTH};
+ pub use command::{CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss};
+ pub use counters::{
+-    Counters, Gauges, IdleFrees, LenMakes, Metrics, OverCause, OverCopyKind, PlaneLayoutCause,
+-    SiteAllocations, Timed, VariantMake, VariantStart,
++    set_metric_context, ContextMetrics, Counters, Gauges, IdleFrees, LenMakes, Metrics, OverCause,
++    OverCopyKind, PlaneLayoutCause, SiteAllocations, Timed, VariantMake, VariantStart,
+ };
+ #[cfg(windows)]
+ pub use d3d11::D3d11Plane;
+-- 
+2.56.1
+

@@ -4,7 +4,7 @@
 //! holds it, so a guest thread cannot be interrupted while holding it).
 
 use core::ffi::{c_int, c_long, c_void};
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use crate::sys::errno;
 
@@ -15,6 +15,9 @@ pub fn futex_call(addr: *const c_void, op: c_int, val: c_int, ts: *const libc::t
 
 pub struct Lock {
     s_: AtomicI32,
+    tracked: bool,
+    owner_tid: AtomicI32,
+    owner_site: AtomicU32,
 }
 
 impl Default for Lock {
@@ -25,12 +28,47 @@ impl Default for Lock {
 
 impl Lock {
     pub const fn new() -> Self {
-        Self { s_: AtomicI32::new(0) }
+        Self { s_: AtomicI32::new(0), tracked: false, owner_tid: AtomicI32::new(0), owner_site: AtomicU32::new(0) }
+    }
+
+    /// A lock whose long waits include the holding thread and acquisition site.
+    /// The normal `new()` lock path does not collect owner metadata.
+    pub const fn tracked() -> Self {
+        Self { s_: AtomicI32::new(0), tracked: true, owner_tid: AtomicI32::new(0), owner_site: AtomicU32::new(0) }
+    }
+
+    fn acquired(&self, site: u32) {
+        if self.tracked {
+            // SAFETY: gettid has no precondition.
+            let tid = unsafe { libc::gettid() };
+            self.owner_site.store(site, Ordering::Relaxed);
+            self.owner_tid.store(tid as c_int, Ordering::Release);
+        }
+    }
+
+    /// Forget a lock inherited from the parent, including a lock held at fork.
+    ///
+    /// # Safety
+    /// Call only in the forked child before another thread can access this lock.
+    pub unsafe fn reset_after_fork(&self) {
+        self.s_.store(0, Ordering::Relaxed);
+        if self.tracked {
+            self.owner_tid.store(0, Ordering::Relaxed);
+            self.owner_site.store(0, Ordering::Relaxed);
+        }
     }
 
     pub fn lock(&self) {
+        self.lock_at(0);
+    }
+
+    /// Acquire the lock and associate this acquisition with a static source line.
+    pub fn lock_at(&self, site: u32) {
         let mut c = match self.s_.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed) {
-            Ok(_) => return,
+            Ok(_) => {
+                self.acquired(site);
+                return;
+            }
             Err(c) => c,
         };
         if c != 2 {
@@ -47,18 +85,33 @@ impl Lock {
                 if waits == 1 {
                     // SAFETY: gettid has no precondition.
                     let tid = unsafe { libc::gettid() };
-                    logf!(
-                        "ikernel: kernel lock %p held > 5 s (waiter tid %d)",
-                        self as *const Lock as *const c_void,
-                        tid as c_int
-                    );
+                    if self.tracked {
+                        logf!(
+                            "ikernel: kernel lock %p held > 5 s (waiter tid %d, owner tid %d, owner site %u)",
+                            self as *const Lock as *const c_void,
+                            tid as c_int,
+                            self.owner_tid.load(Ordering::Acquire),
+                            self.owner_site.load(Ordering::Relaxed)
+                        );
+                    } else {
+                        logf!(
+                            "ikernel: kernel lock %p held > 5 s (waiter tid %d)",
+                            self as *const Lock as *const c_void,
+                            tid as c_int
+                        );
+                    }
                 }
             }
             c = self.s_.swap(2, Ordering::Acquire);
         }
+        self.acquired(site);
     }
 
     pub fn unlock(&self) {
+        if self.tracked {
+            self.owner_tid.store(0, Ordering::Release);
+            self.owner_site.store(0, Ordering::Relaxed);
+        }
         if self.s_.swap(0, Ordering::Release) == 2 {
             futex_call(self.s_.as_ptr().cast(), crate::sys::FUTEX_WAKE_PRIVATE, 1, core::ptr::null());
         }
@@ -125,5 +178,64 @@ mod tests {
             assert_eq!(l.s_.load(Ordering::Relaxed), 1);
         }
         assert_eq!(l.s_.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn forked_child_resets_inherited_lock_without_unlocking_parent() {
+        let lock = Lock::tracked();
+        lock.lock_at(17);
+        // SAFETY: the child only touches its inherited lock and calls async-signal-safe functions before _exit.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                libc::signal(libc::SIGALRM, libc::SIG_DFL);
+                libc::alarm(3);
+                lock.reset_after_fork();
+                let reset = lock.owner_tid.load(Ordering::Relaxed) == 0 && lock.owner_site.load(Ordering::Relaxed) == 0;
+                lock.lock_at(23);
+                let site = lock.owner_site.load(Ordering::Relaxed);
+                lock.unlock();
+                libc::_exit(if reset && site == 23 { 0 } else { 1 });
+            }
+        }
+        let mut status = 0;
+        // SAFETY: pid is the child just forked above and status is writable.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "child status: {status}");
+        assert_eq!(lock.s_.load(Ordering::Relaxed), 1);
+        assert!(lock.owner_tid.load(Ordering::Acquire) > 0);
+        assert_eq!(lock.owner_site.load(Ordering::Relaxed), 17);
+        lock.unlock();
+    }
+
+    #[test]
+    fn tracked_lock_reports_owner_and_site_during_contention() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let lock = std::sync::Arc::new(Lock::tracked());
+        lock.lock_at(71);
+        let owner_tid = lock.owner_tid.load(Ordering::Acquire);
+        let waiting = lock.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            waiting.lock_at(83);
+            let site = waiting.owner_site.load(Ordering::Relaxed);
+            waiting.unlock();
+            site
+        });
+        started_rx.recv().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while lock.s_.load(Ordering::Relaxed) != 2 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(lock.s_.load(Ordering::Relaxed), 2, "waiter never contended");
+        assert!(owner_tid > 0);
+        assert_eq!(lock.owner_tid.load(Ordering::Acquire), owner_tid);
+        assert_eq!(lock.owner_site.load(Ordering::Relaxed), 71);
+        lock.unlock();
+        assert_eq!(waiter.join().unwrap(), 83);
     }
 }

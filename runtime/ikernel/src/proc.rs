@@ -1930,7 +1930,6 @@ const kCooldownCap: usize = 512;
 const kCooldownNs: i64 = 20_000_000_000;
 static g_shed_last_ns: AtomicI64 = AtomicI64::new(0);
 static g_shed: Global<[ShedEntry; kCooldownCap]> = Global::new([ShedEntry { hash: 0, at_ns: 0 }; kCooldownCap]);
-
 thread_local! {
     static t_victims: RefCell<Vec<Victim>> = const { RefCell::new(Vec::new()) };
 }
@@ -2053,7 +2052,7 @@ fn shed_under_pressure() {
         // and entries are recorded only after a successful kill.
         let budget = if severe { 16 } else { 8 };
         let mut killed = 0;
-        // SAFETY: serialized by g_shed_last_ns CAS (at most one caller per second).
+        // SAFETY: pid 1's single proc_main thread is the only production caller.
         let shed = unsafe { &mut *g_shed.get() };
         order_victims(&mut victims);
         for v in victims.iter() {

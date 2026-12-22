@@ -1267,7 +1267,7 @@ takeover, alongside the launchd cache and overrides. It also covers the executab
 `ikernel-gpuhost`, xnuhost, audio, `oneios-camera` and `camctl`, the Reims library and compiler,
 Vulkan shim, hooks, Turnip driver and notices, both Reims executables, the runtime bundle plist
 and build record, the guest audio driver and plist, the V54 camera profile and provider,
-DNS helper, Island dylib and companion files. Keep this subset private.
+DNS helper, installer daemon, Island dylib and companion files. Keep this subset private.
 Save other files you plan to replace separately, including any custom registry.
 The backup omits guest user data and has no automatic restore command.
 
@@ -1587,10 +1587,13 @@ persistence but do not establish cache hits or faster launches.
 For a cold compilation comparison with iOS stopped, run
 `oneios-tool phone ikernel cold-gpu-cache` before switching. It parks the
 default Mesa and Reims directories in `data/.cache/.oneios-warm` and refuses
-a second park. After returning to Android, run
-`oneios-tool phone ikernel cold-gpu-cache --restore` to recover the originals.
-The new cache files remain in the printed trial directory. The command
-does not clear guest wallpaper thumbnails or change custom cache locations.
+a second park. The default requests no journal replay; an independent GPU
+identity change can still request one. Use `cold-gpu-cache --replay` to request
+replay of existing recorded pipelines for the comparison. After returning to
+Android, run `oneios-tool phone ikernel cold-gpu-cache --restore` to recover
+the originals. The new cache files remain in the printed trial directory.
+The command does not clear guest wallpaper thumbnails, recorded pipeline
+inputs or custom cache locations.
 
 To rebuild stale previews for saved iOS 27 Mercury wallpaper pairs, stop iOS and
 run `oneios-tool phone ikernel cold-mercury-cache`. This moves only the generated

@@ -3334,6 +3334,41 @@ mod tests {
     }
 
     #[test]
+    fn microphone_devices_accept_darwin_nonblocking_flags() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("ikernel-mic-open-{}", std::process::id()));
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        path::set_root(&CString::new(root.as_os_str().as_bytes()).unwrap());
+        let executable = b"/usr/libexec/audiomxd\0";
+        // SAFETY: this subprocess owns its kernel globals; the destination has room for this name.
+        unsafe {
+            ptr::copy_nonoverlapping(executable.as_ptr(), crate::g_exe_path.get().cast(), executable.len());
+        }
+        for (file, guest, mode) in [
+            ("mic-pcm.fifo", c"/dev/idroid-mic-pcm", d::O_RDONLY_),
+            ("mic-demand.fifo", c"/dev/idroid-mic-demand", d::O_RDWR_),
+        ] {
+            let fifo = CString::new(base.join(file).as_os_str().as_bytes()).unwrap();
+            // SAFETY: fifo is a terminated path inside this subprocess's private temporary directory.
+            unsafe {
+                assert_eq!(libc::mkfifo(fifo.as_ptr(), 0o600), 0);
+                assert_eq!(libc::chmod(fifo.as_ptr(), 0o600), 0);
+                let opened = do_open(d::AT_FDCWD_.into(), guest.as_ptr() as u64, mode | d::O_NONBLOCK_, 0);
+                assert_eq!(opened.err, 0, "{file}: {}", opened.err);
+                assert_eq!(libc::close(opened.v0 as c_int), 0);
+                assert_eq!(do_open(d::AT_FDCWD_.into(), guest.as_ptr() as u64, mode, 0).err, d::EACCES_);
+            }
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn rlimit_infinity_converts_between_darwin_and_the_host() {
         assert_eq!(rlimit_to_host(RLIMIT_DATA, DARWIN_RLIM_INFINITY), libc::RLIM_INFINITY);
         assert_eq!(rlimit_to_host(RLIMIT_DATA, u64::MAX), libc::RLIM_INFINITY);

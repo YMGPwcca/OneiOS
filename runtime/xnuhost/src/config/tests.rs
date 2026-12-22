@@ -1858,14 +1858,28 @@ fn host_device() {
     let props = host_props(&dir, "s26u", "SM-S948B", "SM8850");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s26-ultra") && c.host_line.contains("matched by ro.product.model=SM-S948B"));
+    assert_eq!(c.pen, Pen::Auto);
     assert_eq!(c.encoder, Encoder::Auto);
     assert_eq!(c.session_mode, SessionMode::Takeover);
     assert!(c.touch_exclusive);
     assert_eq!(c.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Treble);
     assert_eq!(c.touch_rim_mm, 5);
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms, c.sensors_hz), (Some(448), 120_000, 20));
-    // hz=60 and One UI's CPU ceilings (YMGPwcca/OneiOS integration/sm8850-upstream, the SM-S948B sessions of 2026-12-07).
-    assert!(c.hz == 60 && c.clocks_top_oneui);
+    // Other engines keep the table's 60 Hz default; native iKernel follows the S26 Ultra's reported physical panel mode.
+    assert_eq!(c.hz, 60);
+    let ikernel = rig.finish_sets(Some(&props), None, &["engine=ikernel"]).unwrap();
+    assert_eq!(ikernel.hz, 0);
+    let panel_120 = PanelMode { width: 1440, height: 3120, hz: 120 };
+    assert_eq!(ikernel.display_mode(Some(&panel_120)).hz, 120);
+    assert_eq!(ikernel.display_mode(Some(&PanelMode { hz: 60, ..panel_120 })).hz, 60);
+    assert_eq!(rig.finish_sets(Some(&props), None, &["engine=ikernel", "hz=60"]).unwrap().hz, 60);
+    assert_eq!(rig.finish_sets(Some(&props), None, &["engine=ikernel", "hz=60", "display-hz=120"]).unwrap().hz, 60);
+    assert_eq!(rig.finish_sets(Some(&props), None, &["engine=ikernel", "display-hz=60"]).unwrap().hz, 60);
+    assert_eq!(rig.finish_sets(Some(&props), None, &["engine=ikernel", "display-hz=120"]).unwrap().hz, 120);
+    assert_eq!(rig.finish_sets(Some(&props), None, &["vm-backend=gunyah"]).unwrap().hz, 60);
+    assert_eq!(rig.finish_sets(Some(&props), None, &["pen=off"]).unwrap().pen, Pen::Off);
+    let s25_props = host_props(&dir, "s25u-ikernel", "SM-S938B", "SM8750");
+    assert_eq!(rig.finish_sets(Some(&s25_props), None, &["engine=ikernel"]).unwrap().hz, 60);
     assert_eq!(c.gpu_level, GpuLevel::Deadline);
     assert!(c.s26_gpu_refresh_budget && c.s26_gpu_blob_prep);
     let fallback = rig
@@ -1874,7 +1888,8 @@ fn host_device() {
     assert_eq!(fallback.gpu_level, GpuLevel::Hold);
     assert!(!fallback.s26_gpu_refresh_budget && !fallback.s26_gpu_blob_prep);
     assert!(
-        c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, hz=60, clocks-top=oneui")
+        c.host_line.contains("pen=auto")
+            && c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, hz=60, clocks-top=oneui")
             && c.host_line.contains("hw-backend-haptics=treble")
             && c.host_line.contains("touch-rim-mm=5")
             && c.host_line.contains("ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CAMERA_RAW=0, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"),
@@ -1882,6 +1897,7 @@ fn host_device() {
         c.host_line
     );
     let mut c = host_clear(c);
+    c.pen = Pen::Off;
     c.encoder = Encoder::Off;
     c.session_mode = SessionMode::Hosted;
     c.touch_exclusive = false;

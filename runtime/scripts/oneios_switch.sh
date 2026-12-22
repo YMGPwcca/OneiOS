@@ -602,6 +602,9 @@ clocks_top_pick() { # <xnuhost to ask>
     fi
     case "$ci" in *" clocks-top=oneui "*) CLOCKS_TOP=oneui ;; *) CLOCKS_TOP=hardware ;; esac
     echo "CPU clock ceiling: clocks-top=$CLOCKS_TOP (${ci:-no answer from xnuhost --host-info: hardware})"
+    if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
+        echo "S26 clock policy: hardware CPU tops; progressive 68/71/74/77 C soft caps, 80 C hard, 85 C emergency"
+    fi
 }
 clock_top() { # <list of numbers>: the largest
     awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/ && $i + 0 > m) m = $i + 0 } END { if (m) print m }'
@@ -637,6 +640,11 @@ clocks_save() {
             ftop=$(cat "$T"/sys/devices/system/cpu/cpufreq/policy*/cpuinfo_max_freq 2>/dev/null | clock_top)
             [ -z "$ftop" ] || [ "$v" -lt $((ftop / 100 * 60)) ] || nv=$v
         fi
+        # The S26 thermal policy runs the hardware CPU tops and regulates them below 80 C; Samsung's one global
+        # ceiling would otherwise clamp both clusters to a lower value before the thermal monitor starts.
+        if [ "${S26_SOC_POLICY:-0}" = 1 ] && [ "$n" = cpufreq_max_limit ]; then
+            nv=-1
+        fi
         case "${v#-}" in ''|*[!0-9]*) ;; *) echo "/sys/devices/system/cpu/cpufreq_limit/$n $v $nv" >> "$out" ;; esac
     done
     for pol in "$T"/sys/devices/system/cpu/cpufreq/policy*; do
@@ -650,13 +658,12 @@ clocks_save() {
         # docs/hardware.md 7d, would otherwise hold the whole session there).
         [ "$CLOCKS_TOP" != oneui ] || [ "$mx" -ge "$hi" ] || top=$mx
         [ "$top" -ge $((hi / 100 * 60)) ] || top=$((hi / 100 * 60))
+        # The S26 thermal policy uses the hardware CPU tops as its 100 %; the progressive 68-78 C soft caps and
+        # the 80 C hard cap in cpu-cap are what keep the junction below the safety limit.
         if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
             case "${pol##*/}" in
-                policy0) boot_top=2112000 ;;
-                policy6) boot_top=2438400 ;;
-                *) boot_top=$top ;;
+                policy0|policy6) top=$hi ;;
             esac
-            [ "$top" -le "$boot_top" ] || top=$boot_top
         fi
         echo "${pol#"$T"}/scaling_max_freq $mx $top" >> "$out"
     done
@@ -681,7 +688,7 @@ clocks_tops() {
         s26_soc=1
     fi
     s26_cml_seen=0 s26_cml_old="" s26_cml_new=""
-    s26_p0_ok=0 s26_p6_ok=0 s26_global_want=2112000
+    s26_p0_ok=0 s26_p6_ok=0 s26_global_want=""
     while read -r node old new; do
         case "$node" in /sys/devices/system/cpu/cpufreq/policy*/scaling_m??_freq|/sys/kernel/gpu/gpu_max_clock|/sys/class/kgsl/kgsl-3d0/max_gpuclk) ;;
             /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit|/sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit) ;; *) continue ;; esac
@@ -696,11 +703,24 @@ clocks_tops() {
         if [ "$s26_soc" = 1 ]; then
             case "$node" in
                 /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq|/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq)
-                    [ "$new" -ge "$s26_global_want" ] || s26_global_want=$new ;;
+                    if [ -z "$s26_global_want" ] || [ "$new" -lt "$s26_global_want" ]; then
+                        s26_global_want=$new
+                    fi ;;
             esac
         fi
-        if echo "$new" 2>/dev/null > "$T$node"; then
-            echo "clocks: $node $old -> $new (reads $(cat "$T$node" 2>/dev/null))"
+        write_new=$new
+        if [ "$s26_soc" = 1 ]; then
+            case "$node" in
+                /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq|/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq)
+                    write_new=$((new / 100 * ${S26_BOOT_PCT:-65})) ;;
+            esac
+        fi
+        if echo "$write_new" 2>/dev/null > "$T$node"; then
+            if [ "$write_new" = "$new" ]; then
+                echo "clocks: $node $old -> $new (reads $(cat "$T$node" 2>/dev/null))"
+            else
+                echo "clocks: $node $old -> $write_new (reads $(cat "$T$node" 2>/dev/null); S26 ${S26_BOOT_PCT:-65}% boot cap, target $new)"
+            fi
             if [ "$s26_soc" = 1 ]; then
                 case "$node" in
                     /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq) s26_p0_ok=1 ;;
@@ -708,11 +728,16 @@ clocks_tops() {
                 esac
             fi
         else
-            echo "clocks: $node $old -> $new not written (left at $(cat "$T$node" 2>/dev/null))"
+            if [ "$write_new" = "$new" ]; then
+                echo "clocks: $node $old -> $new not written (left at $(cat "$T$node" 2>/dev/null))"
+            else
+                echo "clocks: $node $old -> $write_new not written (left at $(cat "$T$node" 2>/dev/null); S26 ${S26_BOOT_PCT:-65}% boot cap, target $new)"
+            fi
         fi
     done < "$CTL/base/clocks"
     if [ "$s26_soc" = 1 ] && [ "$s26_cml_seen" = 1 ]; then
         s26_cml_node=/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit
+        [ -n "$s26_global_want" ] || s26_global_want=$s26_cml_old
         s26_cml_pick=$(cpufreq_limit_pick "$s26_global_want")
         if [ "$s26_p0_ok" = 1 ] && [ "$s26_p6_ok" = 1 ]; then
             if echo "$s26_cml_new" 2>/dev/null > "$T$s26_cml_node"; then
@@ -730,19 +755,9 @@ clocks_tops() {
                 fi
             fi
         else
-            cur_cml=$(cat "$T$s26_cml_node" 2>/dev/null)
-            cml_kept=0
-            case "$cur_cml" in
-                ''|*[!0-9]*) ;;
-                *)
-                    if [ "$cur_cml" -gt 0 ] && [ "$cur_cml" -le "$s26_global_want" ] && soc_verify_boot_clocks; then
-                        cml_kept=1
-                    fi ;;
-            esac
-            if [ "$cml_kept" = 1 ]; then
-                echo "$cur_cml" > "$CTL/base/s26-cpufreq-limit"
-                echo "clocks: $s26_cml_node $s26_cml_old kept (reads $cur_cml; S26 per-policy scaling_max_freq not writable)"
-            elif echo "$s26_cml_pick" 2>/dev/null > "$T$s26_cml_node"; then
+            # Per-policy writes were denied: Samsung's one global ceiling is the fallback. Raise it to the full
+            # hardware target (or the highest cpufreq_limit table entry under it) rather than keeping a lower latch.
+            if echo "$s26_cml_pick" 2>/dev/null > "$T$s26_cml_node"; then
                 echo "$s26_cml_pick" > "$CTL/base/s26-cpufreq-limit"
                 echo "clocks: $s26_cml_node $s26_cml_old -> $s26_cml_pick (reads $(cat "$T$s26_cml_node" 2>/dev/null); S26 global ceiling fallback)"
             else
@@ -1191,15 +1206,35 @@ takeover_checks() { # <xnuhost to ask>
 # (power_supply/battery/temp) caps at 80 % at 50 C and 60 % at 52 C. At 55 C it requests return to One UI
 # and holds the cap until the session ends. Case levels and battery levels 1-2 recover one step after three
 # readings 2 C below the holding threshold. S26 junction caps recover independently after 24 quarter-second ticks.
-# The earlier decision not to use case temperature for the takeover CPU cap was based on hosted-session temperatures;
-# the explicit case cap here is reversible and independent from the cell cap.
+# On SM-S948 (S26) the session runs the hardware CPU tops (policy0 3.6288 GHz, policy6 4.7424 GHz), with no fixed
+# One UI base ceiling. clocks_tops writes a 65 % boot cap before cpu-cap runs, so the CPU cannot spike into the hard
+# limit during the switch; the monitor begins on the same soft tier and ramps up after cool readings. The junction
+# policy is progressive and CPU-only below 80 C: 68/71/74/77 C soft caps of 85/75/65/55 %, then 80 C hard cap
+# (50 %), and an 85 C emergency (35 % CPU, 50 % GPU). Each soft step up requires the junction to stay below its
+# release threshold for 3 full 2 s readings, so the CPU settles around 65-78 C without jumping back to full clocks
+# and straight into the hard cap. The GPU keeps its full ceiling through the 68-80 C
+# bands; it is lowered only for a static screen (no UI activity for 12 s and GPU busy <= 25 %: 50 %), a very light
+# render (GPU busy <= 15 % for 2 s: 80 %), or the 85 C emergency. A touch/key recorded in session/ui-active holds
+# the GPU at 100 % for 3 s. The earlier decision not to use case temperature for the takeover CPU cap was based on
+# hosted-session temperatures; the explicit case cap here is reversible and independent from the cell cap.
 # The measured base S25 uses its own opt-in lrp policy (45/47 C, 80/60 %); other phones keep the existing policy.
 # Only scaling_max_freq of the policies clocks_save saved (and the S26 GPU max-clock nodes) is written, never above
 # the top clocks_tops wrote, never under cpuinfo_min_freq; never scaling_min_freq, a thermal node or /sys/power.
 CAP_EVERY=2
 CAP_CELL_LIMIT=550
+# S26 boot hold: clocks_tops writes this percentage of the hardware tops before cpu-cap runs; the monitor
+# starts on the same soft tier and only climbs to 75/85/100 % after the junction stays cool for 6 s per step.
+S26_BOOT_PCT=65
 # soc_tick runs every 0.25 s (8 ticks per 2 s CAP_EVERY reading); require 3 full 2 s readings to step a cap up.
 SOC_RECOVER_TICKS=24
+GPU_TOUCH_HOLD=3
+GPU_IDLE_HOLD=12
+GPU_LIGHT_LOAD=15
+GPU_STATIC_LOAD=25
+GPU_LIGHT_TICKS=8
+GPU_LIGHT_MAX_PCT=80
+GPU_STATIC_PCT=50
+GPU_EMERGENCY_PCT=50
 cap_battery_level() { # <cell> <margin>, tenths of a degree: LV
     cl_b=$(($1 + $2))
     if [ $cl_b -ge $CAP_CELL_LIMIT ]; then LV=3
@@ -1252,39 +1287,81 @@ soc_read() {
 soc_step() {
     SOC_REASON=""
     if [ "$SOC_COUNT" -lt 27 ]; then
-        SOC_LEVEL=3 SOC_PCT=50 SOC_REASON=sensor_unavailable SOC_LOW=0
+        SOC_LEVEL=3 SOC_STEP=0 SOC_PCT=50 SOC_REASON=sensor_unavailable SOC_LOW=0 SOC_DESC=sensor_unavailable
         return 0
     fi
+    # Soft tiers: 85 % at 68 C, 75 % at 71 C, 65 % at 74 C, 55 % at 77 C. The 80 C hard and 85 C emergency
+    # remain as the last two safety steps; the GPU only follows the 85 C emergency.
     if [ "$SOC_MAX" -ge 85000 ]; then
-        # At the thermal limit keep the session running: cap CPU and GPU instead of returning to One UI.
-        SOC_LEVEL=3 SOC_PCT=50
-    elif [ "$SOC_MAX" -ge 78000 ]; then
-        if [ "$SOC_LEVEL" -lt 2 ]; then SOC_LEVEL=2 SOC_PCT=60; fi
-    elif [ "$SOC_MAX" -ge 70000 ]; then
-        if [ "$SOC_LEVEL" -lt 1 ]; then SOC_LEVEL=1 SOC_PCT=80; fi
+        SOC_LEVEL=3 SOC_STEP=0
+    elif [ "$SOC_MAX" -ge 80000 ]; then
+        if [ "$SOC_LEVEL" -lt 2 ]; then SOC_LEVEL=2; fi
+        SOC_STEP=0
+    elif [ "$SOC_MAX" -ge 68000 ]; then
+        if [ "$SOC_LEVEL" -lt 1 ]; then SOC_LEVEL=1; fi
     fi
-    # Step one level back up after the junction stays 2 C below the threshold that holds it for 3 full readings
-    # (83 C releases 50 %, 76 C releases 60 %, 68 C releases 80 %). Any hotter sample breaks the cool streak.
+    if [ "$SOC_LEVEL" = 1 ]; then
+        if [ "$SOC_MAX" -ge 77000 ]; then want_step=4
+        elif [ "$SOC_MAX" -ge 74000 ]; then want_step=3
+        elif [ "$SOC_MAX" -ge 71000 ]; then want_step=2
+        else want_step=1; fi
+        if [ "$want_step" -gt "$SOC_STEP" ]; then
+            SOC_STEP=$want_step
+            SOC_LOW=0
+        fi
+        [ "$SOC_STEP" -gt 0 ] || SOC_STEP=1
+    fi
+    # Step one tier back up after the junction stays below the holding threshold for 3 full readings:
+    # 82 C releases the 85 C emergency, 76 C releases the 80 C hard cap, then 75/72/69/64 C release the
+    # 55/65/75/85 % soft tiers one at a time (full clocks return only below 64 C).
     case "$SOC_LEVEL" in
-        3) soc_release=83000 ;;
+        3) soc_release=82000 ;;
         2) soc_release=76000 ;;
-        1) soc_release=68000 ;;
+        1)
+            case "$SOC_STEP" in
+                4) soc_release=75000 ;;
+                3) soc_release=72000 ;;
+                2) soc_release=69000 ;;
+                *) soc_release=64000 ;;
+            esac ;;
         *) soc_release=0 ;;
     esac
     if [ "$SOC_LEVEL" -gt 0 ] && [ "$SOC_MAX" -le "$soc_release" ]; then
         SOC_LOW=$((SOC_LOW + 1))
         if [ "$SOC_LOW" -ge "$SOC_RECOVER_TICKS" ]; then
-            SOC_LEVEL=$((SOC_LEVEL - 1))
             case "$SOC_LEVEL" in
-                0) SOC_PCT=100 ;;
-                1) SOC_PCT=80 ;;
-                2) SOC_PCT=60 ;;
+                3) SOC_LEVEL=2; SOC_STEP=0 ;;
+                2)
+                    SOC_LEVEL=1
+                    if [ "$SOC_MAX" -ge 77000 ]; then SOC_STEP=4
+                    elif [ "$SOC_MAX" -ge 74000 ]; then SOC_STEP=3
+                    elif [ "$SOC_MAX" -ge 71000 ]; then SOC_STEP=2
+                    else SOC_STEP=1; fi ;;
+                1)
+                    if [ "$SOC_STEP" -gt 1 ]; then
+                        SOC_STEP=$((SOC_STEP - 1))
+                    else
+                        SOC_STEP=0 SOC_LEVEL=0
+                    fi ;;
             esac
             SOC_LOW=0
         fi
     else
         SOC_LOW=0
     fi
+    case "$SOC_LEVEL" in
+        3) SOC_PCT=35 SOC_DESC=critical ;;
+        2) SOC_PCT=50 SOC_DESC=hard ;;
+        1)
+            case "$SOC_STEP" in
+                4) SOC_PCT=55 ;;
+                3) SOC_PCT=65 ;;
+                2) SOC_PCT=75 ;;
+                *) SOC_PCT=85 ;;
+            esac
+            SOC_DESC=soft ;;
+        *) SOC_PCT=100 SOC_DESC=nominal ;;
+    esac
 }
 
 
@@ -1301,15 +1378,65 @@ gpu_freq_pick() { # <node> <want>: the highest available clock <= want, else the
     } } END { if (pick) print pick; else if (lo) print lo }' "$f" 2>/dev/null
 }
 
-soc_gpu_write() { # cap the S26 GPU clock nodes to SOC_PCT% of their saved top
+gpu_activity_age() { # sets GPU_TOUCH_AGE (seconds) when session/ui-active is readable
+    GPU_TOUCH_AGE=""
+    [ -r "$SESSION/ui-active" ] || return 0
+    read -r gpu_ts < "$SESSION/ui-active" 2>/dev/null || gpu_ts=""
+    case "$gpu_ts" in ''|*[!0-9]*) return 0 ;; esac
+    gpu_now=$(date +%s)
+    if [ "$gpu_now" -ge "$gpu_ts" ]; then GPU_TOUCH_AGE=$((gpu_now - gpu_ts)); else GPU_TOUCH_AGE=0; fi
+}
+
+gpu_busy_read() { # sets GPU_BUSY from KGSL when readable
+    GPU_BUSY=""
+    [ -r "$T/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage" ] || return 0
+    read -r GPU_BUSY _ < "$T/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage" 2>/dev/null || GPU_BUSY=""
+    case "$GPU_BUSY" in ''|*[!0-9]*) GPU_BUSY="" ;; esac
+}
+
+gpu_policy_step() { # GPU stays at full clock for active UI and for 70/80 C SoC bands (CPU cap only)
+    GPU_WANT_PCT=100 GPU_REASON=normal
+    [ "$SOC_ON" = 1 ] || return 0
+    if [ "$SOC_MAX" -ge 85000 ]; then
+        GPU_WANT_PCT=$GPU_EMERGENCY_PCT GPU_REASON=critical
+        GPU_LIGHT_SEEN=0
+        return 0
+    fi
+    gpu_activity_age
+    if [ -n "$GPU_TOUCH_AGE" ] && [ "$GPU_TOUCH_AGE" -le "$GPU_TOUCH_HOLD" ]; then
+        GPU_LIGHT_SEEN=0
+        return 0
+    fi
+    gpu_busy_read
+    if [ -n "$GPU_TOUCH_AGE" ] && [ "$GPU_TOUCH_AGE" -ge "$GPU_IDLE_HOLD" ] &&
+        [ -n "$GPU_BUSY" ] && [ "$GPU_BUSY" -le "$GPU_STATIC_LOAD" ]; then
+        GPU_WANT_PCT=$GPU_STATIC_PCT GPU_REASON=static
+        GPU_LIGHT_SEEN=0
+        return 0
+    fi
+    if [ -n "$GPU_BUSY" ] && [ "$GPU_BUSY" -le "$GPU_LIGHT_LOAD" ]; then
+        GPU_LIGHT_SEEN=$((GPU_LIGHT_SEEN + 1))
+    else
+        GPU_LIGHT_SEEN=0
+    fi
+    if [ "$GPU_LIGHT_SEEN" -ge "$GPU_LIGHT_TICKS" ]; then
+        GPU_WANT_PCT=$GPU_LIGHT_MAX_PCT GPU_REASON=light
+    fi
+}
+
+soc_gpu_write() { # <pct> <reason>: cap the S26 GPU clock nodes to <pct>% of their saved top
     # Both vendor and KGSL limits must be saved for return. Never write an unsaved node.
+    gpu_pct=$1 gpu_reason=$2
     out="" gpu_ok=1
     for node in /sys/kernel/gpu/gpu_max_clock /sys/class/kgsl/kgsl-3d0/max_gpuclk; do
         top=$(awk -v n="$node" '$1 == n { print $3; exit }' "$CTL/base/clocks")
         case "$top" in ''|*[!0-9]*) gpu_ok=0; out="$out $node:unsaved"; continue ;; esac
         # Android's /system/bin/sh (mksh) arithmetic is 32-bit: multiplying a Hz clock by 100 overflows
         # (1.3 GHz * 100 wraps to 11.5 MHz), and gpu_freq_pick then falls back to the lowest OPP (160 MHz).
-        want=$(gpu_freq_pick "$node" "$((top / 100 * SOC_PCT))")
+        want=$((top / 100 * gpu_pct))
+        [ "$gpu_pct" != 100 ] || want=$top
+        pick=$(gpu_freq_pick "$node" "$want")
+        want=$pick
         case "$want" in ''|*[!0-9]*) gpu_ok=0; out="$out $node:no-opp"; continue ;; esac
         if [ "$want" -le 0 ] || [ "$want" -gt "$top" ]; then
             gpu_ok=0; out="$out $node:invalid-opp"; continue
@@ -1327,22 +1454,20 @@ soc_gpu_write() { # cap the S26 GPU clock nodes to SOC_PCT% of their saved top
             gpu_ok=0; out="$out $node:not-written"
         fi
     done
-    csay "S26_SOC_GPU: $SOC_PCT% of top:$out"
+    csay "S26_SOC_GPU: ${gpu_pct}% of top (${gpu_reason}):$out"
     [ "$gpu_ok" = 1 ]
 }
 
 soc_verify_boot_clocks() {
     for p in 0 6; do
         node="/sys/devices/system/cpu/cpufreq/policy$p/scaling_max_freq"
-        case "$p" in
-            0) limit=2112000 ;;
-            6) limit=2438400 ;;
-        esac
+        hi=$(cat "$T${node%/scaling_max_freq}/cpuinfo_max_freq" 2>/dev/null)
+        case "$hi" in ''|*[!0-9]*) hi=0 ;; esac
         want=$(awk -v n="$node" '$1 == n { print $3; exit }' "$CTL/base/clocks")
         read -r got < "$T$node" 2>/dev/null || return 1
         case "$want:$got" in *[!0-9:]*|:*|*:) return 1 ;; esac
         [ "$want" -gt 0 ] && [ "$got" -gt 0 ] || return 1
-        [ "$want" -le "$limit" ] && [ "$got" -le "$want" ] || return 1
+        [ "$hi" -gt 0 ] && [ "$want" -le "$hi" ] && [ "$got" -le "$want" ] || return 1
     done
 }
 
@@ -1562,7 +1687,6 @@ case "$MODE" in
                 if [ "$PCT" = 100 ]; then
                     if [ "$SOC_ON" = 1 ]; then
                         cml_want=${S26_CML_TOP:-$cml_min_want}
-                        [ "$cml_want" -le 2112000 ] || cml_want=2112000
                     else
                         cml_want=$CPUFREQ_MAX_LIMIT_TARGET
                     fi
@@ -1589,11 +1713,14 @@ case "$MODE" in
             csay "level $LEVEL ($PCT % of each policy's top; stricter cap from $CAP_SOURCE, battery level $BATTERY_LEVEL, case level $CASE_LEVEL): case $(tdeg "$CASE") ($CASE_N), cell $(tdeg "$CELL"):$out"
             return 0
         }
-        GPU_APPLIED=unknown GPU_FAILURES=0
-        SOC_ON=0 SOC_PCT=100 SOC_LEVEL=0 SOC_ASKED=0 SOC_LOW=0
+        GPU_APPLIED=unknown GPU_FAILURES=0 GPU_LIGHT_SEEN=0
+        SOC_ON=0 SOC_PCT=100 SOC_LEVEL=0 SOC_ASKED=0 SOC_LOW=0 SOC_STEP=0
         if [ -s "$CTL/base/s26-soc-policy" ]; then
             SOC_ON=1
             SOC_ZONES=$(soc_zones)
+            # clocks_tops wrote the 65 % boot cap, not the hardware top; begin on that soft tier so the CPU
+            # can climb one tier per cool 6 s reading instead of jumping straight to 4.74 GHz during boot.
+            SOC_LEVEL=1 SOC_STEP=3 SOC_PCT=${S26_BOOT_PCT:-65} SOC_DESC=soft
         fi
         soc_tick() {
             [ "$SOC_ON" = 1 ] || return 0
@@ -1607,21 +1734,30 @@ case "$MODE" in
             soc_step
 
             if [ "$SOC_PCT" != "$old_soc_pct" ]; then
-                csay "S26_SOC: $SOC_MAX mC ($SOC_HOT), cap=$SOC_PCT%"
+                csay "S26_SOC: $SOC_MAX mC ($SOC_HOT), cap=$SOC_PCT% ($SOC_DESC)"
                 cap_write || return 1
             fi
+            gpu_policy_step
             # Retry on subsequent monitor ticks even when the temperature stays in the same band.
-            if [ "$GPU_APPLIED" != "$SOC_PCT" ]; then
-                if soc_gpu_write; then
-                    GPU_APPLIED=$SOC_PCT GPU_FAILURES=0
+            if [ "$GPU_APPLIED" != "$GPU_WANT_PCT" ]; then
+                if soc_gpu_write "$GPU_WANT_PCT" "$GPU_REASON"; then
+                    GPU_APPLIED=$GPU_WANT_PCT GPU_FAILURES=0
                 else
                     GPU_APPLIED=unknown
                     GPU_FAILURES=$((GPU_FAILURES + 1))
                     [ "$GPU_FAILURES" -ge 3 ] || return 0
-                    [ -e "$SESSION/return.request" ] ||
-                        echo "S26_SOC: GPU cap verification failed at $SOC_PCT%" > "$SESSION/return.request"
-                    csay "S26_SOC: GPU cap verification failed after three attempts, requesting return"
-                    return 1
+                    if [ "$GPU_WANT_PCT" = 100 ]; then
+                        csay "S26_SOC_GPU: restoring 100% failed after three attempts; retrying"
+                        GPU_FAILURES=0
+                    elif [ "$GPU_REASON" = critical ]; then
+                        [ -e "$SESSION/return.request" ] ||
+                            echo "S26_SOC: GPU cap verification failed at $GPU_WANT_PCT%" > "$SESSION/return.request"
+                        csay "S26_SOC: GPU cap verification failed after three attempts, requesting return"
+                        return 1
+                    else
+                        csay "S26_SOC_GPU: $GPU_REASON cap to $GPU_WANT_PCT% failed after three attempts; retrying"
+                        GPU_FAILURES=0
+                    fi
                 fi
             fi
 
@@ -1683,7 +1819,13 @@ case "$MODE" in
             fi
             return 0
         }
-        echo 0 > "$CTL/cpu-cap.level"
+        if [ "$SOC_ON" = 1 ]; then
+            # Apply/verify the boot soft cap now that the monitor is running; this also covers the
+            # cpufreq_max_limit fallback when per-policy scaling_max_freq writes are denied.
+            cap_write || exit 0
+        else
+            echo 0 > "$CTL/cpu-cap.level"
+        fi
         csay "watching every $CAP_EVERY s: case $CASE_F (policy=$CASE_POLICY), cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), tops$TOPS; independent case and battery caps; only battery level 3 asks for return"
         while :; do
             read -r st < "$CTL/state" 2>/dev/null || st=""

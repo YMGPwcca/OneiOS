@@ -2396,7 +2396,15 @@ impl Config {
         }
         if self.hz == 0 {
             self.hz = match self.display_hz {
-                DisplayHz::Auto => device.hz, // the host phone's rate (S25 Ultra / A56: 60; S24 Ultra: 0 = panel 120)
+                // The S26 Ultra's verified 120 Hz physical panel should drive native iKernel pacing. Keep its
+                // historical 60 Hz device default for other engines, while explicit hz/display-hz still win.
+                DisplayHz::Auto
+                    if self.engine == Engine::Ikernel
+                        && self.host.is_some_and(|host| host.0.name == "galaxy-s26-ultra") =>
+                {
+                    0 // use the reported physical panel mode, including its supported refresh rate
+                }
+                DisplayHz::Auto => device.hz, // the host phone's rate (S25 Ultra / A56: 60; S24 Ultra: 0 = panel rate)
                 DisplayHz::Hz60 => 60,
                 DisplayHz::Hz120 => 120,
             };

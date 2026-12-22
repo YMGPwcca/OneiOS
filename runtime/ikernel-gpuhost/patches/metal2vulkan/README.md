@@ -157,3 +157,22 @@ All 40 tests above passed with feedback disabled and with unified layouts
 disabled in separate runs. A broader selection of 142 tests passed on
 lavapipe and desktop GPUs. The desktop GPUs exercised fallback paths.
 Host-tested only, with no S23 Ultra boot.
+
+## OneiOS runtime optimization overlays
+
+[0043](0043-diagnose-fetched-attachment-refusals.patch) names the predicate that
+rejected a fetched colour attachment once per process without changing draw
+decisions. [0045](0045-wake-the-reaper-only-while-it-sleeps.patch) wakes the
+reaper only while it sleeps and drains its full queue.
+[0046](0046-drop-pass-framebuffers-outside-the-pass-lock.patch) releases retired
+pass framebuffers outside the pass lock.
+[0047](0047-raise-stage-entries-decode-cache.patch),
+[0048](0048-raise-render-pass-framebuffer-cache.patch) and
+[0049](0049-raise-kernel-map-entry-cache.patch) raise the cold decode and
+framebuffer caches.
+[0050](0050-stack-allocate-sampler-descriptor-writes.patch) and
+[0051](0051-avoid-shadow-planning-vec-allocation.patch) remove per-draw
+allocations. [0052](0052-recycle-render-tables-and-stack-allocate-pass-arrays.patch)
+recycles render tables and stack-allocates pass arrays.
+[0053](0053-report-per-context-pass-metrics.patch) reports per-context pass and
+restart counters.

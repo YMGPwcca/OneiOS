@@ -3320,12 +3320,22 @@ The updated build passed 320 Metal runtime tests, 249 supervisor tests,
 
 #### Native Turnip shader cache
 
-On the S24 Ultra the native GPU host opts into Mesa's disk shader cache for
-the staged Vulkan driver. Reims also keeps its own Vulkan pipeline blob.
-Run `oneios-tool phone ikernel status` with `ANDROID_SERIAL` set to compare
-the two caches before and after a boot. Disk usage shows persistence only.
-Check guest presentation events and KMS intervals independently. The
+With a staged Vulkan driver the native GPU host opts into Mesa's disk shader
+cache on every device. Reims also keeps its own Vulkan pipeline blob. Run
+`oneios-tool phone ikernel status` with `ANDROID_SERIAL` set to compare the
+two caches before and after a boot. Disk usage shows persistence only. Check
+guest presentation events and KMS intervals independently. The
 [GPU child environment](booter.md) documents the opt-out.
+
+The pinned [iDroid pipeline recorder and replay](https://github.com/tiann/iDroid/pull/3139)
+is enabled for native iKernel. It records pipelines used on this phone and
+replays them after a GPU identity change, retrying an interrupted replay but
+not repeating a completed or explicitly stopped replay. A bounded writer queue
+limits pending journal data without blocking rendering. This
+does not precompile unseen pipelines, Android compute Vulkan pipelines or
+draw-time variants, and it does not address unrelated scheduling, GPU load
+or memory-pressure stalls. No S26 Ultra A/B has established the effect on
+Control Center, app transitions or sustained motion.
 
 S24 Ultra, 24B156, motion-l (2026-12-15): the Turnip cache was absent
 before boot and occupied 5,325 KiB after returning to One UI. Reims had

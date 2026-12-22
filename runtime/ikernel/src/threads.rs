@@ -997,8 +997,7 @@ fn park_worker(c: &mut Ctx, changes: u64, nchanges: c_int, kevent_thread: bool, 
 
 /// A workloop has events or a thread request: make sure a thread will serve it.
 pub fn workloop_request(id: u64, qos: i32) {
-    // Called with the kevent lock held; one request per idle workloop (it is marked as
-    // being served when a thread collects it).
+    // One request per idle workloop; it is marked as being served when a thread collects it.
     let mut q = 4u32;
     let qos_bits = ((qos as u32) >> 8) & 0x3fff;
     if qos_bits != 0 {

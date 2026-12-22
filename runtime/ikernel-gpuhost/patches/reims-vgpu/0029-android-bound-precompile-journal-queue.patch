@@ -1,0 +1,520 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 20 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Android: bound queued precompile journal bytes
+
+The precompile writer used an unbounded channel and cloned each newly made
+library before enqueueing it. Bound all pending payload and entry metadata
+by the existing 128 MiB journal cap. Reserve before cloning or encoding,
+without blocking graphics workers. If the writer is full or gone, leave no
+index marker so a later make or host session can retry the journal record.
+
+---
+ crates/reims-vgpu/src/graphics/precompile.rs | 380 +++++++++++++++++++++++---
+ 1 file changed, 340 insertions(+), 40 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
+--- a/crates/reims-vgpu/src/graphics/precompile.rs
++++ b/crates/reims-vgpu/src/graphics/precompile.rs
+@@ -22,5 +22,6 @@ use std::collections::{HashMap, HashSet};
+ use std::fs;
+ use std::path::{Path, PathBuf};
+ use std::sync::mpsc::{Sender, channel};
+-use std::sync::{Arc, Mutex, OnceLock};
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex, OnceLock};
+ use std::time::{Duration, Instant, SystemTime};
+@@ -37,6 +38,9 @@ pub(crate) const CONTEXT: u32 = (1 << (64 - RGFX_CONTEXT_OBJ_ID_SHIFT)) - 1;
+ 
+ const MAGIC: &[u8; 8] = b"RVGPC001";
+ const CAP_BYTES: u64 = 128 << 20;
++/// Charge each queued record for its channel node and fixed Rust headers, in
++/// addition to its payload and the retained entry-key vector.
++const QUEUE_OVERHEAD_BYTES: usize = 128;
+ const KEEP_BYTES: u64 = 96 << 20;
+ const LIMITS: Limits = Limits {
+     cap: CAP_BYTES,
+@@ -77,10 +88,66 @@ enum Write {
+     Prune,
+ }
+ 
++/// The queue reservation lives through the writer's disk operation, so the
++/// cap covers queued and currently-written records, not just channel length.
++struct QueuedWrite {
++    write: Write,
++    _reservation: QueueReservation,
++}
++
++#[derive(Debug, Eq, PartialEq)]
++enum QueueError {
++    Full,
++    Closed,
++}
++
++struct QueueBudget {
++    limit: usize,
++    held: AtomicUsize,
++}
++
++impl QueueBudget {
++    fn new(limit: usize) -> Self {
++        Self {
++            limit,
++            held: AtomicUsize::new(0),
++        }
++    }
++
++    fn reserve(self: &Arc<Self>, bytes: usize) -> Option<QueueReservation> {
++        self.held
++            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
++                held.checked_add(bytes).filter(|next| *next <= self.limit)
++            })
++            .ok()?;
++        Some(QueueReservation {
++            budget: Arc::clone(self),
++            bytes,
++        })
++    }
++
++    #[cfg(test)]
++    fn held(&self) -> usize {
++        self.held.load(Ordering::Acquire)
++    }
++}
++
++struct QueueReservation {
++    budget: Arc<QueueBudget>,
++    bytes: usize,
++}
++
++impl Drop for QueueReservation {
++    fn drop(&mut self) {
++        self.budget.held.fetch_sub(self.bytes, Ordering::AcqRel);
++    }
++}
++
+ struct Store {
+     dir: PathBuf,
+     started: Instant,
+     quarantined: HashSet<Hash>,
+     index: Arc<Mutex<Index>>,
+-    writes: Sender<Write>,
++    writes: Sender<QueuedWrite>,
++    queue_budget: Arc<QueueBudget>,
+ }
+@@ -159,6 +219,7 @@ fn open(dir: PathBuf) -> Option<Store> {
+         blobs: names(&dir.join("blobs")),
+     }));
+-    let (writes, queue) = channel::<Write>();
++    let (writes, queue) = channel::<QueuedWrite>();
++    let queue_budget = Arc::new(QueueBudget::new(CAP_BYTES as usize));
+     let (at, writer_index) = (dir.clone(), Arc::clone(&index));
+     std::thread::Builder::new()
+         .name("reims-vgpu.precompile-w".into())
+@@ -165,19 +231,114 @@ fn open(dir: PathBuf) -> Option<Store> {
+         quarantined,
+         index,
+         writes,
++        queue_budget,
+     })
+ }
+ 
++impl Store {
++    fn queue_blob(&self, key: LibraryKey, bytes: &[u8]) -> Result<(), QueueError> {
++        if lock(&self.index).blobs.contains(&key) {
++            return Ok(());
++        }
++        let charge = blob_queue_charge(bytes.len()).ok_or(QueueError::Full)?;
++        let reservation = self.queue_budget.reserve(charge).ok_or(QueueError::Full)?;
++        if !lock(&self.index).blobs.insert(key) {
++            return Ok(());
++        }
++
++        if let Err(error) = self.enqueue(Write::Blob(key, bytes.to_vec()), reservation) {
++            lock(&self.index).blobs.remove(&key);
++            return Err(error);
++        }
++        Ok(())
++    }
++
++    fn queue_pipeline(
++        &self,
++        form: &[u8],
++        libraries: &[(u32, LibraryKey)],
++    ) -> Result<(), QueueError> {
++        let hash = pipeline_form_hash(form, libraries);
++        if self.quarantined.contains(&hash) || lock(&self.index).seen.contains(&hash) {
++            return Ok(());
++        }
++        let (capacity, charge) =
++            entry_queue_charge(form.len(), libraries.len()).ok_or(QueueError::Full)?;
++        let reservation = self.queue_budget.reserve(charge).ok_or(QueueError::Full)?;
++        if !lock(&self.index).seen.insert(hash) {
++            return Ok(());
++        }
++
++        let mut bytes = Vec::with_capacity(capacity);
++        bytes.extend_from_slice(MAGIC);
++        bytes.extend_from_slice(&(form.len() as u32).to_le_bytes());
++        bytes.extend_from_slice(form);
++        bytes.extend_from_slice(&(libraries.len() as u32).to_le_bytes());
++        for (at, key) in libraries {
++            bytes.extend_from_slice(&at.to_le_bytes());
++            bytes.extend_from_slice(key);
++        }
++        let ms = self.started.elapsed().as_millis() as u64;
++        bytes.extend_from_slice(&ms.to_le_bytes());
++        let keys = libraries.iter().map(|(_, key)| *key).collect();
++        if let Err(error) = self.enqueue(Write::Entry { hash, bytes, keys }, reservation) {
++            lock(&self.index).seen.remove(&hash);
++            return Err(error);
++        }
++        Ok(())
++    }
++
++    fn enqueue(&self, write: Write, reservation: QueueReservation) -> Result<(), QueueError> {
++        self.writes
++            .send(QueuedWrite {
++                write,
++                _reservation: reservation,
++            })
++            .map_err(|_| QueueError::Closed)
++    }
++}
++
++fn blob_queue_charge(bytes: usize) -> Option<usize> {
++    bytes.checked_add(QUEUE_OVERHEAD_BYTES)
++}
++
++/// Includes the entry's encoded allocation, its separately retained library
++/// keys, and fixed queue/header overhead. Rejected entries allocate no payload.
++fn entry_queue_charge(form: usize, libraries: usize) -> Option<(usize, usize)> {
++    let capacity = form
++        .checked_add(48)?
++        .checked_add(libraries.checked_mul(36)?)?;
++    let key_bytes = libraries.checked_mul(std::mem::size_of::<LibraryKey>())?;
++    let charge = capacity
++        .checked_add(key_bytes)?
++        .checked_add(QUEUE_OVERHEAD_BYTES)?;
++    Some((capacity, charge))
++}
++
++fn pipeline_form_hash(form: &[u8], libraries: &[(u32, LibraryKey)]) -> Hash {
++    let mut hasher = Sha256::new();
++    hasher.update(MAGIC);
++    hasher.update((form.len() as u32).to_le_bytes());
++    hasher.update(form);
++    hasher.update((libraries.len() as u32).to_le_bytes());
++    for (at, key) in libraries {
++        hasher.update(at.to_le_bytes());
++        hasher.update(key);
++    }
++    hasher.finalize().into()
++}
++
+ /// The writer: prunes, then carries out each write, counting what the directory holds and
+ /// pruning again whenever a write takes it past [`CAP_BYTES`].
+ fn write_all(
+     dir: &Path,
+     index: &Mutex<Index>,
+-    queue: std::sync::mpsc::Receiver<Write>,
++    queue: std::sync::mpsc::Receiver<QueuedWrite>,
+     limits: Limits,
+ ) {
+     let prune_here = |index: &Mutex<Index>| prune(dir, limits, index);
+     let mut total = prune_here(index);
+-    for write in queue {
++    for queued in queue {
++        let QueuedWrite { write, _reservation } = queued;
+         match write {
+             Write::Blob(key, bytes) => {
+@@ -184,6 +372,7 @@ fn write_all(
+             }
+             Write::Prune => total = prune_here(index),
+         }
++        drop(_reservation);
+         if total > limits.cap {
+             total = prune_here(index);
+         }
+@@ -225,32 +382,11 @@ pub(crate) fn note_library(key: LibraryKey, bytes: &[u8]) {
+ /// Keeps the bytes of the library made under `key`, once.
+ pub(crate) fn note_library(key: LibraryKey, bytes: &[u8]) {
+     let Some(store) = store() else { return };
+-    if lock(&store.index).blobs.insert(key) {
+-        let _ = store.writes.send(Write::Blob(key, bytes.to_vec()));
+-    }
++    let _ = store.queue_blob(key, bytes);
+ }
+ 
+ /// Keeps a create's form and libraries ([`super::decode::precompile_form`]).
+ pub(crate) fn note_pipeline(form: &[u8], libraries: &[(u32, LibraryKey)]) {
+     let Some(store) = store() else { return };
+-    let mut bytes = Vec::with_capacity(form.len() + 48 + libraries.len() * 36);
+-    bytes.extend_from_slice(MAGIC);
+-    bytes.extend_from_slice(&(form.len() as u32).to_le_bytes());
+-    bytes.extend_from_slice(form);
+-    bytes.extend_from_slice(&(libraries.len() as u32).to_le_bytes());
+-    for (at, key) in libraries {
+-        bytes.extend_from_slice(&at.to_le_bytes());
+-        bytes.extend_from_slice(key);
+-    }
+-    let hash: Hash = Sha256::digest(&bytes).into();
+-    if store.quarantined.contains(&hash) {
+-        return;
+-    }
+-    if !lock(&store.index).seen.insert(hash) {
+-        return;
+-    }
+-    let ms = store.started.elapsed().as_millis() as u64;
+-    bytes.extend_from_slice(&ms.to_le_bytes());
+-    let keys = libraries.iter().map(|(_, key)| *key).collect();
+-    let _ = store.writes.send(Write::Entry { hash, bytes, keys });
++    let _ = store.queue_pipeline(form, libraries);
+ }
+@@ -340,4 +476,6 @@ pub(crate) fn prune_now() {
+     if let Some(store) = store() {
+-        let _ = store.writes.send(Write::Prune);
++        if let Some(reservation) = store.queue_budget.reserve(QUEUE_OVERHEAD_BYTES) {
++            let _ = store.enqueue(Write::Prune, reservation);
++        }
+     }
+ }
+@@ -547,18 +685,30 @@ mod tests {
+     /// A writer over `dir` with `limits`: its index, its queue, and the thread to join.
+     fn writer(
+         dir: &Path,
+         limits: Limits,
+     ) -> (
+         Arc<Mutex<Index>>,
+-        Sender<Write>,
++        Sender<QueuedWrite>,
++        Arc<QueueBudget>,
+         std::thread::JoinHandle<()>,
+     ) {
+         let index = Arc::new(Mutex::new(Index::default()));
+         let (writes, queue) = channel();
++        let budget = Arc::new(QueueBudget::new(CAP_BYTES as usize));
+         let (at, writer_index) = (dir.to_path_buf(), Arc::clone(&index));
+         let thread = std::thread::spawn(move || write_all(&at, &writer_index, queue, limits));
+-        (index, writes, thread)
++        (index, writes, budget, thread)
+     }
++
++    fn send_write(
++        writes: &Sender<QueuedWrite>,
++        budget: &Arc<QueueBudget>,
++        write: Write,
++        charge: usize,
++    ) {
++        let reservation = budget.reserve(charge).expect("test queue budget");
++        writes.send(QueuedWrite { write, _reservation: reservation }).unwrap();
++    }
+ 
+     #[test]
+     fn a_long_recording_stays_under_the_cap_and_its_index_follows_the_disk() {
+@@ -571,2 +722,2 @@ mod tests {
+-        let (index, writes, thread) = writer(&dir, limits);
++        let (index, writes, budget, thread) = writer(&dir, limits);
+         for n in 0u32..200 {
+@@ -573,8 +724,18 @@ mod tests {
+             let key: LibraryKey = Sha256::digest(n.to_le_bytes()).into();
+             lock(&index).blobs.insert(key);
+-            writes.send(Write::Blob(key, vec![n as u8; 300])).unwrap();
++            send_write(
++                &writes,
++                &budget,
++                Write::Blob(key, vec![n as u8; 300]),
++                blob_queue_charge(300).unwrap(),
++            );
+             let (hash, bytes) = entry_bytes(&[n as u8; 100], &[(24, key)]);
+             lock(&index).seen.insert(hash);
+             let keys = vec![key];
+-            writes.send(Write::Entry { hash, bytes, keys }).unwrap();
++            send_write(
++                &writes,
++                &budget,
++                Write::Entry { hash, bytes, keys },
++                entry_queue_charge(100, 1).unwrap().1,
++            );
+         }
+@@ -655,4 +815,4 @@ mod tests {
+         };
+-        let (index, writes, thread) = writer(&dir, big);
++        let (index, writes, budget, thread) = writer(&dir, big);
+         let (hash, bytes) = entry_bytes(&[2; 40], &[(24, key)]);
+         let (lost, lost_bytes) = entry_bytes(&[4; 40], &[(24, [9; 32])]);
+@@ -672,4 +832,9 @@ mod tests {
+         };
+-        writes.send(again).unwrap();
++        send_write(
++            &writes,
++            &budget,
++            again,
++            entry_queue_charge(40, 1).unwrap().1,
++        );
+         // One whose library has no bytes kept is not written, and is sent again at its next
+         // sighting.
+@@ -676,9 +841,12 @@ mod tests {
+         let lost_keys = vec![[9; 32]];
+-        writes
+-            .send(Write::Entry {
++        send_write(
++            &writes,
++            &budget,
++            Write::Entry {
+                 hash: lost,
+                 bytes: lost_bytes,
+                 keys: lost_keys,
+-            })
+-            .unwrap();
++            },
++            entry_queue_charge(40, 1).unwrap().1,
++        );
+         drop(writes);
+@@ -695,12 +863,144 @@ mod tests {
+     #[test]
+     fn hex_round_trips() {
+         let hash = [0xab; 32];
+         assert_eq!(unhex(&hex(&hash)), Some(hash));
+         assert_eq!(unhex("xyz"), None);
+     }
++
++    fn recording_store(
++        dir: &Path,
++        limit: usize,
++    ) -> (Store, std::sync::mpsc::Receiver<QueuedWrite>) {
++        let index = Arc::new(Mutex::new(Index {
++            seen: HashSet::new(),
++            blobs: names(&dir.join("blobs")),
++        }));
++        let (writes, queue) = channel();
++        (
++            Store {
++                dir: dir.to_path_buf(),
++                started: Instant::now(),
++                quarantined: HashSet::new(),
++                index,
++                writes,
++                queue_budget: Arc::new(QueueBudget::new(limit)),
++            },
++            queue,
++        )
++    }
++
++    #[test]
++    fn oversized_blob_recording_is_not_marked_and_can_retry() {
++        let dir = scratch("bounded-blob");
++        let key = [0x44; 32];
++        let bytes = [0x55; 8];
++        let charge = blob_queue_charge(bytes.len()).unwrap();
++        let (store, queue) = recording_store(&dir, charge - 1);
++        assert_eq!(store.queue_blob(key, &bytes), Err(QueueError::Full));
++        assert!(!lock(&store.index).blobs.contains(&key));
++        assert_eq!(store.queue_budget.held(), 0);
++        drop(queue);
++        drop(store);
++
++        let (retry, queue) = recording_store(&dir, charge);
++        retry.queue_blob(key, &bytes).unwrap();
++        assert!(lock(&retry.index).blobs.contains(&key));
++        let queued = queue.recv().unwrap();
++        assert!(matches!(
++            &queued.write,
++            Write::Blob(got, data) if got == &key && data.as_slice() == &bytes
++        ));
++        drop(queued);
++        assert_eq!(retry.queue_budget.held(), 0);
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn entry_backlog_is_capped_and_an_overflowed_entry_can_retry() {
++        let dir = scratch("bounded-entry");
++        let first = [0x11; 16];
++        let second = [0x22; 16];
++        let (_, charge) = entry_queue_charge(first.len(), 0).unwrap();
++        let (store, queue) = recording_store(&dir, charge);
++        store.queue_pipeline(&first, &[]).unwrap();
++        let second_hash = pipeline_form_hash(&second, &[]);
++        let (recorded_hash, _) = entry_bytes(&second, &[]);
++        assert_eq!(second_hash, recorded_hash);
++        assert_eq!(store.queue_pipeline(&second, &[]), Err(QueueError::Full));
++        assert!(!lock(&store.index).seen.contains(&second_hash));
++        assert_eq!(store.queue_budget.held(), charge);
++
++        let first_queued = queue.recv().unwrap();
++        drop(first_queued);
++        store.queue_pipeline(&second, &[]).unwrap();
++        assert!(lock(&store.index).seen.contains(&second_hash));
++        drop(queue.recv().unwrap());
++        assert_eq!(store.queue_budget.held(), 0);
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn concurrent_reservations_never_exceed_the_journal_cap() {
++        use std::sync::Barrier;
++
++        let budget = Arc::new(QueueBudget::new(1024));
++        let gate = Arc::new(Barrier::new(8));
++        let reservations = std::thread::scope(|scope| {
++            let workers: Vec<_> = (0..8)
++                .map(|_| {
++                    let budget = Arc::clone(&budget);
++                    let gate = Arc::clone(&gate);
++                    scope.spawn(move || {
++                        gate.wait();
++                        budget.reserve(256)
++                    })
++                })
++                .collect();
++            workers
++                .into_iter()
++                .map(|worker| worker.join().unwrap())
++                .collect::<Vec<_>>()
++        });
++        assert_eq!(reservations.iter().filter(|r| r.is_some()).count(), 4);
++        assert_eq!(budget.held(), 1024);
++        drop(reservations);
++        assert_eq!(budget.held(), 0);
++    }
++
++    #[test]
++    fn disconnected_writer_clears_blob_and_entry_markers_for_retry() {
++        let blob_dir = scratch("closed-blob");
++        let key = [0x66; 32];
++        let (store, queue) = recording_store(&blob_dir, 1024);
++        drop(queue);
++        assert_eq!(store.queue_blob(key, &[0x77; 8]), Err(QueueError::Closed));
++        assert!(!lock(&store.index).blobs.contains(&key));
++        assert_eq!(store.queue_budget.held(), 0);
++        drop(store);
++        let (retry, queue) = recording_store(&blob_dir, 1024);
++        retry.queue_blob(key, &[0x77; 8]).unwrap();
++        drop(queue.recv().unwrap());
++        let _ = fs::remove_dir_all(&blob_dir);
++
++        let entry_dir = scratch("closed-entry");
++        let form = [0x88; 16];
++        let hash = pipeline_form_hash(&form, &[]);
++        let (store, queue) = recording_store(&entry_dir, 1024);
++        drop(queue);
++        assert_eq!(store.queue_pipeline(&form, &[]), Err(QueueError::Closed));
++        assert!(!lock(&store.index).seen.contains(&hash));
++        assert_eq!(store.queue_budget.held(), 0);
++        drop(store);
++        let (retry, queue) = recording_store(&entry_dir, 1024);
++        retry.queue_pipeline(&form, &[]).unwrap();
++        assert!(lock(&retry.index).seen.contains(&hash));
++        drop(queue.recv().unwrap());
++        assert_eq!(retry.queue_budget.held(), 0);
++        let _ = fs::remove_dir_all(&entry_dir);
++    }
+ 
+     #[test]
+     fn the_replay_context_is_the_last_one() {
+         assert_eq!(CONTEXT, 0x00ff_ffff);
+     }
+ }
+-- 
+2.43.0

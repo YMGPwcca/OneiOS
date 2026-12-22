@@ -28,9 +28,17 @@ session() {{
     case "$p" in ""|*[!0-9]*) return 1 ;; esac
     if [ "{stopped}" = true ]; then
         log=$S/session/xnuhost.log
-        [ ! -d "/proc/$p" ] && [ ! -L "$log" ] && [ -f "$log" ] && [ "$log" -nt "$marker" ] || return 1
+        [ ! -L "$log" ] && [ -f "$log" ] && [ "$log" -nt "$marker" ] || return 1
         grep -qF "xnuhost I ikernel: cpus=" "$log" || return 1
         tail -n 16 "$log" | grep -qF "xnuhost $p ended:" || return 1
+        # Android may reuse the PID of a completed session before its logs are pulled.
+        # Still refuse a live or unreaped xnuhost, including one with an empty cmdline.
+        if [ -d "/proc/$p" ]; then
+            comm=$(cat "/proc/$p/comm") || {{ [ ! -d "/proc/$p" ] || return 1; }}
+            [ "$comm" != xnuhost ] || return 1
+            cmd=$(tr "\000" " " < "/proc/$p/cmdline") || {{ [ ! -d "/proc/$p" ] || return 1; }}
+            case "${{cmd%% *}}" in */xnuhost|xnuhost) return 1 ;; esac
+        fi
         echo "$p"
         return
     fi
@@ -303,7 +311,15 @@ mod tests {
         assert!(receive(changed.as_slice(), &scratch("changed").dir).is_err());
         let stopped = prepare(true);
         let log = root.join("session/xnuhost.log");
+        let comm = root.join("proc/42/comm");
         fs::write(&log, "xnuhost I ikernel: cpus=8\nxnuhost 42 ended: exit 4\n").unwrap();
+        fs::write(&comm, "xnuhost\n").unwrap();
+        assert_eq!(run(&stopped), b"CLOSED\n");
+        fs::write(&comm, "Signal Catcher\n").unwrap();
+        fs::write(&cmd, b"/system/bin/app_process64\0").unwrap();
+        assert_eq!(receive(run(&stopped).as_slice(), &scratch("reused").dir).unwrap(), (1, 10));
+        fs::write(&comm, "xnuhost\n").unwrap();
+        fs::write(&cmd, b"").unwrap();
         assert_eq!(run(&stopped), b"CLOSED\n");
         fs::rename(root.join("proc/42"), root.join("proc/gone")).unwrap();
         assert_eq!(run(&shell), b"CLOSED\n");
@@ -311,6 +327,7 @@ mod tests {
         fs::write(&log, "xnuhost I ikernel: cpus=8\nxnuhost 43 ended: exit 4\n").unwrap();
         assert_eq!(run(&stopped), b"CLOSED\n");
         fs::rename(root.join("proc/gone"), root.join("proc/42")).unwrap();
+        fs::write(&cmd, b"/bin/xnuhost\0--mode\0ikernel\0").unwrap();
         fs::rename(db.join("diagnostics"), db.join("elsewhere")).unwrap();
         symlink("elsewhere", db.join("diagnostics")).unwrap();
         assert!(run(&shell).is_empty());

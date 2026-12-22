@@ -318,7 +318,7 @@ static g_state: Global<State> = Global::new(State {
 /// Per-knote sync-wait futexes so NOTE_WL_SYNC_WAKE wakes only its own waiter instead of
 /// thundering-herding every thread sleeping on any workloop in the process.
 static g_wl_seq: [AtomicU32; kMaxKnotes] = [const { AtomicU32::new(0) }; kMaxKnotes];
-static g_lock: Lock = Lock::new();
+static g_lock: Lock = Lock::tracked();
 static g_timer_seq: AtomicU32 = AtomicU32::new(0);
 static g_busy_seq: AtomicU32 = AtomicU32::new(0);
 // Sticky across exec. A forked child has a different guest pid, so it starts parked.
@@ -406,9 +406,9 @@ struct KevHold {
 }
 
 impl KevHold {
-    fn new(batch: &mut KevWakeBatch) -> Self {
+    fn new(batch: &mut KevWakeBatch, site: u32) -> Self {
         let prev = g_kev_wakes.with(|c| c.get());
-        g_lock.lock();
+        g_lock.lock_at(site);
         let batch: *mut KevWakeBatch = batch;
         g_kev_wakes.with(|c| c.set(batch));
         Self { batch, prev }
@@ -428,7 +428,7 @@ impl Drop for KevHold {
 macro_rules! kev_hold {
     () => {
         let mut __kev_batch = KevWakeBatch::new();
-        let __kev_hold = KevHold::new(&mut __kev_batch);
+        let __kev_hold = KevHold::new(&mut __kev_batch, line!());
     };
 }
 
@@ -817,7 +817,7 @@ extern "C" fn epoll_main(_: *mut c_void) -> *mut c_void {
                 // The registration path takes the network lock before the kevent lock.
                 temp_unlock();
                 bsd_net::necp_route_event();
-                g_lock.lock();
+                g_lock.lock_at(line!());
                 continue;
             }
             let fd = e.u64 as u32 as c_int;
@@ -1469,7 +1469,7 @@ fn drop_knote(i: c_int) {
         let cookie = k.watch_token;
         temp_unlock();
         ipc::clear_ready_hook(name, cookie);
-        g_lock.lock();
+        g_lock.lock_at(line!());
     }
     let k = kn(i);
     if k.in_epoll {
@@ -1530,7 +1530,7 @@ fn retire_moved_watch(kq: c_int, c: &Kev, mut i: c_int) -> Result<c_int, c_int> 
         let cookie = kn(i).watch_token;
         temp_unlock();
         let current = ipc::ready_hook_key(c.ident as u32);
-        g_lock.lock();
+        g_lock.lock_at(line!());
         if kqp(kq).fd == CLOSED_KQ {
             break;
         }
@@ -1543,7 +1543,7 @@ fn retire_moved_watch(kq: c_int, c: &Kev, mut i: c_int) -> Result<c_int, c_int> 
                 let seq = g_busy_seq.load(Ordering::Acquire);
                 temp_unlock();
                 futex_call(g_busy_seq.as_ptr().cast(), FUTEX_WAIT_PRIVATE, seq as c_int, ptr::null());
-                g_lock.lock();
+                g_lock.lock_at(line!());
                 st().busy_waiters -= 1;
             } else {
                 drop_knote(i);
@@ -1605,7 +1605,7 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
                 let seq = g_busy_seq.load(Ordering::Acquire);
                 temp_unlock();
                 futex_call(g_busy_seq.as_ptr().cast(), FUTEX_WAIT_PRIVATE, seq as c_int, ptr::null());
-                g_lock.lock();
+                g_lock.lock_at(line!());
                 i = find(kq, c.ident, c.filter, c.udata, udata_specific);
             }
             st().busy_waiters -= 1;
@@ -1662,7 +1662,7 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
                 kn(i).busy = true;
                 temp_unlock();
                 let key = ipc::set_ready_hook(c.ident as u32, port_ready, cookie);
-                g_lock.lock();
+                g_lock.lock_at(line!());
                 kn(i).port_key = key; // busy: the slot is still this knote's
                 finish_busy(i);
                 if kqp(kq).fd == CLOSED_KQ {
@@ -1836,7 +1836,7 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
             let (cookie, key) = (k.watch_token, k.port_key);
             temp_unlock();
             let ready = ipc::peek_watched(name, key, &mut sz, None);
-            g_lock.lock();
+            g_lock.lock_at(line!());
             if !mach_watch_is_live(i, cookie) {
                 return 0;
             }
@@ -2010,7 +2010,7 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
                 ext1
             );
             if !ready {
-                g_lock.lock();
+                g_lock.lock_at(line!());
                 let k = kn(i);
                 k.active = k.activations != seen;
                 return false;
@@ -2032,7 +2032,7 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
                 if matches!(r, 0x10004002 | 0x10004003 | 0x10004009) {
                     // MACH_RCV_TIMED_OUT: another receiver took it. INVALID_NAME, PORT_DIED: the port it watched
                     // is gone. No event.
-                    g_lock.lock();
+                    g_lock.lock_at(line!());
                     let k = kn(i);
                     k.active = k.activations != seen;
                     return false;
@@ -2074,7 +2074,7 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
             }
             let mut s2 = 0u32;
             let more = ipc::peek_watched(name, key, &mut s2, None);
-            g_lock.lock();
+            g_lock.lock_at(line!());
             let k = kn(i);
             k.active = more || k.activations != seen;
         }
@@ -2607,7 +2607,7 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
                 let seq = g_wl_seq[i as usize].load(Ordering::Acquire);
                 temp_unlock();
                 futex_call(g_wl_seq[i as usize].as_ptr().cast(), FUTEX_WAIT_PRIVATE, seq as c_int, ptr::null());
-                g_lock.lock();
+                g_lock.lock_at(line!());
             }
             st().wl_waiters[i as usize] -= 1;
         }
@@ -2948,9 +2948,8 @@ pub fn fd_closed(fd: c_int) -> c_int {
 
 /// In a new process: no knotes, kqueues or helper threads.
 pub fn reset_after_fork() {
-    // SAFETY: `new (&g_lock) Lock()`: the fork's only thread re-initializes the lock word (an atomic, so interior
-    // mutability makes the write sound).
-    unsafe { ptr::write(&g_lock as *const Lock as *mut Lock, Lock::new()) };
+    // SAFETY: only the forked child thread can access this process-local lock.
+    unsafe { g_lock.reset_after_fork() };
     g_kev_wakes.with(|c| c.set(ptr::null_mut()));
     reset_queues();
     let s = st();

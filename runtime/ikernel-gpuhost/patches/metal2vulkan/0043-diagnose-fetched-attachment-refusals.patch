@@ -1,0 +1,174 @@
+From 2b3571d12bf4d7dc000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 21 Dec 2026 12:00:00 +0000
+Subject: [PATCH] Diagnose fetched attachment refusal predicates once
+
+Keep the draw refusal and all rendering decisions unchanged, but make the
+first FetchedAttachment refusal name the exact predicate that rejected it.
+The existing first-occurrence reporting can then distinguish pass form,
+target, shape, usage, subresource, descriptor, aliasing, plane-layout and
+element-allocation failures without logging every repeated draw.
+
+Add a focused test for the process-local one-shot gate.
+---
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 6f8e691..51fb45c 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -291,6 +291,46 @@ const STENCIL: u32 = 128;
+ const LOCATIONS: u32 = 256;
+ const ALL: u32 = 511;
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum FetchedAttachmentRefusal {
++    NeedsOwnInputsButPassDoesNotHaveThem,
++    MissingColorTarget,
++    UnsupportedTextureShape,
++    StandInTarget,
++    UnsupportedTwoPlaneTarget,
++    MissingAttachmentReadUsage,
++    ViewDoesNotStartAtRenderedSubresource,
++    MissingFetchedDescriptor,
++    SharedAttachmentImage,
++    AlphaPlaneNotLooped,
++    AlphaPlaneNotInFeedbackLayout,
++    NoFetchedElement,
++}
++
++fn first_fetched_attachment_refusal(seen: &std::sync::atomic::AtomicBool) -> bool {
++    !seen.swap(true, Relaxed)
++}
++
++fn diagnose_fetched_attachment_refusal(color: Option<u32>, cause: FetchedAttachmentRefusal) {
++    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    if first_fetched_attachment_refusal(&FIRST) {
++        eprintln!("metal2vulkan: fetched color attachment {color:?} refused: {cause:?}");
++    }
++}
++
++#[cfg(test)]
++mod fetched_attachment_refusal_diagnostic_tests {
++    use super::first_fetched_attachment_refusal;
++    use std::sync::atomic::AtomicBool;
++
++    #[test]
++    fn refusal_diagnostic_gate_opens_once() {
++        let seen = AtomicBool::new(false);
++        assert!(first_fetched_attachment_refusal(&seen));
++        assert!(!first_fetched_attachment_refusal(&seen));
++    }
++}
++
+ /// An image the pass moved whole to the feedback layout, which its second barrier moves home.
+ struct Moved {
+     /// Its textures' hazard id.
+@@ -4952,6 +4992,10 @@ impl RenderCommandEncoder {
+         // inputs form binds no set 3, its pipeline reading every attachment by the copy form.
+         let own_inputs = self.own_inputs();
+         if !own_inputs && draws.needs_own_inputs {
++            diagnose_fetched_attachment_refusal(
++                draws.fetched.first().copied(),
++                FetchedAttachmentRefusal::NeedsOwnInputsButPassDoesNotHaveThem,
++            );
+             return Err(Error::Unsupported(Gap::Draw {
+                 kind: DrawKind::FetchedAttachment,
+             }));
+@@ -5812,6 +5856,10 @@ impl RenderCommandEncoder {
+         let own_inputs = self.own_inputs()
+             || (self.can_upgrade_own_inputs && self.draw_needs_own_inputs(draws, true));
+         if !own_inputs && draws.needs_own_inputs {
++            diagnose_fetched_attachment_refusal(
++                draws.fetched.first().copied(),
++                FetchedAttachmentRefusal::NeedsOwnInputsButPassDoesNotHaveThem,
++            );
+             return Err(Error::Unsupported(Gap::Draw {
+                 kind: DrawKind::FetchedAttachment,
+             }));
+@@ -5994,17 +6042,18 @@ impl RenderCommandEncoder {
+         // (`Pass::planes`) shares its texture's hazard id and not the image the read reaches, its
+         // colour plane's.
+         for &color in &draws.fetched {
+-            let fetched = || {
++            let fetched = |cause| {
++                diagnose_fetched_attachment_refusal(Some(color), cause);
+                 Err(Error::Unsupported(Gap::Draw {
+                     kind: DrawKind::FetchedAttachment,
+                 }))
+             };
+             if !self.own_inputs() && draws.needs_own_inputs {
+-                return fetched();
++                return fetched(FetchedAttachmentRefusal::NeedsOwnInputsButPassDoesNotHaveThem);
+             }
+             let Some(target) = (self.pass.colors.get(color as usize)).and_then(Option::as_ref)
+             else {
+-                return fetched();
++                return fetched(FetchedAttachmentRefusal::MissingColorTarget);
+             };
+             // Without the loop, a colour the pass renders as its own input attachment, which the
+             // function reads through that input where its word says so, is read in place: where
+@@ -6051,18 +6100,30 @@ impl RenderCommandEncoder {
+                 }
+                 _ => false,
+             };
+-            let readable = shaped
+-                && target.stand_in.is_none()
+-                && (target.ycbcr.is_none() || target.texture.ycbcr_loop(texture))
+-                && texture.attachment_reads()
+-                && texture.base() == [a.level, a.layer]
+-                && target.texture.second_resource_id().index != 0
+-                && (self.pass.targets())
+-                    .filter(|t| t.texture.hazard_id() == hazard)
+-                    .count()
+-                    == 1 + planes;
+-            if !readable {
+-                return fetched();
++            if !shaped {
++                return fetched(FetchedAttachmentRefusal::UnsupportedTextureShape);
++            }
++            if target.stand_in.is_some() {
++                return fetched(FetchedAttachmentRefusal::StandInTarget);
++            }
++            if target.ycbcr.is_some() && !target.texture.ycbcr_loop(texture) {
++                return fetched(FetchedAttachmentRefusal::UnsupportedTwoPlaneTarget);
++            }
++            if !texture.attachment_reads() {
++                return fetched(FetchedAttachmentRefusal::MissingAttachmentReadUsage);
++            }
++            if texture.base() != [a.level, a.layer] {
++                return fetched(FetchedAttachmentRefusal::ViewDoesNotStartAtRenderedSubresource);
++            }
++            if target.texture.second_resource_id().index == 0 {
++                return fetched(FetchedAttachmentRefusal::MissingFetchedDescriptor);
++            }
++            if (self.pass.targets())
++                .filter(|t| t.texture.hazard_id() == hazard)
++                .count()
++                != 1 + planes
++            {
++                return fetched(FetchedAttachmentRefusal::SharedAttachmentImage);
+             }
+             // Its alpha plane, read through its set-2 element, which holds the plane at home in
+             // the feedback layout, the layout the pass renders it in: where the device's image
+@@ -6075,14 +6136,17 @@ impl RenderCommandEncoder {
+                         None => p.texture.hazard_id() == hazard,
+                     }
+                 });
+-                if !texture.looped() || plane.is_none_or(|p| p.layout != looped) {
+-                    return fetched();
++                if !texture.looped() {
++                    return fetched(FetchedAttachmentRefusal::AlphaPlaneNotLooped);
++                }
++                if plane.is_none_or(|p| p.layout != looped) {
++                    return fetched(FetchedAttachmentRefusal::AlphaPlaneNotInFeedbackLayout);
+                 }
+             }
+             // A two-plane target publishes the float backing in its second descriptor.
+             // The backing itself has no texture index.
+             if target.texture.ensure_fetched_element()?.is_none() {
+-                return fetched();
++                return fetched(FetchedAttachmentRefusal::NoFetchedElement);
+             }
+             if !texture.looped() {
+                 found.shadow_reads.push(ShadowRead {
+-- 
+2.47.1
