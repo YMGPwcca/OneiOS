@@ -1673,6 +1673,10 @@ int main() {}
                 "the destination in Metal's order",
             ),
             ("0011-test-xr10-blend-lane-routing.patch", "fn asymmetric_blend_checks_destination_and_store_independently"),
+            (
+                "0012-reject-stale-xr10-shader-cache.patch",
+                "fn fixed_xr10_lowering_rejects_previous_cached_artifacts",
+            ),
         ];
         assert_eq!(m2v.len(), expected.len());
         for (patch, (name, marker)) in m2v.iter().zip(expected) {

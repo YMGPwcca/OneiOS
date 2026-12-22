@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 22 Dec 2026 08:55:00 +0000
+Subject: [PATCH] Invalidate cached shaders after correcting XR10 channel order
+
+The OneiOS XR10 overlays change emitted SPIR-V for the same Metal
+pipeline descriptor. They did not bump the translator's semantics
+version. Normal disk caching can consequently reuse pre-fix shader
+artifacts even with optional pipeline replay turned off.
+
+Use a new semantics version so translated functions and pipelines
+are rebuilt when first needed. Leave the artifact layout, replay
+policy, and guest data unchanged.
+
+---
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2509;
++pub const SEMANTICS_VERSION: u32 = 2510;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/cache/tests.rs b/crates/metal2vulkan/src/cache/tests.rs
+--- a/crates/metal2vulkan/src/cache/tests.rs
++++ b/crates/metal2vulkan/src/cache/tests.rs
+@@ -903,6 +903,31 @@
+     assert_eq!(decode::<Vec<u8>>(&short), Err(Malformed));
+ }
+ 
++/// The local XR10 blend/fetch fix changes shader output under an unchanged
++/// descriptor. Reject an otherwise valid artifact from before that fix.
++#[test]
++fn fixed_xr10_lowering_rejects_previous_cached_artifacts() {
++    use super::envelope::open;
++
++    const PRE_XR10_FIX_SEMANTICS: u32 = 2509;
++    let dev = device("moltenvk-m3");
++    let key = [0x21; 32];
++    let profile = dev.profile_fingerprint();
++    for kind in [Kind::Function, Kind::RenderPipeline, Kind::RenderReflection] {
++        let fresh = seal(kind, &key, &profile, b"compiled content");
++        let opened = open(&fresh, kind, &dev).expect("the current cache must still load");
++        assert_eq!(opened.key, key);
++        assert_eq!(opened.body, b"compiled content");
++
++        let mut old = fresh;
++        old[12..16].copy_from_slice(&PRE_XR10_FIX_SEMANTICS.to_le_bytes());
++        let checksum_at = old.len() - 8;
++        let checksum = super::checksum::of(&old[..checksum_at]);
++        old[checksum_at..].copy_from_slice(&checksum.to_le_bytes());
++        assert!(matches!(open(&old, kind, &dev), Err(ArtifactError::Stale)));
++    }
++}
++
+ /// The frame layout is stable: a change fails here and needs an `ARTIFACT_FORMAT_VERSION` bump.
+ #[test]
+ fn the_frame_layout_is_pinned() {
