@@ -241,31 +241,21 @@ fi
     }
 
     let mut publish = format!(
-        r#"set -eu
-R='{root}'
-P='{remote}'
-B='/data/local/tmp/oneios/companion-repair-backup-{nonce:x}'
-mkdir -m 0700 "$B" || {{ echo '@@REFUSED backup path exists'; exit 3; }}
-rollback() {{
-  rc=$?
-  if [ "$rc" -ne 0 ]; then
-"#,
-        root = root,
-        remote = remote,
-        nonce = nonce,
+        "set -eu\nR='{root}'\nP='{remote}'\nB='/data/local/tmp/oneios/companion-repair-backup-{nonce:x}'\nmkdir -m 0700 \"$B\" || exit 3\n"
     );
-    for (idx, (name, old_hash, _, _)) in changes.iter().enumerate() {
+    publish.push_str(TRANSACTION_HELPERS);
+    publish.push_str("rollback() {\n  rc=$?; trap - EXIT; set +e; failed=0\n  if [ \"$rc\" -ne 0 ]; then\n");
+    for (idx, (name, old_hash, _, new_hash)) in changes.iter().enumerate() {
         publish.push_str(&format!(
-            "    rm -f \"$R/{SPRINGBOARD}/{name}.oneios-part\" \"$R/{SPRINGBOARD}/{name}.rollback\"\n    if [ -f \"$B/layout-{idx}\" ]; then cp -p --preserve=cx \"$B/layout-{idx}\" \"$R/{SPRINGBOARD}/{name}.rollback\" && mv -f \"$R/{SPRINGBOARD}/{name}.rollback\" \"$R/{SPRINGBOARD}/{name}\" || :; fi\n"
-        ));
-        let _ = old_hash;
-    }
-    for (idx, (daemon, name, _)) in caches.iter().enumerate() {
-        publish.push_str(&format!(
-            "    if [ -f \"$B/cache-{idx}\" ] && [ ! -e \"$R/{INTERNAL_DAEMON}/{daemon}/Library/Caches/{name}\" ]; then cp -p --preserve=cx \"$B/cache-{idx}\" \"$R/{INTERNAL_DAEMON}/{daemon}/Library/Caches/{name}\" || :; fi\n"
+            "    f=\"$R/{SPRINGBOARD}/{name}\"; if [ -n \"${{part_{idx}:-}}\" ]; then rm -f \"$part_{idx}\"; fi\n    if [ \"${{layout_{idx}:-0}}\" = 1 ]; then restore_file \"$B/layout-{idx}\" \"$f\" '{old_hash}' '{new_hash}' || failed=1; fi\n"
         ));
     }
-    publish.push_str("  fi\n}\ntrap rollback EXIT\n");
+    for (idx, (daemon, name, hash)) in caches.iter().enumerate() {
+        publish.push_str(&format!(
+            "    if [ \"${{cache_{idx}:-0}}\" = 1 ]; then restore_file \"$B/cache-{idx}\" \"$R/{INTERNAL_DAEMON}/{daemon}/Library/Caches/{name}\" '{hash}' absent || failed=1; fi\n"
+        ));
+    }
+    publish.push_str("  fi\n  if [ \"$failed\" -ne 0 ]; then echo \"@@ROLLBACK_FAILED backup=$B\" >&2; exit 4; fi\n  exit \"$rc\"\n}\ntrap rollback EXIT\n");
     for (name, hash) in &present {
         publish.push_str(&format!(
             "f=\"$R/{SPRINGBOARD}/{name}\"; [ -f \"$f\" ] && [ ! -L \"$f\" ] && [ \"$(sha256sum \"$f\" | cut -d' ' -f1)\" = '{hash}' ] || {{ echo '@@REFUSED {name} changed since inspection'; exit 3; }}\n"
@@ -278,21 +268,21 @@ rollback() {{
     }
     for (idx, (name, hash, _, _)) in changes.iter().enumerate() {
         publish.push_str(&format!(
-            "cp -p --preserve=cx \"$R/{SPRINGBOARD}/{name}\" \"$B/layout-{idx}\"\n[ \"$(sha256sum \"$B/layout-{idx}\" | cut -d' ' -f1)\" = '{hash}' ] || {{ echo '@@REFUSED backup verification failed'; exit 3; }}\n"
+            "backup_file \"$R/{SPRINGBOARD}/{name}\" \"$B/layout-{idx}\" '{hash}'\n"
         ));
     }
     for (idx, (daemon, name, hash)) in caches.iter().enumerate() {
         publish.push_str(&format!(
-            "cp -p --preserve=cx \"$R/{INTERNAL_DAEMON}/{daemon}/Library/Caches/{name}\" \"$B/cache-{idx}\"\n[ \"$(sha256sum \"$B/cache-{idx}\" | cut -d' ' -f1)\" = '{hash}' ] || {{ echo '@@REFUSED cache backup verification failed'; exit 3; }}\n"
+            "backup_file \"$R/{INTERNAL_DAEMON}/{daemon}/Library/Caches/{name}\" \"$B/cache-{idx}\" '{hash}'\n"
         ));
     }
-    for (idx, (name, _, _, new_hash)) in changes.iter().enumerate() {
+    for (idx, (name, old_hash, _, new_hash)) in changes.iter().enumerate() {
         publish.push_str(&format!(
-            "cp -p --preserve=cx \"$R/{SPRINGBOARD}/{name}\" \"$R/{SPRINGBOARD}/{name}.oneios-part\"\ncat \"$P/new-{idx}\" > \"$R/{SPRINGBOARD}/{name}.oneios-part\"\n[ \"$(sha256sum \"$R/{SPRINGBOARD}/{name}.oneios-part\" | cut -d' ' -f1)\" = '{new_hash}' ] || {{ echo '@@REFUSED staged layout verification failed'; exit 3; }}\nmv -f \"$R/{SPRINGBOARD}/{name}.oneios-part\" \"$R/{SPRINGBOARD}/{name}\"\n"
+            "f=\"$R/{SPRINGBOARD}/{name}\"; part_{idx}=$(mktemp \"$f.oneios.XXXXXX\"); t=\"$part_{idx}\"\ncp -p --preserve=cx \"$f\" \"$t\"\ncat \"$P/new-{idx}\" > \"$t\"\ncheck_file \"$t\" '{new_hash}' || exit 3\ncheck_file \"$f\" '{old_hash}' || {{ echo '@@REFUSED layout changed during staging'; exit 3; }}\nlayout_{idx}=1\nmv -f \"$t\" \"$f\"\n"
         ));
     }
-    for (daemon, name, _) in &caches {
-        publish.push_str(&format!("rm -f \"$R/{INTERNAL_DAEMON}/{daemon}/Library/Caches/{name}\"\n"));
+    for (idx, (daemon, name, hash)) in caches.iter().enumerate() {
+        publish.push_str(&format!("f=\"$R/{INTERNAL_DAEMON}/{daemon}/Library/Caches/{name}\"\ncheck_file \"$f\" '{hash}' || {{ echo '@@REFUSED cache changed during staging'; exit 3; }}\ncache_{idx}=1\nrm -f \"$f\"\n"));
     }
     publish.push_str("sync\ntrap - EXIT\n");
     if changes.is_empty() && caches.is_empty() {
@@ -310,4 +300,80 @@ rollback() {{
         println!("{line}");
     }
     Ok(())
+}
+
+const TRANSACTION_HELPERS: &str = r#"
+check_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ]
+}
+backup_file() {
+    cp -p --preserve=cx "$1" "$2.part" && check_file "$2.part" "$3" && mv "$2.part" "$2" ||
+        { echo "@@REFUSED backup failed: $2" >&2; return 3; }
+}
+restore_file() {
+    # Intent is armed before rename/unlink. If it never happened, leave the inode alone.
+    check_file "$2" "$3" && return 0
+    if [ "$4" = absent ]; then
+        [ ! -e "$2" ] && [ ! -L "$2" ] || return 1
+    else
+        check_file "$2" "$4" || return 1
+    fi
+    check_file "$1" "$3" || return 1
+    tmp=$(mktemp "$2.rollback.XXXXXX") || return 1
+    cp -p --preserve=cx "$1" "$tmp" && check_file "$tmp" "$3" && mv -f "$tmp" "$2" && return 0
+    rm -f "$tmp"; return 1
+}
+"#;
+
+#[cfg(all(test, target_os = "linux"))]
+mod rollback_tests {
+    use super::TRANSACTION_HELPERS;
+    use std::process::Command;
+
+    #[test]
+    fn restore_only_known_replacements_or_removed_caches() {
+        let script = format!("{TRANSACTION_HELPERS}{}", r#"
+set -eu
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+cd "$d"
+# Translate the Android toybox cp metadata flag for this Linux fixture.
+cp() { command cp "$1" --preserve=xattr "$3" "$4"; }
+hash() { sha256sum "$1" | cut -d' ' -f1; }
+printf original > live
+old=$(hash live)
+backup_file live backup "$old"
+printf replacement > live
+new=$(hash live)
+restore_file backup live "$old" "$new"
+check_file live "$old"
+printf concurrent > live
+other=$(hash live)
+if restore_file backup live "$old" "$new"; then exit 1; fi
+check_file live "$other"
+rm live
+restore_file backup live "$old" absent
+check_file live "$old"
+"#);
+        assert!(Command::new("sh").args(["-c", &script]).status().unwrap().success());
+    }
+
+    #[test]
+    fn partial_or_corrupt_backup_is_never_eligible() {
+        let script = format!("{TRANSACTION_HELPERS}{}", r#"
+set -eu
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+cd "$d"
+printf 'original' > live
+hash=$(sha256sum live | cut -d' ' -f1)
+cp() { printf 'partial' > "$4"; return "$injected_status"; }
+for injected_status in 1 0; do
+    if backup_file live backup "$hash"; then exit 1; fi
+    test ! -e backup && test -f backup.part
+    check_file live "$hash"
+done
+"#);
+        assert!(Command::new("sh").args(["-c", &script]).status().unwrap().success());
+    }
 }
