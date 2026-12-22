@@ -3346,15 +3346,18 @@ two caches before and after a boot. Disk usage shows persistence only. Check
 guest presentation events and KMS intervals independently. The
 [GPU child environment](booter.md) documents the opt-out.
 
-The pinned [iDroid pipeline recorder and replay](https://github.com/tiann/iDroid/pull/3139)
-is enabled for native iKernel. It records pipelines used on this phone and
-replays them after a GPU identity change, retrying an interrupted replay but
-not repeating a completed or explicitly stopped replay. A bounded writer queue
-limits pending journal data without blocking rendering. This
-does not precompile unseen pipelines, Android compute Vulkan pipelines or
-draw-time variants, and it does not address unrelated scheduling, GPU load
-or memory-pressure stalls. No S26 Ultra A/B has established the effect on
-Control Center, app transitions or sustained motion.
+The [iDroid pipeline recorder and replay](https://github.com/tiann/iDroid/pull/3139)
+is separate from both persistent caches and requires the opt-in native iKernel
+build (`ONEIOS_IKERNEL_PRECOMPILE=1` while building `xnuhost`). It records
+pipelines used on this phone and can replay a nonempty journal before the guest
+on each subsequent boot. A bounded writer queue limits pending journal data
+without blocking rendering. It does not replay animations or warm unseen
+pipelines, Android compute Vulkan pipelines or draw-time variants. A
+`done` marker is terminal progress, not proof of a full cache hit: check the
+entry count and made/skipped totals. Compare ON/OFF from matching journal and
+driver-cache snapshots; measure first-interaction frame time and boot time
+separately. No S26 Ultra A/B has established the effect on Control Center,
+app transitions or sustained motion.
 
 S24 Ultra, 24B156, motion-l (2026-12-15): the Turnip cache was absent
 before boot and occupied 5,325 KiB after returning to One UI. Reims had

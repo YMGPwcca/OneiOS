@@ -4,7 +4,7 @@
 [Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1).
 The GPU builder enables Linux configuration sites for Android, applies all 56 patches
 in [iDroid manifest order](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/patches/reims-vgpu/series),
-then the 30 numbered patches here, then the three
+then the 31 numbered patches here, then the three
 [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
 The gaps in the numbering keep earlier patch references stable.
 
@@ -70,7 +70,9 @@ is left untouched. Tests cover persistent-busy cancellation and normal
 busy-to-idle continuation. Patch [0037](0037-android-pace-poster-command-buffers.patch)
 paces wallpaper poster command buffers at 30 fps. Patch
 [0038](0038-android-adaptive-poster-pacing-replay-and-client-metrics.patch)
-adds adaptive poster pacing, boot replay and per-client metrics.
+adds adaptive poster pacing, boot replay and per-client metrics. Patch
+[0039](0039-keep-poster-pacing-off-service-and-clean-up-replay.patch) keeps paced jobs off the inline service path,
+cleans up on replay cancellation and does not retry entries removed during the first pass.
 
 Patch 0003 of the [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu) keeps one
 OneiOS choice on top of [iDroid #3422](https://github.com/tiann/iDroid/pull/3422). Upstream shows a

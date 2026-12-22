@@ -1,0 +1,203 @@
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 868fe7dfe..6d04ee031 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -5444,15 +5444,17 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         let lane = decoder.lane();
+         let expected = walk.to_lane;
+         let begun_whole = matches!(&begun, Ok(Ok(_)));
+-        let here = match &begun {
+-            Ok(Ok(_)) if !walk.made || !walk.awaited.is_empty() => false,
+-            Ok(Ok(b)) if b.ordered() => decoder.turn_is_next(),
+-            Ok(Ok(_)) => {
+-                (message.len() <= self.inline_walk_max.load(Ordering::Relaxed) || walk.alone)
+-                    && decoder.commits_at_once()
+-            }
+-            _ => false,
+-        };
++        // A paced poster must never hold the service thread through its slot wait.
++        let here = !lane.as_ref().is_some_and(|lane| lane.is_paced_poster())
++            && match &begun {
++                Ok(Ok(_)) if !walk.made || !walk.awaited.is_empty() => false,
++                Ok(Ok(b)) if b.ordered() => decoder.turn_is_next(),
++                Ok(Ok(_)) => {
++                    (message.len() <= self.inline_walk_max.load(Ordering::Relaxed) || walk.alone)
++                        && decoder.commits_at_once()
++                }
++                _ => false,
++            };
+         let control = Arc::clone(self);
+         let read_on_lane = walk.read_on_lane;
+         let awaited = walk.awaited;
+@@ -5468,11 +5470,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         };
+         let pace_lane = lane.clone();
+         let job = move || {
+-            // The poster queue is paced here rather than in the lane's service loop: short poster
+-            // buffers are walked inline on the service thread (`here`), which never enters the
+-            // lane's service loop. A compositor job notes UI activity first so the poster sees it.
++            // Record compositor activity on either dispatch path without sleeping here.
+             if let Some(lane) = &pace_lane {
+-                lane.pace_job();
++                lane.note_job_start();
+             }
+             // Its job's start on its lane, where the presents' late-show lines are on: the
+             // walk's, the wait for the pipelines it names among it (`present`).
+@@ -5766,12 +5766,12 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+     /// lowerings and the driver's cache.
+     fn precompile(weak: &Weak<Self>) {
+         const BATCH: usize = 32;
+-        // Two passes per boot: the first warms the driver's cache, the second verifies that every
+-        // kept pipeline is served from it (and retries any first-pass miss without another boot).
++        // Replay journaled pipelines twice; a successful create is not evidence of a cache hit.
+         const PASSES: usize = 2;
+         let entries = precompile::entries();
+         let per_pass = entries.len();
+-        let total = per_pass * PASSES;
++        let mut total = per_pass * PASSES;
++        let mut removed = vec![false; per_pass];
+         eprintln!("reims-vgpu: precompile: {per_pass} entries, {PASSES} passes");
+         let started = Instant::now();
+         let (mut done, mut made, mut skipped, mut last) = (0, 0, 0, Instant::now());
+@@ -5780,20 +5780,26 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         let base = u64::from(precompile::CONTEXT) << RGFX_CONTEXT_OBJ_ID_SHIFT;
+         let mut stopped = false;
+         precompile::progress("running", 0, total, 0);
+-        'passes: for pass in 0..PASSES {
+-            for kept in &entries {
++        for pass in 0..PASSES {
++            for (kept, removed) in entries.iter().zip(&mut removed) {
+                 if matches!(precompile::take_request(), Some(precompile::Request::Stop)) {
+                     stopped = true;
+-                    break 'passes;
++                    break;
++                }
++                if *removed {
++                    continue;
+                 }
+-                let Some(me) = weak.upgrade() else { return };
++                let Some(me) = weak.upgrade() else {
++                    stopped = true;
++                    break;
++                };
+                 if !wait_for_precompile_pool(
+                     || me.pool.busy(),
+                     precompile::stop_requested,
+                     std::thread::sleep,
+                 ) {
+                     stopped = true;
+-                    break 'passes;
++                    break;
+                 }
+                 // The marker is written and cleared inside the admitted entry: a host that is
+                 // quiescing for its exit waits for both, and one that refuses the entry writes none.
+@@ -5814,6 +5820,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                     Ok(Replayed::Unmade) | Err(_) => {
+                         skipped += 1;
+                         precompile::remove(&kept.hash);
++                        *removed = true;
++                        total -= PASSES - pass - 1;
+                     }
+                 }
+                 done += 1;
+@@ -5834,6 +5842,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 me.precompile_let_go();
+             }
+             libraries.clear();
++            if stopped {
++                break;
++            }
+             eprintln!(
+                 "reims-vgpu: precompile: pass {}/{PASSES} done at {done}/{total} in {:.1} s",
+                 pass + 1,
+diff --git a/crates/reims-vgpu/src/graphics/decode/lane.rs b/crates/reims-vgpu/src/graphics/decode/lane.rs
+index ee5ee84a9..0eee0fe80 100644
+--- a/crates/reims-vgpu/src/graphics/decode/lane.rs
++++ b/crates/reims-vgpu/src/graphics/decode/lane.rs
+@@ -640,42 +640,45 @@ impl Lane {
+         wait()
+     }
+ 
+-    /// Whether this is the compositor queue (BackBoard/SpringBoard), whose jobs tell the poster
+-    /// pacer that the UI is active.
+-    pub(crate) fn is_compositor(&self) -> bool {
+-        self.android_priority == QUEUE_COMPOSITOR
++    pub(crate) fn is_paced_poster(&self) -> bool {
++        self.poster_pace.is_some()
+     }
+ 
+-    /// Notes a compositor job and spaces a poster job by the current compositor activity. Called
+-    /// for every path that walks a command buffer (inline on the service thread or on a lane
+-    /// thread), so the poster queue is paced wherever its buffers go.
+-    pub(crate) fn pace_job(&self) {
+-        if self.is_compositor() {
++    pub(crate) fn note_job_start(&self) {
++        if self.android_priority == QUEUE_COMPOSITOR {
+             note_compositor_job();
+         }
+-        if let Some(pace) = &self.poster_pace {
+-            let now = Instant::now();
+-            let now_ns = monotonic_ns();
+-            let last = LAST_COMPOSITOR_NS.load(Ordering::Relaxed);
+-            let (wait, mode) = {
+-                let mut pacer = pace.lock();
+-                pacer.reserve(now, now_ns, last)
++    }
++
++    // Reserve under the FIFO dequeue lock, not in the job closure: workers can be scheduled
++    // in a different order after dequeue. Never sleep or write diagnostics with that lock held.
++    fn reserve_poster_slot(&self) -> Option<(Option<Instant>, Option<bool>)> {
++        let pace = self.poster_pace.as_ref()?;
++        let now = Instant::now();
++        let (wait, mode) = pace.lock().reserve(
++            now,
++            monotonic_ns(),
++            LAST_COMPOSITOR_NS.load(Ordering::Relaxed),
++        );
++        Some((wait.map(|delay| now + delay), mode))
++    }
++
++    fn wait_poster_slot(slot: Option<(Option<Instant>, Option<bool>)>) {
++        let Some((deadline, mode)) = slot else { return };
++        if let Some(active) = mode {
++            let gap = if active {
++                POSTER_ACTIVE_INTERVAL
++            } else {
++                POSTER_IDLE_INTERVAL
+             };
+-            if let Some(active) = mode {
+-                let gap = if active {
+-                    POSTER_ACTIVE_INTERVAL
+-                } else {
+-                    POSTER_IDLE_INTERVAL
+-                };
+-                eprintln!(
+-                    "reims-vgpu: poster pacing {} ({} ms)",
+-                    if active { "compositor-active" } else { "idle" },
+-                    gap.as_millis()
+-                );
+-            }
+-            if let Some(wait) = wait {
+-                std::thread::sleep(wait);
+-            }
++            eprintln!(
++                "reims-vgpu: poster pacing {} ({} ms)",
++                if active { "compositor-active" } else { "idle" },
++                gap.as_millis()
++            );
++        }
++        if let Some(deadline) = deadline {
++            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+         }
+     }
+ 
+@@ -712,7 +715,9 @@ impl Lane {
+                         idler.wake.notify_one();
+                     }
+                 }
++                let slot = self.reserve_poster_slot();
+                 drop(state);
++                Self::wait_poster_slot(slot);
+                 WALKING.set(lane);
+                 job();
+                 WALKING.set(0);

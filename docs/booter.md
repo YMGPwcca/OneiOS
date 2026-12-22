@@ -3509,17 +3509,20 @@ request for 1920x1080 during start, restart and lens switch. Telephoto
 and variable-rate preview keep the 4:3 HAL workaround. The capture
 wire protocol is unchanged. See [rear video](hardware.md#ikernel-rear-video-and-43-capture).
 
-The GPU child also defaults `REIMS_VGPU_PRECOMPILE` to
-`<session data>/gpu-precompile`, separate from the output caches. Reims records
-pipeline creates and library bytes from the guest on the phone, not in the
-runtime package. An existing journal is replayed in the background when the
-GPU build identity changes or the journal is first enabled. An interrupted
-replay is requested again on the next start; a completed or explicitly stopped
-replay is not repeated for the same identity. Empty journals do not request
-replay. An explicitly set `REIMS_VGPU_PRECOMPILE` is preserved; an empty value
-disables recording. On Android, the build fingerprint is read from the property
-service when it is absent from the build-property files. Identity-read failures
-leave the previous identity and replay request intact.
+Custom pipeline recording and replay is off in the normal build. It is compiled
+into the opt-in `xnuhost` variant with `ONEIOS_IKERNEL_PRECOMPILE=1`; setting a
+runtime directory alone cannot enable it on the normal binary. The opted-in GPU
+child defaults `REIMS_VGPU_PRECOMPILE` to `<session data>/gpu-precompile`, separate
+from the ordinary driver and pipeline caches. An explicit empty value disables
+recording and replay. Reims records previously used pipeline creates and library
+bytes on the phone; there is no pre-seeded journal in the runtime package.
+
+When the journal has entries and the build identity can be read, the host clears
+stale progress and requests replay on every boot of the opted-in variant. It
+waits before starting the guest for at most 120 seconds and continues on
+`done`, `stopped`, a progress error or timeout. An empty journal only records
+future usage. On Android the fingerprint can fall back to the property service.
+Identity-read failures leave recording enabled but do not schedule a new replay.
 
 Replay covers previously recorded creates, not unseen pipelines or render
 variants first selected during drawing. On Android it warms compute translations,
