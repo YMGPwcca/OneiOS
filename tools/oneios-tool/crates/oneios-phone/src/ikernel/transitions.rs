@@ -33,6 +33,9 @@ pub struct Options {
     /// Swipe up from the lock screen before beginning.
     #[arg(long)]
     pub(super) unlock: bool,
+    /// On Control Center capture failure, return the already validated device to One UI.
+    #[arg(long)]
+    pub(super) return_on_error: bool,
     /// Save the complete native session log.
     #[arg(long)]
     pub(super) save: Option<PathBuf>,
@@ -205,7 +208,7 @@ fn summarize(log: &str, actions: &[Gesture]) -> Result<()> {
 
 // Use the supervisor's existing sensor pass. A stale sample or a missing
 // channel must not turn into a zero temperature and authorize another cycle.
-fn check_sample(text: &str) -> Result<()> {
+fn check_sample(text: &str) -> Result<(u64, f64)> {
     let stamp = text
         .lines()
         .rev()
@@ -217,25 +220,60 @@ fn check_sample(text: &str) -> Result<()> {
         .find_map(|line| line.split_once("thermal: sample-ms ").map(|(_, s)| s))
         .context("missing thermal sample")?;
     let (ms, temps) = sample.split_once(" case ").context("missing sample time")?;
-    let age = stamp - ms.parse::<u64>()? as f64 / 1000.;
+    let ms = ms.parse::<u64>()?;
+    let age = stamp - ms as f64 / 1000.;
     ensure!((-0.01..=12.).contains(&age), "stale thermal reading ({age:.1} s)");
     let (skin, soc) = temps.split_once(" soc ").context("missing thermal channels")?;
     let temp = |v: &str| -> Result<f64> { Ok(v.strip_suffix(" C").context("missing temperature")?.parse()?) };
-    ensure!(temp(skin)? < 42. && temp(soc)? < 95., "thermal stop at {temps}");
-    Ok(())
+    let (skin, soc) = (temp(skin)?, temp(soc)?);
+    ensure!(skin.is_finite() && soc.is_finite() && skin < 42. && soc < 95., "thermal stop at {temps}");
+    Ok((ms, age.max(0.)))
 }
 
-fn check_cycle(adb: &Adb) -> Result<()> {
+#[derive(Default)]
+struct ThermalFreshness(Option<(u64, Instant, f64)>);
+
+impl ThermalFreshness {
+    fn observe(&mut self, text: &str, now: Instant) -> Result<()> {
+        let (sample_ms, age) = check_sample(text)?;
+        if let Some((previous_ms, first_seen, first_age)) = self.0 {
+            ensure!(sample_ms >= previous_ms, "thermal sample time regressed");
+            if sample_ms == previous_ms {
+                let held_age = first_age + now.saturating_duration_since(first_seen).as_secs_f64();
+                ensure!(held_age.max(age) <= 12., "thermal sample stopped updating");
+                return Ok(());
+            }
+        }
+        self.0 = Some((sample_ms, now, age));
+        Ok(())
+    }
+}
+
+fn check_cycle(adb: &Adb, freshness: &mut ThermalFreshness) -> Result<()> {
     let text = adb.root_ok(
         &format!("tail -c 262144 {BENCH_LOG} | grep -E 'thermal: sample-ms |the scanout: KMS us ' | tail -n 32\n"),
         "checking thermal headroom",
     )?;
-    check_sample(&text)
+    freshness.observe(&text, Instant::now())
 }
 
 pub(super) fn run(adb: &Adb, opts: Options) -> Result<()> {
     let actions = gestures(&opts)?;
+    let recover = opts.return_on_error;
+    ensure!(!recover || matches!(opts.scenario, Scenario::ControlCenter), "--return-on-error requires control-center");
     ensure!(adb.session_open()?, "a running native session is required");
+    // The dispatcher has already checked the device model and pinned its serial. Never reconnect
+    // via the generic return command, which could pick a different attached phone.
+    let result = run_open(adb, opts, actions);
+    if recover && result.is_err() {
+        if let Err(error) = crate::phone::do_return(adb, "control-center capture failed", 180) {
+            eprintln!("Control Center cleanup failed: {error:#}");
+        }
+    }
+    result
+}
+
+fn run_open(adb: &Adb, opts: Options, actions: Vec<Gesture>) -> Result<()> {
     let position = format!("stat -c \"%i %s\" {BENCH_LOG}");
     let probe=adb.root_ok(&format!(r#"set -e
 grep -q 'ikernel: scanout: first flip committed' {BENCH_LOG}
@@ -256,7 +294,8 @@ exit 1
         adb.root_ok(&format!("{position} && date -u +%Y-%m-%dT%H:%M:%S.%NZ\n"), "reading transition log boundary")?;
     let (header, utc) = start.trim().split_once('\n').context("missing phone time")?;
     let boundary = log_position(header)?;
-    check_cycle(adb)?;
+    let mut freshness = ThermalFreshness::default();
+    check_cycle(adb, &mut freshness)?;
     println!("capture begins {utc}");
     let remote=format!("su -c 'p=$(cat /data/local/tmp/oneios/session/xnuhost.pid) || exit 1; exec 3>{dev} || exit 2; printf ready; while IFS= read -r f; do [ -d /proc/$p ] || exit 3; print -nu3 \"$f\" || exit 4; done'");
     let mut child = adb
@@ -282,7 +321,7 @@ exit 1
             sent += 1;
             if sent % 2 == 0 && sent < actions.len() {
                 pace(t + Duration::from_micros(WINDOW));
-                if let Err(e) = check_cycle(adb) {
+                if let Err(e) = check_cycle(adb, &mut freshness) {
                     stopped = Some(e);
                     break;
                 }
@@ -326,11 +365,23 @@ mod tests {
     fn reject_hot_or_unavailable_channels() {
         let sample="[123.001] xnuhost I thermal: sample-ms 123000 case 39.1 C soc 75.0 C\n[127.992] xnuhost I gpu-host: the scanout: KMS us 127991000";
         assert!(check_sample(sample).is_ok());
-        for (old, new) in [("39.1", "42.0"), ("75.0", "95.0"), ("75.0 C", "-"), ("127.992", "141.0")] {
+        for (old, new) in [("39.1", "42.0"), ("75.0", "95.0"), ("75.0 C", "-"), ("127.992", "141.0"), ("39.1", "-inf")] {
             assert!(check_sample(&sample.replace(old, new)).is_err());
         }
         assert!(check_sample("").is_err());
     }
+    #[test]
+    fn frozen_log_does_not_keep_a_thermal_sample_fresh() {
+        let text = "[123.001] thermal: sample-ms 123000 case 30 C soc 60 C\n[127.000] the scanout: KMS us 127000000";
+        let start = Instant::now();
+        let mut freshness = ThermalFreshness::default();
+        assert!(freshness.observe(text, start).is_ok());
+        assert!(freshness.observe(text, start + Duration::from_secs(8)).is_ok());
+        assert!(freshness.observe(text, start + Duration::from_secs(9)).is_err());
+        let fresh = text.replace("123000", "127000").replace("123.001", "127.001");
+        assert!(freshness.observe(&fresh, start + Duration::from_secs(10)).is_ok());
+    }
+
     #[test]
     fn parse_multiple_icons() {
         use clap::Parser;
@@ -362,6 +413,7 @@ mod tests {
             cycles: 3,
             period_ms: 850,
             unlock: false,
+            return_on_error: false,
             save: None,
         };
         let a = gestures(&opts).unwrap();

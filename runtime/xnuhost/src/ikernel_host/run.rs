@@ -13,7 +13,7 @@
 //! 6. The end, always: every descendant killed and reaped, the panel given back, the exit code (supervisor.rs).
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -248,41 +248,27 @@ fn configured_precompile_dir(env: &mut Vec<String>, data: &str, enabled: bool) -
     Some(path)
 }
 
-fn valid_pipeline_key(key: &str) -> bool {
-    key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn has_valid_hot_list(directory: &Path) -> io::Result<bool> {
-    let path = directory.join("hot.list");
-    let metadata = match fs::symlink_metadata(&path) {
+// This only checks eligibility; the worker parses and validates each key under the deadline.
+fn has_hot_list(directory: &Path) -> io::Result<bool> {
+    let metadata = match fs::symlink_metadata(directory.join("hot.list")) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    if !metadata.file_type().is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "precompile hot.list is not a file"));
+    if !metadata.file_type().is_file() || metadata.len() > GPU_HOT_LIST_MAX_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid precompile hot.list"));
     }
-    let contents = fs::read_to_string(path)?;
-    let mut keys = contents.lines();
-    let Some(first) = keys.next() else { return Ok(false) };
-    if !valid_pipeline_key(first) {
-        return Ok(false);
-    }
-    let entries = directory.join("entries");
-    for key in std::iter::once(first).chain(keys) {
-        if !valid_pipeline_key(key) {
-            return Ok(false);
-        }
-        let entry = entries.join(key);
-        match fs::symlink_metadata(entry) {
-            Ok(metadata) if metadata.file_type().is_file() => {}
-            _ => return Ok(false),
-        }
-    }
-    Ok(true)
+    Ok(metadata.len() >= 64)
+}
+
+fn clear_gpu_warmup_request(env: &mut Vec<String>) {
+    env.retain(|entry| {
+        !entry.split_once('=').is_some_and(|(name, _)| matches!(name, GPU_WARMUP_ID_ENV | GPU_WARMUP_DEADLINE_ENV))
+    });
 }
 
 fn configure_gpu_precompile(env: &mut Vec<String>, data: &str) -> Option<PathBuf> {
+    clear_gpu_warmup_request(env);
     let Some(directory) = configured_precompile_dir(env, data, GPU_PRECOMPILE_BUILD) else {
         logi!("ikernel: custom GPU pipeline warmup disabled");
         return None;
@@ -290,7 +276,7 @@ fn configure_gpu_precompile(env: &mut Vec<String>, data: &str) -> Option<PathBuf
     if !directory.is_absolute() {
         return None;
     }
-    match has_valid_hot_list(&directory) {
+    match has_hot_list(&directory) {
         Ok(true) => {
             logi!("ikernel: selective GPU pipeline warmup enabled ({})", directory.display());
             Some(directory)
@@ -305,7 +291,9 @@ fn configure_gpu_precompile(env: &mut Vec<String>, data: &str) -> Option<PathBuf
 
 const GPU_WARMUP_ID_ENV: &str = "REIMS_VGPU_WARMUP_ID";
 const GPU_WARMUP_DEADLINE_ENV: &str = "REIMS_VGPU_WARMUP_DEADLINE_NS";
-const GPU_WARMUP_BUDGET_NS: u64 = 1_000_000_000;
+const NS_PER_SECOND: u64 = 1_000_000_000;
+const GPU_WARMUP_BUDGET_NS: u64 = NS_PER_SECOND;
+const GPU_HOT_LIST_MAX_BYTES: u64 = 4096 * 66;
 const GPU_WARMUP_ID_ATTEMPTS: u64 = 16;
 static GPU_WARMUP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -320,7 +308,7 @@ fn monotonic_ns() -> io::Result<u64> {
     let nanoseconds = u64::try_from(time.tv_nsec)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative monotonic clock"))?;
     seconds
-        .checked_mul(GPU_WARMUP_BUDGET_NS)
+        .checked_mul(NS_PER_SECOND)
         .and_then(|ns| ns.checked_add(nanoseconds))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "monotonic clock overflow"))
 }
@@ -361,18 +349,22 @@ fn warmup_request(
     mut clock: impl FnMut() -> io::Result<u64>,
 ) -> io::Result<(String, u64)> {
     let timestamp = clock()?;
+    let deadline = timestamp
+        .checked_add(GPU_WARMUP_BUDGET_NS)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "warmup deadline overflow"))?;
+    let expired = || io::Error::new(io::ErrorKind::TimedOut, "warmup deadline reached");
+    if clock()? >= deadline {
+        return Err(expired());
+    }
     let sequence = GPU_WARMUP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (id, marker_path) = reserve_warmup_id(directory, std::process::id(), timestamp, sequence)?;
-    let deadline = match clock().and_then(|now| {
-        now.checked_add(GPU_WARMUP_BUDGET_NS)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "warmup deadline overflow"))
-    }) {
-        Ok(deadline) => deadline,
-        Err(error) => {
+    match clock() {
+        Ok(now) if now < deadline => {}
+        result => {
             let _ = fs::remove_file(marker_path);
-            return Err(error);
+            return Err(result.err().unwrap_or_else(expired));
         }
-    };
+    }
     set_env_var(env, GPU_WARMUP_ID_ENV, &id);
     set_env_var(env, GPU_WARMUP_DEADLINE_ENV, &deadline.to_string());
     Ok((id, deadline))
@@ -380,9 +372,13 @@ fn warmup_request(
 
 fn read_warmup_status(directory: &Path, id: &str) -> io::Result<Option<&'static str>> {
     let path = directory.join(format!("progress.{id}"));
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() => {
-            let contents = fs::read_to_string(directory.join(format!("progress.{id}")))?;
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_file() && metadata.len() <= 256 => {
+            let mut contents = String::new();
+            fs::File::open(path)?.take(257).read_to_string(&mut contents)?;
+            if contents.len() > 256 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized warmup progress"));
+            }
             let mut fields = contents.split_whitespace();
             let Some(status_id) = fields.next() else { return Ok(None) };
             let Some(state) = fields.next() else { return Ok(None) };
@@ -437,7 +433,19 @@ fn wait_for_gpu_warmup_with(
                 return false;
             }
         }
-        if let Err(error) = wait_event(deadline_ns - now) {
+        // Reading progress can take time; never pass a stale relative timeout to ppoll.
+        let remaining_ns = match clock() {
+            Ok(now) if now < deadline_ns => deadline_ns - now,
+            Ok(_) => {
+                loge!("ikernel: GPU pipeline warmup partial (request {id}); deadline reached, continuing boot");
+                return false;
+            }
+            Err(error) => {
+                loge!("ikernel: GPU pipeline warmup partial (request {id}); clock unavailable ({}), continuing boot", error.kind());
+                return false;
+            }
+        };
+        if let Err(error) = wait_event(remaining_ns) {
             loge!(
                 "ikernel: GPU pipeline warmup partial (request {id}); watcher unavailable ({}), continuing boot",
                 error.kind()
@@ -480,8 +488,8 @@ fn wait_for_gpu_warmup(directory: &Path, id: &str, deadline_ns: u64) -> bool {
 
     let result = wait_for_gpu_warmup_with(directory, id, deadline_ns, monotonic_ns, |remaining_ns| {
         let timeout = libc::timespec {
-            tv_sec: (remaining_ns / GPU_WARMUP_BUDGET_NS) as libc::time_t,
-            tv_nsec: (remaining_ns % GPU_WARMUP_BUDGET_NS) as libc::c_long,
+            tv_sec: (remaining_ns / NS_PER_SECOND) as libc::time_t,
+            tv_nsec: (remaining_ns % NS_PER_SECOND) as libc::c_long,
         };
         let mut descriptor = libc::pollfd { fd: watcher, events: libc::POLLIN, revents: 0 };
         // SAFETY: one valid pollfd and a live relative timeout.
@@ -1032,6 +1040,7 @@ fn run_children(
         if gpu_driver.is_some() {
             gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
         }
+        let mut warmup_started = GPU_PRECOMPILE_BUILD.then(monotonic_ns);
         let precompile_wait = configure_gpu_precompile(&mut gpu_env, &config.data);
         queue_display_env(&mut gpu_env, s);
         if bridge.is_s24_ultra()
@@ -1046,7 +1055,7 @@ fn run_children(
         // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).
         let gpu_policy = policy.cfs_only();
         let warmup_request = precompile_wait.as_ref().and_then(|directory| {
-            warmup_request(&mut gpu_env, directory, monotonic_ns)
+            warmup_request(&mut gpu_env, directory, || warmup_started.take().unwrap_or_else(monotonic_ns))
                 .map_err(|error| {
                     loge!("ikernel: GPU pipeline warmup request unavailable ({}); continuing boot", error.kind());
                     error
@@ -1444,21 +1453,47 @@ mod tests {
     }
 
     #[test]
-    fn gpu_warmup_requires_a_nonempty_valid_hot_list_of_existing_entries() {
+    fn gpu_warmup_launcher_does_not_reject_a_list_with_missing_entries() {
         let root = std::env::temp_dir().join(format!("oneios-gpu-warmup-list-{}", std::process::id()));
-        let directory = root.join("gpu-precompile");
-        let entries = directory.join("entries");
-        fs::create_dir_all(&entries).unwrap();
-        let key = "a".repeat(64);
-        fs::write(entries.join(&key), b"pipeline").unwrap();
-        assert!(!has_valid_hot_list(&directory).unwrap());
-        fs::write(directory.join("hot.list"), format!("{key}\n{key}\n")).unwrap();
-        assert!(has_valid_hot_list(&directory).unwrap());
-        fs::write(directory.join("hot.list"), format!("{}\n", "A".repeat(64))).unwrap();
-        assert!(!has_valid_hot_list(&directory).unwrap());
-        fs::write(directory.join("hot.list"), format!("{}\n", "b".repeat(64))).unwrap();
-        assert!(!has_valid_hot_list(&directory).unwrap());
+        fs::create_dir_all(&root).unwrap();
+        assert!(!has_hot_list(&root).unwrap());
+        fs::write(root.join("hot.list"), format!("{}\n", "a".repeat(64))).unwrap();
+        assert!(has_hot_list(&root).unwrap());
+        fs::write(root.join("hot.list"), vec![b'a'; GPU_HOT_LIST_MAX_BYTES as usize + 1]).unwrap();
+        assert!(has_hot_list(&root).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gpu_warmup_strips_inherited_requests_without_touching_cache_settings() {
+        let mut env = vec![
+            "REIMS_VGPU_WARMUP_ID=123".to_owned(),
+            "REIMS_VGPU_WARMUP_DEADLINE_NS=9999999999999".to_owned(),
+            "REIMS_VGPU_PRECOMPILE=/journal".to_owned(),
+        ];
+        clear_gpu_warmup_request(&mut env);
+        assert_eq!(env, ["REIMS_VGPU_PRECOMPILE=/journal"]);
+    }
+
+    #[test]
+    fn gpu_warmup_progress_read_does_not_extend_the_deadline() {
+        let root = std::env::temp_dir().join(format!("oneios-gpu-warmup-progress-clock-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let mut times = [1, 9, 10].into_iter();
+        let mut polls = 0;
+        assert!(!wait_for_gpu_warmup_with(
+            &root,
+            "123",
+            10,
+            || Ok(times.next().unwrap()),
+            |remaining| {
+                polls += 1;
+                assert_eq!(remaining, 1);
+                Ok(())
+            }
+        ));
+        assert_eq!(polls, 1);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -4239,6 +4239,7 @@ mod tests {
                 cycles: 1,
                 period_ms: 850,
                 unlock: false,
+                return_on_error: true,
                 save: None,
             };
             let log = std::env::var_os("FAKE_ADB_LOG").unwrap();
@@ -4252,6 +4253,8 @@ mod tests {
                     "transition pre-gesture probe was not reached for {model}: {result:?}; calls: {calls}"
                 );
                 assert!(!calls.contains("exec 3>"), "a gesture injector started for {model}");
+                assert_eq!(calls.matches("/session/return.request").count(), 1, "{calls}");
+                assert!(format!("{:#}", result.unwrap_err()).contains("checking thermal headroom"));
                 fs::remove_file(&log).unwrap();
             }
 
@@ -4262,8 +4265,13 @@ mod tests {
                 assert!(calls.contains("getprop ro.product.model"));
                 assert!(!calls.contains("event*"), "{model} reached transition probing");
                 assert!(!calls.contains("exec 3>"), "{model} reached gesture injection");
+                assert!(!calls.contains("return.request"), "refused model reached return");
                 fs::remove_file(&log).unwrap();
             }
+            assert!(main(None, Command::Transitions(options())).is_err());
+            std::env::set_var("ONEIOS_ADB_DENY", "fake-serial");
+            assert!(main(Some("fake-serial"), Command::Transitions(options())).is_err());
+            assert!(!std::path::Path::new(&log).exists(), "an unnamed or denied device reached ADB");
             return;
         }
 
@@ -4286,6 +4294,8 @@ case "$*" in
     case "$script" in
       *"ikernel: scanout: first flip committed"*) printf '/dev/input/event4\n';;
       *"tail -c 262144"*) exit 1;;
+      *"return.log 2>/dev/null || echo 0"*) printf '0\n';;
+      *"session/return.request"*) exit 1;;
       *"stat -c"*) printf '42 100\n2026-12-23T00:00:00.000000000Z\n';;
       *"xnuhost.pid"*) printf 'open\n';;
       *) exit 1;;

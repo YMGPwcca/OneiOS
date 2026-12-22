@@ -5047,6 +5047,10 @@ measurement windows at an 850 ms start interval by default
 increasing the count. Stop if the wrong view appears.
 The injector waits for the phone to open the touch device before timing the first gesture.
 The tool checks before each pair and stops at 42 °C case or 95 °C SoC.
+It also stops if thermal samples stop updating. For Control Center,
+`--return-on-error` (used by `scripts/phone/control-center.sh`) requests
+One UI on the already validated device if capture fails. It does not
+request return for a rejected device or on success.
 Use `--period-ms 2000` separately to allow slow animations to settle.
 Check `transition-evidence` for interrupted and completed Control Center animations.
 

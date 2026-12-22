@@ -21,17 +21,8 @@ if [ "${1:-}" = --serial ]; then
   serial_args=--serial
 fi
 
+# Let the validated Rust runner recover using the exact same device handle.
 if [ "$serial_args" = --serial ]; then
-  "$tool" phone --serial "$serial" ikernel transitions control-center "$@"
-else
-  "$tool" phone ikernel transitions control-center "$@"
+  exec "$tool" phone --serial "$serial" ikernel transitions control-center --return-on-error "$@"
 fi
-runner_status=$?
-[ "$runner_status" -eq 0 ] && exit 0
-
-if [ "$serial_args" = --serial ]; then
-  "$tool" phone --serial "$serial" return
-else
-  "$tool" phone return
-fi
-exit "$runner_status"
+exec "$tool" phone ikernel transitions control-center --return-on-error "$@"

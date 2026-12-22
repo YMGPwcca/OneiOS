@@ -80,7 +80,9 @@ request-scoped pass over the lower-case keys in `hot.list`, in listed order and 
 stops admitting driver calls at `REIMS_VGPU_WARMUP_DEADLINE_NS` (absolute `CLOCK_MONOTONIC`
 nanoseconds), while an in-flight call may finish and report an overrun. No request or list means
 no replay. The terminal ACK only releases the boot wait; after it, the worker logs
-`pipeline-warmup request=… key=… result=… overrun_ns=…` for each loaded entry. For an A/B run,
+`pipeline-warmup request=… key=… result=… overrun_ns=…` for each requested key
+in a validated list, including keys whose entries were missing or unavailable. A partial replay
+reports requested and loaded counts separately. For an A/B run,
 verify that each required key says `made` and check `overrun_ns`; an ACK alone does not prove
 any pipeline was made. Opt-in `REIMS_VGPU_PIPELINE_TRACE` writes monotonic `pipeline-trace` lines only for
 singleton pipeline waits causally matched from object ID to journal key; `cache_scope=journal_file`

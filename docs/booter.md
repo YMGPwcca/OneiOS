@@ -3524,12 +3524,13 @@ Selective replay requires `hot.list` in the precompile directory: one lowercase
 64-digit pipeline key per line in priority order. The list must be derived from
 observed first-use waits, not made up from a journal. No list, an empty list or
 an invalid list schedules no replay; there is no fallback to replaying the whole
-journal. Duplicate keys are admitted only once. Recording can still collect
-future creates without a hot list.
+journal. Duplicate keys are admitted only once. A missing, corrupt or quarantined
+entry does not prevent other keys from replaying, but the result is partial.
+Recording can still collect future creates without a hot list.
 
 The launcher reserves request-scoped progress before spawning the GPU host and
-passes one absolute `CLOCK_MONOTONIC` deadline one second after spawn preparation.
-GPU-host startup consumes that budget. The launcher waits only for this request's
+passes one absolute `CLOCK_MONOTONIC` deadline, one second from before the hot-list
+eligibility check. GPU-host startup consumes that budget. The launcher waits only for this request's
 `done` or `partial` status, and continues at the deadline even without an ACK.
 The worker stops admitting new entries at that same deadline; a driver call
 already admitted finishes safely, and an overrun and partial result are logged.
