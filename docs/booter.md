@@ -3528,10 +3528,11 @@ unchanged. Keep the directory outside any source-control checkout.
    keys are from the intended workload and match usable entries in the journal.
    Write the selected lowercase keys, one per line, to `hot.list` in that
    directory while the GPU host is stopped. No list is shipped.
-3. On the next session, the GPU host attempts those keys once in order. The
-   launcher's one-second monotonic budget includes GPU-host startup. On any
-   error or expiry, boot continues; an admitted driver call can complete after
-   that deadline. Missing keys do not trigger a full-journal fallback.
+3. On the next session, the GPU host attempts those keys once in order. It
+   verifies and replays each selected entry before reading the next one. The
+   launcher's one-second monotonic budget includes GPU-host startup; boot
+   continues even if a file read or driver call already in progress finishes
+   later. Missing keys do not trigger a full-journal fallback.
 
 Request-specific progress releases the boot wait. Check each
 `pipeline-warmup` result and `overrun_ns` to establish what actually ran;
