@@ -303,6 +303,32 @@ fn swap_pacing_env(env: &mut Vec<String>, settings: &Settings) {
     }
 }
 
+// This is a native iOS GPU-child default only. host_match can select the Ultra row from
+// SM8850/canoe alone, and the user can force a host profile; neither proves the physical model.
+fn poster_pacing_env(
+    env: &mut Vec<String>,
+    android: bool,
+    guest_os: GuestOs,
+    host: Option<&onebridges::hw::HostDevice>,
+    physical: impl FnOnce() -> Option<onebridges::hw::HostFacts>,
+) {
+    const KEY: &str = "REIMS_VGPU_POSTER_PACING=";
+    if !android || guest_os != GuestOs::Ios || env.iter().any(|entry| entry.starts_with(KEY)) {
+        return;
+    }
+    let Some(host) = host.filter(|host| host.name == "galaxy-s26-ultra") else { return };
+    let Some(facts) = physical() else { return };
+    let model = host
+        .models
+        .iter()
+        .any(|prefix| facts.model.get(..prefix.len()).is_some_and(|part| part.eq_ignore_ascii_case(prefix)));
+    let board = host.devices.iter().any(|device| device.eq_ignore_ascii_case(&facts.device));
+    let soc = if facts.soc_model.is_empty() { &facts.machine } else { &facts.soc_model };
+    if model && board && (soc.is_empty() || host.socs.iter().any(|known| known.eq_ignore_ascii_case(soc))) {
+        env.push(format!("{KEY}1"));
+    }
+}
+
 /// The GPU host's half of `queued-present`: the window's copy runs behind its writers on the GPU's queue instead of
 /// waiting for them to finish. An inherited value stays.
 fn queue_display_env(env: &mut Vec<String>, settings: &Settings) {
@@ -740,6 +766,9 @@ fn run_children(
             gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
         }
         queue_display_env(&mut gpu_env, s);
+        poster_pacing_env(&mut gpu_env, cfg!(target_os = "android"), guest_os, config.host.map(|host| host.0), || {
+            host_read("", "").ok()
+        });
         if bridge.is_s24_ultra()
             && gpu_driver.is_some()
             && s.scanout_ubwc
@@ -1150,6 +1179,62 @@ mod tests {
         s.set("ikernel-features", "queued-present,-queued-present,-port-limit").unwrap();
         assert_eq!(ask(&s, &[]), ["IKERNEL_QUEUE_DISPLAY=0"]);
         assert!(!s.feature_on("port-limit") && s.feature_on("export-remap"));
+    }
+
+    #[test]
+    fn poster_pacing_defaults_only_on_the_physical_s26_ultra_native_ios_gpu_host() {
+        use onebridges::hw::{host_find, HostFacts};
+
+        fn vars(
+            android: bool,
+            guest: GuestOs,
+            profile: &str,
+            model: &str,
+            board: &str,
+            soc: &str,
+            given: Option<&str>,
+        ) -> Vec<String> {
+            let mut env: Vec<_> = given.into_iter().map(|v| format!("REIMS_VGPU_POSTER_PACING={v}")).collect();
+            poster_pacing_env(&mut env, android, guest, host_find(profile), || {
+                Some(HostFacts {
+                    model: model.into(),
+                    device: board.into(),
+                    soc_model: soc.into(),
+                    ..Default::default()
+                })
+            });
+            env
+        }
+
+        let ios = GuestOs::Ios;
+        let ultra = "galaxy-s26-ultra";
+        let on = ["REIMS_VGPU_POSTER_PACING=1"];
+        for model in ["SM-S948B", "SM-S948U1"] {
+            assert_eq!(vars(true, ios, ultra, model, "m3q", "SM8850", None), on);
+        }
+        for (profile, model, board, soc) in [
+            (ultra, "SM-S942U1", "m1q", "SM8850"), // forced Ultra profile on the base S26
+            (ultra, "", "", "SM8850"),             // SoC-only Ultra table fallback
+            (ultra, "", "m3q", "SM8850"),
+            (ultra, "SM-S948B", "m1q", "SM8850"), // mismatched board
+            (ultra, "SM-S948B", "m3q", "SM8750"), // conflicting SoC
+            ("galaxy-s26", "SM-S948B", "m3q", "SM8850"),
+            ("unknown", "SM-S948B", "m3q", "SM8850"),
+        ] {
+            assert!(vars(true, ios, profile, model, board, soc, None).is_empty());
+        }
+        assert!(vars(false, ios, ultra, "SM-S948B", "m3q", "SM8850", None).is_empty());
+        assert!(vars(true, GuestOs::MacOs, ultra, "SM-S948B", "m3q", "SM8850", None).is_empty());
+        for explicit in ["0", "1", "", "invalid"] {
+            assert_eq!(
+                vars(true, ios, ultra, "SM-S948B", "m3q", "SM8850", Some(explicit)),
+                [format!("REIMS_VGPU_POSTER_PACING={explicit}")]
+            );
+        }
+        assert_eq!(vars(true, ios, "galaxy-s26", "SM-S942U1", "m1q", "SM8850", Some("1")), on);
+        let mut missing = Vec::new();
+        poster_pacing_env(&mut missing, true, ios, host_find(ultra), || None);
+        assert!(missing.is_empty());
     }
 
     #[test]
