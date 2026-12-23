@@ -112,16 +112,15 @@ fn monotonic_ns() -> io::Result<u64> {
 
 fn warmup_request_id(pid: u32, monotonic_ns: u64, sequence: u64) -> io::Result<String> {
     if sequence > 9_999_999_999 {
-        return Err(io::Error::new(io::ErrorKind::Other, "warmup request ID space exhausted"));
+        return Err(io::Error::other("warmup request ID space exhausted"));
     }
     Ok(format!("{pid:010}{monotonic_ns:020}{sequence:010}"))
 }
 
 fn reserve_warmup_id(directory: &Path, pid: u32, timestamp: u64, first_sequence: u64) -> io::Result<(String, PathBuf)> {
     for offset in 0..GPU_WARMUP_ID_ATTEMPTS {
-        let sequence = first_sequence
-            .checked_add(offset)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "warmup request ID space exhausted"))?;
+        let sequence =
+            first_sequence.checked_add(offset).ok_or_else(|| io::Error::other("warmup request ID space exhausted"))?;
         let id = warmup_request_id(pid, timestamp, sequence)?;
         let path = directory.join(format!("progress.{id}"));
         match OpenOptions::new().write(true).create_new(true).open(&path) {
