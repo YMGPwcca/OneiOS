@@ -88,6 +88,15 @@ any pipeline was made. Opt-in `REIMS_VGPU_PIPELINE_TRACE` writes monotonic `pipe
 singleton pipeline waits causally matched from object ID to journal key; `cache_scope=journal_file`
 does not claim driver-cache state (`driver_cache=unknown`).
 
+Patch [0041](0041-android-validate-warmup-and-report-driver-deferrals.patch)
+checks each bounded library blob against the journal key before giving it to the
+platform. A keyed wait is measured only when the lane actually enters the pending
+pipeline's wait, excluding lane bookkeeping. Replay does not start a new finish
+after the deadline. `deferred_driver` means Vulkan creation was deliberately
+deferred (Android compute or render pressure); `deadline_before_finish` means
+the handle was compiled but the separate finish missed admission. Neither counts
+as `made`. Even `made` is not proof of a driver cache hit or a warm draw variant.
+
 Patch 0003 of the [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu) keeps one
 OneiOS choice on top of [iDroid #3422](https://github.com/tiann/iDroid/pull/3422). Upstream shows a
 present once its writers are submitted to the GPU on every device. On Android, OneiOS does so

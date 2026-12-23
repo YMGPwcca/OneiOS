@@ -3532,10 +3532,10 @@ The launcher reserves request-scoped progress before spawning the GPU host and
 passes one absolute `CLOCK_MONOTONIC` deadline, one second from before the hot-list
 eligibility check. GPU-host startup consumes that budget. The launcher waits only for this request's
 `done` or `partial` status, and continues at the deadline even without an ACK.
-The worker stops admitting new entries at that same deadline; a driver call
-already admitted finishes safely, and an overrun and partial result are logged.
-Other progress markers and unrun journal entries are not consumed. No remaining
-warmup continues in the background.
+The worker stops admitting new entries and driver finishes at the same deadline.
+Already admitted driver work can complete afterwards; an overrun and partial result
+are logged. A deliberately deferred finish logs `deferred_driver`, not `made`.
+Other progress markers and unrun journal entries are not consumed.
 
 Set `REIMS_VGPU_PIPELINE_TRACE=1` in the supervisor environment for opt-in
 pipeline tracing. Trace records identify the journal key and context and report
@@ -3545,8 +3545,10 @@ wait is reported only when its dependency can be tied to that key. The existing
 `guest ready: first frame` log is the guest-ready marker. A frame or scanout ID
 is reported only when an actual causal ID is available; timestamps alone do not
 establish a relationship. Trace is off by default and adds no render-path I/O
-when disabled. `oneios-tool warmup-select LOG --max-keys 32` emits a priority
-list from observed nonzero waits; redirect it to a local `hot.list` after reviewing
+when disabled. `oneios-tool warmup-select LOG --window START_NS:END_NS --max-keys 32`
+ranks nonzero waits contained in the specified CLOCK_MONOTONIC interval (nanoseconds).
+Repeat `--window` for additional gesture intervals; without it boot waits also compete for slots.
+The command prints one key per line; redirect it to a local `hot.list` after reviewing
 the trace. An empty trace emits no keys. No production hot list is shipped.
 
 Replay covers only selected recorded creates, not unseen pipelines or render
