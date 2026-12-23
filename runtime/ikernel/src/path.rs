@@ -305,13 +305,27 @@ pub fn resolve(
     resolve_impl(guest, follow_last, host_out, guest_out, base, None)
 }
 
+/// Like `resolve`, and also returns the final component's `lstat` metadata in `st_out` when the
+/// walk obtained it for a non-symlink, avoiding a redundant `stat`/`lstat` syscall in `do_stat`.
+pub fn resolve_stat(
+    guest: &CStr,
+    follow_last: bool,
+    host_out: &mut [u8; kMax],
+    guest_out: Option<&mut [u8; kMax]>,
+    base: Option<&CStr>,
+    st_out: &mut Option<libc::stat>,
+) -> c_int {
+    *st_out = None;
+    resolve_impl(guest, follow_last, host_out, guest_out, base, Some(st_out))
+}
+
 fn resolve_impl(
     guest: &CStr,
     follow_last: bool,
     host_out: &mut [u8; kMax],
     guest_out: Option<&mut [u8; kMax]>,
     base: Option<&CStr>,
-    stat: Option<&mut Option<libc::stat>>,
+    mut stat: Option<&mut Option<libc::stat>>,
 ) -> c_int {
     // pending: the rest of the path still to walk; out: the resolved guest prefix.
     let mut pending = [0u8; kMax];
@@ -328,7 +342,9 @@ fn resolve_impl(
     }
     pending[..plen].copy_from_slice(g);
     pending[plen] = 0;
-    if DIRECT_LOOKUP.load(Ordering::Relaxed) && direct_lookup(&pending[..plen], follow_last, host_out, stat) {
+    if DIRECT_LOOKUP.load(Ordering::Relaxed)
+        && direct_lookup(&pending[..plen], follow_last, host_out, stat.as_deref_mut())
+    {
         if let Some(resolved) = guest_out {
             resolved[..=plen].copy_from_slice(&pending[..=plen]);
         }
@@ -421,10 +437,67 @@ fn resolve_impl(
         if last && !follow_last {
             break;
         }
+        // Other guest tasks run in separate host processes and can replace system paths.
+        // Reuse metadata for this walk only, never a previous call's directory/link result.
         if !to_host(&out[..olen], &mut tmp) {
             return darwin::ENAMETOOLONG_;
         }
-        if lstat_mode(&tmp) != Some(libc::S_IFLNK) {
+        // SAFETY: tmp is NUL-terminated (a to_host result); st is a local.
+        let mut st: libc::stat = unsafe { core::mem::zeroed() };
+        if unsafe { libc::lstat(tmp.as_ptr().cast(), &mut st) } != 0 {
+            // Once an intermediate component fails lstat with ENOENT, none of its descendants
+            // can exist or be symlinks. Append remaining components directly unless "." or ".."
+            // appears later, preserving traversal/ENOTDIR/ENOENT semantics (iDroid #4378).
+            if !last && errno() == libc::ENOENT {
+                let mut rp = pos;
+                let mut has_dot = false;
+                while pending[rp] != 0 {
+                    while pending[rp] == b'/' {
+                        rp += 1;
+                    }
+                    if pending[rp] == 0 {
+                        break;
+                    }
+                    let mut re = rp;
+                    while pending[re] != 0 && pending[re] != b'/' {
+                        re += 1;
+                    }
+                    let rn = re - rp;
+                    if (rn == 1 && pending[rp] == b'.') || (rn == 2 && pending[rp] == b'.' && pending[rp + 1] == b'.') {
+                        has_dot = true;
+                        break;
+                    }
+                    rp = re;
+                }
+                if !has_dot {
+                    while pending[pos] != 0 {
+                        while pending[pos] == b'/' {
+                            pos += 1;
+                        }
+                        if pending[pos] == 0 {
+                            break;
+                        }
+                        let mut re = pos;
+                        while pending[re] != 0 && pending[re] != b'/' {
+                            re += 1;
+                        }
+                        if !append(&mut out, &mut olen, &pending[pos..re]) {
+                            return darwin::ENAMETOOLONG_;
+                        }
+                        pos = re;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype != libc::S_IFLNK {
+            if last && follow_last {
+                if let Some(st_out) = stat.as_deref_mut() {
+                    *st_out = Some(st);
+                }
+            }
             continue;
         }
         if nofollow {
@@ -435,11 +508,11 @@ fn resolve_impl(
             return darwin::ELOOP_;
         }
         // SAFETY: tmp is NUL-terminated; readlink writes at most link.len() - 1 bytes.
-        let ln = unsafe { libc::readlink(tmp.as_ptr().cast(), link.as_mut_ptr().cast(), link.len() - 1) };
-        if ln <= 0 {
+        let raw_ln = unsafe { libc::readlink(tmp.as_ptr().cast(), link.as_mut_ptr().cast(), link.len() - 1) };
+        if raw_ln <= 0 {
             continue;
         }
-        let ln = ln as usize;
+        let ln = raw_ln as usize;
         link[ln] = 0;
         // New pending = link target + rest of the old pending.
         let rest = cstrlen(&pending[pos..]);
@@ -468,6 +541,9 @@ fn resolve_impl(
     }
     // Device nodes are the host's (null, zero, random, urandom, tty, ...).
     if out.starts_with(b"/dev/") && olen < kMax {
+        if let Some(st_out) = stat.as_deref_mut() {
+            *st_out = None;
+        }
         host_out[..=olen].copy_from_slice(&out[..=olen]);
         return 0;
     }
@@ -693,6 +769,61 @@ mod tests {
         let e = resolve(&CString::new(guest).unwrap(), follow, &mut h, Some(&mut g), None);
         let rel = cbuf(&h).to_str().unwrap().strip_prefix(root.to_str().unwrap()).unwrap_or("?").to_string();
         (e, rel, cbuf(&g).to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn resolve_stat_observes_cross_process_replacement_and_preserves_missing_path_semantics() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = test_root();
+        let usr_lib = root.join("usr/lib");
+        std::fs::create_dir_all(&usr_lib).unwrap();
+        std::fs::write(usr_lib.join("target_a"), b"hello").unwrap();
+        std::fs::write(usr_lib.join("target_b"), b"world!").unwrap();
+        let link_path = usr_lib.join("sys_cache_link");
+        let _ = std::fs::remove_file(&link_path);
+        symlink("target_a", &link_path).unwrap();
+
+        let mut hp = [0u8; kMax];
+        let mut st = None;
+        assert_eq!(resolve_stat(c"/usr/lib/sys_cache_link", true, &mut hp, None, None, &mut st), 0);
+        assert!(cbuf(&hp).to_str().unwrap().ends_with("/usr/lib/target_a"));
+        assert_eq!(st.unwrap().st_size, 5);
+
+        // /.nofollow/ must still return ELOOP even after a prior successful lookup.
+        assert_eq!(resolve(c"/.nofollow/usr/lib/sys_cache_link", true, &mut hp, None, None), darwin::ELOOP_);
+        assert_eq!(resolve(c"/.nofollow/usr/lib/sys_cache_link", false, &mut hp, None, None), 0);
+
+        // Replace the symlink from a different task. A process-local invalidation in
+        // that task cannot tell this caller to discard a cached spelling.
+        let next_link = usr_lib.join("sys_cache_link_next");
+        symlink("target_b", &next_link).unwrap();
+        let src = CString::new(next_link.as_os_str().as_bytes()).unwrap();
+        let dst = CString::new(link_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the child only calls async-signal-safe rename and _exit.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            unsafe { libc::_exit(i32::from(libc::rename(src.as_ptr(), dst.as_ptr()) != 0)) };
+        }
+        let mut status = 0;
+        // SAFETY: child is our own child and status is writable.
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        assert_eq!(resolve_stat(c"/usr/lib/sys_cache_link", true, &mut hp, None, None, &mut st), 0);
+        assert!(cbuf(&hp).to_str().unwrap().ends_with("/usr/lib/target_b"));
+        assert_eq!(st.unwrap().st_size, 6);
+
+        // ENOENT short-circuit preserves deep missing paths and still rejects trailing .. on missing parents.
+        let mut gp = [0u8; kMax];
+        assert_eq!(resolve(c"/private/var/no_such_dir/a/b/c/d", true, &mut hp, Some(&mut gp), None), 0);
+        assert_eq!(cbuf(&gp), c"/private/var/no_such_dir/a/b/c/d");
+        assert_eq!(resolve(c"/private/var/no_such_dir/a/../b", true, &mut hp, None, None), darwin::ENOENT_);
+        // /dev/ returns None for pre-stat so host /dev/* is stat'd directly.
+        assert_eq!(resolve_stat(c"/dev/null", true, &mut hp, None, None, &mut st), 0);
+        assert_eq!(cbuf(&hp), c"/dev/null");
+        assert!(st.is_none());
+
+        let _ = std::fs::remove_file(&link_path);
     }
 
     #[test]

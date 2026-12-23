@@ -322,10 +322,7 @@ pub(crate) fn note_ui_activity() {
     if now.saturating_sub(prev) < 250 {
         return;
     }
-    if LAST_UI_ACTIVITY_MS
-        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
-    {
+    if LAST_UI_ACTIVITY_MS.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());

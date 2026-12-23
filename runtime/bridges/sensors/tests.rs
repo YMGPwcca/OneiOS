@@ -208,6 +208,7 @@ fn hub() -> Hub {
         found: Found::default(),
         sensors: Mutex::new(Vec::new()),
         hz: 50,
+        target_hz: AtomicU32::new(0),
         coalesce_motion: false,
         batch_us: None,
         timeout: Options::default().timeout,
@@ -617,6 +618,39 @@ fn physical_sensor_config_is_not_a_sample() {
     h.take(Kind::Accel, ACC, None, &packet, &mut Motion::default(), &Listeners::default(), &mut None, true, None);
     assert_eq!(h.counts.samples[0].load(Relaxed), 0);
     assert_eq!(f32::from_bits(h.counts.physical_rate[0].load(Relaxed) as u32), 225.0);
+
+    // SSC can deliver this configuration on any model, even with explicit motion-coalesce=0.
+    // Overdelivery must not switch the uncoalesced listener into delayed cadence mode.
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let d2 = Arc::clone(&delivered);
+    let listeners = Listeners {
+        motion: Some(Arc::new(move |m| {
+            d2.lock().unwrap().push(*m);
+            true
+        })),
+        ..Listeners::default()
+    };
+    let mut cadence = None;
+    let mut m = Motion::default();
+    h.take(Kind::Accel, ACC, None, &packet, &mut m, &listeners, &mut cadence, true, None);
+    assert!(cadence.is_none(), "physical ODR must not override motion-coalesce=0");
+    h.take(Kind::Accel, ACC, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut cadence, true, None);
+    assert!(!delivered.lock().unwrap().is_empty(), "the legacy listener receives the accelerometer burst immediately");
+    assert_eq!(h.counts.coalesced.load(Relaxed), 0);
+
+    // The opt-in worker has a cadence from startup. A high ODR still batches its reports.
+    delivered.lock().unwrap().clear();
+    let mut cadence = Some(MotionCadence::new(h.effective_hz()));
+    h.take(Kind::Accel, ACC, None, &packet, &mut m, &listeners, &mut cadence, true, None);
+    h.take(Kind::Accel, ACC, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut cadence, true, None);
+    assert!(delivered.lock().unwrap().is_empty(), "opt-in samples are coalesced until cadence attempt");
+    assert_eq!(h.counts.coalesced.load(Relaxed), 1);
+
+    // Dynamic set_motion_hz updates effective_hz and cadence period cleanly for high-rate subscribers.
+    h.set_motion_hz(100);
+    assert_eq!(h.effective_hz(), 100);
+    cadence.as_mut().unwrap().set_hz(100);
+    assert_eq!(cadence.as_ref().unwrap().period, Duration::from_millis(10));
 }
 
 #[test]

@@ -149,6 +149,10 @@ pub fn spawn(argv: &[String], env: &[String], policy: &Policy) -> io::Result<Chi
     let (read, write) = pipe()?;
     let (w, parent) = (write.as_raw_fd(), std::process::id() as libc::pid_t);
     let policy = *policy;
+    // Never overwrite the scheduling ceiling inherited from Android. A forked thread carrying a
+    // matching numeric uclamp.max cannot later be distinguished from a thread capped by external policy.
+    // The takeover monitor owns the reversible boot CPU-frequency ceiling; thermal_link only restores
+    // per-thread ceilings it actually wrote.
     let cpu_mask = prepare_all_cpus_mask();
     // SAFETY: fork; the child makes only async-signal-safe calls until execve or _exit.
     let pid = unsafe { libc::fork() };

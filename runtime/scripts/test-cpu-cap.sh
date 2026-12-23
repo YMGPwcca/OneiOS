@@ -403,15 +403,27 @@ pick_clocks ikernel 'host-info: device=galaxy-s26-ultra takeover=yes clocks-top=
 contains 'CPU clock ceiling: clocks-top=oneui'
 contains 'S26_SOC_POLICY=0'
 pick_clocks ikernel 'host-info: device=galaxy-s25-ultra takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S938B)' SM-S938B ||
-    fail 'S25 iKernel host-info failed'
+    fail 'S25 Ultra iKernel clocks-top=oneui host-info failed'
+contains 'CPU clock ceiling: clocks-top=oneui'
+contains 'S26_SOC_POLICY=0'
+pick_clocks ikernel 'host-info: device=galaxy-s25 takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S931B)' SM-S931B ||
+    fail 'S25 iKernel clocks-top=oneui host-info failed'
+contains 'CPU clock ceiling: clocks-top=oneui'
+contains 'S26_SOC_POLICY=0'
+pick_clocks ikernel 'host-info: device=galaxy-s24-ultra takeover=yes takeover-display=drm (matched by ro.product.model=SM-S928B)' SM-S928B ||
+    fail 'S24 Ultra iKernel clocks-top=hardware host-info failed'
 contains 'CPU clock ceiling: clocks-top=hardware'
+contains 'S26_SOC_POLICY=0'
+pick_clocks ikernel 'host-info: device=galaxy-s24-ultra takeover=yes clocks-top=oneui takeover-display=drm (matched by ro.product.model=SM-S928B)' SM-S928B ||
+    fail 'S24 Ultra iKernel explicit clocks-top=oneui host-info failed'
+contains 'CPU clock ceiling: clocks-top=oneui'
 contains 'S26_SOC_POLICY=0'
 pick_clocks hosted 'host-info: device=galaxy-s26-ultra takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S948B)' SM-S948B ||
     fail 'hosted S26 host-info failed'
 contains 'CPU clock ceiling: clocks-top=oneui'
 contains 'S26_SOC_POLICY=0'
 cleanup
-echo 'S26 thermal test: pass (clock policy is scoped to SM-S948B iKernel)'
+echo 'S26 thermal test: pass (clocks-top=oneui respected under iKernel; S26_SOC_POLICY scoped to SM-S948B iKernel)'
 
 add_gpu_nodes() {
     mkdir -p "$FIXTURE/sys/kernel/gpu" "$FIXTURE/sys/class/kgsl/kgsl-3d0"
@@ -529,11 +541,14 @@ new_fixture 350 300
 mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
 add_soc_zones 27 30000
 printf '1\n' > "$stage/control/base/s26-soc-policy"
+# The S26 junction policy must win even if a generic boot-pace marker is also present.
+printf '1\n' > "$stage/control/base/ikernel-boot-pace"
 add_gpu_nodes
 : > "$FIXTURE/thermal-next"
 run_cap || fail 'S26 sensor-ready loop exited unsuccessfully'
 contains 'S26_SOC_READY: 27 sensors, 30000 mC'
 contains "level 1 (65 % of each policy's top; stricter cap from soc"
+case "$OUTPUT" in *"boot pace: capping"*) fail 'generic 62% boot pace ran on top of the S26 policy' ;; esac
 equals_file "$stage/control/cpu-cap.soc-ready" 1
 equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1950000
 [ ! -e "$stage/session/return.request" ] || fail 'cool S26 sensors requested return'
@@ -758,16 +773,19 @@ done
 clocks_field() { # <node> <2=old|3=new>
     awk -v n="$1" -v c="$2" '$1 == n { print $c; exit }' "$stage/control/base/clocks"
 }
-ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_CLOCKS_TOP=hardware S26_SOC_POLICY=0 "$TEST_SH" "$SWITCH" --clocks-save \
+printf '1\n' > "$stage/control/base/s26-soc-policy"
+ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_ENGINE=ikernel ONEIOS_TEST_CLOCKS_TOP=hardware S26_SOC_POLICY=0 "$TEST_SH" "$SWITCH" --clocks-save \
     > "$FIXTURE/clocks-save-hw.log" 2>&1 || fail 'S26 clocks_save (hardware) failed'
 [ ! -e "$stage/control/base/s26-soc-policy" ] || fail 'non-S26 clocks_save wrote the S26 policy marker'
+equals_file "$stage/control/base/ikernel-boot-pace" 1
 [ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 3)" = 3000000 ] ||
     fail 'non-S26 clocks_save changed policy0 top'
 [ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 3)" = 3200000 ] ||
     fail 'non-S26 clocks_save changed policy6 top'
-ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_CLOCKS_TOP=hardware S26_SOC_POLICY=1 "$TEST_SH" "$SWITCH" --clocks-save \
+ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_ENGINE=ikernel ONEIOS_TEST_CLOCKS_TOP=oneui S26_SOC_POLICY=1 "$TEST_SH" "$SWITCH" --clocks-save \
     > "$FIXTURE/clocks-save-s26.log" 2>&1 || fail 'S26 clocks_save (S26) failed'
 equals_file "$stage/control/base/s26-soc-policy" 1
+[ ! -e "$stage/control/base/ikernel-boot-pace" ] || fail 'S26 clocks_save kept the generic boot-pace marker'
 [ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 3)" = 3000000 ] ||
     fail 'S26 clocks_save did not keep the hardware policy0 top 3000000'
 [ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 3)" = 3200000 ] ||
@@ -1199,3 +1217,29 @@ fi
 contains 'PREFLIGHT REFUSED: no iOS image set is staged'
 cleanup
 echo 'macOS ikernel preflight test: pass (standalone macOS root skips hosted image/, validates gpuhost + --check-root; iOS preflight unchanged)'
+
+# 27. iKernel boot CPU pace caps policies to 62% during the initial boot window, then lifts back to 100%,
+#     and battery safeguard (60% at 55 C + return) still overrides it immediately.
+new_fixture 300 280
+printf '1\n' > "$stage/control/base/ikernel-boot-pace"
+printf '300 280\n300 280\n300 280\n' > "$FIXTURE/thermal-next"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_BOOT_CPU_CAP_SECS=4 "$TEST_SH" "$SWITCH" --cpu-cap 2>&1) ||
+    fail 'ikernel boot CPU pace run failed'
+contains 'boot pace: capping CPU policies to 62 % of top for first 4 s'
+contains 'policy0=1860000'
+contains 'boot pace: lifted after 4 s (case and battery limits still apply)'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+equals_file "$stage/control/cpu-cap.level" 0
+cleanup
+
+new_fixture 300 550
+printf '1\n' > "$stage/control/base/ikernel-boot-pace"
+printf '300 550\n' > "$FIXTURE/thermal-next"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_BOOT_CPU_CAP_SECS=2 "$TEST_SH" "$SWITCH" --cpu-cap 2>&1) ||
+    fail 'battery safeguard under ikernel boot pace failed'
+contains 'battery level 3: a return to One UI is asked'
+contains 'boot pace: lifted after 2 s (case and battery limits still apply)'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1800000
+[ -s "$stage/session/return.request" ] || fail 'battery safeguard did not request return under boot pace'
+cleanup
+echo 'ikernel boot CPU pace test: pass (62% during boot, lifts to 100% after boot, battery 55 C safeguard overrides)'

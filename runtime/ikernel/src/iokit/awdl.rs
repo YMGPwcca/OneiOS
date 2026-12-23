@@ -126,9 +126,7 @@ impl Ring {
             return Err(kIOReturnNoMemory);
         }
         // SAFETY: vm::allocate reserved this guest range. The memfd covers both view offsets and sizes.
-        let result =
-            unsafe { libc::mmap(addr as *mut c_void, size, prot, libc::MAP_SHARED | libc::MAP_FIXED, fd, offset as _) };
-        if result == libc::MAP_FAILED {
+        if !unsafe { vm::map_device_fixed(addr, size, prot, libc::MAP_SHARED, fd, offset as _) } {
             vm::release(addr, size as u64);
             return Err(kIOReturnNoMemory);
         }
@@ -472,6 +470,41 @@ mod tests {
         assert!(ring.post(46, &[]));
         assert_eq!(unsafe { addr.cast::<u32>().read() }, EVENT_MAGIC);
         assert_eq!(unsafe { libc::munmap(addr, RING_BYTES) }, 0);
+    }
+
+    #[test]
+    fn device_map_and_retirement_refresh_a_warm_guest_region_snapshot() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let ring = Ring::new().unwrap();
+        let addr = vm::kAllocHint;
+        // Own the first guest allocation before Ring::map uses MAP_FIXED. A hint, not a
+        // fixed mapping: never replace a mapping belonging to the host test process.
+        let reserved = unsafe {
+            libc::mmap(addr as *mut c_void, RING_BYTES, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+        };
+        assert_eq!(reserved as u64, addr);
+        let covering = || {
+            crate::memobj::host_region_fast(addr, vm::kGuestLo, vm::kGuestHi)
+                .filter(|&(lo, hi, ..)| lo <= addr && addr < hi)
+        };
+        // Use the real guest bounds (custom ranges deliberately bypass the snapshot).
+        // More than the first two queries ensures the ioctl fast path can't mask stale data.
+        for _ in 0..4 {
+            assert!(covering().is_none());
+        }
+        assert_eq!(ring.map(0, RING_BYTES), Ok(addr));
+        for _ in 0..4 {
+            assert_eq!(covering(), Some((addr, addr + RING_BYTES as u64, 0, libc::PROT_READ, true)));
+        }
+        // Same range replacement the GPU uses when retiring a region block.
+        assert!(unsafe {
+            vm::map_device_fixed(addr, RING_BYTES, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+        });
+        assert!(covering().is_none());
+        // SAFETY: exact range reserved by this isolated test.
+        assert_eq!(unsafe { libc::munmap(reserved, RING_BYTES) }, 0);
     }
 
     #[test]

@@ -620,11 +620,7 @@ fn wait_for_precompile_replay(directory: &Path, timeout: Duration) -> bool {
     loop {
         match read_precompile_state(directory) {
             Ok(Some(state)) if matches!(state.as_str(), "done" | "stopped") => {
-                logi!(
-                    "ikernel: GPU pipeline replay {} after {:.1} s",
-                    state,
-                    started.elapsed().as_secs_f64()
-                );
+                logi!("ikernel: GPU pipeline replay {} after {:.1} s", state, started.elapsed().as_secs_f64());
                 return true;
             }
             Ok(Some(state)) if last_log.elapsed() >= Duration::from_secs(2) => {
@@ -818,6 +814,8 @@ fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
     (config.sensors != crate::config::Sensors::Off).then(|| onebridges::sensors::Options {
         hz: config.sensors_hz,
         light_index: config.sensors_light.map(|index| index as usize),
+        // IDSR demand and physical sensor rate selection are independent of whether
+        // this host profile opted into coalescing frames delivered to the guest.
         coalesce_motion: config.coalesce_motion(),
         mag_cal: true,
         pressure: enabled("oneios-baro"),
@@ -1324,6 +1322,9 @@ mod tests {
         assert!(!options.proximity);
         assert_eq!(options.hz, 25);
         assert_eq!(options.light_index, Some(1));
+        // A forced user setting alone must not opt an unidentified phone in.
+        config.set("motion-coalesce", "1").unwrap();
+        assert!(!sensor_hub_options(&config).unwrap().coalesce_motion);
 
         config.sensors = crate::config::Sensors::Off;
         assert!(sensor_hub_options(&config).is_none());

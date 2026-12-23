@@ -628,6 +628,29 @@ fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64, avoid_heap: bo
     r
 }
 
+/// Replaces a reserved guest range with a device mapping (or its PROT_NONE placeholder).
+/// Publish only successful replacements: reserving the address in the allocator alone
+/// doesn't change a VMA, and the device block may be remapped repeatedly at the same VA.
+///
+/// # Safety
+/// The caller owns the entire range and may replace any mapping in it with MAP_FIXED.
+pub(crate) unsafe fn map_device_fixed(
+    addr: u64,
+    len: usize,
+    prot: c_int,
+    flags: c_int,
+    fd: c_int,
+    offset: libc::off_t,
+) -> bool {
+    // SAFETY: the caller owns the destination; mmap validates the fd, flags, length and offset.
+    let p = unsafe { libc::mmap(addr as *mut c_void, len, prot, flags | libc::MAP_FIXED, fd, offset) };
+    if p == libc::MAP_FAILED {
+        return false;
+    }
+    memobj::bump_maps_gen(addr, addr.saturating_add(len as u64));
+    true
+}
+
 /// Returns a range to PROT_NONE reservation and marks it free.
 pub fn release(addr: u64, len: u64) {
     let len = round_up(len);
@@ -636,6 +659,7 @@ pub fn release(addr: u64, len: u64) {
     ilog!(kVm, "release %#llx+%#llx", addr as c_ulonglong, len as c_ulonglong);
     map_none_fixed(addr, len);
     mark(addr, len, false);
+    memobj::bump_maps_gen(addr, addr.saturating_add(len));
 }
 
 pub fn is_heap_tag(tag: u32) -> bool {
@@ -787,6 +811,7 @@ fn map_region(
         // memory-entry request that might later mention the same address.
         memobj::note_purgeable_allocation(addr, len, prot);
     }
+    memobj::bump_maps_gen(addr, addr.saturating_add(len));
     *addr_io = addr;
     ilog!(kVm, "vm_map anon %#llx+%#llx flags %#x prot %d", addr as c_ulonglong, len as c_ulonglong, flags, prot);
     0
@@ -807,6 +832,7 @@ pub fn protect(a: u64, size: u64, prot: c_int) -> c_int {
     memobj::on_protect(addr, len, prot);
     // SAFETY: a guest range.
     if unsafe { libc::mprotect(addr as *mut c_void, len as usize, prot) } == 0 {
+        memobj::bump_maps_gen(addr, addr.saturating_add(len));
         0
     } else {
         2 // KERN_PROTECTION_FAILURE
@@ -893,6 +919,7 @@ pub fn write_code(addr: u64, bytes: *const c_void, n: usize) -> bool {
         }
     }
     clear_cache(addr, addr + n as u64);
+    memobj::bump_maps_gen(page, page.saturating_add(len));
     true
 }
 
@@ -971,6 +998,7 @@ pub fn make_shareable(addr: u64, len: u64, prot: c_int, backing: Option<c_int>) 
         g_released_ns.store(monotonic_ns(), Ordering::SeqCst);
         g_holding.store(0, Ordering::SeqCst);
         shm::futex_wake_all(&g_holding);
+        memobj::bump_maps_gen(addr, addr.saturating_add(len));
         set_errno(err);
         ok
     }

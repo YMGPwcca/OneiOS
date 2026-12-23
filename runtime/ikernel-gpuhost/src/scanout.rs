@@ -474,12 +474,16 @@ struct State {
     held: BTreeMap<u32, Held>,
     seq: u32,
     refresh_mhz: u32,
+    live_refresh_mhz: u32,
     since: Option<Instant>,
     frames: u32,
     presented: u32,
     released: u32,
     dropped: u32,
     waited: u32,
+    state_observer: Option<Arc<dyn Fn(bool, u32) + Send + Sync>>,
+    notifying_observer: bool,
+    observer_dirty: bool,
 }
 
 /// The GPU host's end of the scanout link.
@@ -519,12 +523,16 @@ impl Scanout {
                 held: BTreeMap::new(),
                 seq: 0,
                 refresh_mhz,
+                live_refresh_mhz: 0,
                 since: None,
                 frames: 0,
                 presented: 0,
                 released: 0,
                 dropped: 0,
                 waited: 0,
+                state_observer: None,
+                notifying_observer: false,
+                observer_dirty: false,
             }),
             image_released: Condvar::new(),
         })
@@ -585,6 +593,36 @@ impl Scanout {
     /// The panel's refresh as xnuhost last said it (millihertz), or the configured one.
     pub fn refresh_mhz(&self) -> u32 {
         self.lock().refresh_mhz
+    }
+
+    /// Registers a callback notified with `(showing, live_refresh_mhz)` whenever `READY` or a link disconnect updates
+    /// the live display state (`live_refresh_mhz` is 0 until a `READY` packet reports a nonzero rate or on disconnect).
+    pub fn set_state_observer(&self, observer: Arc<dyn Fn(bool, u32) + Send + Sync>) {
+        let mut s = self.lock();
+        s.state_observer = Some(observer);
+        self.publish_display_state(s);
+    }
+
+    // Only one notifier may be calling into the display pacer. A READY from a new
+    // connection can arrive while the old disconnect callback is still in progress.
+    // Publish the latest state afterwards, without ever calling out under the link lock.
+    fn publish_display_state<'a>(&'a self, mut s: std::sync::MutexGuard<'a, State>) {
+        if s.notifying_observer {
+            s.observer_dirty = true;
+            return;
+        }
+        s.notifying_observer = true;
+        while let Some(observer) = s.state_observer.clone() {
+            s.observer_dirty = false;
+            let state = (s.link.is_some() && s.showing, s.live_refresh_mhz);
+            drop(s);
+            observer(state.0, state.1);
+            s = self.lock();
+            if !s.observer_dirty {
+                break;
+            }
+        }
+        s.notifying_observer = false;
     }
 
     /// A second's count, for the log: a present asked of the display.
@@ -842,11 +880,30 @@ impl Scanout {
                 if p.buffer != 0 {
                     s.checked = p.buffer;
                 }
-                if p.refresh_mhz != 0 {
+                let refresh_changed = if p.refresh_mhz != 0 {
                     s.refresh_mhz = p.refresh_mhz;
-                }
+                    let prev = s.live_refresh_mhz;
+                    s.live_refresh_mhz = p.refresh_mhz;
+                    prev != p.refresh_mhz
+                } else {
+                    false
+                };
+                let live_refresh = s.live_refresh_mhz;
                 self.image_released.notify_all();
-                drop(s);
+                if changed || refresh_changed {
+                    self.publish_display_state(s);
+                } else {
+                    drop(s);
+                }
+                if refresh_changed {
+                    let period_ns = crate::display_link::refresh_mhz_to_period_ns(live_refresh);
+                    if period_ns > 0 {
+                        (self.say)(&format!(
+                            "the scanout: live refresh {:.1} Hz ({period_ns} ns)",
+                            f64::from(live_refresh) / 1000.0
+                        ));
+                    }
+                }
                 if changed {
                     trace.flush(self.say);
                     (self.say)(if showing {
@@ -897,9 +954,12 @@ impl Scanout {
             s.showing = false;
             s.hdr_caps = 0;
             s.checked = 0;
+            s.live_refresh_mhz = 0;
             s.sent.clear();
             self.image_released.notify_all();
-            std::mem::take(&mut s.held)
+            let held = std::mem::take(&mut s.held);
+            self.publish_display_state(s);
+            held
         };
         // Everything the connection held is back: xnuhost drops its framebuffers once they are off the glass.
         for (_, h) in held {
@@ -1235,5 +1295,96 @@ mod tests {
         assert_eq!(rx.recv_timeout(WAIT), Ok(false));
         // xnuhost sees the end too.
         assert!(recv_packet(xnuhost.as_raw_fd()).is_none());
+    }
+
+    #[test]
+    fn slow_disconnect_observer_cannot_override_new_ready_state() {
+        let scanout = Scanout::new(
+            Config { address: Address::Fd(-1), width: 1, height: 1, refresh_mhz: 120_000, images: 2, modifier: None },
+            say,
+        );
+        let live_fd = Arc::new(OwnedFd::from(std::fs::File::open("/dev/null").unwrap()));
+        {
+            let mut s = scanout.lock();
+            s.link = Some(live_fd.clone());
+            s.showing = true;
+            s.live_refresh_mhz = 60_000;
+        }
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, gate) = std::sync::mpsc::channel();
+        let gate = Mutex::new(gate);
+        let (sent, events) = std::sync::mpsc::channel();
+        scanout.set_state_observer(Arc::new(move |showing, rate| {
+            if !showing {
+                entered.send(()).unwrap();
+                gate.lock().unwrap().recv_timeout(WAIT).unwrap();
+            }
+            sent.send((showing, rate)).unwrap();
+        }));
+        assert_eq!(events.recv_timeout(WAIT), Ok((true, 60_000)));
+        let old_link = scanout.clone();
+        let disconnect = std::thread::spawn(move || {
+            let mut s = old_link.lock();
+            s.link = None;
+            s.showing = false;
+            s.live_refresh_mhz = 0;
+            old_link.publish_display_state(s);
+        });
+        waiting.recv_timeout(WAIT).unwrap();
+        let mut s = scanout.lock();
+        s.link = Some(live_fd);
+        s.showing = true;
+        s.live_refresh_mhz = 120_000;
+        scanout.publish_display_state(s);
+        resume.send(()).unwrap();
+        disconnect.join().unwrap();
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), [(false, 0), (true, 120_000)]);
+    }
+
+    #[test]
+    fn state_observer_receives_ready_refresh_transitions_and_disconnect() {
+        let mut sv = [0; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let xnuhost = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+        let config = Config {
+            address: Address::Fd(sv[0]),
+            width: 1440,
+            height: 3120,
+            refresh_mhz: 120_000,
+            images: 2,
+            modifier: None,
+        };
+        let scanout = Scanout::new(config, say);
+        let (tx, rx) = std::sync::mpsc::channel();
+        scanout.set_state_observer(Arc::new(move |showing, refresh_mhz| {
+            let _ = tx.send((showing, refresh_mhz));
+        }));
+        assert_eq!(rx.recv_timeout(WAIT), Ok((false, 0)));
+
+        scanout.ensure_link();
+        let _ = recv_packet(xnuhost.as_raw_fd()).unwrap();
+
+        let mut ready = Packet::new(READY);
+        ready.flags = SHOWING;
+        ready.refresh_mhz = 60_000;
+        assert!(send_packet(xnuhost.as_raw_fd(), &ready, -1));
+        assert_eq!(rx.recv_timeout(WAIT), Ok((true, 60_000)));
+
+        ready.refresh_mhz = 120_000;
+        assert!(send_packet(xnuhost.as_raw_fd(), &ready, -1));
+        assert_eq!(rx.recv_timeout(WAIT), Ok((true, 120_000)));
+
+        // Panel off clears showing while keeping live refresh until disconnect.
+        ready.flags = 0;
+        ready.refresh_mhz = 0;
+        assert!(send_packet(xnuhost.as_raw_fd(), &ready, -1));
+        assert_eq!(rx.recv_timeout(WAIT), Ok((false, 120_000)));
+
+        // Link close clears both showing and live refresh.
+        drop(xnuhost);
+        assert_eq!(rx.recv_timeout(WAIT), Ok((false, 0)));
     }
 }

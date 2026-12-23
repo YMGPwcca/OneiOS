@@ -1229,11 +1229,11 @@ fn host_method(
             if *g!(g_window) != 0 {
                 // SAFETY: the block lies in this process's window, which it reserves.
                 unsafe {
-                    libc::mmap(
-                        (*g!(g_window) + in_[0]) as *mut c_void,
+                    vm::map_device_fixed(
+                        *g!(g_window) + in_[0],
                         size as usize,
                         libc::PROT_NONE,
-                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
                         -1,
                         0,
                     )
@@ -1332,15 +1332,15 @@ fn host_method(
         if !block_is_mapped(g!(g_blocks), rp.map_offset, rp.map_size) {
             // SAFETY: maps the region's block over this process's own window (checked to lie in it first).
             let mapped = unsafe {
-                libc::mmap(
-                    (window + rp.map_offset) as *mut c_void,
+                vm::map_device_fixed(
+                    window + rp.map_offset,
                     rp.map_size as usize,
                     libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    libc::MAP_SHARED,
                     region_fd,
                     rp.map_offset as libc::off_t,
                 )
-            } != libc::MAP_FAILED;
+            };
             if !mapped {
                 logf!(
                     "ikernel: no mapping of the GPU region's block at %#llx (%llu bytes, errno %d)",

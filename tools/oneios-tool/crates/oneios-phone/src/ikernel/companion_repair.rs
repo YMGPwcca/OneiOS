@@ -267,9 +267,7 @@ fi
         ));
     }
     for (idx, (name, hash, _, _)) in changes.iter().enumerate() {
-        publish.push_str(&format!(
-            "backup_file \"$R/{SPRINGBOARD}/{name}\" \"$B/layout-{idx}\" '{hash}'\n"
-        ));
+        publish.push_str(&format!("backup_file \"$R/{SPRINGBOARD}/{name}\" \"$B/layout-{idx}\" '{hash}'\n"));
     }
     for (idx, (daemon, name, hash)) in caches.iter().enumerate() {
         publish.push_str(&format!(
@@ -332,7 +330,9 @@ mod rollback_tests {
 
     #[test]
     fn restore_only_known_replacements_or_removed_caches() {
-        let script = format!("{TRANSACTION_HELPERS}{}", r#"
+        let script = format!(
+            "{TRANSACTION_HELPERS}{}",
+            r#"
 set -eu
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
@@ -354,13 +354,16 @@ check_file live "$other"
 rm live
 restore_file backup live "$old" absent
 check_file live "$old"
-"#);
+"#
+        );
         assert!(Command::new("sh").args(["-c", &script]).status().unwrap().success());
     }
 
     #[test]
     fn partial_or_corrupt_backup_is_never_eligible() {
-        let script = format!("{TRANSACTION_HELPERS}{}", r#"
+        let script = format!(
+            "{TRANSACTION_HELPERS}{}",
+            r#"
 set -eu
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
@@ -373,7 +376,8 @@ for injected_status in 1 0; do
     test ! -e backup && test -f backup.part
     check_file live "$hash"
 done
-"#);
+"#
+        );
         assert!(Command::new("sh").args(["-c", &script]).status().unwrap().success());
     }
 }

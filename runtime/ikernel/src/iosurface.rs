@@ -891,25 +891,22 @@ fn attach(id: u32, alloc_size: u64, create: bool, out: &mut Local, in_ram: bool,
     }
     let addr = vm::allocate_heap(len);
     // SAFETY: MAP_FIXED over the range vm::allocate just reserved for this mapping.
-    let r = if addr != 0 {
-        unsafe {
-            libc::mmap(
-                addr as *mut libc::c_void,
+    let mapped = addr != 0
+        && unsafe {
+            vm::map_device_fixed(
+                addr,
                 len as usize,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_FIXED,
+                libc::MAP_SHARED,
                 fd,
                 (if in_ram { ram_at } else { 0 }) as libc::off_t,
             )
-        }
-    } else {
-        libc::MAP_FAILED
-    };
+        };
     if !in_ram {
         // SAFETY: our own descriptor (the surface RAM's file is the process's, kept).
         unsafe { libc::close(fd) };
     }
-    if r == libc::MAP_FAILED {
+    if !mapped {
         if addr != 0 {
             vm::release(addr, len);
         }
