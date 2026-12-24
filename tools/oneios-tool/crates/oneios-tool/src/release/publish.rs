@@ -190,7 +190,18 @@ pub(super) fn finish(lane: &mut Lane, args: &Args) -> Result<(), String> {
         || fs::read_to_string(out.join("metal.txt"))
             .is_ok_and(|s| s.lines().nth(3).is_some_and(|kind| kind.starts_with("624bab3")))
     {
-        notes.push_str("- **Legacy Metal runtime `624bab3`** in this runtime, not `metal2vulkan-rt`.\n");
+        notes.push_str("- **Legacy Metal runtime `624bab3`** in this runtime, not `UniXNU/NativeMetal`.\n");
+    } else if args.metal_rt
+        || fs::read_to_string(out.join("metal.txt"))
+            .is_ok_and(|s| s.lines().nth(3).is_some_and(|kind| kind.starts_with("rt")))
+    {
+        notes.push_str("- **Fallback Metal runtime `metal2vulkan-rt`** in this runtime.\n");
+    } else if fs::read_to_string(out.join("metal.txt"))
+        .is_ok_and(|s| s.lines().nth(3).is_some_and(|kind| kind == "nativemetal"))
+    {
+        notes.push_str(
+            "- **Hosted XNU (`xnuhost`) Metal runtime:** `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`, direct `AIR -> NIR -> IR3` + Adreno PM4; `metal2vulkan-rt` disabled for `xnuhost`). Host-tested and `arm64e-apple-ios27.0` cross-built/verified across `24B156`, `24A446`, and `24C69`; not yet phone-booted (pass `--metal-rt` to build the fallback).\n",
+        );
     }
     if args.runtime_only {
         notes.push_str("- **No APK** in this release (built as \"runtime only\").\n");

@@ -25,6 +25,7 @@ mod build_runtime;
 #[allow(dead_code)]
 mod jailbreak;
 mod release;
+mod warmup_select;
 
 #[derive(Subcommand)]
 enum BuildCommand {
@@ -82,6 +83,8 @@ enum Tool {
     Sym(oneios_sym::Cli),
     /// Build, verify, and optionally publish a full OneiOS release
     Release(release::Args),
+    /// Select warmup keys from observed first-use pipeline waits in a local trace
+    WarmupSelect(warmup_select::Args),
     /// Read an xnuhost session log: stacks, timeline, diff, gpu, cpu, display, perf
     Log {
         #[command(subcommand)]
@@ -115,6 +118,13 @@ enum Tool {
     Cycle(oneios_phone::cycle::Args),
     /// Single members of a ZIP (an IPSW) without downloading it: ls, cat, get, head (scripts/fetch/remotezip.py)
     Remotezip {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// The Rust fwprep (install, job, registry, ...) inside this binary, for a phone whose runtime has no bin/fwprep
+    /// (`phone ikernel prepare-macos --local` falls back to it)
+    #[command(hide = true)]
+    Fwprep {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -387,6 +397,7 @@ fn main() {
                 }
             },
             Tool::Sym(cli) => oneios_sym::main(cli),
+            Tool::WarmupSelect(args) => warmup_select::main(args),
             Tool::Log { command } => oneios_log::main(command),
             Tool::Prelink { command } => oneios_prelink::main(command),
             Tool::Kernel { command } => oneios_kernel::main(command),
@@ -396,6 +407,7 @@ fn main() {
             Tool::App(cli) => oneios_phone::app_main(cli),
             Tool::Cycle(args) => oneios_phone::cycle::main(args),
             Tool::Remotezip { args } => oneios_image::remotezip::main(&args),
+            Tool::Fwprep { args } => oneios_phone::fwprep_main(&args),
             Tool::Rangeserve { args } => oneios_image::rangeserve::main(&args),
             Tool::Package { command } => oneios_package::main(command),
             Tool::Serve(cli) => oneios_serve::main(cli),

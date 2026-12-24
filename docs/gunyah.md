@@ -151,10 +151,12 @@ first: uncommitted changes are not in the worktree.
 `kernel/build-native-vm.sh --overlay-only` prepares the worktree and stops. CI runs it (`.github/workflows/gunyah.yml`)
 on every change to the overlay, the native-VM build, the Gunyah crate or the switch.
 
-**Gunyah is alpha. It is the default engine only on the Galaxy S25 (`SM-S931*`) with a ready guest stage, and every other
-phone with `/dev/gunyah` may pick it** (OneOS: Runtime engine, Gunyah). There OneOS shows a disclaimer once, before the
-first engine pick, guest setup or switch: Gunyah is not tested on that phone, iOS may not boot, and the phone may freeze
-or restart. The switch prints the same warning in its log every time. What the session adapts to the phone:
+**Gunyah is very experimental, buggy, and not recommended on most phones.** It is never selected automatically by default
+on any phone; **iKernel** is the recommended default on supported iOS 27 phones, with **Hosted XNU** below it and
+**Gunyah** last as an explicit opt-in in OneOS (Runtime engine -> Gunyah). OneOS shows a disclaimer once on every
+phone before the first engine pick, guest setup, or switch: Gunyah was only tested on the base Galaxy S25 (`SM-S931B`),
+may fail to reserve hugepages or boot, and may freeze or restart the phone. The switch prints the same warning in its
+log on untested phones. What the session adapts to the phone:
 
 | Part | Galaxy S25 | Another phone (not booted on any) |
 |---|---|---|
@@ -290,17 +292,17 @@ oneios-gunyah --hypervisor kvm --dry-run
 See [building.md](building.md) section 4 for toolchain prerequisites (NDK 28.2, `aarch64-linux-android`):
 
 ```sh
-# Full runtime build including static bin/oneios-gunyah (requires runtime/gunyah/Cargo.toml)
+# Full runtime build including dynamic bin/oneios-gunyah (requires runtime/gunyah/Cargo.toml)
 runtime/build.sh --with-gunyah out/stage
 # Equivalent environment toggle:
 WITH_GUNYAH=1 runtime/build.sh out/stage
 
-# Build only static bin/oneios-gunyah (no external/virglrenderer required; default output out/gunyah)
+# Build only dynamic bin/oneios-gunyah (no external/virglrenderer required; default output out/gunyah)
 runtime/build.sh gunyah
 runtime/build.sh gunyah out/stage-gunyah
 ```
 
-When `runtime/gunyah/Cargo.toml` is present, `runtime/build.sh STAGE` builds and stages static `bin/oneios-gunyah`
+When `runtime/gunyah/Cargo.toml` is present, `oneios-tool build runtime STAGE` builds and stages dynamic `bin/oneios-gunyah` (linked against `libc.so` and `libdl.so` so `hw-bridge` can `dlopen` `/vendor/lib64/libagm.so`)
 automatically; when it is absent, standard `runtime/build.sh STAGE` is unchanged and `--with-gunyah` / `gunyah` fails
 clearly with exit 1.
 
@@ -460,7 +462,19 @@ oneios-tool build gunyah stage --build $B
 
 `oneios-tool build gunyah all` runs steps 2, 5 and 6's `host` in one command once steps 1, 3 and 4 are done. Install
 the boot module on the phone with `oneios_gunyah.sh --install-ksu-module` from the staged runtime. It also installs the
-`gh-hugepage-reserve` module when the package carries it, in the build for the phone's kernel. Then pick the Gunyah engine in the app, or run the session
+`gh-hugepage-reserve` module when the package carries it, in the build for the phone's kernel, with `settings.prop`
+configured for early-boot reservation (`pool_want=512`, `pool_want_with_cma=2048`, `cma_reservoir_floor_mb=1536`,
+`cma_movable_lever=hook`, `system_reserve_mb=768`, `boot_acquire=3`, `boot_acquire_runs=3`, `boot_acquire_wait=25`).
+Before stopping One UI, `oneios_gunyah.sh --check-stage` verifies `pool_avail + pool_cma >= 144` (288 MiB), repairs
+incomplete legacy `settings.prop` or stale `disable`/`crash` stamps, waits briefly if `boot_acquire` is still running,
+and tries a bounded live `acquire` pass (`3 -> 2 -> 1`) before refusing (`gunyah-force=1` bypasses this check;
+host-tested only). On temproot, where KernelSU starts after Android boot and cannot persist across a reboot,
+`gh_hugepage_reserve.ko` is not loaded at early boot: during a real Switch (not a read-only quick status check),
+`--check-stage` stages/repairs the module, attempts a synchronous runtime load (`GH_BOOT=0 load.sh`), and runs the
+bounded live `acquire` pass before deciding. If late loading reaches at least 288 MiB, Gunyah proceeds without asking
+for a reboot; if Android has already fragmented physical RAM below the 288 MiB / Stage-2 safety limit, preflight still
+refuses before stopping One UI and recommends iKernel on temproot (or a full reboot on persistent KernelSU; host-tested
+only). Then pick the Gunyah engine in the app, or run the session
 from the KernelSU module's action button.
 
 Every runtime package of CI and of `oneios-tool release` carries the Gunyah runtime by default. The

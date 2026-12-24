@@ -18,7 +18,7 @@ The [experimental Galaxy profiles](docs/foldables.md) cover Z Fold5–7 (iPhone 
 
 ![Device](https://img.shields.io/badge/Primary-Galaxy%20S24%20Ultra%20%7C%20SM8650-555555?style=flat-square)
 ![iOS](https://img.shields.io/badge/iOS-27.2.1%20%2F%2027.0.1-007AFF?style=flat-square&logo=apple&logoColor=white)
-![Runtime](https://img.shields.io/badge/Runtime-Rust%20%2B%20metal2vulkan--rt-DEA584?style=flat-square&logo=rust&logoColor=white)
+![Runtime](https://img.shields.io/badge/Runtime-Rust%20%2B%20UniXNU--NativeMetal-DEA584?style=flat-square&logo=rust&logoColor=white)
 [![Tracker](https://img.shields.io/badge/Status-iOSOnAnd%20Tracker-2EA44F?style=flat-square)](https://hackios.appaiproxy.com/device/s24-ultra)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
@@ -82,6 +82,14 @@ See the [upgrade results](docs/migration-24b156-2026-12-04.md#s24-ultra-upgrade-
 
 ## Devices
 
+**Trying an unlisted phone (unreleased)**
+
+OneOS can offer an untested automatic profile on an ARM64 phone with a known model and codename.
+It requires a matching runtime, root, DRM takeover and **iKernel with hardware Metal**.
+If the GPU cannot initialize, startup stops. Check the warnings and the return key combination before switching.
+After returning to Android, use **Report a device test** on the iOS page to request a permanent profile.
+See [how to verify the session and share a report](CONTRIBUTING.md#report-a-device-test).
+
 Check the **model number and chipset**, not just the phone name. A device profile means OneiOS recognizes the phone; it doesn't mean every feature, firmware version, or release has been tested. Boot reports below apply only to the configurations listed in the linked notes.
 
 | Device | iOS | What to expect |
@@ -92,11 +100,13 @@ Check the **model number and chipset**, not just the phone name. A device profil
 | [Galaxy S25](docs/s25.md) (`SM-S931B`) | 27.0.1 | Experimental. Fork boot reported; stability on current main is unverified. |
 | [Galaxy S25+](docs/s25.md) (`SM-S936B`) | 27.2.1 | Experimental. On-device sessions are documented; heat and graphics have been reported as problems. |
 | [Galaxy S26 Ultra](docs/s26.md) (`SM-S948B`) | 27.2.1 | Runs iOS 27.2.1 (24B156) with 3D acceleration through the OneOS switch and returns to One UI in place. Camera stills and 12 MP zoom, video with audio, S Pen, touch gestures, haptics, Privacy Display and thermal controls work. |
+| [Galaxy S24 Exynos](docs/s24-exynos.md) (`SM-S921B`, Exynos 2400) | 27.3, 27.2.1 (iKernel) | Experimental. Home Screen, touch and in-place return reported on contributor's builds; this compatibility-only integration has not been phone tested. Camera unverified; hosted XNU stays 2D. |
 | [Galaxy A56](docs/a56.md) (`SM-A566E`, Exynos 1580) | 16.5 | Experimental. Reached past the Lock Screen with touch on v0.1.24; stability is still limited. |
 | [Galaxy A55](docs/a55.md) (`SM-A556E`, Exynos 1480) | 16.5 | Experimental. A fork reached SpringBoard. The merged build tries Xclipse 3D by default (`gpu=auto`) and falls back to 2D; it still needs an on-device retest. |
 | [Galaxy A35](docs/a35.md) (`SM-A356B`, Exynos 1380) | 16.5 | Experimental hosted-only 2D. A fork reached the lock screen; touch and return to One UI remain unverified. |
 | [Xiaomi Mi A3](docs/laurel-sprout.md) (`laurel_sprout`) | 27.0.1, 27.2.1 | Experimental standalone Treble port. First frames on both versions; Metal acceleration verified on 27.2.1. Lock Screen and a responsive UI remain unverified. |
 | [Galaxy S26 Exynos](profiles/host-galaxy-s26-exynos-s5e9965.toml) (`m1s`, Exynos 2600) | 27 target | Profile only. Defaults to 2D; no hardware boot confirmed. |
+| [Galaxy S25 FE](profiles/host-galaxy-s25-fe-s5e9945.toml) (`SM-S731B` / `r13s`, Exynos 2400) | 27.2.1 target | Experimental hosted-only 2D profile (`720x1560` at 2x / 60 Hz, `1080x2340@120` fallback; [port notes](docs/port-handoff/s25-fe.md)). Awaiting first phone boot; takeover and 3D acceleration are not supported. |
 | [Galaxy S23](docs/s23.md) (`SM-S911B`) | 27 target | Profile only (`SM-S911`, SM8550 / Adreno 740). No hardware boot confirmed; Metal acceleration via Turnip/KGSL targeted. |
 | Galaxy S23+ / S23 Ultra (`SM-S916*`, `SM-S918*`, SM8550) | 27 target | Experimental profile only (Adreno 740, `hw-backend-haptics=treble`). No hardware boot confirmed. |
 | [Galaxy S22+ (Snapdragon)](docs/s22.md) (`SM-S906*` / `g0q` / `SM8450`) | 27 target | Experimental hosted-only profile. No hardware boot confirmed; Exynos not covered. |
