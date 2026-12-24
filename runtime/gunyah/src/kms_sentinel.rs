@@ -728,7 +728,7 @@ fn pick_output(fd: RawFd) -> io::Result<(u32, u32, ModeInfo, Option<ModeInfo>)> 
             .iter()
             .filter(|m| same_size(m))
             .find(|m| m.vrefresh == 60)
-            .or_else(|| modes.iter().filter(|m| same_size(m)).next());
+            .or_else(|| modes.iter().find(|m| same_size(m)));
         best = Some((prio, conn, crtc, mode, alt.copied()));
     }
     best.map(|(_, conn, crtc, mode, alt)| (conn, crtc, mode, alt))
