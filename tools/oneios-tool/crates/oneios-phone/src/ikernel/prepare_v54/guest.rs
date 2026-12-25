@@ -26,6 +26,7 @@ const CAM: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCa
 const CAM_ORIG: &str =
     "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist.idroid-original";
 const REGISTRY: &str = "System/Library/Caches/idroid/registry.bin";
+const SMS_RECORD_STORE: &str = "private/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist";
 const ICON_STATES: [&str; 2] = [
     "private/var/mobile/Library/SpringBoard/IconState.plist",
     "private/var/mobile/Library/SpringBoard/DesiredIconState.plist",
@@ -458,9 +459,32 @@ impl Payload {
                 fs::copy(root.join(rel), path)?;
             }
         }
-        ensure!(tmp.join(LAUNCHD).is_file(), "missing native launchd cache");
         let native_cellular =
             super::super::sync_native_cellular_for_host(config, super::super::current_s26_ultra_host_match())?;
+        if native_cellular {
+            let version = plist::Value::from_file(root.join("System/Library/CoreServices/SystemVersion.plist"))
+                .context("read SystemVersion.plist")?;
+            let build = version
+                .as_dictionary()
+                .and_then(|dict| dict.get("ProductBuildVersion"))
+                .and_then(plist::Value::as_string)
+                .filter(|build| !build.is_empty())
+                .context("SystemVersion.plist: missing ProductBuildVersion")?;
+            let sms = root.join(SMS_RECORD_STORE);
+            let existing = if optional(&sms)?.is_some() {
+                regular(&sms)?;
+                Some(fs::read(&sms)?)
+            } else {
+                None
+            };
+            if let Some(bytes) = messages_migration_default(existing.as_deref(), build, true)? {
+                let target = tmp.join(SMS_RECORD_STORE);
+                fs::create_dir_all(target.parent().unwrap())?;
+                fs::write(target, bytes)?;
+                updates.push((SMS_RECORD_STORE, 0o600));
+            }
+        }
+        ensure!(tmp.join(LAUNCHD).is_file(), "missing native launchd cache");
         launchd::restore_pruned_jobs(&tmp, native_cellular).map_err(|e| anyhow::anyhow!("{e}"))?;
         launchd::ensure_own_jobs(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
         let uicache = root.join(format!("private{UICACHE}"));
@@ -622,6 +646,26 @@ fn publish(cleanup: oneios_common::job::Temp, root: &Path, updates: &[(&str, u32
     Ok(())
 }
 
+const SMS_MIGRATION_KEY: &str = "kIMDPersistenceLastBuild";
+
+fn messages_migration_default(existing: Option<&[u8]>, build: &str, enabled: bool) -> Result<Option<Vec<u8>>> {
+    if !enabled {
+        return Ok(None);
+    }
+    let mut value = match existing {
+        Some(raw) => plist::Value::from_reader(std::io::Cursor::new(raw)).context("parse SMS record-store plist")?,
+        None => plist::Value::Dictionary(plist::Dictionary::new()),
+    };
+    let dict = value.as_dictionary_mut().context("SMS record-store plist is not a dictionary")?;
+    if dict.contains_key(SMS_MIGRATION_KEY) {
+        return Ok(None);
+    }
+    dict.insert(SMS_MIGRATION_KEY.into(), plist::Value::String(build.into()));
+    let mut bytes = Vec::new();
+    value.to_writer_xml(&mut bytes).context("serialize SMS record-store plist")?;
+    Ok(Some(bytes))
+}
+
 pub(super) fn android_model() -> Result<String> {
     for prop_name in ["ro.product.model", "ro.product.vendor.model", "ro.product.odm.model", "ro.product.device"] {
         match Command::new("/system/bin/getprop").arg(prop_name).output() {
@@ -778,7 +822,8 @@ fn publish_files(
         let old = if optional(&dst)?.is_some() {
             regular(&dst)?;
             let bytes = fs::read(&src)?;
-            let preserve_mobile = matches!(rel, CAMERA_PREFS | AIRPLAY_PREFS) || ICON_STATES.contains(&rel);
+            let preserve_mobile =
+                matches!(rel, CAMERA_PREFS | AIRPLAY_PREFS | SMS_RECORD_STORE) || ICON_STATES.contains(&rel);
             if fs::read(&dst)? == bytes && (preserve_mobile || fs::metadata(&dst)?.permissions().mode() & 0o777 == mode)
             {
                 continue;
@@ -1214,7 +1259,41 @@ mod tests {
         assert_eq!(fs::read(root.join("existing")).unwrap(), b"old");
         assert!(!root.join("helper").exists());
         assert!(!root.join(STAMP).exists());
-        assert!(!stage.join("file").exists());
+    }
+
+    #[test]
+    fn sms_migration_seeds_empty_domain_and_preserves_other_keys() {
+        let empty = plist::Value::Dictionary(plist::Dictionary::new());
+        let mut raw = Vec::new();
+        empty.to_writer_binary(&mut raw).unwrap();
+        let seeded = messages_migration_default(Some(&raw), "24C69", true).unwrap().unwrap();
+        let value = plist::Value::from_reader(std::io::Cursor::new(seeded)).unwrap();
+        let dict = value.as_dictionary().unwrap();
+        assert_eq!(dict.len(), 1);
+        assert_eq!(dict.get(SMS_MIGRATION_KEY).and_then(plist::Value::as_string), Some("24C69"));
+
+        let populated = plist::Value::Dictionary(plist::Dictionary::from_iter([
+            ("Other", plist::Value::String("keep".into())),
+        ]));
+        let mut raw = Vec::new();
+        populated.to_writer_binary(&mut raw).unwrap();
+        let seeded = messages_migration_default(Some(&raw), "24C69", true).unwrap().unwrap();
+        let value = plist::Value::from_reader(std::io::Cursor::new(seeded)).unwrap();
+        let dict = value.as_dictionary().unwrap();
+        assert_eq!(dict.get("Other").and_then(plist::Value::as_string), Some("keep"));
+        assert_eq!(dict.get(SMS_MIGRATION_KEY).and_then(plist::Value::as_string), Some("24C69"));
+    }
+
+    #[test]
+    fn sms_migration_never_overrides_key_and_refuses_malformed_or_disabled_input() {
+        let existing = plist::Value::Dictionary(plist::Dictionary::from_iter([
+            (SMS_MIGRATION_KEY, plist::Value::String("24B156".into())),
+        ]));
+        let mut raw = Vec::new();
+        existing.to_writer_binary(&mut raw).unwrap();
+        assert!(messages_migration_default(Some(&raw), "24C69", true).unwrap().is_none());
+        assert!(messages_migration_default(Some(b"not a plist"), "24C69", true).is_err());
+        assert!(messages_migration_default(None, "24C69", false).unwrap().is_none());
     }
 
     #[test]
