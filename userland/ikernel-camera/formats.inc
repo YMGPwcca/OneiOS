@@ -2,6 +2,17 @@
 // Fig's named stream modes are sourced only from the loaded camera profile.
 // StillImage always remains at the sensor dimensions; PrimaryScaler follows the
 // selected profile mode. Included by build_ikernel_guest.rs after StreamState.
+// The wire carries bounded NV12/readout buffers, not the sensor's marketing
+// pixel count. Validate before any narrowing cast or configuring a pool.
+static BOOL oneios_stream_geometry_ok(id format) {
+  if (![format isKindOfClass:[NSDictionary class]]) return NO;
+  id w = format[@"SensorWidth"], h = format[@"SensorHeight"];
+  if (![w isKindOfClass:[NSNumber class]] || ![h isKindOfClass:[NSNumber class]]) return NO;
+  double width = [w doubleValue], height = [h doubleValue];
+  return width >= 1 && width <= 4096 && height >= 1 && height <= 3072 &&
+         width == (int)width && height == (int)height;
+}
+
 static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *deviceFormats, NSDictionary *presets,
                                          int stillWidth, int stillHeight, NSSet **outVideoNames,
                                          int *outFallbackWidth, int *outFallbackHeight, int *outFallbackFps) {
@@ -15,6 +26,8 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
   if (![formats isKindOfClass:[NSDictionary class]] || formats.count == 0) return @[];
   __block NSString *photoStreamName = nil;
   __block NSString *photoDeviceFormatName = nil;
+  __block NSString *chosenPhotoPreset = nil;
+  NSMutableSet *photoNames = [NSMutableSet set];
   if ([presets isKindOfClass:[NSDictionary class]] && [deviceFormats isKindOfClass:[NSDictionary class]]) {
     [presets enumerateKeysAndObjectsUsingBlock:^(id preset, id value, BOOL *stop) {
       (void)stop;
@@ -25,8 +38,16 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
       id streamName = [deviceFormat isKindOfClass:[NSDictionary class]] ? deviceFormat[@"CaptureStreamFormat"] : nil;
       if ([deviceFormatName isKindOfClass:[NSString class]] &&
           [streamName isKindOfClass:[NSString class]] && [formats[streamName] isKindOfClass:[NSDictionary class]]) {
-        photoStreamName = streamName;
-        photoDeviceFormatName = deviceFormatName;
+        [photoNames addObject:streamName];
+        // V54 can carry Photo plus several still-resolution presets. Pick the
+        // canonical Photo deterministically and never classify the others as video.
+        NSString *canonical = @"AVCaptureSessionPresetPhoto";
+        if (!chosenPhotoPreset || [preset isEqualToString:canonical] ||
+            (![chosenPhotoPreset isEqualToString:canonical] && [preset compare:chosenPhotoPreset] == NSOrderedAscending)) {
+          chosenPhotoPreset = preset;
+          photoStreamName = streamName;
+          photoDeviceFormatName = deviceFormatName;
+        }
       }
     }];
   }
@@ -36,7 +57,7 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
       if (![value isKindOfClass:[NSDictionary class]]) continue;
       id name = value[@"CaptureStreamFormat"];
       if ([name isKindOfClass:[NSString class]] && [formats[name] isKindOfClass:[NSDictionary class]] &&
-          ![name isEqualToString:photoStreamName]) [videoNames addObject:name];
+          ![photoNames containsObject:name]) [videoNames addObject:name];
     }
   }
   // Only legacy profiles share the sensor entry for every video preset. With
@@ -80,10 +101,8 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
     id value = formats[name];
     if (![name isKindOfClass:[NSString class]] || ![value isKindOfClass:[NSDictionary class]]) continue;
     NSDictionary *entry = value;
-    id widthValue = entry[@"SensorWidth"], heightValue = entry[@"SensorHeight"];
-    if (![widthValue isKindOfClass:[NSNumber class]] || ![heightValue isKindOfClass:[NSNumber class]]) continue;
-    int width = [widthValue intValue], height = [heightValue intValue];
-    if (width <= 0 || height <= 0 || width > 4096 || height > 3072) continue;
+    if (!oneios_stream_geometry_ok(entry)) continue;
+    int width = [entry[@"SensorWidth"] intValue], height = [entry[@"SensorHeight"] intValue];
     NSMutableDictionary *format = [NSMutableDictionary dictionaryWithCapacity:8];
     format[@"FormatName"] = name;
     format[@"SensorWidth"] = @(width);
@@ -104,6 +123,12 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
     id maxRate = entry[@"MaxFrameRate"];
     if ([maxRate isKindOfClass:[NSNumber class]] && [maxRate intValue] > 0) {
       format[@"VideoMaxFrameRate"] = maxRate;
+      if (videoMode) {
+        // This named tuple is requested as fixed-rate on the wire. A 120 Hz
+        // entry cannot advertise a 2 Hz floor or a 66.7 ms exposure.
+        format[@"VideoMinFrameRate"] = maxRate;
+        format[@"VideoMaxIntegrationTime"] = @(1000000 / [maxRate intValue]);
+      }
     }
     NSDictionary *videoOutput = @{
       @"NativeWidth" : @(previewWidth), @"NativeHeight" : @(previewHeight),
@@ -142,12 +167,39 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
 }
 
 static int oneios_default_format_index(NSArray *formats, NSSet *videoNames) {
+  // Sorting names puts "1080p120" before "1080p30". Never start a camera
+  // at 120 merely because we added that mode. Prefer ordinary 1080p30,
+  // then a supported 30/24/60/120 mode; do not manufacture a default.
+  int bestIndex = -1, bestRank = 999;
   for (NSUInteger index = 0; index < formats.count; index++) {
     id value = formats[index];
     id name = [value isKindOfClass:[NSDictionary class]] ? value[@"FormatName"] : nil;
-    if ([name isKindOfClass:[NSString class]] && [videoNames containsObject:name]) return (int)index;
+    if (![name isKindOfClass:[NSString class]] || ![videoNames containsObject:name]) continue;
+    int w = [value[@"SensorWidth"] intValue], h = [value[@"SensorHeight"] intValue];
+    int fps = [value[@"VideoMaxFrameRate"] intValue];
+    int rateRank = fps == 30 ? 0 : fps == 24 ? 1 : fps == 60 ? 2 : fps == 120 ? 3 : 4;
+    int sizeRank = w == 1920 && h == 1080 ? 0 : w == 1280 && h == 720 ? 1 : 2;
+    int rank = 3 * rateRank + sizeRank;
+    if (rank < bestRank) { bestRank = rank; bestIndex = (int)index; }
   }
-  return formats.count > 0 ? 0 : -1;
+  return bestIndex >= 0 ? bestIndex : (formats.count ? 0 : -1);
+}
+
+// On hardware where a named Video mode opens a still-less session, an app
+// that simply starts the camera must get Photo by default. Only a subsequent
+// explicit Video FormatIndex may opt into a recording-only reader.
+static int oneios_initial_mode_index(NSArray *formats, NSSet *videoNames, id photoName, bool separateVideo) {
+  if (separateVideo) {
+    int firstStill = -1;
+    for (NSUInteger index = 0; index < formats.count; index++) {
+      id name = formats[index][@"FormatName"];
+      if (![name isKindOfClass:[NSString class]] || [videoNames containsObject:name]) continue;
+      if ([name isEqual:photoName]) return (int)index;
+      if (firstStill < 0) firstStill = (int)index;
+    }
+    if (firstStill >= 0) return firstStill;
+  }
+  return oneios_default_format_index(formats, videoNames);
 }
 
 // Photo and Video can share the same NV12 transport. A pump draining

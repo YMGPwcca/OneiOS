@@ -279,6 +279,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "#define ONEIOS_ROLE_TELE5 5u\n",
             "// CameraUI's front '1x' on iPhone17,2 requests 1.585x; S26 has no front ultra-wide.\n",
             "#define ONEIOS_FRONT_UI_BASE_ZOOM 1.585f\n",
+            include_str!("../../../../../userland/camera-zoom/route_inventory.inc"),
             "\n",
             "#define ONEIOS_OP_SELECT_ROLE 0x10u\n",
             "#define ONEIOS_OP_AF_MODE 0x14u\n",
@@ -303,8 +304,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "struct StreamState;\n",
             "static pthread_mutex_t g_oneios_active_lock = PTHREAD_MUTEX_INITIALIZER;\n",
             "static struct StreamState *g_oneios_active_stream = NULL;\n",
-            "// Physical role of the current multiplexed rear frame, read by the camera graph.\n",
-            "static uint32_t g_oneios_mux_frame_role = 0;\n",
+            "// Optical base of the DELIVERED multiplexed rear frame, not the last requested lens.\n",
+            "static uint32_t g_oneios_mux_optical_q10000 = 0;\n",
             "static struct StreamState *oneios_lock_active_stream(int *outFd);\n",
             "static void oneios_unlock_active_stream(struct StreamState *st);\n",
             "extern const void *FigCaptureSynchronizedStreamsGroupGetClassID(void);"
@@ -329,6 +330,10 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  uint8_t role;\n",
             "  uint8_t physicalRole;\n",
             "  NSDictionary *lensByRole;\n",
+            "  struct OneIOSZoomInventory zoomInventory;\n",
+            "  uint8_t zoomGroupMask;\n",
+            "  uint16_t zoomVideoMode;\n",
+            "  float requestedOptical;\n",
             "  bool focusSensor;\n",
             "  uint32_t previewFeedback;\n",
             "  uint8_t feedbackRole;\n",
@@ -374,6 +379,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         &out,
         "static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,\n                       CFTypeRef *out) {",
         concat!(
+            include_str!("../../../../../userland/camera-zoom/route_metadata.inc"),
             include_str!("../../../../../userland/ikernel-camera/formats.inc"),
             "\n",
             "static int stop_stream(CFTypeRef stream);\n",
@@ -382,12 +388,12 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  pthread_mutex_lock(&g_oneios_active_lock);\n",
             "  if (g_oneios_active_stream == state) {\n",
             "    g_oneios_active_stream = NULL;\n",
-            "    __atomic_store_n(&g_oneios_mux_frame_role, 0, __ATOMIC_RELAXED);\n",
+            "    __atomic_store_n(&g_oneios_mux_optical_q10000, 0, __ATOMIC_RELAXED);\n",
             "  }\n",
             "  pthread_mutex_unlock(&g_oneios_active_lock);\n",
             "}\n",
-            "static void oneios_send_ctrl(int fd, uint8_t opcode, const void *payload, uint8_t len) {\n",
-            "  if (fd < 0 || len > 64) return;\n",
+            "static bool oneios_send_ctrl(int fd, uint8_t opcode, const void *payload, uint8_t len) {\n",
+            "  if (fd < 0 || len > 64) return false;\n",
             "  uint8_t pkt[66];\n",
             "  pkt[0] = opcode;\n",
             "  pkt[1] = len;\n",
@@ -400,9 +406,12 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    if (n <= 0) break;\n",
             "    sent += (size_t)n;\n",
             "  }\n",
+            "  // A future control must not be read as the tail of an incomplete value.\n",
+            "  if (sent && sent != total) shutdown(fd, SHUT_RDWR);\n",
+            "  return sent == total;\n",
             "}\n",
-            "static void oneios_send_u8_ctrl(int fd, uint8_t op, uint8_t v) {\n",
-            "  oneios_send_ctrl(fd, op, &v, 1);\n",
+            "static bool oneios_send_u8_ctrl(int fd, uint8_t op, uint8_t v) {\n",
+            "  return oneios_send_ctrl(fd, op, &v, 1);\n",
             "}\n",
             "static void oneios_send_i32_ctrl(int fd, uint8_t op, int32_t v) {\n",
             "  oneios_send_ctrl(fd, op, &v, 4);\n",
@@ -410,10 +419,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "static void oneios_send_u32_ctrl(int fd, uint8_t op, uint32_t v) {\n",
             "  oneios_send_ctrl(fd, op, &v, 4);\n",
             "}\n",
-            "static void oneios_send_size_ctrl(int fd, uint32_t w, uint32_t h) {\n",
-            "  uint32_t dims[2] = {w, h};\n",
-            "  oneios_send_ctrl(fd, ONEIOS_OP_SET_SIZE, dims, 8);\n",
-            "}\n",
+            include_str!("../../../../../userland/camera-zoom/startup_options.inc"),
             "static bool oneios_positive_u32(id value, uint32_t *out) {\n",
             "  if (![value isKindOfClass:[NSNumber class]]) return false;\n",
             "  double number = [(NSNumber *)value doubleValue];\n",
@@ -421,31 +427,32 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  *out = (uint32_t)number;\n",
             "  return true;\n",
             "}\n",
-            "static void oneios_send_requested_modes_locked(struct StreamState *state, int fd, int wire[3]) {\n",
+            "static void oneios_requested_modes_locked(struct StreamState *state, int wire[3], bool strict) {\n",
             "  id outputValue = state->properties[@\"VideoOutputConfigurations\"];\n",
             "  NSDictionary *outputs = [outputValue isKindOfClass:[NSDictionary class]] ? outputValue : nil;\n",
             "  id primaryValue = outputs[@\"PrimaryScaler\"];\n",
             "  NSDictionary *primary = [primaryValue isKindOfClass:[NSDictionary class]] ? primaryValue : nil;\n",
+            "  if ((strict || state->separateVideoTransport) && state->zoomVideoMode) {\n",
+            "    wire[0] = state->videoWidth; wire[1] = state->videoHeight; wire[2] = state->videoFPS;\n",
+            "    return;\n",
+            "  }\n",
             "  uint32_t width, height;\n",
             "  if (oneios_positive_u32(primary[@\"Width\"], &width) &&\n",
             "      oneios_positive_u32(primary[@\"Height\"], &height))\n",
             "  {\n",
-            "    oneios_send_size_ctrl(fd, width, height);\n",
             "    wire[0] = (int)width; wire[1] = (int)height;\n",
             "  }\n",
             "  else if (state->videoWidth > 0 && state->videoHeight > 0) {\n",
             "    wire[0] = state->videoWidth; wire[1] = state->videoHeight;\n",
-            "    oneios_send_size_ctrl(fd, wire[0], wire[1]);\n",
             "  }\n",
+            "  if (strict || state->separateVideoTransport) return;  // Photo: keep still-capable HAL session\n",
             "  uint32_t minFps, maxFps;\n",
             "  if (oneios_positive_u32(state->properties[@\"MinimumFrameRate\"], &minFps) &&\n",
             "      oneios_positive_u32(state->properties[@\"MaximumFrameRate\"], &maxFps) && minFps == maxFps)\n",
             "  {\n",
-            "    oneios_send_u32_ctrl(fd, ONEIOS_OP_SET_FPS, maxFps);\n",
             "    wire[2] = (int)maxFps;\n",
             "  }\n",
             "  else if (state->videoFormatNames.count > 0 && state->videoFPS > 0) {\n",
-            "    oneios_send_u32_ctrl(fd, ONEIOS_OP_SET_FPS, (uint32_t)state->videoFPS);\n",
             "    wire[2] = state->videoFPS;\n",
             "  }\n",
             "}\n",
@@ -594,12 +601,16 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "}\n",
             "static void oneios_group_role_locked(struct StreamState *state, int fd, uint8_t role) {\n",
             "  if (state->front || state->role == role) return;\n",
+            "  uint8_t bit = oneios_role_bit(role);\n",
+            "  if (!(state->zoomInventory.present & bit) || (state->zoomGroupMask && !(state->zoomGroupMask & bit)) ||\n",
+            "      (state->zoomVideoMode && state->zoomInventory.hasModeTable && !(state->zoomInventory.modes[role] & state->zoomVideoMode))) return;\n",
             "  // Both Samsung teles back the same V54 telephoto port. A Fig primary echo must\n",
             "  // not undo the BW zoom hook's 5x switch. The hook also handles zooming back out.\n",
             "  if (state->role == ONEIOS_ROLE_TELE5 && role == ONEIOS_ROLE_TELE3) return;\n",
+            "  if (fd >= 0 && !oneios_send_u8_ctrl(fd, ONEIOS_OP_SELECT_ROLE, role)) return;\n",
             "  state->role = role;\n",
+            "  state->requestedOptical = 0;\n",
             "  state->zoomFactor = 1.0f;\n",
-            "  if (fd >= 0) oneios_send_u8_ctrl(fd, ONEIOS_OP_SELECT_ROLE, role);\n",
             "}\n",
             "static void oneios_replay_controls_locked(struct StreamState *state, int fd) {\n",
             "  if (fd < 0) return;\n",
@@ -773,35 +784,29 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  return true;\n",
             "}\n",
             "static void oneios_apply_rear_zoom_and_lens_locked(struct StreamState *state, int fd, float totalZoom, float wideBase) {\n",
-            "  // A standalone ultra-wide or tele stream reports lens-relative zoom, including 1x at its native FOV.\n",
-            "  if (state->front || (wideBase <= 0 && state->physicalRole != ONEIOS_ROLE_WIDE)) {\n",
+            "  // Any standalone physical stream reports lens-relative zoom, including Wide. It cannot route other optics.\n",
+            "  if (!isfinite(totalZoom) || totalZoom <= 0 || !isfinite(wideBase)) return;\n",
+            "  if (state->front || wideBase <= 0) {\n",
+            "    state->requestedOptical = 0;\n",
             "    float z = totalZoom < 1.0f ? 1.0f : (totalZoom > 10.0f ? 10.0f : totalZoom);\n",
             "    state->zoomFactor = z;\n",
             "    oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, 1000u);\n",
             "    return;\n",
             "  }\n",
-            "  float optical = wideBase > 0 ? totalZoom / wideBase : totalZoom;\n",
-            "  uint8_t targetRole = state->role ? state->role : ONEIOS_ROLE_WIDE;\n",
-            "  float lensZoom = optical;\n",
-            "  if (optical < 0.95f) {\n",
-            "    targetRole = ONEIOS_ROLE_ULTRAWIDE;\n",
-            "    lensZoom = optical / 0.5f;\n",
-            "    if (lensZoom < 1.0f) lensZoom = 1.0f;\n",
-            "  } else if (optical < 2.95f) {\n",
-            "    targetRole = ONEIOS_ROLE_WIDE;\n",
-            "    lensZoom = optical;\n",
-            "  } else if (optical < 4.95f) {\n",
-            "    targetRole = ONEIOS_ROLE_TELE3;\n",
-            "    lensZoom = optical / 3.0f;\n",
-            "  } else {\n",
-            "    targetRole = ONEIOS_ROLE_TELE5;\n",
-            "    lensZoom = optical / 5.0f;\n",
-            "  }\n",
+            "  float optical = totalZoom / wideBase;\n",
+            "  uint8_t members = state->zoomGroupMask ? state->zoomGroupMask : state->zoomInventory.present;\n",
+            "  uint8_t targetRole = oneios_choose_zoom_role(&state->zoomInventory, members, state->zoomVideoMode, optical);\n",
+            "  if (!targetRole) return;\n",
+            "  state->requestedOptical = optical;\n",
+            "  float lensZoom = optical / state->zoomInventory.base[targetRole];\n",
             "  if (lensZoom < 1.0f) lensZoom = 1.0f;\n",
             "  if (lensZoom > 20.0f) lensZoom = 20.0f;\n",
             "  if (targetRole != state->role) {\n",
+            "    if (fd >= 0 && !oneios_send_u8_ctrl(fd, ONEIOS_OP_SELECT_ROLE, targetRole)) {\n",
+            "      state->clientZoom = 0; // Allow the graph to retry a transient unsent request.\n",
+            "      return;\n",
+            "    }\n",
             "    state->role = targetRole;\n",
-            "    oneios_send_u8_ctrl(fd, ONEIOS_OP_SELECT_ROLE, targetRole);\n",
             "  }\n",
             "  state->zoomFactor = lensZoom;\n",
             "  // Let the camera graph crop the native lens frame; sending lensZoom to the\n",
@@ -872,7 +877,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  pthread_mutex_lock(&state->lock);\n",
             "  uint16_t biasQ8 = state->exposureBiasQ8 ?: 256u;\n",
             "  // A logical stream keeps its Fig identity when the HAL changes physical lenses.\n",
-            "  NSDictionary *lens = state->lensByRole[@(state->role)];\n",
+            "  NSDictionary *lens = state->lensByRole[@(state->feedbackRole ?: state->role)];\n",
             "  if (lens && (CFEqual(k, CFSTR(\"LensFNumber\")) || CFEqual(k, CFSTR(\"FocalLength\")) ||\n",
             "               CFEqual(k, CFSTR(\"PixelSize\")) || CFEqual(k, CFSTR(\"FocalLengthIn35mmFilm\")) ||\n",
             "               CFEqual(k, CFSTR(\"FocalLenIn35mmFilm\")) || CFEqual(k, CFSTR(\"NominalFocalLengthIn35mmFilm\")))) {\n",
@@ -1044,7 +1049,16 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    if (__atomic_fetch_add(&formatLogCount, 1u, __ATOMIC_RELAXED) < 100u)\n",
             "      os_log(OS_LOG_DEFAULT, \"oneios-mode: role=%{public}u wanted=%{public}d count=%{public}lu current=%{public}d control=%{public}d pumping=%{public}d pending=%{public}d\", state->role, wanted, (unsigned long)state->supportedFormats.count, state->formatIndex, state->control, state->pumping, state->formatRestartPending);\n",
             "    int retired;\n",
+            "    uint16_t mode = oneios_named_tuple(state->supportedFormats, state->videoFormatNames, wanted);\n",
+            "    // A virtual view of a physical port can expose more formats than the current optic.\n",
+            "    // Reject before stopping a live session; never silently switch lens to accept the tuple.\n",
+            "    if (mode && state->zoomInventory.hasModeTable &&\n",
+            "        !(state->zoomInventory.modes[state->role] & mode)) {\n",
+            "      pthread_mutex_unlock(&state->lock);\n",
+            "      return -12784;\n",
+            "    }\n",
             "    BOOL selected = oneios_select_format_locked(state, wanted, &retired);\n",
+            "    if (selected) state->zoomVideoMode = mode;\n",
             "    if (retired >= 0) oneios_unpublish_locked(state);\n",
             "    pthread_mutex_unlock(&state->lock);\n",
             "    if (retired >= 0) { shutdown(retired, SHUT_RDWR); close(retired); }\n",
@@ -1310,7 +1324,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "          if (g_oneios_active_stream == state) {\n",
             "            uint32_t role = state->physicalRole == ONEIOS_ROLE_WIDE && state->groupWideBase > 0\n",
             "                ? state->feedbackRole : 0;\n",
-            "            __atomic_store_n(&g_oneios_mux_frame_role, role, __ATOMIC_RELAXED);\n",
+            "            __atomic_store_n(&g_oneios_mux_optical_q10000, (uint32_t)lroundf(oneios_optical_base(&state->zoomInventory, role) * 10000.0f), __ATOMIC_RELAXED);\n",
             "          }\n",
             "          pthread_mutex_unlock(&g_oneios_active_lock);\n",
             "        }\n",
@@ -1354,6 +1368,9 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "      float frameZoom = fmaxf(1.0f, state->zoomFactor);\n",
             "      if (state->front) frameZoom = fmaxf(1.0f, frameZoom / ONEIOS_FRONT_UI_BASE_ZOOM);\n",
             "      uint8_t frameRole = state->feedbackRole ?: state->role;\n",
+            "      float frameBase = oneios_optical_base(&state->zoomInventory, frameRole);\n",
+            "      if (state->requestedOptical > 0 && frameBase > 0)\n",
+            "        frameZoom = fminf(20.0f, fmaxf(1.0f, state->requestedOptical / frameBase));\n",
             "      pthread_mutex_unlock(&state->lock);\n",
             "      [previous release];\n",
             "      if (!active) break;\n",
@@ -1412,9 +1429,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "            if (state->session == session && state->control) oneios_send_u8_ctrl(fd, 0x24u, rendered);\n",
             "            pthread_mutex_unlock(&state->lock);\n",
             "            if (!rendered) { CVPixelBufferRelease(pixel); continue; }\n",
-            "          } else if ((CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&\n",
-            "                      CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||\n",
-            "                     !fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
+            "          } else if (!oneios_processed_nv12_output(pixel) || !fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
             "            CVPixelBufferRelease(pixel);\n",
             "            continue;\n",
             "          }\n",
@@ -1547,20 +1562,29 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         concat!(
             "  // Commit the latest requested mode after open() and both session checks.\n",
             "  int wire[3] = {0};\n",
-            "  oneios_send_requested_modes_locked(state, fd, wire);\n",
-            "  const uint8_t requestFeatures[] = {3, 2}; // sensor RAW stills, then preview feedback\n",
-            "  (void)send(fd, requestFeatures, sizeof(requestFeatures), MSG_DONTWAIT);\n",
+            "  // A legacy graph sharing one sensor entry for Photo/Video cannot label a fixed Video tuple.\n",
+            "  bool strict = oneios_use_profiled_start(state->zoomInventory.hasModeTable, state->separateVideoTransport, state->videoFormatNames.count != 0);\n",
+            "  oneios_requested_modes_locked(state, wire, strict);\n",
+            "  uint8_t opts[32];\n",
+            "  size_t n = oneios_initial_options(opts, strict, state->role, wire);\n",
+            "  ssize_t written;\n",
+            "  do { written = send(fd, opts, n, MSG_DONTWAIT); } while (written < 0 && errno == EINTR);\n",
+            "  if (written < 0 || (size_t)written != n) {\n",
+            "    state->formatRestartPending = false;\n",
+            "    state->hasStillOutput = false;\n",
+            "    pthread_mutex_unlock(&state->lock);\n",
+            "    shutdown(fd, SHUT_RDWR); close(control); close(fd);\n",
+            "    return -12780;\n",
+            "  }\n",
             "  state->formatRestartPending = false;\n",
             "  state->wireWidth = wire[0]; state->wireHeight = wire[1]; state->wireFPS = wire[2];\n",
             "  // A group can change primary while open() is outside the lock. Commit its latest role here.\n",
             "  state->feedbackRole = 0;\n",
             "  state->previewFeedback = 0;\n",
-            "  if (!state->front && state->role != ONEIOS_ROLE_WIDE)\n",
-            "    oneios_send_u8_ctrl(control, ONEIOS_OP_SELECT_ROLE, state->role);\n",
             "  state->control = control + 1;\n",
             "  pthread_mutex_lock(&g_oneios_active_lock);\n",
             "  g_oneios_active_stream = state;\n",
-            "  __atomic_store_n(&g_oneios_mux_frame_role, 0, __ATOMIC_RELAXED);\n",
+            "  __atomic_store_n(&g_oneios_mux_optical_q10000, 0, __ATOMIC_RELAXED);\n",
             "  pthread_mutex_unlock(&g_oneios_active_lock);\n",
             "  oneios_replay_controls_locked(state, control);\n",
             "  state->pumping = true;"
@@ -1577,6 +1601,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  state->outputWrites = 0;\n",
             "  state->standbyPort = false;\n",
             "  state->clientZoom = 0;\n",
+            "  state->requestedOptical = 0;\n",
             "  if (state->role != state->physicalRole) {\n",
             "    state->role = state->physicalRole;\n",
             "    state->zoomFactor = 1.0f;\n",
@@ -1785,12 +1810,17 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "        pthread_mutex_lock(&port->lock);\n",
             "        if (member == (id)sg->masterStream) {\n",
             "          float base = grouped ? [sg->props[@\"BaseZoomFactorsByPortType\"][@\"PortTypeBack\"] floatValue] : 0;\n",
-            "          if (port->groupWideBase != base) port->clientZoom = 0;\n",
+            "          uint8_t allowed = grouped ? [sg->props[@\"OneIOSPhysicalRoles\"] unsignedCharValue] : oneios_role_bit(port->physicalRole);\n",
+            "          if (port->groupWideBase != base || port->zoomGroupMask != allowed) {\n",
+            "            port->clientZoom = 0;\n",
+            "            port->requestedOptical = 0;\n",
+            "          }\n",
+            "          port->zoomGroupMask = allowed;\n",
             "          port->groupWideBase = base;\n",
             "          pthread_mutex_lock(&g_oneios_active_lock);\n",
             "          if (g_oneios_active_stream == port) {\n",
             "            uint32_t role = base > 0 && port->physicalRole == ONEIOS_ROLE_WIDE ? port->feedbackRole : 0;\n",
-            "            __atomic_store_n(&g_oneios_mux_frame_role, role, __ATOMIC_RELAXED);\n",
+            "            __atomic_store_n(&g_oneios_mux_optical_q10000, (uint32_t)lroundf(oneios_optical_base(&port->zoomInventory, role) * 10000.0f), __ATOMIC_RELAXED);\n",
             "          }\n",
             "          pthread_mutex_unlock(&g_oneios_active_lock);\n",
             "        }\n",
@@ -2216,23 +2246,29 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  // The active subset changes during a zoom ramp. Its membership cannot define the zoom origin.\n",
             "  // Query the device before taking the stream mutex since the getters can re-enter stream_copy.\n",
             "  double wideBase = 0;\n",
+            "  uint8_t declaredMembers = 0;\n",
             "  for (NSString *name in @[@\"clientBaseZoomFactorsByPortType\", @\"baseZoomFactorsByPortType\"]) {\n",
             "    SEL getter = NSSelectorFromString(name);\n",
             "    if (![self respondsToSelector:getter]) continue;\n",
             "    id bases = ((id (*)(id, SEL))objc_msgSend)(self, getter);\n",
-            "    if ([bases isKindOfClass:[NSDictionary class]] && oneios_num_double(bases[@\"PortTypeBack\"], &wideBase)\n",
-            "        && wideBase > 0) break;\n",
-            "  }\n",
-            "  if (wideBase <= 0) {\n",
-            "    SEL activeSel = sel_registerName(\"activePortTypes\");\n",
-            "    id ports = [self respondsToSelector:activeSel] ? ((id (*)(id, SEL))objc_msgSend)(self, activeSel) : nil;\n",
-            "    if ([ports respondsToSelector:@selector(containsObject:)] && [ports containsObject:@\"PortTypeBack\"]\n",
-            "        && [ports containsObject:@\"PortTypeBackSuperWide\"]) wideBase = 2;\n",
+            "    if ([bases isKindOfClass:[NSDictionary class]] && [bases count] >= 2 && oneios_num_double(bases[@\"PortTypeBack\"], &wideBase)\n",
+            "        && wideBase > 0) {\n",
+            "      declaredMembers = oneios_role_bit(ONEIOS_ROLE_WIDE);\n",
+            "      if (bases[@\"PortTypeBackSuperWide\"]) declaredMembers |= oneios_role_bit(ONEIOS_ROLE_ULTRAWIDE);\n",
+            "      if (bases[@\"PortTypeBackTelephoto\"]) declaredMembers |= oneios_role_bit(ONEIOS_ROLE_TELE3) | oneios_role_bit(ONEIOS_ROLE_TELE5);\n",
+            "      break;\n",
+            "    }\n",
             "  }\n",
             "  int fd = -1;\n",
             "  struct StreamState *st = oneios_lock_active_stream(&fd);\n",
             "  if (st && !st->clientZoom && isfinite(zoom) && zoom > 0.0f) {\n",
-            "    oneios_apply_rear_zoom_and_lens_locked(st, fd, zoom, (float)wideBase);\n",
+            "    // Before group activation the device's semantic port names can constrain the request.\n",
+            "    // Never route Dual Wide to a tele just because a different group on the phone owns one.\n",
+            "    uint8_t saved = st->zoomGroupMask;\n",
+            "    if (declaredMembers) st->zoomGroupMask = saved ? (saved & declaredMembers) : declaredMembers;\n",
+            "    if (!saved || !declaredMembers || st->zoomGroupMask)\n",
+            "      oneios_apply_rear_zoom_and_lens_locked(st, fd, zoom, wideBase > 0 ? (float)wideBase : st->groupWideBase);\n",
+            "    st->zoomGroupMask = saved;\n",
             "    oneios_unlock_active_stream(st);\n",
             "  } else if (st) {\n",
             "    oneios_unlock_active_stream(st);\n",
@@ -2394,13 +2430,13 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  if (![formats isKindOfClass:[NSDictionary class]] || formats.count == 0) return nil;\n",
             "  if (formats.count == 1) {\n",
             "    id only = [formats allValues].firstObject;\n",
-            "    return [only isKindOfClass:[NSDictionary class]] ? (NSDictionary *)only : nil;\n",
+            "    return oneios_stream_geometry_ok(only) ? (NSDictionary *)only : nil;\n",
             "  }\n",
             "  NSDictionary *best = nil;\n",
             "  long long bestArea = -1;\n",
             "  for (id key in [[formats allKeys] sortedArrayUsingSelector:@selector(compare:)]) {\n",
             "    id cand = formats[key];\n",
-            "    if (![cand isKindOfClass:[NSDictionary class]]) continue;\n",
+            "    if (!oneios_stream_geometry_ok(cand)) continue;\n",
             "    NSDictionary *d = (NSDictionary *)cand;\n",
             "    int w = [d[@\"SensorWidth\"] intValue];\n",
             "    int h = [d[@\"SensorHeight\"] intValue];\n",
@@ -2425,6 +2461,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  NSArray *devices = [profile isKindOfClass:[NSDictionary class]] ? profile[@\"AVCaptureDevices\"] : nil;\n",
             "  if (![devices isKindOfClass:[NSArray class]]) return -12780;\n",
             "  NSMutableDictionary *lensByRole = [NSMutableDictionary dictionary];\n",
+            "  struct OneIOSZoomInventory zoomInventory = {0};\n",
             "  for (NSDictionary *device in devices) {\n",
             "    if (![device isKindOfClass:[NSDictionary class]]) continue;\n",
             "    NSString *name = device[@\"uniqueName\"];\n",
@@ -2454,7 +2491,14 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    NSDictionary *ms = [device[@\"MultiStream\"] isKindOfClass:[NSDictionary class]] ? device[@\"MultiStream\"] : nil;\n",
             "    NSDictionary *formats = [ms[@\"FigCaptureStreamFormats\"] isKindOfClass:[NSDictionary class]]\n",
             "        ? ms[@\"FigCaptureStreamFormats\"] : nil;\n",
-            "    NSDictionary *format = oneios_pick_stream_format(formats);\n",
+            "    NSDictionary *df = ms[@\"AVCaptureDeviceFormats\"];\n",
+            "    id photoPreset = [ms[@\"AVCaptureSessionPresets\"] isKindOfClass:[NSDictionary class]] ? ms[@\"AVCaptureSessionPresets\"][@\"AVCaptureSessionPresetPhoto\"] : nil;\n",
+            "    id photoName = [photoPreset isKindOfClass:[NSDictionary class]] ? photoPreset[@\"DeviceFormat\"] : nil;\n",
+            "    id photo = [df isKindOfClass:[NSDictionary class]] && [photoName isKindOfClass:[NSString class]] ? df[photoName] : nil;\n",
+            "    id stillName = [photo isKindOfClass:[NSDictionary class]] ? photo[@\"CaptureStreamFormat\"] : nil;\n",
+            "    NSDictionary *format = [stillName isKindOfClass:[NSString class]] ? formats[stillName] : nil;\n",
+            "    // A 3840x2160 video can have more pixels than a physical lens' 4:3 still.\n",
+            "    if (!oneios_stream_geometry_ok(format)) format = oneios_pick_stream_format(formats);\n",
             "    if (![format isKindOfClass:[NSDictionary class]]) continue;\n",
             "    CFTypeRef stream = NULL;\n",
             "    int err = CMDerivedObjectCreate(alloc, &stream_table, FigCaptureStreamGetClassID(), &stream);\n",
@@ -2477,6 +2521,9 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    id tele5 = device[@\"iDroidTele5LensProperties\"];\n",
             "    if (role == ONEIOS_ROLE_TELE3 && [tele5 isKindOfClass:[NSDictionary class]])\n",
             "      lensByRole[@(ONEIOS_ROLE_TELE5)] = tele5;\n",
+            "    oneios_add_physical_route(&zoomInventory, role, device[@\"iDroidVideoModesByRole\"]);\n",
+            "    if (role == ONEIOS_ROLE_TELE3 && [tele5 isKindOfClass:[NSDictionary class]])\n",
+            "      oneios_add_physical_route(&zoomInventory, ONEIOS_ROLE_TELE5, device[@\"iDroidVideoModesByRole\"]);\n",
             "    state->streamObject = stream;\n",
             "    state->zoomFactor = 1.0f;\n",
             "    NSString *port = [device[@\"iDroidPortType\"] isKindOfClass:[NSString class]]\n",
@@ -2492,7 +2539,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "        &state->fallbackVideoWidth, &state->fallbackVideoHeight, &state->fallbackVideoFPS) retain];\n",
             "    if (state->supportedFormats.count > 0) {\n",
             "      pthread_mutex_lock(&state->lock);\n",
-            "      int initialIndex = oneios_default_format_index(state->supportedFormats, state->videoFormatNames);\n",
+            "      int initialIndex = oneios_initial_mode_index(state->supportedFormats, state->videoFormatNames, stillName, state->separateVideoTransport);\n",
             "      if (initialIndex >= 0) (void)oneios_select_format_locked(state, initialIndex, NULL);\n",
             "      pthread_mutex_unlock(&state->lock);\n",
             "    }\n",
@@ -2517,7 +2564,11 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    NSMutableDictionary *byPort = [NSMutableDictionary dictionary];\n",
             "    for (id s in streams) {\n",
             "      struct StreamState *ss = CMBaseObjectGetDerivedStorage((CFTypeRef)s);\n",
-            "      if (ss) ss->lensByRole = [lensByRole copy];\n",
+            "      if (ss) {\n",
+            "        ss->lensByRole = [lensByRole copy];\n",
+            "        ss->zoomInventory = zoomInventory;\n",
+            "        ss->zoomVideoMode = oneios_named_tuple(ss->supportedFormats, ss->videoFormatNames, ss->formatIndex);\n",
+            "      }\n",
             "      if (ss && !ss->front && ss->portType) byPort[ss->portType] = s;\n",
             "    }\n",
             "    NSMutableArray *groups = [NSMutableArray array];\n",
@@ -2538,6 +2589,15 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "        sg->masterStream = CFRetain((CFTypeRef)byPort[@\"PortTypeBack\"]);\n",
             "        sg->props = [[NSMutableDictionary alloc] init];\n",
             "        sg->props[@\"BaseZoomFactorsByPortType\"] = zoom;\n",
+            "        uint8_t members = 0;\n",
+            "        for (id rear in rearStreams) {\n",
+            "          struct StreamState *ss = CMBaseObjectGetDerivedStorage((CFTypeRef)rear);\n",
+            "          if (!ss) continue;\n",
+            "          members |= oneios_role_bit(ss->physicalRole);\n",
+            "          if (ss->physicalRole == ONEIOS_ROLE_TELE3 && oneios_optical_base(&zoomInventory, ONEIOS_ROLE_TELE5) > 0)\n",
+            "            members |= oneios_role_bit(ONEIOS_ROLE_TELE5);\n",
+            "        }\n",
+            "        sg->props[@\"OneIOSPhysicalRoles\"] = @(members);\n",
             "        // 24B156 copySynchronizedStreamsGroupForStreams:error: tests only firstObject.\n",
             "        // V54 lists dual before triple. A wide-first request would always hit wide + tele,\n",
             "        // whose member checks then reject every ultra-wide stream. Publish the superset first.\n",
@@ -2776,17 +2836,40 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             ),
         ),
         (
-            "for (NSString *name in @[ @\"PrimaryScaler\", @\"StillImage\" ])",
-            "for (NSString *name in @[ @\"PrimaryScaler\", @\"SecondaryScaler\", @\"IntermediateTap\", @\"StillImage\" ])",
-        ),
-        (
             "NSDictionary *base = [key isEqualToString:@\"StillImage\"] ? stillConfig : prevConfig;",
             "BOOL stillKey = [key isEqualToString:@\"StillImage\"] || [key isEqualToString:@\"StillImageRaw\"] || [key isEqualToString:@\"StillImageQuadra\"] || [key isEqualToString:@\"StillImageIntermediateTap\"]; NSDictionary *base = stillKey ? stillConfig : prevConfig;",
         ),
     ] {
         out = out.replace(old, new);
     }
-    Ok(out)
+    restrict_camera_sample_handlers(&out)
+}
+
+/// Passive format and pool dictionaries (e.g. StillImageRaw, Depth) are needed
+/// by Fig to negotiate a graph, but must never see a processed NV12 sample.
+/// The pinned iDroid iterates the enabled dictionary, not the older static list.
+/// Restrict the actual callback enumeration, not the capability readback.
+fn restrict_camera_sample_handlers(src: &str) -> Result<String> {
+    const ANCHOR: &str = "static NSArray *stream_outputs(";
+    const DYNAMIC: &str = "for (NSString *name in enabled)";
+    const OLD: &str = r#"for (NSString *name in @[ @"PrimaryScaler", @"StillImage" ])"#;
+    const ACTIVE: &str =
+        r#"for (NSString *name in @[ @"PrimaryScaler", @"SecondaryScaler", @"IntermediateTap", @"StillImage" ])"#;
+    let (before, function_and_tail) = src.split_once(ANCHOR).ok_or("camera output router not found")?;
+    let (body, after) = function_and_tail.split_once("\n}").ok_or("camera output router end not found")?;
+    let selector = match (body.contains(DYNAMIC), body.contains(OLD)) {
+        (true, false) => DYNAMIC,
+        (false, true) => OLD,
+        _ => return Err("unknown or ambiguous camera sample handler enumeration".into()),
+    };
+    let body = replace_once(body, selector, ACTIVE, "negotiated processed camera outputs")?;
+    let body = replace_once(
+        &body,
+        "    *hasStill |= still;",
+        "    if (still && !oneios_still_pool_allows_nv12((CVPixelBufferPoolRef)pool)) continue;\n    *hasStill |= still;",
+        "processed still pool before shutter admission",
+    )?;
+    Ok(format!("{before}{ANCHOR}{body}\n}}{after}"))
 }
 
 // The HAL hands WriteMix the native, packed stream. A zero-length SOCK_SEQPACKET
@@ -4644,6 +4727,14 @@ int main(void) {
                 "guest/camera/provider.m",
                 concat!(
                     "#import <Foundation/Foundation.h>\n",
+                    "static NSArray *stream_outputs(NSDictionary *props, bool *hasStill, bool starting) {\n",
+                    "  NSDictionary *enabled = props[@\"VideoOutputsEnabled\"];\n",
+                    "  for (NSString *name in enabled) {\n",
+                    "    if (![enabled[name] boolValue]) continue;\n",
+                    "    *hasStill |= still;\n",
+                    "  }\n",
+                    "  return @[];\n",
+                    "}\n",
                     "struct StreamState {\n",
                     "  bool front;\n",
                     "  int control; /* fd + 1 while active, zero-initialized by Core Media */\n",
@@ -5253,7 +5344,9 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
     fn camera_provider_renders_calibrated_bayer() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
         let exe = std::env::temp_dir().join(format!("oneios-raw-render-{}", std::process::id()));
-        let output = std::process::Command::new("clang")
+        // Pure C11 fixture: Linux builders need a C compiler, not Apple's SDK/toolchain.
+        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        let output = std::process::Command::new(cc)
             .current_dir(dir)
             .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "raw_test.c", "-lm", "-o"])
             .arg(&exe)
@@ -5300,12 +5393,17 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
-struct StreamState {
+"#,
+            section("#define ONEIOS_ROLE_WIDE", "#include <objc/message.h>"),
+            r#"struct StreamState {
   int control;
   uint64_t session;
   bool pumping, hasStillOutput, formatRestartPending;
   uint16_t exposureBiasQ8;
-  uint8_t afMode, role, physicalRole;
+  uint8_t afMode, role, physicalRole, zoomGroupMask;
+  uint16_t zoomVideoMode;
+  float requestedOptical, clientZoom;
+  struct OneIOSZoomInventory zoomInventory;
   bool hasAfMode, hasFocusPosition, hasAfRegion, front;
   bool smoothFocus, nearFocus;
   bool hasAeRegion, aeFollowsFocus;
@@ -5313,14 +5411,18 @@ struct StreamState {
   float zoomFactor;
 };
 static int sends[256], last[256];
-static void record(int fd, int op, int value) { sends[op]++; last[op] = value; }
+static bool failNextRole;
+static bool record(int fd, int op, int value) {
+  if (op == ONEIOS_OP_SELECT_ROLE && failNextRole) { failNextRole = false; return false; }
+  sends[op]++; last[op] = value; return true;
+}
 #define oneios_send_i32_ctrl record
 #define oneios_send_u8_ctrl record
 #define oneios_send_u32_ctrl record
 #define oneios_send_region_ctrl(fd, op, r) record(fd, op, r[0])
 "#,
-            section("#define ONEIOS_ROLE_WIDE", "#include <objc/message.h>"),
             section("static bool oneios_reuse_transport", "static BOOL oneios_can_keep_transport_locked"),
+            section("static bool oneios_use_profiled_start", "static bool oneios_positive_u32"),
             section("static int32_t oneios_bias_milli_ev", "static void oneios_replay_controls_locked"),
             section("static void oneios_apply_rear_zoom_and_lens_locked", "static int oneios_stream_copy_impl"),
             section("static float oneios_mux_camera_base_zoom", "typedef float (*OneIOSStreamBaseZoom)"),
@@ -5375,16 +5477,11 @@ int main(void) {
   // BW receives the physical image on the logical wide port. Its base must
   // follow the delivered lens or a 3x/5x photo is cropped a second time.
   assert(oneios_mux_camera_base_zoom(2, 0) == 2);
-  assert(fabsf(oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_FRONT) - 2 * ONEIOS_FRONT_UI_BASE_ZOOM) < 1e-5f);
-  assert(fabsf(ONEIOS_FRONT_UI_BASE_ZOOM / oneios_mux_camera_base_zoom(1, ONEIOS_ROLE_FRONT) - 1) < 1e-5f);
-  assert(oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_ULTRAWIDE) == 2);
-  assert(oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_WIDE) == 2);
-  assert(4 / oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_WIDE) == 2);
-  assert(6 / oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_TELE3) == 1);
-  assert(10 / oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_TELE5) == 1);
-  assert(20 / oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_TELE5) == 2);
-  assert(9 / oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_TELE3) == 1.5f);
-  assert(3 / oneios_mux_camera_base_zoom(1, ONEIOS_ROLE_TELE3) == 1);
+  assert(oneios_mux_camera_base_zoom(2, 5000) == 1);
+  assert(oneios_mux_camera_base_zoom(2, 10000) == 2);
+  assert(6 / oneios_mux_camera_base_zoom(2, 30000) == 1);
+  assert(10 / oneios_mux_camera_base_zoom(2, 50000) == 1);
+  assert(fabsf(oneios_mux_camera_base_zoom(2, 47000) - 9.4f) < 0.001f);
   struct StreamState s = { .front = true };
   int32_t region[] = {4600, 4467, 5400, 5533, 1000};
   for (int i = 0; i < 23; ++i) {
@@ -5430,6 +5527,8 @@ int main(void) {
   assert(s.zoomFactor == 6 && last[ONEIOS_OP_ZOOM] == 1000 && !sends[ONEIOS_OP_SELECT_ROLE]);
   s.front = false;
   s.physicalRole = ONEIOS_ROLE_WIDE;
+  struct OneIOSZoomInventory optics = {.base = {0,1,1,.5f,3,5}, .present = 0x3e};
+  s.zoomInventory = optics;
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1, 2);
   assert(s.role == ONEIOS_ROLE_ULTRAWIDE);
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1.5f, 2);
@@ -5458,6 +5557,7 @@ int main(void) {
   // A pre-start group write may arrive while the front camera owns the transport.
   struct StreamState front = { .front = true, .role = ONEIOS_ROLE_FRONT };
   struct StreamState rear = { .role = ONEIOS_ROLE_WIDE, .physicalRole = ONEIOS_ROLE_WIDE };
+  rear.zoomInventory = optics;
   oneios_group_role_locked(&front, 1, ONEIOS_ROLE_ULTRAWIDE);
   oneios_group_role_locked(&rear, -1, ONEIOS_ROLE_ULTRAWIDE);
   assert(front.role == ONEIOS_ROLE_FRONT && rear.role == ONEIOS_ROLE_ULTRAWIDE);
@@ -5470,6 +5570,46 @@ int main(void) {
   assert(rear.role == ONEIOS_ROLE_TELE5 && sends[ONEIOS_OP_SELECT_ROLE] == 8);
   oneios_apply_rear_zoom_and_lens_locked(&rear, 1, 6, 2);
   assert(rear.role == ONEIOS_ROLE_TELE3 && sends[ONEIOS_OP_SELECT_ROLE] == 9);
+  struct StreamState solo = {.role = ONEIOS_ROLE_WIDE, .physicalRole = ONEIOS_ROLE_WIDE, .zoomInventory = optics};
+  oneios_apply_rear_zoom_and_lens_locked(&solo, 1, 5, 0);
+  assert(solo.role == ONEIOS_ROLE_WIDE && solo.zoomFactor == 5 && sends[ONEIOS_OP_SELECT_ROLE] == 9);
+  assert(oneios_use_profiled_start(true, true, false)); // S26 photo-only with unknown video inventory
+  assert(oneios_use_profiled_start(true, false, true));
+  assert(!oneios_use_profiled_start(true, false, false)); // mixed legacy photo/video format
+  assert(!oneios_use_profiled_start(false, true, true)); // no new inventory
+  // V2 brackets the exact role/complete fixed tuple in *one* small bounded packet.
+  uint8_t buf[32] = {0};
+  const uint8_t expected[] = {4,0x22,8,0,15,0,0,112,8,0,0,0x25,4,120,0,0,0,3,2,0x10,1,5,6};
+  assert(oneios_initial_options(buf, true, ONEIOS_ROLE_TELE5, (int[]){3840,2160,120}) == sizeof(expected));
+  assert(!memcmp(buf,expected,sizeof(expected)));
+  // Still capture requests preview dimensions, not a fixed video-only session.
+  assert(oneios_initial_options(buf, true, ONEIOS_ROLE_WIDE, (int[]){1920,1080,0}) == 17);
+  assert(buf[11] == 3 && buf[12] == 2 && buf[15] == ONEIOS_ROLE_WIDE && buf[16] == 6);
+  assert(oneios_initial_options(buf, false, ONEIOS_ROLE_FRONT, (int[]){0,0,0}) == 2);
+  assert(buf[0] == 3 && buf[1] == 2);
+  // Physical routing is a function of actual optics, group membership and *selected* tuple.
+  optics.hasModeTable = true;
+  optics.base[ONEIOS_ROLE_TELE5] = 4.7f;
+  optics.modes[ONEIOS_ROLE_WIDE] = oneios_video_tuple(3840,2160,120);
+  optics.modes[ONEIOS_ROLE_TELE5] = oneios_video_tuple(1920,1080,30);
+  assert(oneios_choose_zoom_role(&optics, optics.present, 0, 4.71f) == ONEIOS_ROLE_TELE5);
+  assert(oneios_choose_zoom_role(&optics, optics.present, oneios_video_tuple(3840,2160,120), 5) == ONEIOS_ROLE_WIDE);
+  assert(oneios_choose_zoom_role(&optics, optics.present, oneios_video_tuple(1280,720,120), 3) == 0);
+  assert(oneios_choose_zoom_role(&optics, optics.present, oneios_video_tuple(1920,1080,30), 1) == 0);
+  assert(oneios_choose_zoom_role(&optics, optics.present, 0, 0.49f) == ONEIOS_ROLE_ULTRAWIDE);
+  assert(oneios_choose_zoom_role(&optics, optics.present, 0, NAN) == 0);
+  assert(oneios_choose_zoom_role(&optics, oneios_role_bit(ONEIOS_ROLE_WIDE) | oneios_role_bit(ONEIOS_ROLE_ULTRAWIDE), 0, 8) == ONEIOS_ROLE_WIDE);
+  optics.present &= ~oneios_role_bit(ONEIOS_ROLE_TELE3);
+  assert(oneios_choose_zoom_role(&optics, optics.present, 0, 3) == ONEIOS_ROLE_WIDE);
+  assert(oneios_choose_zoom_role(&optics, optics.present, 0, 5) == ONEIOS_ROLE_TELE5);
+  rear.zoomInventory = optics; rear.zoomVideoMode = oneios_video_tuple(3840,2160,120);
+  rear.role = ONEIOS_ROLE_WIDE;
+  oneios_group_role_locked(&rear, 1, ONEIOS_ROLE_TELE5);
+  assert(rear.role == ONEIOS_ROLE_WIDE && sends[ONEIOS_OP_SELECT_ROLE] == 9);
+  rear.zoomVideoMode = 0; rear.clientZoom = 10; failNextRole = true;
+  oneios_apply_rear_zoom_and_lens_locked(&rear, 1, 10, 2);
+  assert(rear.role == ONEIOS_ROLE_WIDE && rear.clientZoom == 0 && sends[ONEIOS_OP_SELECT_ROLE] == 9);
+
 }
 "#,
         ]
@@ -5775,6 +5915,27 @@ int main(void) {
     }
 
     #[test]
+    fn camera_active_handlers_exclude_passive_outputs_in_modern_and_legacy_source() {
+        let mk = |enumeration: &str| {
+            format!(
+                "static NSArray *stream_outputs(NSDictionary *props) {{\n  {enumeration} {{\n    if (![enabled[name] boolValue]) continue;\n    *hasStill |= still;\n  }}\n  return outputs;\n}}\n// other reader\nfor (NSString *name in enabled) {{}}\n"
+            )
+        };
+        let active =
+            r#"for (NSString *name in @[ @"PrimaryScaler", @"SecondaryScaler", @"IntermediateTap", @"StillImage" ])"#;
+        for old in
+            ["for (NSString *name in enabled)", r#"for (NSString *name in @[ @"PrimaryScaler", @"StillImage" ])"#]
+        {
+            let expected = mk(active).replace(
+                "    *hasStill |= still;",
+                "    if (still && !oneios_still_pool_allows_nv12((CVPixelBufferPoolRef)pool)) continue;\n    *hasStill |= still;",
+            );
+            assert_eq!(restrict_camera_sample_handlers(&mk(old)).unwrap(), expected);
+        }
+        assert!(restrict_camera_sample_handlers(&mk("for (NSString *name in unverified)")).is_err());
+    }
+
+    #[test]
     fn patch_camera_provider_adds_boot_prewarm_hooks_v3_table_multilens_and_controls() {
         // Test against the real upstream idroid/guest/camera/provider.m if present in the repo checkout,
         // otherwise fall back to the test fixture.
@@ -5798,7 +5959,7 @@ int main(void) {
         assert!(!patched.contains("\"encoder.h\""));
         assert!(!patched.contains("registerVideoEncoder("));
         assert!(patched.contains("state->videoFormatNames.count > 0 && state->videoFPS > 0"));
-        assert!(patched.contains("ONEIOS_OP_SET_FPS, (uint32_t)state->videoFPS"));
+        assert!(patched.contains("out[n++] = ONEIOS_OP_SET_FPS; out[n++] = 4;"));
         assert!(!patched.contains("/dev/idroid-camera-ultrawide-stream"));
         assert!(patched.contains("/dev/idroid-camera-front-stream"));
         assert!(patched.contains("/dev/idroid-camera-stream"));
@@ -5862,9 +6023,9 @@ int main(void) {
             "if (rearStreams.count == 3) [groups insertObject:(id)sgObj atIndex:0];",
             "clientBaseZoomFactorsByPortType",
             "if (activation && [requested indexOfObjectIdenticalTo:selected] == NSNotFound)",
-            "oneios_send_u8_ctrl(control, ONEIOS_OP_SELECT_ROLE, state->role)",
+            "oneios_initial_options(opts, strict, state->role, wire)",
             "memcpy(&state->previewFeedback, record + 1, 4);",
-            "requestFeatures[] = {3, 2}",
+            "out[n++] = 3; out[n++] = 2;",
             "oneios_system_render(mosaic, sensorMetadata, pixel)",
             "oneios_dng_header(sensor, sensorMetadata, sensorSize[0], sensorSize[1])",
             "(int16_t)(feedback >> 16) / 1000.0",

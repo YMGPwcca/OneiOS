@@ -13,6 +13,7 @@ use anyhow::{ensure, Context, Result};
 use oneios_fwprep::{camera, launchd};
 use oneios_package::pack;
 use std::fs::{self, DirBuilder, Permissions};
+use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -98,8 +99,8 @@ impl Payload {
         let sums = stage.join("runtime.sha256");
         regular(&sums)?;
         let mut stamp = oneios_common::sha256_file(sums)?.1;
-        // Regenerate V54 profiles that still advertise the iPhone recording array on the PCM bridge.
-        stamp.push_str(if std::env::var("ONEIOS_IKERNEL_MIC").as_deref() == Ok("0") { ":cam3-muted" } else { ":cam3" });
+        // Invalidate cam3 profiles once: cam4 adds per-route formats/controls and processed photo output.
+        stamp.push_str(if std::env::var("ONEIOS_IKERNEL_MIC").as_deref() == Ok("0") { ":cam4-muted" } else { ":cam4" });
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
             stamp.push_str(":stock-grid");
         }
@@ -410,14 +411,41 @@ pub(super) fn android_model() -> Result<String> {
     Ok(model.to_owned())
 }
 
+const CAMERA_CONTROL_CAPS_MARKER: &[u8] = b"oneios-camera-control-caps-v1";
+
+/// Detect the optional camctl wire extension without opening a camera, invoking
+/// another inventory, or treating a failed HAL enumeration as a legacy binary.
+fn camera_control_caps_arg(mut binary: impl Read) -> std::io::Result<Option<&'static str>> {
+    let mut buf = [0; 16 * 1024];
+    let mut prefix = 0;
+    loop {
+        let n = match binary.read(&mut buf[prefix..]) {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            return Ok(None);
+        }
+        let end = prefix + n;
+        if buf[..end].windows(CAMERA_CONTROL_CAPS_MARKER.len()).any(|s| s == CAMERA_CONTROL_CAPS_MARKER) {
+            return Ok(Some("--control-caps"));
+        }
+        // A marker can cross a read boundary, including one just before EOF.
+        prefix = (CAMERA_CONTROL_CAPS_MARKER.len() - 1).min(end);
+        buf.copy_within(end - prefix..end, 0);
+    }
+}
+
 fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str) -> Result<()> {
     let product = android_model()?;
     let model = product.as_str();
     let camctl = stage.join("runtime/bin/camctl");
     regular(&camctl)?;
+    let control_caps_arg = camera_control_caps_arg(fs::File::open(&camctl)?).context("checking camctl capabilities")?;
     let inventory = Command::new("/system/bin/toybox")
         .args(["timeout", "-k", "1", "12"])
         .arg(&camctl)
+        .args(control_caps_arg)
         .args(["--backend", "hal", "inventory"])
         .output()?;
     ensure!(inventory.status.success(), "camera HAL inventory unavailable");
@@ -431,6 +459,7 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str) -> Result
                 "oneios-camera-probe",
             ])
             .arg(&camctl)
+            .args(control_caps_arg)
             .args(["--backend", "ndk", "--camera", "wide", "--size", "3840x2160", "--fps", "60", "probe-video"])
             .output()?;
         ensure!(probe.status.success(), "4K60 wide-camera probe unavailable");
@@ -639,8 +668,8 @@ mod tests {
         member(&root, CAM, b"previous profile");
         for build in ["24B156", "24C69"] {
             let payload = Payload::load(&stage, "", "SM-S928B", build).unwrap();
-            assert!(payload.stamp.contains(":cam3"));
-            member(&root, STAMP, payload.stamp.replace(":cam3", ":cam2").as_bytes());
+            assert!(payload.stamp.contains(":cam4"));
+            member(&root, STAMP, payload.stamp.replace(":cam4", ":cam3").as_bytes());
             assert!(!payload.current(&root).unwrap());
             member(&root, STAMP, payload.stamp.as_bytes());
             assert!(payload.current(&root).unwrap());
@@ -649,6 +678,27 @@ mod tests {
         stage_camera_profile(&root, &updated, "SM-S948B", INVENTORY, true).unwrap();
         assert_eq!(fs::read(updated.join(CAM)).unwrap(), output);
         assert!(!updated.join(CAM_ORIG).exists());
+    }
+
+    #[test]
+    fn camera_control_caps_extension_is_opt_in_in_one_inventory_and_matching_probe() {
+        assert_eq!(camera_control_caps_arg(&b"old camctl: oneios-camera-v1"[..]).unwrap(), None);
+        let mut binary = vec![0; 16 * 1024 - 4];
+        binary.extend_from_slice(CAMERA_CONTROL_CAPS_MARKER);
+        assert_eq!(camera_control_caps_arg(&binary[..]).unwrap(), Some("--control-caps"));
+        binary.pop();
+        assert_eq!(camera_control_caps_arg(&binary[..]).unwrap(), None);
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("reading staged camctl"))
+            }
+        }
+        assert!(camera_control_caps_arg(Broken).is_err());
+        assert!(
+            super::super::super::CAMERA_INVENTORY.contains(std::str::from_utf8(CAMERA_CONTROL_CAPS_MARKER).unwrap())
+        );
+        assert!(super::super::super::CAMERA_INVENTORY.contains("set -- --control-caps"));
     }
 
     #[test]
@@ -661,6 +711,10 @@ mod tests {
         assert!(merged.contains("role=front"));
         assert!(merge_video_probe_record(inventory, &probe.replace("id_hex=30", "id_hex=32"), "wide").is_err());
         assert!(merge_video_probe_record(inventory, probe, "tele3").is_err());
+        let caps = r#" controlCaps={"autoFocus":true,"manualFocus":false,"manualExposure":false}"#;
+        let extended = inventory.replacen('\n', &format!("{caps}\n"), 1);
+        assert!(merge_video_probe_record(&extended, &format!("{probe}{caps}"), "wide").is_ok());
+        assert!(merge_video_probe_record(&extended, probe, "wide").is_err());
     }
 
     #[test]
@@ -679,7 +733,7 @@ mod tests {
         assert!(!unsupported.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
         let newer_build = Payload::load(&stage, "", "SM-S948B", "24C69").unwrap();
         assert!(!newer_build.camera_zoom);
-        assert!(newer_build.stamp.contains(":cam3"));
+        assert!(newer_build.stamp.contains(":cam4"));
         assert!(!newer_build.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
 
         let root = stage.join("root");

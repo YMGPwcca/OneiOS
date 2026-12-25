@@ -2902,11 +2902,20 @@ const CAMERA_INVENTORY: &str = r#"
 if pidof xnuhost ikernel >/dev/null 2>&1; then exit 2; fi
 ctl=/data/local/tmp/oneios/runtime/bin/camctl
 [ ! -L "$ctl" ] || exit 2
-if [ ! -x "$ctl" ] || ! grep -aFq oneios-camera-v1 "$ctl"; then
+if [ ! -e "$ctl" ]; then echo @@NO_INVENTORY; exit 0; fi
+[ -f "$ctl" ] && [ -r "$ctl" ] && [ -x "$ctl" ] || exit 2
+if grep -aFq oneios-camera-v1 "$ctl"; then :; else
+    [ "$?" = 1 ] || exit 2
     echo @@NO_INVENTORY
     exit 0
 fi
-exec toybox timeout -k 1 12 "$ctl" --backend hal inventory
+set --
+if grep -aFq oneios-camera-control-caps-v1 "$ctl"; then
+    set -- --control-caps
+else
+    [ "$?" = 1 ] || exit 2
+fi
+exec toybox timeout -k 1 12 "$ctl" "$@" --backend hal inventory
 "#;
 
 fn camera_lens_map(
@@ -4308,6 +4317,50 @@ mod tests {
         assert!(sync_v54_extra_items(None, Some(&dir.join("missing")), None).is_err());
         assert!(sync_v54_extra_items(None, None, Some(&dir.join("missing"))).is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn camera_inventory_runs_once_for_old_new_and_failing_camctl() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("oneios-cap-selection-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let _cleanup = oneios_common::job::temp(&dir);
+        let ctl = dir.join("camctl");
+        let toybox = dir.join("toybox");
+        fs::write(&toybox, b"#!/bin/sh\ntest \"$1\" = timeout || exit 77\nshift 4; exec \"$@\"\n").unwrap();
+        fs::set_permissions(&toybox, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", dir.display());
+        let script = format!(
+            "pidof() {{ return 1; }}\n{}",
+            CAMERA_INVENTORY.replace("ctl=/data/local/tmp/oneios/runtime/bin/camctl", "ctl=$TEST_CAMCTL")
+        );
+        for (marker, code, args) in [
+            ("", "0", "--backend hal inventory"),
+            ("oneios-camera-control-caps-v1", "0", "--control-caps --backend hal inventory"),
+            ("oneios-camera-control-caps-v1", "42", "--control-caps --backend hal inventory"),
+        ] {
+            fs::write(&ctl, format!("#!/bin/sh\n# oneios-camera-v1 {marker}\nprintf '%s\\n' \"$*\"\nexit {code}\n"))
+                .unwrap();
+            fs::set_permissions(&ctl, fs::Permissions::from_mode(0o755)).unwrap();
+            let out =
+                Command::new("sh").args(["-c", &script]).env("PATH", &path).env("TEST_CAMCTL", &ctl).output().unwrap();
+            assert_eq!(out.status.code(), Some(code.parse::<i32>().unwrap()));
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("{args}\n"));
+        }
+        // A missing legacy helper is optional; a present invalid helper is not
+        // "old". Never run grep on a directory or silently adopt other lenses.
+        for (candidate, status, stdout) in [(dir.join("missing"), 0, "@@NO_INVENTORY\n"), (dir.clone(), 2, "")] {
+            let out = Command::new("sh")
+                .args(["-c", &script])
+                .env("PATH", &path)
+                .env("TEST_CAMCTL", candidate)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(status));
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), stdout);
+        }
     }
 
     #[test]

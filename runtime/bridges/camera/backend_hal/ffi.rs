@@ -395,6 +395,7 @@ struct Stream {
     /// First frame that could have received the updated controls. Older frames are still in flight.
     ctrl_feedback_from: Option<u32>,
     next_frame: u32,
+    fixed_video: bool,
     /// the shutter's time of each frame (frame % 64)
     stamps: [(u32, u64); 64],
     sink: Option<Arc<dyn FrameSink>>,
@@ -507,6 +508,7 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     locked: ResultAe::new(),
     ctrl_feedback_from: None,
     next_frame: 0,
+    fixed_video: false,
     stamps: [(u32::MAX, u64::MAX); 64],
     sink: None,
 });
@@ -734,7 +736,15 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
     let b = &st.buffers[index];
     if r.picture && st.running && b.state.held {
         let stamp = st.stamps[(r.frame % 64) as usize];
-        let time = if stamp.0 == r.frame && stamp.1 != 0 { stamp.1 } else { crate::util::monotonic_ns() };
+        let time = if stamp.0 == r.frame && stamp.1 != 0 {
+            stamp.1
+        } else if st.fixed_video && !is_still {
+            0
+        }
+        // core rejects & counts missing sensor PTS for video
+        else {
+            crate::util::monotonic_ns()
+        };
         let buffer = b.buffer as usize;
         let (width, height) = match (still_req, st.still) {
             (Some(_), Some(size)) => size,
@@ -1344,6 +1354,7 @@ impl OpenErr {
 pub struct HalBackend {
     ready: bool,
     inventory_only: bool,
+    fixed_video: bool,
     device_class: usize,
     session_class: usize,
     provider: usize,
@@ -1770,14 +1781,21 @@ impl HalBackend {
 
         let step = "constructDefaultRequestSettings";
         let reply = call_with_status(session, SESSION_DEFAULT_SETTINGS, step, |p| {
-            p.write_i32(crate::backend_ndk::TEMPLATE_PREVIEW)
+            p.write_i32(crate::backend_ndk::stream_template(self.fixed_video))
         })
         .map_err(|f| if f.is_dead_object() { OpenErr::dead(step) } else { OpenErr::step(step) })?;
         let mut settings =
             get_metadata(&mut AParcelRef(reply.0 .0)).filter(|s| s.len() >= 48).ok_or_else(|| OpenErr::step(step))?;
         drop(reply);
         if set_i32(&mut settings, CAM_TAG_AE_TARGET_FPS_RANGE, &fps).is_err() {
-            cam_log!("hal: the preview template has no frame rate range: the camera's own rate is used");
+            if self.fixed_video {
+                // Some templates omit the entry even though it is a supported request key.
+                // Do not continue at the template's default cadence on a strict stream.
+                settings = patch_camera_metadata(&settings, &[MetaOverride::i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &fps)])
+                    .ok_or_else(|| OpenErr::step("fixed AE target FPS range"))?;
+            } else {
+                cam_log!("hal: the preview template has no frame rate range: the camera's own rate is used");
+            }
         }
         let session_params = settings.clone();
         {
@@ -1919,7 +1937,8 @@ impl HalBackend {
         // logical parent cam 0), fall back cleanly to the already-open logical parent stream with the lens's optical
         // baseline zoom ratio so 3x / 5x / 0.6x still stream smoothly.
         if let Err((Some(f), _)) = configured {
-            if !physical_id.is_empty() && preview_configuration_refused(f) {
+            // A logical zoom crop is a useful preview fallback, not evidence of the requested physical lens.
+            if !self.fixed_video && !physical_id.is_empty() && preview_configuration_refused(f) {
                 let role_zoom = match camera.role {
                     crate::proto::Role::Ultrawide => 0.6f32,
                     crate::proto::Role::Tele3 | crate::proto::Role::Tele5 => {
@@ -2076,6 +2095,9 @@ impl HalBackend {
 }
 
 impl Backend for HalBackend {
+    fn set_fixed_video(&mut self, enabled: bool) {
+        self.fixed_video = enabled;
+    }
     fn name(&self) -> &'static str {
         "hal"
     }
@@ -2241,6 +2263,7 @@ impl Backend for HalBackend {
                     st.ae = ResultAe::default();
                     st.stills = StillPlan::new();
                     st.sink = Some(Arc::clone(&sink));
+                    st.fixed_video = this.fixed_video;
                     st.stamps = [(u32::MAX, u64::MAX); 64];
                 }
                 this.open(camera, device, [fps_lo, fps_hi]).map_err(StartOpenErr::Open)
@@ -2285,7 +2308,11 @@ impl Backend for HalBackend {
         flush_stderr();
         stream().sink = None;
         self.teardown();
-        let err = if failed == "unsupported stream configuration" { libc::EOPNOTSUPP } else { libc::EIO };
+        let err = if matches!(failed, "unsupported stream configuration" | "fixed AE target FPS range") {
+            libc::EOPNOTSUPP
+        } else {
+            libc::EIO
+        };
         if err != libc::EOPNOTSUPP {
             let (n, wait) = self.backoff.fail(std::time::Instant::now());
             cam_log!(

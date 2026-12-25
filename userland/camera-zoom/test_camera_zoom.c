@@ -29,5 +29,17 @@ int main(void)
     for (unsigned i = 0; i < 6; ++i) factors[i] = displays[i] = -99;
     assert(!oneios_camera_zoom_map_rear_photo(wrong_factors, 6, rear_display, 6, factors, displays));
     for (unsigned i = 0; i < 6; ++i) assert(factors[i] == -99 && displays[i] == -99);
+    const struct OneIOSPhotoZoomPoints optics = {.ultra=.5, .wide=1, .tele=3, .supertele=4.7, .groupWide=2};
+    assert(oneios_camera_zoom_from_profile(rear_factors, 6, rear_display, 6, &optics, factors, displays));
+    assert(displays[0] == .5 && factors[0] == 1 && displays[3] == 3 && displays[4] == 4.7 && factors[4] == 9.4);
+    // Real fractions are not overwritten with marketing ratios. Missing or
+    // out-of-order optics must not be turned into imaginary 3x/5x buttons.
+    struct OneIOSPhotoZoomPoints invalid = optics;
+    invalid.supertele = 0;
+    assert(!oneios_camera_zoom_from_profile(rear_factors, 6, rear_display, 6, &invalid, factors, displays));
+    invalid = optics;
+    invalid.groupWide = NAN;
+    assert(!oneios_camera_zoom_from_profile(rear_factors, 6, rear_display, 6, &invalid, factors, displays));
+    assert(!oneios_camera_zoom_from_profile(video_factors, 3, video_displays, 3, &optics, factors, displays));
     return 0;
 }
