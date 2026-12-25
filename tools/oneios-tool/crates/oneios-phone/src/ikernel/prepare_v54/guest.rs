@@ -1272,9 +1272,8 @@ mod tests {
         assert_eq!(dict.len(), 1);
         assert_eq!(dict.get(SMS_MIGRATION_KEY).and_then(plist::Value::as_string), Some("24C69"));
 
-        let populated = plist::Value::Dictionary(plist::Dictionary::from_iter([
-            ("Other", plist::Value::String("keep".into())),
-        ]));
+        let populated =
+            plist::Value::Dictionary(plist::Dictionary::from_iter([("Other", plist::Value::String("keep".into()))]));
         let mut raw = Vec::new();
         populated.to_writer_binary(&mut raw).unwrap();
         let seeded = messages_migration_default(Some(&raw), "24C69", true).unwrap().unwrap();
@@ -1286,9 +1285,10 @@ mod tests {
 
     #[test]
     fn sms_migration_never_overrides_key_and_refuses_malformed_or_disabled_input() {
-        let existing = plist::Value::Dictionary(plist::Dictionary::from_iter([
-            (SMS_MIGRATION_KEY, plist::Value::String("24B156".into())),
-        ]));
+        let existing = plist::Value::Dictionary(plist::Dictionary::from_iter([(
+            SMS_MIGRATION_KEY,
+            plist::Value::String("24B156".into()),
+        )]));
         let mut raw = Vec::new();
         existing.to_writer_binary(&mut raw).unwrap();
         assert!(messages_migration_default(Some(&raw), "24C69", true).unwrap().is_none());
