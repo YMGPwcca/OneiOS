@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Fig's named stream modes are sourced only from the loaded camera profile.
-// StillImage always remains at the sensor dimensions; PrimaryScaler follows the
-// selected profile mode. Included by build_ikernel_guest.rs after StreamState.
+// Only Photo/shared transport has a separate full-size still. Named dedicated
+// movie modes take a snapshot of the same movie frame (no high-res still).
+// Included by build_ikernel_guest.rs after StreamState.
 // The wire carries bounded NV12/readout buffers, not the sensor's marketing
 // pixel count. Validate before any narrowing cast or configuring a pool.
 static BOOL oneios_stream_geometry_ok(id format) {
@@ -14,7 +15,7 @@ static BOOL oneios_stream_geometry_ok(id format) {
 }
 
 static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *deviceFormats, NSDictionary *presets,
-                                         int stillWidth, int stillHeight, NSSet **outVideoNames,
+                                         int stillWidth, int stillHeight, bool separateVideo, NSSet **outVideoNames,
                                          int *outFallbackWidth, int *outFallbackHeight, int *outFallbackFps) {
   if (outVideoNames) *outVideoNames = nil;
   __block int fallbackWidth = stillWidth > 1920 ? 1920 : stillWidth;
@@ -144,16 +145,19 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
       @"NativeWidth" : @(previewWidth), @"NativeHeight" : @(previewHeight),
       @"SupportedPixelFormats" : @[ @0x4c303038, @0x34323066, @0x34323076, @0x42475241 ]
     };
+    // StillImage uses the movie frame's pixels and PTS, not the Photo reader;
+    // its passive IntermediateTap reports the same negotiated ceiling.
+    NSDictionary *processedStill = separateVideo && videoMode ? videoOutput : stillOutput;
     format[@"SupportedOutputs"] = @{
       @"PrimaryScaler" : videoOutput,
       @"IntermediateTap" : videoOutput,
       @"SecondaryScaler" : videoOutput,
       @"Depth" : videoOutput,
-      @"StillImage" : stillOutput,
+      @"StillImage" : processedStill,
       @"StillImageRaw" : rawOutput,
       @"Raw" : rawOutput,
       @"StillImageQuadra" : rawOutput,
-      @"StillImageIntermediateTap" : stillOutput,
+      @"StillImageIntermediateTap" : processedStill,
       @"HueMap" : hueOutput,
       @"FrontEndPyramidScale0" : videoOutput,
       @"FrontEndPyramidScale1" : videoOutput,
@@ -262,6 +266,69 @@ static NSDictionary *oneios_update_outputs(NSDictionary *previous, NSDictionary 
   return merged;
 }
 
+// Processed movie-frame snapshot and its passive tap only, never RAW.
+static BOOL oneios_processed_still_port(NSString *key) {
+  return [key isEqualToString:@"StillImage"] || [key isEqualToString:@"StillImageIntermediateTap"];
+}
+
+static BOOL oneios_movie_snapshot_locked(const struct StreamState *state) {
+  return state->separateVideoTransport && state->formatIndex >= 0 &&
+      (NSUInteger)state->formatIndex < state->supportedFormats.count &&
+      [state->videoFormatNames containsObject:state->supportedFormats[(NSUInteger)state->formatIndex][@"FormatName"]];
+}
+
+static int oneios_output_dim(id value) {
+  if (![value isKindOfClass:[NSNumber class]]) return 0;
+  double n = [value doubleValue];
+  return n >= 1 && n <= 4096 && n == (int)n ? (int)n : 0;
+}
+
+static BOOL oneios_pool_size(id pool, int *w, int *h) {
+  if (!pool || CFGetTypeID((CFTypeRef)pool) != CVPixelBufferPoolGetTypeID()) return NO;
+  NSDictionary *attrs = (NSDictionary *)CVPixelBufferPoolGetPixelBufferAttributes((CVPixelBufferPoolRef)pool);
+  *w = oneios_output_dim(attrs[(id)kCVPixelBufferWidthKey]);
+  *h = oneios_output_dim(attrs[(id)kCVPixelBufferHeightKey]);
+  return *w && *h;
+}
+
+// A pool is immutable. Never report a new Width/Height while handing back
+// the old pool. Fig also writes pool-only bindings without Width or Height.
+static void oneios_movie_snapshot_geometry(NSMutableDictionary *config, int w, int h, int oldW, int oldH) {
+  int x = oneios_output_dim(config[@"Width"]), y = oneios_output_dim(config[@"Height"]);
+  id pool = config[@"BufferPool"];
+  int pw = 0, ph = 0;
+  BOOL validPool = oneios_pool_size(pool, &pw, &ph) && pw <= w && ph <= h &&
+      (!config[@"Width"] || pw == x) && (!config[@"Height"] || ph == y);
+  if (pool && !validPool) [config removeObjectForKey:@"BufferPool"];
+  // An unbound old default is not an explicit negotiation: grow it with
+  // the next mode. This only retires stale bindings at a real geometry transition.
+  BOOL negotiated = x > 0 && y > 0 && x <= w && y <= h && (x != oldW || y != oldH);
+  config[@"Width"] = @(validPool ? pw : negotiated ? x : w);
+  config[@"Height"] = @(validPool ? ph : negotiated ? y : h);
+}
+
+static void oneios_return_photo_geometry(NSMutableDictionary *config, int w, int h) {
+  int pw = 0, ph = 0;
+  if (config[@"BufferPool"] && (!oneios_pool_size(config[@"BufferPool"], &pw, &ph) || pw != w || ph != h))
+    [config removeObjectForKey:@"BufferPool"];
+  config[@"Width"] = @(w);
+  config[@"Height"] = @(h);
+}
+
+static NSDictionary *oneios_movie_snapshot_readback(id saved, NSDictionary *base) {
+  NSMutableDictionary *config = [saved isKindOfClass:[NSDictionary class]]
+      ? [[saved mutableCopy] autorelease] : [NSMutableDictionary dictionary];
+  // Read-only: a new pool explicitly supplied *after* selection is the actual
+  // binding used by the pump. Never hide or discard it, even if it is larger
+  // than the native movie. Only supply missing fields in a partial dictionary.
+  int pw = 0, ph = 0;
+  BOOL pooled = oneios_pool_size(config[@"BufferPool"], &pw, &ph);
+  if (!config[@"Width"]) config[@"Width"] = pooled ? @(pw) : base[@"Width"];
+  if (!config[@"Height"]) config[@"Height"] = pooled ? @(ph) : base[@"Height"];
+  if (![config[@"PixelFormat"] intValue]) config[@"PixelFormat"] = base[@"PixelFormat"];
+  return config;
+}
+
 static BOOL oneios_select_format_locked(struct StreamState *state, int index, int *retired) {
   if (retired) *retired = -1;
   if (index < 0 || (NSUInteger)index >= state->supportedFormats.count) return NO;
@@ -269,6 +336,11 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
   NSDictionary *format = state->supportedFormats[(NSUInteger)index];
   NSNumber *width = format[@"SensorWidth"], *height = format[@"SensorHeight"];
   if (![width isKindOfClass:[NSNumber class]] || ![height isKindOfClass:[NSNumber class]]) return NO;
+  BOOL wasMovie = oneios_movie_snapshot_locked(state);
+  int oldStillW = wasMovie ? state->videoWidth : state->width;
+  int oldStillH = wasMovie ? state->videoHeight : state->height;
+  // IntermediateTap's prior shared default is the preview, not the still.
+  int oldPreviewW = state->videoWidth, oldPreviewH = state->videoHeight;
   BOOL sameMovieGeometry = state->separateVideoTransport &&
       [state->properties[@"VideoOutputConfigurations"] isKindOfClass:[NSDictionary class]] &&
       state->formatIndex >= 0 && (NSUInteger)state->formatIndex < state->supportedFormats.count &&
@@ -310,17 +382,29 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
                           @"HueMap", @"FrontEndPyramidScale0", @"FrontEndPyramidScale1", @"SecureSurfaces"]) {
     NSMutableDictionary *config = [outputs[key] isKindOfClass:[NSDictionary class]]
         ? [[outputs[key] mutableCopy] autorelease] : [NSMutableDictionary dictionary];
-    if (videoMode || !preserveLegacyConfiguration || ![config[@"Width"] isKindOfClass:[NSNumber class]])
-      config[@"Width"] = @(state->videoWidth);
-    if (videoMode || !preserveLegacyConfiguration || ![config[@"Height"] isKindOfClass:[NSNumber class]])
-      config[@"Height"] = @(state->videoHeight);
+    if (videoMode && state->separateVideoTransport && oneios_processed_still_port(key)) {
+      oneios_movie_snapshot_geometry(config, state->videoWidth, state->videoHeight, oldPreviewW, oldPreviewH);
+    } else if (wasMovie && !videoMode && oneios_processed_still_port(key)) {
+      oneios_return_photo_geometry(config, state->videoWidth, state->videoHeight);
+    } else {
+      if (videoMode || !preserveLegacyConfiguration || ![config[@"Width"] isKindOfClass:[NSNumber class]])
+        config[@"Width"] = @(state->videoWidth);
+      if (videoMode || !preserveLegacyConfiguration || ![config[@"Height"] isKindOfClass:[NSNumber class]])
+        config[@"Height"] = @(state->videoHeight);
+    }
     if (![config[@"PixelFormat"] isKindOfClass:[NSNumber class]]) config[@"PixelFormat"] = @0x34323066;
     outputs[key] = config;
   }
   NSMutableDictionary *still = [outputs[@"StillImage"] isKindOfClass:[NSDictionary class]]
       ? [[outputs[@"StillImage"] mutableCopy] autorelease] : [NSMutableDictionary dictionary];
-  still[@"Width"] = @(state->width);
-  still[@"Height"] = @(state->height);
+  if (videoMode && state->separateVideoTransport)
+    oneios_movie_snapshot_geometry(still, state->videoWidth, state->videoHeight, oldStillW, oldStillH);
+  else if (wasMovie)
+    oneios_return_photo_geometry(still, state->width, state->height);
+  else {
+    still[@"Width"] = @(state->width);
+    still[@"Height"] = @(state->height);
+  }
   if (![still[@"PixelFormat"] isKindOfClass:[NSNumber class]]) still[@"PixelFormat"] = @0x34323066;
   outputs[@"StillImage"] = still;
   state->properties[@"VideoOutputConfigurations"] = outputs;

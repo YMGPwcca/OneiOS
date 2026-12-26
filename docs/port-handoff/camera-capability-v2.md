@@ -52,6 +52,27 @@ mode only at the same resolution on the current lens. If that tuple is
 unavailable the current stream stays live; neither a local property write
 nor a 120 Hz display establishes 120 FPS capture.
 
+### Dedicated Video snapshot contract (S26 Ultra)
+
+A named Video mode using the separate transport records a single native movie
+stream. The host can also return that same frame and PTS when a snapshot is
+requested; it does not open a second full-resolution Photo surface. Report the
+movie dimensions for the processed StillImage and its passive intermediate tap,
+not the Photo sensor size. This does not remove the snapshot callback. On
+actual format transitions, an incompatible old snapshot pool must be released
+from the configuration; a new caller-supplied binding remains visible exactly
+as negotiated. Photo and shared/legacy transports retain their existing
+still-capable profile.
+
+The S26 Ultra iOS 27.3 log on ba5fd442 showed repeated 1080p30 format selection
+followed by AVFoundation -11800 / underlying -12780 before the guest called
+Start. The observed movie wire reported 1920×1080 for both preview and snapshot,
+while the old device format exposed the full-resolution Photo dimensions.
+This patch corrects that independent contradiction. It does not establish that
+the hidden CMCapture assertion is resolved, or that 24/60/120 fps capture works.
+An offline decode with the matching shared cache can isolate the original
+assertion without a new device boot.
+
 ## Recording matrix and proof
 
 For each role, evaluate this same matrix; do not assume every box is green:

@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
-// v2 generates the processed-only Quadra contract even with unchanged runtime files.
-const S26_ZOOM_PROFILE: &str = ":s26-zoom-v2=";
+// Rebuild movie snapshot capabilities even when runtime and CameraUI shim bytes are unchanged.
+const S26_ZOOM_PROFILE: &str = ":s26-zoom-v3=";
 const ZOOM_V27_MARKER: &[u8] = b"oneios-camera-ui-v27-v1";
 const SYSTEM_VERSION: &str = "System/Library/CoreServices/SystemVersion.plist";
 const CAMERA_PENDING: &str = ":camera-pending";
@@ -622,7 +622,8 @@ impl Payload {
 
         oneios_fwprep::data::restore_wallpapers(root)?;
         // Remove obsolete members in the same rollback-capable transaction as the new stamp.
-        let removals: &[&str] = if self.camera_zoom { &[LEGACY_CELL_DATA] } else { &[LEGACY_CELL_DATA, pack::IKERNEL_CAMERA_ZOOM] };
+        let removals: &[&str] =
+            if self.camera_zoom { &[LEGACY_CELL_DATA] } else { &[LEGACY_CELL_DATA, pack::IKERNEL_CAMERA_ZOOM] };
         publish(cleanup, root, &updates, removals)?;
         if let Some(enabled) = self.native_cellular_dual_sim_patch {
             let supported = oneios_fwprep::cache::sync_v54_native_cellular_dual_sim_patch(root, enabled)
@@ -1278,9 +1279,11 @@ mod tests {
         assert!(selected.current(&root).unwrap());
         // Same build, same runtime, same shim bytes: a tool-only upgrade must
         // still regenerate the prior profile, including its nested capabilities.
-        let old_profile = selected.stamp.replace(S26_ZOOM_PROFILE, ":s26-zoom-v1=");
-        member(&root, STAMP, old_profile.as_bytes());
-        assert!(!selected.current(&root).unwrap(), "v1 capture profile still needs re-preparation");
+        for old in [":s26-zoom-v1=", ":s26-zoom-v2="] {
+            let old_profile = selected.stamp.replace(S26_ZOOM_PROFILE, old);
+            member(&root, STAMP, old_profile.as_bytes());
+            assert!(!selected.current(&root).unwrap(), "{old} capture profile still needs re-preparation");
+        }
         member(&root, STAMP, selected.stamp.as_bytes());
         binary[0] = 0xff;
         member(&root, shim, &binary);

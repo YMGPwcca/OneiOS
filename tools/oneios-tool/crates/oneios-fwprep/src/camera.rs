@@ -380,7 +380,13 @@ fn physical_camera_video_modes(name: &str, lens: &CameraLens, s26_ultra: bool) -
             if !s26_ultra && !primary_has && five_has {
                 return (true, supported_video_modes(five, s26_ultra));
             }
-            return (observed, intersect_video_modes(&[supported_video_modes(lens, s26_ultra), supported_video_modes(five, s26_ultra)]));
+            return (
+                observed,
+                intersect_video_modes(&[
+                    supported_video_modes(lens, s26_ultra),
+                    supported_video_modes(five, s26_ultra),
+                ]),
+            );
         }
     }
     (has_video_inventory(lens, s26_ultra), supported_video_modes(lens, s26_ultra))
@@ -1113,6 +1119,11 @@ pub fn configure_camera_profile_with_input(
             for &(width, height, fps) in &available_video {
                 let name = video_format_name(width, height, fps);
                 let mut format = make_format_dict(width, height, &name, fps).into_dictionary().unwrap();
+                // The dedicated exact-video HAL session has no separate still output.
+                // Keep the still-capable Photo/shared formats above unchanged.
+                if s26_ultra {
+                    format.remove("HighResStillImageDimensions");
+                }
                 format.insert("MinFrameRate".into(), int(fps as i64));
                 format.insert("MaxFrameRate".into(), int(fps as i64));
                 formats.insert(name, PlistValue::Dictionary(format));
@@ -2215,6 +2226,7 @@ mod tests {
                 assert_eq!(format["Height"], int(height), "{name}");
                 assert_eq!(format["MaxFrameRateOverride"], int(fps as i64), "{name}");
                 assert_eq!(format["CaptureStreamFormat"], s(&name), "{name}");
+                assert!(!format.contains_key("HighResStillImageDimensions"), "{name}");
                 let stream = fig_formats[&name].as_dictionary().unwrap();
                 assert_eq!(stream["SensorWidth"], int(width), "{name}");
                 assert_eq!(stream["SensorHeight"], int(height), "{name}");
@@ -2224,6 +2236,21 @@ mod tests {
 
         let photo = device_formats["4000x3000"].as_dictionary().unwrap();
         assert_eq!(photo["CaptureStreamFormat"], s("4000x3000"));
+        assert_eq!(
+            photo["HighResStillImageDimensions"],
+            PlistValue::Array(vec![dict([("Width", int(4000)), ("Height", int(3000))])])
+        );
+        // A different model can have the same exact rate inventory without
+        // using the dedicated, still-less transport.
+        let other = unmarshal(&configure_camera_profile(&source, &lenses, "other").unwrap()).unwrap();
+        let shared = &other.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0]
+            .as_dictionary()
+            .unwrap()["MultiStream"]
+            .as_dictionary()
+            .unwrap()["AVCaptureDeviceFormats"]
+            .as_dictionary()
+            .unwrap()["1080p30"];
+        assert!(shared.as_dictionary().unwrap().contains_key("HighResStillImageDimensions"));
         let photo_stream = fig_formats["4000x3000"].as_dictionary().unwrap();
         assert_eq!(photo_stream["SensorWidth"], int(4000));
         assert_eq!(photo_stream["SensorHeight"], int(3000));
@@ -2314,12 +2341,19 @@ mod tests {
         assert!(lens.measured_video_modes.iter().all(MeasuredVideoMode::is_credible));
         assert!(supported_video_modes(&lens, true).is_empty(), "variable range is not fixed-rate evidence");
         lens.fps_ranges = [60, 120].iter().map(|&fps| FpsRange { min: fps, max: fps }).collect();
-        assert_eq!(supported_video_modes(&lens, true), [(1920, 1080, 60)], "measured 60 overrides duration, 120 cannot");
+        assert_eq!(
+            supported_video_modes(&lens, true),
+            [(1920, 1080, 60)],
+            "measured 60 overrides duration, 120 cannot"
+        );
         lens.video_modes[0].min_frame_duration_ns = 8_333_334;
         assert_eq!(supported_video_modes(&lens, true), [(1920, 1080, 60), (1920, 1080, 120)]);
         lens.video_modes[0].min_frame_duration_ns = 33_333_334;
         lens.measured_video_modes[0].fixed_request = false;
-        assert!(supported_video_modes(&lens, true).is_empty(), "legacy automatic probe cannot establish a fixed session");
+        assert!(
+            supported_video_modes(&lens, true).is_empty(),
+            "legacy automatic probe cannot establish a fixed session"
+        );
         let mut faster = lens.measured_video_modes[1].clone();
         faster.fps = 60; // actually delivering twice the requested rate
         assert!(!faster.is_credible());
@@ -2571,7 +2605,8 @@ mod tests {
         lenses.insert("Back Camera".to_owned(), lens.clone());
         // The dedicated S26U movie path cannot request a covering variable range.
         let fixed = unmarshal(&configure_camera_profile(&src, &lenses, "SM-S948B").unwrap()).unwrap();
-        let physical = fixed.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0].as_dictionary().unwrap();
+        let physical =
+            fixed.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0].as_dictionary().unwrap();
         let ms = physical["MultiStream"].as_dictionary().unwrap();
         assert!(!ms["AVCaptureDeviceFormats"].as_dictionary().unwrap().contains_key("1080p24"));
         assert!(!ms["AVCaptureSessionPresets"].as_dictionary().unwrap().contains_key("AVCaptureSessionPresetHigh"));

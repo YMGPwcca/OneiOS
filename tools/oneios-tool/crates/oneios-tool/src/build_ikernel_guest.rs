@@ -941,6 +941,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             // selection and caller settings remain readable across starts.
             "  if (CFEqual(k, CFSTR(\"VideoOutputConfigurations\"))) {\n",
             "    pthread_mutex_lock(&state->lock);\n",
+            "    bool movie = oneios_movie_snapshot_locked(state);\n",
+            "    NSDictionary *movieStill = movie ? @{@\"Width\":@(state->videoWidth), @\"Height\":@(state->videoHeight), @\"PixelFormat\":@0x34323066} : nil;\n",
             "    id saved = [state->properties[@\"VideoOutputConfigurations\"] retain];\n",
             "    pthread_mutex_unlock(&state->lock);\n",
             "    NSMutableDictionary *resolved = [saved isKindOfClass:[NSDictionary class]]\n",
@@ -948,6 +950,10 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    [saved release];\n",
             "    for (NSString *key in @[@\"PrimaryScaler\", @\"StillImage\"]) {\n",
             "      NSDictionary *base = [key isEqualToString:@\"StillImage\"] ? stillConfig : prevConfig;\n",
+            "      if (movieStill && oneios_processed_still_port(key)) {\n",
+            "        resolved[key] = oneios_movie_snapshot_readback(resolved[key], movieStill);\n",
+            "        continue;\n",
+            "      }\n",
             "      NSMutableDictionary *config = [NSMutableDictionary dictionaryWithDictionary:base];\n",
             "      if ([resolved[key] isKindOfClass:[NSDictionary class]]) [config addEntriesFromDictionary:resolved[key]];\n",
             "      if (![config[@\"PixelFormat\"] intValue]) config[@\"PixelFormat\"] = base[@\"PixelFormat\"];\n",
@@ -2615,7 +2621,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    state->properties = [device[@\"iDroidLensProperties\"] isKindOfClass:[NSDictionary class]]\n",
             "        ? [device[@\"iDroidLensProperties\"] mutableCopy] : [[NSMutableDictionary alloc] init];\n",
             "    state->supportedFormats = [oneios_supported_formats(formats, ms[@\"AVCaptureDeviceFormats\"],\n",
-            "        ms[@\"AVCaptureSessionPresets\"], state->width, state->height, &state->videoFormatNames,\n",
+            "        ms[@\"AVCaptureSessionPresets\"], state->width, state->height, state->separateVideoTransport, &state->videoFormatNames,\n",
             "        &state->fallbackVideoWidth, &state->fallbackVideoHeight, &state->fallbackVideoFPS) retain];\n",
             "    if (state->supportedFormats.count > 0) {\n",
             "      pthread_mutex_lock(&state->lock);\n",
@@ -5552,7 +5558,16 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         let exe = std::env::temp_dir().join(format!("oneios-camera-formats-{}", std::process::id()));
         let output = std::process::Command::new("clang")
             .current_dir(dir)
-            .args(["formats_test.m", "-framework", "Foundation", "-framework", "CoreMedia", "-o"])
+            .args([
+                "formats_test.m",
+                "-framework",
+                "Foundation",
+                "-framework",
+                "CoreMedia",
+                "-framework",
+                "CoreVideo",
+                "-o",
+            ])
             .arg(&exe)
             .output()
             .unwrap();

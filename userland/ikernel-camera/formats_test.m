@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Standalone host test: clang formats_test.m -framework Foundation -framework CoreMedia
+// Standalone host test: clang formats_test.m -framework Foundation -framework CoreMedia -framework CoreVideo
 #import <Foundation/Foundation.h>
 #import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
 #include <assert.h>
 #define ONEIOS_ROLE_FRONT 2u
 #include "movie_rates.inc"
@@ -46,7 +47,7 @@ static void test_all_named_modes_and_lower_rate(void) {
   NSDictionary *presets = @{@"AVCaptureSessionPresetPhoto": @{@"DeviceFormat": @"Photo"}};
   NSSet *videoNames = nil;
   int fallbackWidth, fallbackHeight, fallbackFps;
-  NSArray *supported = oneios_supported_formats(formats, deviceFormats, presets, 4000, 3000, &videoNames,
+  NSArray *supported = oneios_supported_formats(formats, deviceFormats, presets, 4000, 3000, false, &videoNames,
                                                   &fallbackWidth, &fallbackHeight, &fallbackFps);
   assert(supported.count == 13);
   assert(videoNames.count == 12);
@@ -152,7 +153,7 @@ static void test_movie_rate_writes_preserve_viewfinder_and_active_role(void) {
   struct StreamState s = {.role=1, .width=4000, .height=3000, .separateVideoTransport=true,
                           .properties=[NSMutableDictionary dictionary]};
   s.supportedFormats = oneios_supported_formats(formats, deviceFormats,
-      @{@"AVCaptureSessionPresetPhoto":@{@"DeviceFormat":@"Photo"}}, 4000,3000,
+      @{@"AVCaptureSessionPresetPhoto":@{@"DeviceFormat":@"Photo"}}, 4000,3000, true,
       &s.videoFormatNames, &s.fallbackVideoWidth, &s.fallbackVideoHeight, &s.fallbackVideoFPS);
   int idx = oneios_default_format_index(s.supportedFormats,s.videoFormatNames);
   assert(oneios_select_format_locked(&s,idx,NULL));
@@ -198,7 +199,7 @@ static void test_fold5_graph(int width, int height) {
     @"AVCaptureSessionPreset640x480": @{@"DeviceFormat": @"VGA", @"MaxFrameRate": @30}
   };
   struct StreamState state = {.width = width, .height = height, .properties = [NSMutableDictionary dictionary]};
-  state.supportedFormats = oneios_supported_formats(formats, devices, presets, width, height, &state.videoFormatNames,
+  state.supportedFormats = oneios_supported_formats(formats, devices, presets, width, height, false, &state.videoFormatNames,
       &state.fallbackVideoWidth, &state.fallbackVideoHeight, &state.fallbackVideoFPS);
   assert(state.supportedFormats.count == 2);
   int video = oneios_default_format_index(state.supportedFormats, state.videoFormatNames);
@@ -259,7 +260,7 @@ static void test_legacy_photo_key_uses_video_preset_fallback(void) {
   };
   NSSet *videoNames = nil;
   int fallbackWidth, fallbackHeight, fallbackFps;
-  NSArray *supported = oneios_supported_formats(formats, deviceFormats, presets, 4000, 3000, &videoNames,
+  NSArray *supported = oneios_supported_formats(formats, deviceFormats, presets, 4000, 3000, false, &videoNames,
                                                   &fallbackWidth, &fallbackHeight, &fallbackFps);
   assert(supported.count == 1 && videoNames.count == 0);
   assert(fallbackWidth == 1920 && fallbackHeight == 1080 && fallbackFps == 30);
@@ -287,6 +288,85 @@ static void test_legacy_photo_key_uses_video_preset_fallback(void) {
   assert([selectedOutputs[@"PrimaryScaler"][@"Height"] intValue] == 720);
   assert([state.properties[@"MinimumFrameRate"] intValue] == 24);
   assert([state.properties[@"MaximumFrameRate"] intValue] == 24);
+}
+
+static id make_test_pool(int width, int height) {
+  CVPixelBufferPoolRef pool = NULL;
+  NSDictionary *attrs = @{(id)kCVPixelBufferWidthKey:@(width), (id)kCVPixelBufferHeightKey:@(height),
+                          (id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)};
+  assert(CVPixelBufferPoolCreate(NULL, NULL, (CFDictionaryRef)attrs, &pool) == kCVReturnSuccess && pool);
+  return [(id)pool autorelease];
+}
+
+static void test_movie_snapshot_geometry(void) {
+  NSDictionary *formats = @{@"Photo":mode(4000,3000,30), @"720p30":mode(1280,720,30),
+                             @"1080p30":mode(1920,1080,30), @"1080p60":mode(1920,1080,60)};
+  NSMutableDictionary *devices = [NSMutableDictionary dictionary];
+  for (NSString *key in formats) devices[key] = @{@"CaptureStreamFormat":key};
+  struct StreamState s = {.width=4000,.height=3000,.separateVideoTransport=true,
+                           .formatIndex=-1,.properties=[NSMutableDictionary dictionary]};
+  s.supportedFormats = oneios_supported_formats(formats, devices,
+      @{@"AVCaptureSessionPresetPhoto":@{@"DeviceFormat":@"Photo"}}, s.width,s.height,true,
+      &s.videoFormatNames,&s.fallbackVideoWidth,&s.fallbackVideoHeight,&s.fallbackVideoFPS);
+  NSArray *names = [s.supportedFormats valueForKey:@"FormatName"];
+  int photo=(int)[names indexOfObject:@"Photo"], hd=(int)[names indexOfObject:@"720p30"];
+  int full=(int)[names indexOfObject:@"1080p30"], fast=(int)[names indexOfObject:@"1080p60"];
+  for (NSNumber *n in @[@(photo), @(hd), @(full)]) {
+    int i=n.intValue;
+    assert(oneios_select_format_locked(&s,i,NULL));
+    BOOL dedicated = oneios_movie_snapshot_locked(&s);
+    assert(dedicated == (i != photo));
+    NSDictionary *ports=s.supportedFormats[(NSUInteger)i][@"SupportedOutputs"];
+    NSDictionary *cfg=s.properties[@"VideoOutputConfigurations"];
+    for (NSString *k in @[@"StillImage", @"StillImageIntermediateTap"]) {
+      assert([ports[k][@"NativeWidth"] intValue] == (dedicated ? s.videoWidth : s.width));
+      assert([ports[k][@"NativeHeight"] intValue] == (dedicated ? s.videoHeight : s.height));
+      if (dedicated || [k isEqual:@"StillImage"]) {
+        assert([cfg[k][@"Width"] intValue] == [ports[k][@"NativeWidth"] intValue]);
+        assert([cfg[k][@"Height"] intValue] == [ports[k][@"NativeHeight"] intValue]);
+      }
+    }
+    assert(ports[@"StillImageRaw"] && ports[@"Depth"]); // passive capabilities were not removed
+  }
+  id pool = make_test_pool(640, 360);
+  NSDictionary *base = @{@"Width":@1920, @"Height":@1080, @"PixelFormat":@0x34323066};
+  NSDictionary *poolOnly = @{@"BufferPool":pool, @"RetainedBufferCount":@3};
+  NSDictionary *resolved = oneios_movie_snapshot_readback(poolOnly,base);
+  assert([resolved[@"Width"] intValue]==640 && [resolved[@"Height"] intValue]==360 && resolved[@"BufferPool"]==pool);
+  assert([resolved[@"RetainedBufferCount"] intValue]==3 && !poolOnly[@"Width"]);
+  // Late explicit writes are authoritative even if not native geometry:
+  // readback cannot quietly change or discard a pool still used by the pump.
+  NSDictionary *explicit = @{@"Width":@1280, @"Height":@720, @"BufferPool":pool};
+  NSDictionary *explicitRead = oneios_movie_snapshot_readback(explicit,base);
+  assert([explicitRead[@"Width"] intValue]==1280 && [explicitRead[@"Height"] intValue]==720 && explicitRead[@"BufferPool"]==pool);
+  id latePool = make_test_pool(3840,2160);
+  NSDictionary *late = oneios_movie_snapshot_readback(@{@"BufferPool":latePool},base);
+  assert([late[@"Width"] intValue]==3840 && [late[@"Height"] intValue]==2160 && late[@"BufferPool"]==latePool);
+  assert([oneios_movie_snapshot_readback(nil,base) isEqual:base]);
+  NSDictionary *small=@{@"Width":@640, @"Height":@360, @"BufferPool":pool};
+  s.properties[@"VideoOutputConfigurations"]=@{@"StillImage":small,@"StillImageIntermediateTap":small};
+  for (NSNumber *n in @[@(fast),@(hd)]) {
+    assert(oneios_select_format_locked(&s,n.intValue,NULL));
+    for (NSString *k in @[@"StillImage",@"StillImageIntermediateTap"]) {
+      NSDictionary *port=s.properties[@"VideoOutputConfigurations"][k];
+      assert([port[@"Width"] intValue]==640 && [port[@"Height"] intValue]==360 && port[@"BufferPool"]==pool);
+    }
+  }
+  assert(oneios_select_format_locked(&s,full,NULL));
+  NSDictionary *tooLarge=@{@"BufferPool":make_test_pool(1920,1080)};
+  s.properties[@"VideoOutputConfigurations"]=@{@"StillImage":tooLarge,@"StillImageIntermediateTap":tooLarge};
+  assert(oneios_select_format_locked(&s,hd,NULL));
+  for (NSString *k in @[@"StillImage",@"StillImageIntermediateTap"]) {
+    NSDictionary *port=s.properties[@"VideoOutputConfigurations"][k];
+    assert([port[@"Width"] intValue]==1280 && [port[@"Height"] intValue]==720 && port[@"BufferPool"]==nil);
+  }
+  // Restoring Photo cannot relabel a bound 640x360 movie pool as 4000x3000.
+  s.properties[@"VideoOutputConfigurations"]=@{@"StillImage":poolOnly,@"StillImageIntermediateTap":poolOnly};
+  assert(oneios_select_format_locked(&s,photo,NULL));
+  NSDictionary *photoCfg = s.properties[@"VideoOutputConfigurations"];
+  assert([photoCfg[@"StillImage"][@"Width"] intValue]==4000 && [photoCfg[@"StillImage"][@"Height"] intValue]==3000);
+  assert(!photoCfg[@"StillImage"][@"BufferPool"] && !photoCfg[@"StillImageIntermediateTap"][@"BufferPool"]);
+  [s.videoFormatNames release];
 }
 
 static void test_first_output_write_after_stop(void) {
@@ -321,7 +401,7 @@ static void test_multiple_photo_presets_do_not_become_video(void) {
   NSDictionary *presets = @{@"AVCaptureSessionPresetPhoto": @{@"DeviceFormat": @"photo"},
                             @"AVCaptureSessionPresetPhoto2592x1936": @{@"DeviceFormat": @"photo-small"}};
   NSSet *video = nil;
-  NSArray *supported = oneios_supported_formats(formats, device, presets, 3264,2448, &video, NULL,NULL,NULL);
+  NSArray *supported = oneios_supported_formats(formats, device, presets, 3264,2448, true, &video, NULL,NULL,NULL);
   assert(video.count == 1 && [video containsObject:@"2160p120"]);
   int primary = oneios_initial_mode_index(supported, video, @"primary-still", true);
   assert([supported[(NSUInteger)primary][@"FormatName"] isEqual:@"primary-still"]);
@@ -337,6 +417,7 @@ int main(void) {
     test_movie_rate_writes_preserve_viewfinder_and_active_role();
     test_multiple_photo_presets_do_not_become_video();
     test_first_output_write_after_stop();
+    test_movie_snapshot_geometry();
     test_fold5_graph(3648, 2736);
     test_fold5_graph(4080, 3060);
     test_legacy_photo_key_uses_video_preset_fallback();
