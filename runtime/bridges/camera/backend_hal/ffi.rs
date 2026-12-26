@@ -2090,7 +2090,7 @@ impl HalBackend {
         &mut self,
         session: *mut AIBinder,
         size: (i32, i32),
-        physical_id: &str,
+        binding: StreamBinding<'_>,
         still: Option<(i32, i32, i32)>,
         session_params: &[u8],
         plan: &[ConfigureAttempt],
@@ -2113,7 +2113,7 @@ impl HalBackend {
             let spec = StreamConfigSpec {
                 width,
                 height,
-                physical_camera_id: physical_id,
+                physical_camera_id: binding.id,
                 dataspace: attempt.dataspace,
                 session_params: params_slice,
                 stream_config_counter: counter,
@@ -2128,13 +2128,16 @@ impl HalBackend {
             match call_with_status(session, method, name, |p| write_configuration_with_still_format(p, &spec, format)) {
                 Ok(reply) => {
                     let parsed = if attempt.use_v2 {
-                        read_configure_streams_ret_streams(&mut AParcelRef(reply.0 .0))
+                        read_configure_streams_ret_for(&mut AParcelRef(reply.0 .0), binding.expected_member())
                     } else {
-                        read_hal_streams(&mut AParcelRef(reply.0 .0))
+                        read_hal_streams_for(&mut AParcelRef(reply.0 .0), binding.expected_member())
                     };
                     drop(reply);
                     let Some(streams) = parsed else {
-                        cam_log!("hal: {name}: the answer could not be read");
+                        cam_log!(
+                            "hal: {name}: invalid stream configuration reply (expected physical member {:?})",
+                            binding.expected_member()
+                        );
                         flush_stderr();
                         return Err((None, step));
                     };
@@ -2176,6 +2179,7 @@ impl HalBackend {
             (st.width as i32, st.height as i32)
         };
         let physical_id = if !camera.parent.is_empty() { camera.id.as_str() } else { "" };
+        let binding = StreamBinding::new(&property(c"ro.product.model"), physical_id, camera.role);
         cam_log!(
             "hal: opening cam {} (parent='{}', phys='{}') {width}x{height}@{}-{}",
             camera.id,
@@ -2266,7 +2270,7 @@ impl HalBackend {
         let step = "configureStreams";
         let plan = configure_stream_plan(session_version, session_configurable, !session_params.is_empty());
         let still_req = self.still_wanted;
-        let try_with_still_ladder = |this: &mut Self, phys: &str| {
+        let try_with_still_ladder = |this: &mut Self, route: StreamBinding| {
             if let Some((sw, sh)) = still_req {
                 let mut candidates = vec![(sw, sh)];
                 candidates.extend(camera.fallback_still_sizes(sw, sh, width, height));
@@ -2274,7 +2278,7 @@ impl HalBackend {
                     match this.try_configure_streams(
                         session,
                         (width, height),
-                        phys,
+                        route,
                         Some((cw, ch, FORMAT_YCBCR_420_888)),
                         &session_params,
                         &plan,
@@ -2311,7 +2315,7 @@ impl HalBackend {
                 );
                 flush_stderr();
             }
-            this.try_configure_streams(session, (width, height), phys, None, &session_params, &plan)
+            this.try_configure_streams(session, (width, height), route, None, &session_params, &plan)
                 .map(|(preview, _, used_attempt)| (preview, None, used_attempt))
         };
 
@@ -2330,7 +2334,7 @@ impl HalBackend {
                 let attempt = self.try_configure_streams(
                     session,
                     (width, height),
-                    physical_id,
+                    binding,
                     Some((sw, sh, raw::RAW16)),
                     &session_params,
                     &plan,
@@ -2369,13 +2373,11 @@ impl HalBackend {
                 cam_log!("hal: camera {} lacks calibrated RAW16 at {sw}x{sh}, using YUV still", camera.id);
             }
         }
-        let mut configured = raw_config.map_or_else(|| try_with_still_ladder(self, physical_id), Ok);
-        // If Samsung's AIDL HAL refuses a standalone physical-camera stream (e.g. tele3 id=52 or tele5 id=58 behind
-        // logical parent cam 0), fall back cleanly to the already-open logical parent stream with the lens's optical
-        // baseline zoom ratio so 3x / 5x / 0.6x still stream smoothly.
+        let mut configured = raw_config.map_or_else(|| try_with_still_ladder(self, binding), Ok);
+        // Only a permitted compatibility preview may drop the physical member binding.
+        // In particular, never acknowledge an S26U optical selection with a crop of another lens.
         if let Err((Some(f), _)) = configured {
-            // A logical zoom crop is a useful preview fallback, not evidence of the requested physical lens.
-            if !self.fixed_video && !physical_id.is_empty() && preview_configuration_refused(f) {
+            if binding.allow_logical_retry(self.fixed_video, f) {
                 let role_zoom = match camera.role {
                     crate::proto::Role::Ultrawide => 0.6f32,
                     crate::proto::Role::Tele3 | crate::proto::Role::Tele5 => {
@@ -2389,7 +2391,7 @@ impl HalBackend {
                     camera.id
                 );
                 flush_stderr();
-                configured = try_with_still_ladder(self, "");
+                configured = try_with_still_ladder(self, StreamBinding { id: "", ..binding });
                 if configured.is_ok() {
                     let mut st = stream();
                     st.physical_id.clear();

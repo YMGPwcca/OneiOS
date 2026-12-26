@@ -502,16 +502,35 @@ fn lens_port_and_role(name: &str, five_only: bool) -> (&'static str, i64) {
     }
 }
 
-/// Zoom is expressed in rear-wide units, not in the client units of a dual/triple
-/// device. Raw focal lengths on different sensor sizes aren't directly comparable.
-fn lens_zoom(role: i64, lens: Option<&CameraLens>, lenses: &HashMap<String, CameraLens>) -> (f64, &'static str) {
+/// Both scales are relative to the wide lens, not to a dual/triple device's first port.
+struct LensZoom {
+    // From the HAL when valid, or an explicitly labelled nominal fallback. Not an EXIF override.
+    optical: f64,
+    source: &'static str,
+    // UI stop for a known model. Other models continue using their optical positions.
+    display: Option<f64>,
+}
+
+impl LensZoom {
+    fn client_base(&self) -> f64 {
+        self.display.unwrap_or(self.optical)
+    }
+}
+
+fn lens_zoom(role: i64, lens: Option<&CameraLens>, lenses: &HashMap<String, CameraLens>, s26_ultra: bool) -> LensZoom {
     let nominal = match role {
-        1 | 2 => return (1.0, "reference"),
+        1 | 2 => 1.0,
+        3 if s26_ultra => 0.6,
         3 => 0.5,
         4 => 3.0,
         5 => 5.0,
         _ => unreachable!("not a physical lens role"),
     };
+    let display = s26_ultra.then_some(nominal);
+    if role == 1 || role == 2 {
+        return LensZoom { optical: 1.0, source: "reference", display };
+    }
+    // Raw focal lengths on different sensor sizes aren't directly comparable.
     let wide_mm = lenses.get("Back Camera").and_then(|lens| lens.route_equiv35_mm);
     let ratio = |candidate: Option<&CameraLens>| -> Option<f64> {
         let mm = candidate?.route_equiv35_mm?;
@@ -534,10 +553,10 @@ fn lens_zoom(role: i64, lens: Option<&CameraLens>, lenses: &HashMap<String, Came
             }
         }
         if consistent {
-            return (zoom, "equiv35");
+            return LensZoom { optical: zoom, source: "equiv35", display };
         }
     }
-    (nominal, "nominal")
+    LensZoom { optical: nominal, source: "nominal", display }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -600,15 +619,19 @@ fn video_roles(required: &[&str], lenses: &HashMap<String, CameraLens>, s26_ultr
             (true, true) if lens.measured_video_modes.is_empty() => "unknown",
             _ => "partial",
         };
-        let (zoom, source) = lens_zoom(role, Some(lens), lenses);
+        let zoom = lens_zoom(role, Some(lens), lenses, s26_ultra);
         let mut row = Dictionary::new();
         row.insert("inventoryState".into(), s(inventory_state));
         row.insert(
             "formats".into(),
             PlistValue::Array(modes.iter().map(|&(w, h, fps)| s(&video_format_name(w, h, fps))).collect()),
         );
-        row.insert("zoomFactor".into(), PlistValue::Real(zoom));
-        row.insert("zoomSource".into(), s(source));
+        row.insert("zoomFactor".into(), PlistValue::Real(zoom.optical));
+        row.insert("zoomSource".into(), s(zoom.source));
+        if let Some(label) = zoom.display {
+            // Do not regenerate optics from a rounded UI label (or labels from EXIF).
+            row.insert("displayZoomFactor".into(), PlistValue::Real(label));
+        }
         if let Some((w, h)) = lens.native_still {
             row.insert("nativeStillWidth".into(), int(w));
             row.insert("nativeStillHeight".into(), int(h));
@@ -963,8 +986,9 @@ pub fn configure_camera_profile_with_input(
     let s26_ultra = model.starts_with("SM-S948");
     let five_only =
         matches!(lenses.get("Back Telephoto Camera").map(|lens| &lens.telephoto), Some(TelephotoRoute::FiveOnly));
-    let (tele_zoom, _) = lens_zoom(if five_only { 5 } else { 4 }, lenses.get("Back Telephoto Camera"), lenses);
-    let (ultra_zoom, _) = lens_zoom(3, lenses.get("Back Ultra Wide Camera"), lenses);
+    let tele_zoom =
+        lens_zoom(if five_only { 5 } else { 4 }, lenses.get("Back Telephoto Camera"), lenses, s26_ultra).client_base();
+    let ultra_zoom = lens_zoom(3, lenses.get("Back Ultra Wide Camera"), lenses, s26_ultra).client_base();
     let mut profile =
         unmarshal(source)?.into_dictionary().ok_or_else(|| errorf!("camera profile is not a dictionary"))?;
     let devices = profile.get("AVCaptureDevices").and_then(PlistValue::as_array).cloned().unwrap_or_default();
@@ -1217,7 +1241,7 @@ pub fn configure_camera_profile_with_input(
                 continue;
             };
             // Strip sidecar/depth/ANE keys on virtual multi-camera devices so Camera.app exposes the
-            // 0.5x / 1x / 3x / 5x lens switcher cleanly without Depth/Portrait/SmartStyle/HDR10 failures.
+            // rear lens switcher without Depth/Portrait/SmartStyle/HDR10 failures.
             device.remove("deviceInfoBase");
             device.remove("stillImageDepthDataType");
             device.remove("PortraitEffectsMatteMainImageDownscalingFactor");
@@ -1254,7 +1278,7 @@ pub fn configure_camera_profile_with_input(
                     15.0,
                 ),
                 _ => (
-                    // Triple-camera client units start at the ultrawide, not at the rear wide.
+                    // Client units start at the ultrawide and use the same stops as the guest lens selector.
                     dict([
                         ("PortTypeBackSuperWide", PlistValue::Real(1.0)),
                         ("PortTypeBack", PlistValue::Real(1.0 / ultra_zoom)),
@@ -2205,6 +2229,19 @@ mod tests {
     }
 
     #[test]
+    fn absent_ultrawide_calibration_is_nominal_not_evidence_of_an_extra_lens() {
+        let lenses = HashMap::from([("Back Camera".to_string(), CameraLens::default())]);
+        for (s26, expected) in [(true, 0.6), (false, 0.5)] {
+            let fallback = lens_zoom(3, None, &lenses, s26);
+            assert_eq!((fallback.optical, fallback.client_base(), fallback.source), (expected, expected, "nominal"));
+            assert_eq!(fallback.display, s26.then_some(expected));
+            let roles = video_roles(&["Back Camera"], &lenses, s26).into_dictionary().unwrap();
+            assert_eq!(roles.len(), 1);
+            assert!(roles.contains_key("1"));
+        }
+    }
+
+    #[test]
     fn five_only_keeps_native_optics_and_inverted_shared_zooms_do_not_swap_lenses() {
         let lens = |mm| CameraLens { equiv35_mm: Some(mm), route_equiv35_mm: Some(mm), ..Default::default() };
         let mut tele = lens(108.0);
@@ -2216,6 +2253,7 @@ mod tests {
         assert_eq!(tele_row.len(), 1);
         let row = tele_row["5"].as_dictionary().unwrap();
         assert_eq!(row["zoomFactor"].as_real(), Some(108.0 / 20.0));
+        assert_eq!(row["displayZoomFactor"].as_real(), Some(5.0));
         assert_eq!(row["zoomSource"], s("equiv35"));
         let mut tele = lens(120.0);
         tele.has_auto_focus = Some(true);

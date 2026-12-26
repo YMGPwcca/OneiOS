@@ -528,6 +528,67 @@ mod tests {
     }
 
     #[test]
+    fn s26_display_stops_and_virtual_client_factors_do_not_replace_native_optics() {
+        use crate::{
+            camera::{configure_camera_profile, normalize_s26_ultra_stills},
+            plistx::{dict, marshal_binary, s, unmarshal},
+        };
+        let names =
+            ["Back Camera", "Front Camera", "Back Ultra Wide Camera", "Back Telephoto Camera", "Back Triple Camera"];
+        let src = marshal_binary(&dict([(
+            "AVCaptureDevices",
+            plist::Value::Array(names.map(|name| dict([("uniqueName", s(name))])).to_vec()),
+        )]))
+        .unwrap();
+        // Exercises the inventory record path, including two physical roles sharing one V54 tele port.
+        let mut lenses = parse_inventory(&[TELE5, WIDE, ULTRA, FRONT, TELE3].join("\n")).unwrap();
+        normalize_s26_ultra_stills(&mut lenses);
+        for (model, s26) in [("SM-S948B", true), ("SM-S928B", false)] {
+            let out = configure_camera_profile(&src, &lenses, model).unwrap();
+            let tree = unmarshal(&out).unwrap();
+            let devices = tree.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
+            let device = |name: &str| {
+                devices
+                    .iter()
+                    .filter_map(plist::Value::as_dictionary)
+                    .find(|d| d["uniqueName"].as_string() == Some(name))
+                    .unwrap()
+            };
+            let roles = |name: &str| device(name)["iDroidVideoModesByRole"].as_dictionary().unwrap();
+            for (group, ids) in [
+                ("Front Camera", &["2"][..]),
+                ("Back Triple Camera", &["1", "3", "4", "5"][..]),
+                ("Back Telephoto Camera", &["4", "5"][..]),
+            ] {
+                let rows = roles(group);
+                assert_eq!(rows.len(), ids.len());
+                for &id in ids {
+                    let row = rows[id].as_dictionary().unwrap();
+                    let (label, optical) = match id {
+                        "1" | "2" => (1.0, 1.0),
+                        "3" => (0.6, 14.0 / 22.0),
+                        "4" => (3.0, 61.0 / 22.0),
+                        "5" => (5.0, 113.0 / 22.0),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(row.get("displayZoomFactor").and_then(plist::Value::as_real), s26.then_some(label));
+                    assert_eq!(row["zoomFactor"].as_real(), Some(optical));
+                }
+            }
+            let (ultra, tele) = if s26 { (0.6, 3.0) } else { (14.0 / 22.0, 61.0 / 22.0) };
+            let triple = device("Back Triple Camera");
+            for key in
+                ["synchronizedStreamsClientBaseZoomFactorsByPortType", "synchronizedStreamsBaseZoomFactorOverrides"]
+            {
+                let group = triple[key].as_dictionary().unwrap();
+                assert_eq!(group["PortTypeBackSuperWide"].as_real(), Some(1.0));
+                assert_eq!(group["PortTypeBack"].as_real(), Some(1.0 / ultra));
+                assert_eq!(group["PortTypeBackTelephoto"].as_real(), Some(tele / ultra));
+            }
+        }
+    }
+
+    #[test]
     fn s26_profile_publishes_oneui_35mm_equivalent_values() {
         use crate::camera::normalize_s26_ultra_stills;
         let mut lenses = parse_inventory(&[WIDE, FRONT, ULTRA, TELE3, TELE5].join("\n")).unwrap();

@@ -79,7 +79,10 @@ static void readProfileZoomPoints(void)
         BOOL complete = YES;
         for (unsigned i = 0; i < 4; ++i) {
             id row = routes[roles[i]];
-            if (![row isKindOfClass:NSDictionary.class] || !numericValue(row[@"zoomFactor"], &stops[i])) {
+            // Recent profiles label their physical detent separately from HAL/EXIF
+            // optics. Legacy profiles have only their calibrated field to display.
+            if (![row isKindOfClass:NSDictionary.class]
+                || !numericValue(row[@"displayZoomFactor"] ?: row[@"zoomFactor"], &stops[i])) {
                 complete = NO;
                 break;
             }

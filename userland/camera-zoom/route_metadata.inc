@@ -15,6 +15,11 @@ static void oneios_add_physical_route(struct OneIOSZoomInventory *inv, uint8_t r
     float b = [base floatValue];
     if (isfinite(b) && b > 0 && b <= 100.0f) inv->base[role] = b;
   }
+  id display = record[@"displayZoomFactor"];
+  if ([display isKindOfClass:[NSNumber class]]) {
+    float d = [display floatValue];
+    if (isfinite(d) && d >= 0.01f && d <= 100.0f) inv->display[role] = d;
+  }
   id state = record[@"inventoryState"];
   if (![@"partial" isEqual:state] && ![@"enumerated" isEqual:state]) return;
   id names = record[@"formats"];

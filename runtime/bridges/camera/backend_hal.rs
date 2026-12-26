@@ -45,6 +45,33 @@ pub(crate) fn preview_configuration_refused(failure: CallFailure) -> bool {
     matches!(failure, CallFailure::Service { exception: -8, status: 1 | 4 })
 }
 
+/// A logical parent carrying a bound physical output remains a real member route.
+/// Only legacy compatibility previews may drop that binding after refusal.
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Copy)]
+struct StreamBinding<'a> {
+    id: &'a str,
+    named_s26u_lens: bool,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl<'a> StreamBinding<'a> {
+    fn new(model: &str, id: &'a str, role: crate::proto::Role) -> Self {
+        use crate::proto::Role;
+        let named_s26u_lens = model.starts_with("SM-S948")
+            && matches!(role, Role::Wide | Role::Front | Role::Ultrawide | Role::Tele3 | Role::Tele5);
+        Self { id, named_s26u_lens }
+    }
+
+    fn expected_member(self) -> Option<&'a str> {
+        (self.named_s26u_lens && !self.id.is_empty()).then_some(self.id)
+    }
+
+    fn allow_logical_retry(self, fixed_video: bool, failure: CallFailure) -> bool {
+        !fixed_video && !self.id.is_empty() && !self.named_s26u_lens && preview_configuration_refused(failure)
+    }
+}
+
 /// Whether a failed `configureStreams` / `configureStreamsV2` attempt should advance to the next
 /// compatibility configuration (e.g. `configureStreamsV2` -> `configureStreams`, `DATASPACE_UNKNOWN` ->
 /// `DATASPACE_JFIF`, or preview `sessionParams` -> empty `sessionParams`). Never retries `CAMERA_IN_USE (2)`,
@@ -896,15 +923,23 @@ pub struct HalStream {
     pub hal_buffers: bool,
 }
 
-fn read_one_hal_stream(p: &mut impl Parcel) -> Option<(i32, HalStream)> {
+fn read_one_hal_stream(p: &mut impl Parcel, expected_member: Option<&str>) -> Option<(i32, HalStream)> {
     let end = get_begin(p)?;
     let id = p.read_i32()?;
     let mut s =
         HalStream { format: p.read_i32()?, producer: p.read_i64()?, consumer: p.read_i64()?, ..Default::default() };
     s.max_buffers = p.read_i32()?;
+    let mut conflicting_member = false;
     let rest = (|| {
+        (p.position() < end).then_some(())?;
         p.read_i32()?; // overrideDataSpace
-        p.read_string()?; // physicalCameraId
+        (p.position() < end).then_some(())?;
+        let member = p.read_string()?; // HalStream.physicalCameraId
+        (p.position() <= end).then_some(())?;
+        // No echo is not contrary evidence. Never accept an affirmative *different*
+        // member for a physical selection, including on the separate still output.
+        conflicting_member = expected_member.is_some_and(|expected| !member.is_empty() && member != expected);
+        (p.position() < end).then_some(())?;
         p.read_bool()?; // supportOffline
         if p.position() < end {
             s.hal_buffers = p.read_bool().unwrap_or(false);
@@ -913,18 +948,22 @@ fn read_one_hal_stream(p: &mut impl Parcel) -> Option<(i32, HalStream)> {
     })();
     let _ = rest;
     let _ = p.set_position(end);
-    Some((id, s))
+    (!conflicting_member).then_some((id, s))
 }
 
 /// configureStreams' answer for 1..=4 configured streams: `(stream_id, HalStream)` pairs.
 pub fn read_hal_streams(p: &mut impl Parcel) -> Option<Vec<(i32, HalStream)>> {
+    read_hal_streams_for(p, None)
+}
+
+fn read_hal_streams_for(p: &mut impl Parcel, expected_member: Option<&str>) -> Option<Vec<(i32, HalStream)>> {
     let count = p.read_i32()?;
     if !(1..=4).contains(&count) {
         return None;
     }
     let mut out = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        out.push(read_one_hal_stream(p)?);
+        out.push(read_one_hal_stream(p, expected_member)?);
     }
     Some(out)
 }
@@ -939,8 +978,12 @@ pub fn read_hal_stream(p: &mut impl Parcel) -> Option<HalStream> {
 
 /// configureStreamsV2's answer (AIDL v3+) for 1..=4 configured streams: `ConfigureStreamsRet { HalStream[] halStreams }`.
 pub fn read_configure_streams_ret_streams(p: &mut impl Parcel) -> Option<Vec<(i32, HalStream)>> {
+    read_configure_streams_ret_for(p, None)
+}
+
+fn read_configure_streams_ret_for(p: &mut impl Parcel, expected_member: Option<&str>) -> Option<Vec<(i32, HalStream)>> {
     let end = get_begin(p)?;
-    let streams = read_hal_streams(p)?;
+    let streams = read_hal_streams_for(p, expected_member)?;
     let _ = p.set_position(end);
     Some(streams)
 }
@@ -2100,6 +2143,67 @@ pub(crate) mod tests {
         }
         assert!(!preview_configuration_refused(CallFailure::Transaction(-libc::EBADMSG)));
         assert!(!preview_configuration_refused(CallFailure::Transaction(STATUS_DEAD_OBJECT)));
+    }
+
+    #[test]
+    fn named_s26u_physical_stream_never_retries_on_an_unbound_logical_parent() {
+        use crate::proto::Role::{Front, Other, Tele3, Tele5, Ultrawide, Wide};
+        let refused = CallFailure::Service { exception: -8, status: 4 };
+        for role in [Ultrawide, Wide, Tele3, Tele5, Front] {
+            for model in ["SM-S948B", "SM-S948U1"] {
+                let binding = StreamBinding::new(model, "member", role);
+                assert_eq!(binding.expected_member(), Some("member"));
+                assert!(!binding.allow_logical_retry(false, refused));
+            }
+            // Other models retain the existing preview-only compatibility path.
+            let legacy = StreamBinding::new("SM-S928B", "member", role);
+            assert_eq!(legacy.expected_member(), None);
+            assert!(legacy.allow_logical_retry(false, refused));
+            assert!(!legacy.allow_logical_retry(true, refused));
+        }
+        assert!(StreamBinding::new("SM-S948B", "member", Other).allow_logical_retry(false, refused));
+        assert!(!StreamBinding::new("SM-S928B", "", Wide).allow_logical_retry(false, refused));
+        assert!(!StreamBinding::new("SM-S928B", "member", Tele3)
+            .allow_logical_retry(false, CallFailure::Transaction(STATUS_DEAD_OBJECT)));
+    }
+
+    #[test]
+    fn member_bound_reply_rejects_conflicting_preview_or_still_ids() {
+        fn reply(ids: [&str; 2], wrap: bool) -> Fake {
+            let mut p = Fake::default();
+            let span = wrap.then(|| put_begin(&mut p));
+            p.write_i32(2);
+            for (stream, id) in [0, STILL_STREAM].into_iter().zip(ids) {
+                let span = put_begin(&mut p);
+                p.write_i32(stream);
+                p.write_i32(FORMAT_YCBCR_420_888);
+                p.write_i64(0);
+                p.write_i64(0);
+                p.write_i32(3);
+                p.write_i32(DATASPACE_JFIF);
+                p.write_string(id);
+                p.write_bool(false);
+                put_end(&mut p, span);
+            }
+            if let Some(span) = span {
+                put_end(&mut p, span);
+            }
+            p
+        }
+        for wrap in [false, true] {
+            for (ids, ok) in [(["52", "52"], true), (["", "52"], true), (["58", "52"], false), (["52", "58"], false)] {
+                let mut p = reply(ids, wrap);
+                let parse = |p: &mut Fake, expected: Option<&str>| {
+                    if wrap {
+                        read_configure_streams_ret_for(p.rewind(), expected)
+                    } else {
+                        read_hal_streams_for(p.rewind(), expected)
+                    }
+                };
+                assert_eq!(parse(&mut p, Some("52")).is_some(), ok);
+                assert!(parse(&mut p, None).is_some());
+            }
+        }
     }
 
     /// A parcel of 4-byte words in memory: i32 one word, i64 two, a bool a word, a string or byte array its length

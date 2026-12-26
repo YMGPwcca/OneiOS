@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
+const S26_ZOOM_PROFILE: &str = ":s26-zoom-v1=";
+const CAMERA_PENDING: &str = ":camera-pending";
 pub(super) const TREE: &str = "System/Library/Caches/idroid/DeviceTree";
 const LAUNCHD: &str = "System/Library/xpc/launchd.plist";
 const UICACHE: &str = "/var/jb/usr/bin/uicache";
@@ -56,6 +58,19 @@ pub(super) fn v54(stage: &Path, root: &Path) -> Result<bool> {
 
 const NATIVEMETAL_PUBLISH: &str = "System/Library/Extensions/NativeAdrenoMetal.publish";
 const LEGACY_CELL_DATA: &str = "usr/libexec/ikernel-cell-data";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstalledGuest {
+    Stale,
+    CameraPending,
+    Current,
+}
+
+impl InstalledGuest {
+    fn ready(self, after_this_prepare: bool) -> bool {
+        self == Self::Current || (self == Self::CameraPending && after_this_prepare)
+    }
+}
 
 pub(super) struct Payload {
     files: Vec<(PathBuf, String, u32)>,
@@ -275,6 +290,11 @@ impl Payload {
         if nativemetal {
             stamp.push_str(":nm");
         }
+        if model.starts_with("SM-S948") {
+            // fwprep generates the profile on device: a tool-only upgrade can retain the runtime manifest.
+            stamp.push_str(S26_ZOOM_PROFILE);
+            stamp.push_str(os_build);
+        }
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
             stamp.push_str(":stock-grid");
         }
@@ -381,14 +401,27 @@ impl Payload {
     }
 
     pub(super) fn current(&self, root: &Path) -> Result<bool> {
+        // The switch re-execs with this flag after one prepare. A transient HAL failure must
+        // neither block that takeover nor certify an old camera profile for the next switch.
+        Ok(self.installed_guest(root)?.ready(std::env::var("ONEIOS_NATIVE_PREPARED").as_deref() == Ok("1")))
+    }
+
+    fn installed_guest(&self, root: &Path) -> Result<InstalledGuest> {
         let stamp = root.join(STAMP);
         if optional(&stamp)?.is_none() {
-            return Ok(false);
+            return Ok(InstalledGuest::Stale);
         }
         regular(&stamp)?;
-        if fs::read_to_string(stamp)? != self.stamp {
-            return Ok(false);
-        }
+        let actual = fs::read_to_string(stamp)?;
+        let state = if actual == self.stamp {
+            InstalledGuest::Current
+        } else if self.stamp.contains(S26_ZOOM_PROFILE)
+            && actual.strip_suffix(CAMERA_PENDING) == Some(self.stamp.as_str())
+        {
+            InstalledGuest::CameraPending
+        } else {
+            return Ok(InstalledGuest::Stale);
+        };
         // A restored System tree can retain the stamp without the companion.
         // Legacy kits have no app members, so leave their manual installs alone.
         for (src, rel, mode) in &self.files {
@@ -396,31 +429,31 @@ impl Payload {
                 || rel == pack::IKERNEL_CAMERA_ZOOM
                 || rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
             {
-                let Some(installed) = optional(&root.join(rel))? else { return Ok(false) };
+                let Some(installed) = optional(&root.join(rel))? else { return Ok(InstalledGuest::Stale) };
                 if !installed.is_file()
                     || installed.len() != regular(src)?
                     || installed.permissions().mode() & 0o777 != *mode
                     || oneios_common::sha256_file(root.join(rel))?.1 != oneios_common::sha256_file(src)?.1
                 {
-                    return Ok(false);
+                    return Ok(InstalledGuest::Stale);
                 }
             }
         }
         if self.nativemetal && optional(&root.join(NATIVEMETAL_PUBLISH))?.is_none() {
-            return Ok(false);
+            return Ok(InstalledGuest::Stale);
         }
         if !self.camera_zoom && optional(&root.join(pack::IKERNEL_CAMERA_ZOOM))?.is_some() {
-            return Ok(false);
+            return Ok(InstalledGuest::Stale);
         }
         if optional(&root.join(LEGACY_CELL_DATA))?.is_some() {
-            return Ok(false);
+            return Ok(InstalledGuest::Stale);
         }
         if let Some(enabled) = self.native_cellular_dual_sim_patch {
             if !oneios_fwprep::cache::v54_native_cellular_dual_sim_patch_is_current(root, enabled)? {
-                return Ok(false);
+                return Ok(InstalledGuest::Stale);
             }
         }
-        Ok(true)
+        Ok(state)
     }
 
     pub(super) fn install(&self, stage: &Path, root: &Path, config: &str) -> Result<()> {
@@ -438,6 +471,12 @@ impl Payload {
         fs::create_dir(&tmp)?;
         let sums = self.runtime_sums(stage)?;
         let mut updates = Vec::new();
+        if self.installed_guest(root)? == InstalledGuest::CameraPending {
+            // The exact release and its required files were validated above. Retry only the camera
+            // transaction, once, without restaging binaries, touching launchd, or resetting preferences.
+            self.stage_camera_result(&tmp, &mut updates, prepare_camera(stage, root, &tmp, config))?;
+            return publish(cleanup, root, &updates, &[]);
+        }
         for (source, rel, mode) in &self.files {
             let file = source.strip_prefix(stage.join("runtime"))?.to_str().context("guest file name")?;
             let target = tmp.join(rel);
@@ -506,17 +545,6 @@ impl Payload {
         updates.push((CAMERA_PREFS, 0o600));
         camera::publish_camera_services(&tmp.join(REGISTRY)).map_err(|e| anyhow::anyhow!("{e}"))?;
         updates.push((REGISTRY, 0o644));
-        // A busy or unavailable camera HAL must not block startup or
-        // substitute another phone's lenses. Leave its saved profile alone.
-        match prepare_camera(stage, root, &tmp, config) {
-            Ok(()) => {
-                if tmp.join(CAM_ORIG).is_file() {
-                    updates.push((CAM_ORIG, 0o644));
-                }
-                updates.push((CAM, 0o644));
-            }
-            Err(e) => eprintln!("iKernel: retaining current camera profile ({e})"),
-        }
         updates.push((LAUNCHD, 0o644));
         if self.nativemetal {
             let marker = tmp.join(NATIVEMETAL_PUBLISH);
@@ -525,9 +553,7 @@ impl Payload {
             updates.push((NATIVEMETAL_PUBLISH, 0o644));
         }
         updates.extend(companion_registration(root, &tmp, root, &tmp)?);
-        fs::create_dir_all(tmp.join(STAMP).parent().unwrap())?;
-        fs::write(tmp.join(STAMP), &self.stamp)?;
-        updates.push((STAMP, 0o600));
+        self.stage_camera_result(&tmp, &mut updates, prepare_camera(stage, root, &tmp, config))?;
 
         oneios_fwprep::data::restore_wallpapers(root)?;
         publish(cleanup, root, &updates, &[LEGACY_CELL_DATA])?;
@@ -539,6 +565,30 @@ impl Payload {
             }
         }
         oneios_fwprep::data::seed_screen_recording(root);
+        Ok(())
+    }
+
+    // Publish the profile (and any saved original) before its release marker in the
+    // same rollback-capable transaction; never publish partial HAL output on failure.
+    fn stage_camera_result(&self, tmp: &Path, updates: &mut Vec<(&str, u32)>, prepared: Result<()>) -> Result<()> {
+        let mut stamp = self.stamp.clone();
+        match prepared {
+            Ok(()) => {
+                if tmp.join(CAM_ORIG).is_file() {
+                    updates.push((CAM_ORIG, 0o644));
+                }
+                updates.push((CAM, 0o644));
+            }
+            Err(e) => {
+                eprintln!("iKernel: retaining current camera profile ({e})");
+                if stamp.contains(S26_ZOOM_PROFILE) {
+                    stamp.push_str(CAMERA_PENDING);
+                }
+            }
+        }
+        fs::create_dir_all(tmp.join(STAMP).parent().unwrap())?;
+        fs::write(tmp.join(STAMP), stamp)?;
+        updates.push((STAMP, 0o600));
         Ok(())
     }
 }
@@ -998,6 +1048,70 @@ mod tests {
         let extended = inventory.replacen('\n', &format!("{caps}\n"), 1);
         assert!(merge_video_probe_record(&extended, &format!("{probe}{caps}"), "wide").is_ok());
         assert!(merge_video_probe_record(&extended, probe, "wide").is_err());
+    }
+
+    #[test]
+    fn s26_zoom_refresh_retries_only_the_profile_after_a_busy_hal() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let guest = legacy_kit(&stage);
+        member(&guest, pack::IKERNEL_CAMERA_ZOOM, b"camera zoom shim");
+        let payload = Payload::load(&stage, "", "SM-S948B", "24B156").unwrap();
+        let unaffected = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
+        assert!(!unaffected.stamp.contains(S26_ZOOM_PROFILE));
+        assert!(payload.stamp.contains(S26_ZOOM_PROFILE));
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
+        fs::set_permissions(
+            root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
+            Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        member(&root, NATIVEMETAL_PUBLISH, b"1\n");
+        member(&root, CAM, b"previous good profile");
+        member(&root, CAM_ORIG, b"saved stock");
+        let shim = pack::IKERNEL_CAMERA_ZOOM;
+        member(&root, shim, b"camera zoom shim");
+        fs::set_permissions(root.join(shim), Permissions::from_mode(0o755)).unwrap();
+        // Same runtime digest, pre-zoom fwprep. Also stale after this switch's prepare gate.
+        member(&root, STAMP, unaffected.stamp.as_bytes());
+        assert!(!payload.installed_guest(&root).unwrap().ready(true));
+
+        let work = setup_work(&stage);
+        let tmp = work.path().join("new");
+        member(&tmp, CAM, b"incomplete");
+        member(&tmp, CAM_ORIG, b"incomplete original");
+        let mut changes = Vec::new();
+        payload.stage_camera_result(&tmp, &mut changes, Err(anyhow::anyhow!("busy HAL"))).unwrap();
+        assert_eq!(changes, [(STAMP, 0o600)]);
+        publish(work, &root, &changes, &[]).unwrap();
+        assert_eq!(fs::read(root.join(CAM)).unwrap(), b"previous good profile");
+        assert_eq!(fs::read(root.join(CAM_ORIG)).unwrap(), b"saved stock");
+        let pending = payload.installed_guest(&root).unwrap();
+        assert!(pending == InstalledGuest::CameraPending);
+        assert!(pending.ready(true), "do not refuse the same takeover on the second --check");
+        assert!(!pending.ready(false), "retry on the next invocation");
+        let pending_stamp = fs::read_to_string(root.join(STAMP)).unwrap();
+        let next_build = Payload::load(&stage, "", "SM-S948B", "24C69").unwrap();
+        assert!(next_build.installed_guest(&root).unwrap() == InstalledGuest::Stale);
+        assert_ne!(next_build.stamp, payload.stamp);
+        member(&root, STAMP, format!("other-release{CAMERA_PENDING}").as_bytes());
+        assert!(!payload.installed_guest(&root).unwrap().ready(true));
+        member(&root, STAMP, pending_stamp.as_bytes());
+        member(&root, shim, b"bad zoom payload");
+        assert!(!payload.installed_guest(&root).unwrap().ready(true), "pending must not waive guest checks");
+        member(&root, shim, b"camera zoom shim");
+
+        let retry = setup_work(&stage);
+        let tmp = retry.path().join("new");
+        member(&tmp, CAM, b"new verified profile");
+        let mut changes = Vec::new();
+        payload.stage_camera_result(&tmp, &mut changes, Ok(())).unwrap();
+        assert_eq!(changes, [(CAM, 0o644), (STAMP, 0o600)]);
+        publish(retry, &root, &changes, &[]).unwrap();
+        assert!(payload.installed_guest(&root).unwrap().ready(false));
+        assert_eq!(fs::read(root.join(CAM)).unwrap(), b"new verified profile");
+        assert_eq!(fs::read(root.join(CAM_ORIG)).unwrap(), b"saved stock");
     }
 
     #[test]

@@ -32,7 +32,15 @@ int main(void)
     const struct OneIOSPhotoZoomPoints optics = {.ultra=.5, .wide=1, .tele=3, .supertele=4.7, .groupWide=2};
     assert(oneios_camera_zoom_from_profile(rear_factors, 6, rear_display, 6, &optics, factors, displays));
     assert(displays[0] == .5 && factors[0] == 1 && displays[3] == 3 && displays[4] == 4.7 && factors[4] == 9.4);
-    // Real fractions are not overwritten with marketing ratios. Missing or
+    // S26 explicit display detents use the V54 ultra-origin client group;
+    // 2× and 10× remain digital, not extra physical devices.
+    const struct OneIOSPhotoZoomPoints s26 = {.ultra=.6, .wide=1, .tele=3, .supertele=5, .groupWide=1/.6};
+    assert(oneios_camera_zoom_from_profile(rear_factors, 6, rear_display, 6, &s26, factors, displays));
+    for (unsigned i = 0; i < 6; ++i) {
+        assert(fabs(displays[i] - expected_displays[i]) < 1e-9);
+        assert(fabs(factors[i] - displays[i] / .6) < 1e-9);
+    }
+    // Legacy calibrated fields remain unchanged. Missing or
     // out-of-order optics must not be turned into imaginary 3x/5x buttons.
     struct OneIOSPhotoZoomPoints invalid = optics;
     invalid.supertele = 0;

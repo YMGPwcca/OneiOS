@@ -11,7 +11,7 @@ end-to-end test; a working viewfinder or a passing host test is not.
 | User-facing control | Meaning |
 | --- | --- |
 | Wide / front | Separate routes. Front is not a member of the rear zoom group; a rear logical Android ID is not proof of a particular physical sensor. |
-| Ultrawide, tele and supertele | Use the physical routes in the inventory. Nominal 0.5×, 3× and 5× are fallbacks, not a claim that Samsung’s exact focal ratios are those numbers. Equivalent 35 mm focal lengths relative to the wide lens, when valid, describe field of view better than ratios of raw focal lengths on different-size sensors. |
+| Physical zoom stops | On S26 Ultra the rear controls are **0.6× ultrawide, 1× wide, 3× tele, 5× supertele** when those routes exist. Front is a separate camera, not a fifth rear stop. These are user-facing values, not measured focal lengths. The inventory keeps each lens’s optical ratio relative to wide separately; selecting a physical stop must not crop merely because its focal ratio differs from the label. Other devices keep their existing calibration or nominal fallback. |
 | Zoom between optical stops | Crop from an eligible physical lens. A 2× crop of wide is not a new physical camera. A V54 telephoto port may contain both telephoto routes; keep their capabilities separate. |
 | Fixed video format | A virtual device that allows free lens switching can publish only formats common to its members. An individually supported mode is not automatically a group mode. Do not switch the running stream to an unsupported lens or silently resize a different lens’s picture. |
 
@@ -122,11 +122,10 @@ focus-capable physical route. For a still, record actual sensor route,
 input/output dimensions, color range, orientation and framing, including a
 shutter immediately after switching.
 
-If automatic V54 preparation reports that it retained the current camera
-profile (for example because the HAL was busy), the guest kit stamp does not
-certify a newly generated camera profile. Once the camera is free and the guest
-is stopped, a camera-only V54 sync can retry from the saved original; a first
-installation without that original needs a full V54 sync.
+If an S26 Ultra camera is busy during V54 preparation, the last working
+profile is retained and marked pending. The next switch retries the camera
+profile without reinstalling unchanged guest binaries. A completed guest kit
+install alone does not establish that a new camera profile was activated.
 
 ## Code map
 
