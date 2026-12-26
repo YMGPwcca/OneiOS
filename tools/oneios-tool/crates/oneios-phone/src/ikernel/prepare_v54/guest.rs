@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
-const S26_ZOOM_PROFILE: &str = ":s26-zoom-v1=";
+// v2 generates the processed-only Quadra contract even with unchanged runtime files.
+const S26_ZOOM_PROFILE: &str = ":s26-zoom-v2=";
 const ZOOM_V27_MARKER: &[u8] = b"oneios-camera-ui-v27-v1";
 const SYSTEM_VERSION: &str = "System/Library/CoreServices/SystemVersion.plist";
 const CAMERA_PENDING: &str = ":camera-pending";
@@ -1275,6 +1276,12 @@ mod tests {
         member(&root, shim, &binary);
         fs::set_permissions(root.join(shim), Permissions::from_mode(0o755)).unwrap();
         assert!(selected.current(&root).unwrap());
+        // Same build, same runtime, same shim bytes: a tool-only upgrade must
+        // still regenerate the prior profile, including its nested capabilities.
+        let old_profile = selected.stamp.replace(S26_ZOOM_PROFILE, ":s26-zoom-v1=");
+        member(&root, STAMP, old_profile.as_bytes());
+        assert!(!selected.current(&root).unwrap(), "v1 capture profile still needs re-preparation");
+        member(&root, STAMP, selected.stamp.as_bytes());
         binary[0] = 0xff;
         member(&root, shim, &binary);
         assert!(!selected.current(&root).unwrap(), "same-size wrong shim is stale");

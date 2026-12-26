@@ -48,6 +48,28 @@ int main(void) {
   assert(oneios_plan_movie_rate(&b, fhd, 30, OneIOSMinimum, 60) == 30 && b.side == OneIOSMinimum);
   assert(!oneios_plan_movie_rate(&b, fhd, 30, OneIOSMaximum, 24));
   assert(b.min == 30 && b.max == 30);
+  // Fig reasserts FormatIndex while configuring a port. Dropping the first
+  // deferred endpoint here used to acknowledge the second but stay at 30.
+  const int targets[] = {24, 60};
+  for (size_t i = 0; i < sizeof(targets)/sizeof(*targets); ++i) {
+    int target = targets[i];
+    enum OneIOSRateSide first = target < 30 ? OneIOSMaximum : OneIOSMinimum;
+    enum OneIOSRateSide last = first == OneIOSMinimum ? OneIOSMaximum : OneIOSMinimum;
+    b = (struct OneIOSRateBounds){.min = 30, .max = 30, .role = 1};
+    assert(oneios_plan_movie_rate(&b, fhd, 30, first, target) == 30 && b.side == first);
+    oneios_scope_movie_bounds(&b, 1, false); // same physical lens and index
+    assert(oneios_plan_movie_rate(&b, fhd, 30, last, target) == target);
+    assert(b.min == target && b.max == target);
+  }
+  // A replacement mode or another physical lens must NOT inherit the request.
+  for (int lensChange = 0; lensChange <= 1; ++lensChange) {
+    b = (struct OneIOSRateBounds){.min = 30, .max = 30, .role = 1};
+    assert(oneios_plan_movie_rate(&b, fhd, 30, OneIOSMinimum, 60) == 30);
+    unsigned role = lensChange ? 4u : 1u;
+    oneios_scope_movie_bounds(&b, role, !lensChange);
+    assert(b.role == role && b.side == OneIOSNoBound && !b.min && !b.max && !b.deferred);
+    assert(oneios_plan_movie_rate(&b, fhd, 30, OneIOSMaximum, 60) == 30);
+  }
   unsigned ps = OneIOSPrimary | OneIOSStill;
   assert(oneios_movie_missing_only_still(ps, 1, false));
   assert(oneios_movie_missing_only_still(ps | OneIOSSecondary, 2, false));

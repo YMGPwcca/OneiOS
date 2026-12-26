@@ -165,7 +165,7 @@ static void test_movie_rate_writes_preserve_viewfinder_and_active_role(void) {
   NSDictionary *preview = @{@"PrimaryScaler":@{@"Width":@1280, @"Height":@720},
                              @"SecondaryScaler":@{@"Width":@640, @"Height":@360}};
   s.properties[@"VideoOutputConfigurations"] = preview;
-  s.movieRateBounds = (struct OneIOSRateBounds){.min=30, .max=30};
+  s.movieRateBounds = (struct OneIOSRateBounds){.min=30, .max=30, .role=s.role};
   int retired=-1;
   assert(oneios_set_movie_rate_locked(&s, (CFTypeRef)@60, OneIOSMinimum, &retired)==0);
   assert(retired==-1 && s.control==12 && s.videoFPS==30 && s.formatIndex==idx);
@@ -289,6 +289,29 @@ static void test_legacy_photo_key_uses_video_preset_fallback(void) {
   assert([state.properties[@"MaximumFrameRate"] intValue] == 24);
 }
 
+static void test_first_output_write_after_stop(void) {
+  // The first property write after Stop gets a nil previous map. A tombstone
+  // means remove this port, even when nothing was previously bound.
+  NSDictionary *enabled = @{@"PrimaryScaler": @YES, @"StillImage": NSNull.null};
+  NSDictionary *graph = oneios_update_outputs(nil, enabled);
+  assert(graph.count == 1 && [graph[@"PrimaryScaler"] boolValue] && !graph[@"StillImage"]);
+  assert(enabled[@"StillImage"] == NSNull.null);  // never mutate the caller's map
+  assert(oneios_update_outputs(nil, @{@"StillImage": NSNull.null}).count == 0);
+  assert(oneios_update_outputs(graph, @{}).count == 0);  // an empty update still clears all
+
+  // Do not conflate an explicitly disabled port with a tombstone, drop
+  // malformed flags, or clear nested per-port dictionaries (handlers/pools).
+  id invalid = @[];
+  NSDictionary *flags = oneios_update_outputs(graph, @{@"StillImage": @NO, @"SecondaryScaler": invalid,
+                                                         @42: NSNull.null});
+  assert(flags[@"StillImage"] && ![flags[@"StillImage"] boolValue]);
+  assert(flags[@"SecondaryScaler"] == invalid && ![invalid respondsToSelector:@selector(boolValue)]);
+  assert(flags[@42] == NSNull.null);  // validator can still reject a non-string key
+  NSDictionary *binding = @{@"BufferPool": NSNull.null};
+  NSDictionary *config = oneios_update_outputs(nil, @{@"PrimaryScaler": binding, @"StillImage": NSNull.null});
+  assert(config[@"PrimaryScaler"] == binding && !config[@"StillImage"]);
+}
+
 static void test_multiple_photo_presets_do_not_become_video(void) {
   NSDictionary *formats = @{@"primary-still": mode(3264,2448,30), @"small-still": mode(2592,1936,30),
                             @"2160p120": mode(3840,2160,120)};
@@ -313,6 +336,7 @@ int main(void) {
     test_all_named_modes_and_lower_rate();
     test_movie_rate_writes_preserve_viewfinder_and_active_role();
     test_multiple_photo_presets_do_not_become_video();
+    test_first_output_write_after_stop();
     test_fold5_graph(3648, 2736);
     test_fold5_graph(4080, 3060);
     test_legacy_photo_key_uses_video_preset_fallback();

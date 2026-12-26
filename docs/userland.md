@@ -1672,6 +1672,16 @@ to EV. A single-shot focus rectangle also meters exposure unless the
 client set a separate exposure point. Returning to continuous autofocus
 clears only the exposure point that followed focus.
 
+For the explicit S26 Ultra lens profile, the iOS 27 Camera zoom adapter
+recognizes paired stock five-stop arrays and their 24× or 40× terminal
+bounds, leaving unrelated and unqualified layouts unchanged. The terminal
+bound is capped by the advertised compatible profile, not treated as an
+optic. The provider preserves a frame-rate range request across repeated
+writes of the same format index and discards it on an actual format,
+lens or session change. First per-port output writes after Stop also
+normalize removal markers before graph validation. See the
+[handset observations and host-verification limits](camera-todo.md#s26-ultra-capability-routing-follow-up-ios-273-24c69).
+
 ### Native sensor still processing
 
 The OneiOS V54 provider asks the host for unprocessed Bayer stills. It
@@ -1696,6 +1706,12 @@ compatible RAW configuration retain the Android YUV still path.
 The system Camera app still receives a processed still from the ISP and
 controls the encoded photo. This does not publish an Apple ProRAW format,
 implement an Apple sensor driver or enable Apple Neural Engine processing.
+On S26 Ultra profiles whose known still outputs are at most 4096×3072,
+preparation explicitly disables the nested high-resolution Quadra
+capability flags in addition to the RAW output flags. Internal Fig RAW
+descriptors are retained for graph compatibility; they do not advertise
+an app-visible DNG. The updated S26 profile stamp regenerates these
+settings on an existing root even if runtime bytes have not changed.
 
 ### Native phone artwork
 

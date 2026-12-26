@@ -55,7 +55,6 @@ bool oneios_camera_zoom_profiled_detents(const double *factors, size_t n,
                                          const struct OneIOSPhotoZoomPoints *p,
                                          double out[6], double out_displays[6])
 {
-    static const double stock[] = {0.5, 1, 2, 4, 8, 40};
     if (!p || !factors || !displays || !out || !out_displays ||
         (n != 5 && n != 6) || n != dn) return false;
     // This inventory path uses ONLY the explicit values from the current SM-S948 profile.
@@ -73,6 +72,10 @@ bool oneios_camera_zoom_profiled_detents(const double *factors, size_t n,
     // The stock (2x) or profile-corrected triple-camera origin are known.
     // A front/wide-only, mixed, or unrelated coordinate system is not.
     if (!near(currentWide, 2.0) && !near(currentWide, p->groupWide)) return false;
+    // Both observed six-slot shapes share five detents; Video ends at 24x,
+    // Photo at 40x. Require the matching factor in the same group coordinate
+    // system below. Do not accept an arbitrary final bound or raise a 24x cap.
+    const double stock[] = {0.5, 1, 2, 4, 8, n == 6 && near(displays[5], 24) ? 24 : 40};
     for (size_t i = 0; i < n; ++i) {
         if (!near(displays[i], stock[i]) || !near(factors[i], stock[i] * currentWide)) return false;
     }

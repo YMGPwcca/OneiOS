@@ -624,6 +624,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  if (state->role == ONEIOS_ROLE_TELE5 && role == ONEIOS_ROLE_TELE3) return;\n",
             "  if (fd >= 0 && !oneios_send_u8_ctrl(fd, ONEIOS_OP_SELECT_ROLE, role)) return;\n",
             "  state->role = role;\n",
+            "  oneios_scope_movie_bounds(&state->movieRateBounds, role, true);\n",
             "  state->requestedDisplay = state->requestedOptical = 0;\n",
             "  state->zoomFactor = 1.0f;\n",
             "  oneios_publish_mux_base_locked(state);\n",
@@ -825,6 +826,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "      return false;\n",
             "    }\n",
             "    state->role = targetRole;\n",
+            "    oneios_scope_movie_bounds(&state->movieRateBounds, targetRole, true);\n",
             "  }\n",
             "  state->requestedDisplay = display;\n",
             "  state->requestedOptical = optical;\n",
@@ -1096,8 +1098,12 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "      pthread_mutex_unlock(&state->lock);\n",
             "      return -12784;\n",
             "    }\n",
+            "    int previousIndex = state->formatIndex;\n",
             "    BOOL selected = oneios_select_format_locked(state, wanted, &retired);\n",
-            "    if (selected) { state->zoomVideoMode = mode; state->movieRateBounds = (struct OneIOSRateBounds){0}; }\n",
+            "    if (selected) {\n",
+            "      state->zoomVideoMode = mode;\n",
+            "      oneios_scope_movie_bounds(&state->movieRateBounds, state->role, previousIndex != wanted);\n",
+            "    }\n",
             "    if (retired >= 0) oneios_unpublish_locked(state);\n",
             "    pthread_mutex_unlock(&state->lock);\n",
             "    if (retired >= 0) { shutdown(retired, SHUT_RDWR); close(retired); }\n",
@@ -5584,6 +5590,7 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
   uint16_t exposureBiasQ8;
   uint8_t afMode, role, physicalRole, zoomGroupMask, feedbackRole;
   uint16_t zoomVideoMode;
+  struct OneIOSRateBounds movieRateBounds;
   float requestedDisplay, requestedOptical, clientZoom, groupWideBase;
   struct OneIOSZoomInventory zoomInventory;
   bool hasAfMode, hasFocusPosition, hasAfRegion, front;
@@ -5844,6 +5851,30 @@ int main(void) {
   assert(primary.role == ONEIOS_ROLE_TELE5 && primary.requestedDisplay == 10 && sends[ONEIOS_OP_SELECT_ROLE] == before);
   oneios_group_role_locked(&primary, 1, ONEIOS_ROLE_FRONT);
   assert(primary.role == ONEIOS_ROLE_TELE5 && sends[ONEIOS_OP_SELECT_ROLE] == before);
+  // No rate write on B: a bounded transaction started on A cannot silently
+  // resume when the lens returns to A. A no-op, disabled route or failed
+  // transport write, by contrast, does not cancel a still-valid transaction.
+  struct StreamState tx = {.role=ONEIOS_ROLE_WIDE, .physicalRole=ONEIOS_ROLE_WIDE,
+      .zoomInventory=s26, .groupWideBase=1.f/.6f, .zoomVideoMode=oneios_video_tuple(1920,1080,30)};
+  const unsigned modes = 7; // 24/30/60 at this size
+  for (int groupFirst=0; groupFirst<2; ++groupFirst) {
+    tx.movieRateBounds = (struct OneIOSRateBounds){.role=ONEIOS_ROLE_WIDE, .min=30, .max=30};
+    assert(oneios_plan_movie_rate(&tx.movieRateBounds, modes, 30, OneIOSMinimum, 60)==30);
+    oneios_group_role_locked(&tx,1,ONEIOS_ROLE_WIDE); // already selected
+    oneios_group_role_locked(&tx,1,ONEIOS_ROLE_FRONT); // not a rear route
+    failNextRole = true;
+    assert(!oneios_apply_rear_zoom_and_lens_locked(&tx,1,.6f*tx.groupWideBase,tx.groupWideBase));
+    failNextRole = true;
+    oneios_group_role_locked(&tx,1,ONEIOS_ROLE_ULTRAWIDE);
+    assert(tx.movieRateBounds.side==OneIOSMinimum && tx.role==ONEIOS_ROLE_WIDE);
+    if (groupFirst) oneios_group_role_locked(&tx,1,ONEIOS_ROLE_ULTRAWIDE);
+    else assert(oneios_apply_rear_zoom_and_lens_locked(&tx,1,.6f*tx.groupWideBase,tx.groupWideBase));
+    assert(tx.role==ONEIOS_ROLE_ULTRAWIDE && tx.movieRateBounds.side==OneIOSNoBound);
+    if (groupFirst) assert(oneios_apply_rear_zoom_and_lens_locked(&tx,1,tx.groupWideBase,tx.groupWideBase));
+    else oneios_group_role_locked(&tx,1,ONEIOS_ROLE_WIDE);
+    assert(tx.role==ONEIOS_ROLE_WIDE && tx.movieRateBounds.role==ONEIOS_ROLE_WIDE);
+    assert(oneios_plan_movie_rate(&tx.movieRateBounds, modes, 30, OneIOSMaximum, 60)==30);
+  }
   // A group with no telephoto deliberately remains digital, not a made-up lens.
   uint8_t dualWide = oneios_role_bit(ONEIOS_ROLE_WIDE) | oneios_role_bit(ONEIOS_ROLE_ULTRAWIDE);
   assert(oneios_choose_zoom_role(&s26, dualWide, primary.zoomVideoMode, 3) == ONEIOS_ROLE_WIDE);
@@ -6311,6 +6342,7 @@ int main(void) {
             "oneios_profiled_movie_locked(state)",
             "oneios_has_movie_contract(state->zoomInventory.hasModeTable, state->separateVideoTransport,",
             "oneios_set_movie_rate_locked(state, v, side, &retired)",
+            "oneios_scope_movie_bounds(&state->movieRateBounds, state->role, previousIndex != wanted);",
             "oneios_named_tuple(state->supportedFormats, state->videoFormatNames, (int)i) == tuple",
             "state->movieRateBounds = (struct OneIOSRateBounds){0};",
             "shutdown(retired, SHUT_RDWR)",

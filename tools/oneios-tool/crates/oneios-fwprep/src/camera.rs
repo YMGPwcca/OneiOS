@@ -984,6 +984,7 @@ pub fn configure_camera_profile_with_input(
     input: CameraMicrophone,
 ) -> Result<Vec<u8>> {
     let s26_ultra = model.starts_with("SM-S948");
+    let bounded_s26 = s26_ultra && !lenses.is_empty() && lenses.values().all(photo::fits_processed_still);
     let five_only =
         matches!(lenses.get("Back Telephoto Camera").map(|lens| &lens.telephoto), Some(TelephotoRoute::FiveOnly));
     let tele_zoom =
@@ -1310,7 +1311,7 @@ pub fn configure_camera_profile_with_input(
                     available_video,
                 ),
             );
-            photo::describe_processed_still(&mut device);
+            photo::describe_processed_still(&mut device, bounded_s26);
             active.push(PlistValue::Dictionary(device));
             continue;
         }
@@ -1394,7 +1395,7 @@ pub fn configure_camera_profile_with_input(
         } else {
             device.remove("iDroidTele5LensProperties");
         }
-        photo::describe_processed_still(&mut device);
+        photo::describe_processed_still(&mut device, bounded_s26);
         active.push(PlistValue::Dictionary(device));
     }
     if active.is_empty() || matched.len() != lenses.len() {
@@ -1421,7 +1422,7 @@ pub fn configure_camera_profile_with_input(
         for &k in FORCED_COMMON_ZEROED_VERSIONS {
             common.insert(k.into(), int(0));
         }
-        photo::describe_processed_still(common);
+        photo::describe_processed_still(common, bounded_s26);
     }
     marshal_binary(&PlistValue::Dictionary(profile))
 }

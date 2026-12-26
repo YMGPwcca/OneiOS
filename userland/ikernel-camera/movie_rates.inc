@@ -16,7 +16,16 @@ enum OneIOSRateSide { OneIOSNoBound, OneIOSMinimum, OneIOSMaximum };
 struct OneIOSRateBounds {
   double min, max, deferred; // zero releases that bound; not a request for 0 fps
   enum OneIOSRateSide side;  // first half of a shift across the previously accepted interval
+  unsigned role;             // bounds belong to one physical lens
 };
+
+// Fig may reassert FormatIndex between separate writes to the two frame-rate
+// endpoints. An unchanged index is not a new transaction. A different format
+// or physical lens is: do not apply a pending bound from the previous mode.
+static void oneios_scope_movie_bounds(struct OneIOSRateBounds *bounds, unsigned role, bool changedFormat) {
+  if (changedFormat || bounds->role != role)
+    *bounds = (struct OneIOSRateBounds){.role = role};
+}
 
 static int oneios_choose_movie_rate(unsigned available, int current, double min, double max) {
   int best = 0;

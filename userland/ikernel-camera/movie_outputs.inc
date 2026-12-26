@@ -50,12 +50,27 @@ static bool oneios_initial_graph_locked(struct StreamState *state, bool *hasStil
   unsigned mask = oneios_movie_output_mask(state->properties[@"VideoOutputsEnabled"]);
   // If StillImage acquired its pool while open() released the lock, do not let
   // it hide a newly unbound realtime port in this already-deferred session.
-  if (strict) return oneios_movie_realtime_ready(mask, strict, *hasStill);
-  if ((mask & (OneIOSPrimary | OneIOSStill)) != (OneIOSPrimary | OneIOSStill)) return false;
-  // Check the actual current handler+pool pairs using the same allowlist that
-  // delivers samples. No placeholder buffers, alternate ports, or stale maps.
-  NSUInteger bound = stream_outputs(state->properties, hasStill, false).count;
-  *lateStill = oneios_movie_missing_only_still(mask, bound, *hasStill);
-  return *lateStill;
+  NSUInteger bound = strict;
+  bool checkedLoose = false;
+  if (strict) {
+    if (oneios_movie_realtime_ready(mask, strict, *hasStill)) return true;
+  } else if ((mask & (OneIOSPrimary | OneIOSStill)) == (OneIOSPrimary | OneIOSStill)) {
+    // Check actual handler + pool pairs using the same callback allowlist.
+    bound = stream_outputs(state->properties, hasStill, false).count;
+    checkedLoose = true;
+    *lateStill = oneios_movie_missing_only_still(mask, bound, *hasStill);
+    if (*lateStill) return true;
+  }
+  // Only for a rejected profiled movie graph, with a per-process cap. Numeric
+  // data only; do not log sample buffers, file names, or object descriptions.
+  static unsigned rejected;
+  if (__atomic_fetch_add(&rejected, 1u, __ATOMIC_RELAXED) < 32u) {
+    // Never inspect additional handlers to produce diagnostics. On strict=0
+    // without the known Primary+Still mask the old path intentionally stopped.
+    long realtime = (strict || checkedLoose) ? (long)bound - (*hasStill && bound != 0) : -1;
+    os_log(OS_LOG_DEFAULT, "oneios-graph: movie-bind-reject recheck=%{public}d role=%{public}u index=%{public}d mask=0x%{public}x strict=%{public}lu loose_checked=%{public}d realtime=%{public}ld still=%{public}d",
+           rechecking, (unsigned)state->role, state->formatIndex, mask, (unsigned long)strict, checkedLoose, realtime, *hasStill);
+  }
+  return false;
 }
 #endif

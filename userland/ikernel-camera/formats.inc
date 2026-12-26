@@ -247,11 +247,16 @@ static BOOL oneios_can_keep_transport_locked(const struct StreamState *state, in
 // Fig writes one port at a time. Replace each supplied binding in full so
 // a removed pool or handler cannot survive in that port. An empty map clears all.
 static NSDictionary *oneios_update_outputs(NSDictionary *previous, NSDictionary *update) {
-  if (!update.count || ![previous isKindOfClass:[NSDictionary class]]) return update;
-  NSMutableDictionary *merged = [[previous mutableCopy] autorelease];
+  if (!update.count) return update;
+  // The first write after Stop has no base, but Fig can already send
+  // per-port removals in it. Never publish NSNull as an enabled flag or binding.
+  NSMutableDictionary *merged = [previous isKindOfClass:[NSDictionary class]]
+      ? [[previous mutableCopy] autorelease] : [NSMutableDictionary dictionaryWithCapacity:update.count];
   for (id key in update) {
     id value = update[key];
-    if (value == [NSNull null]) [merged removeObjectForKey:key];
+    // Only named ports have deletion semantics. Leave malformed keys and all
+    // other values visible to the graph validator rather than accepting them.
+    if (value == [NSNull null] && [key isKindOfClass:[NSString class]]) [merged removeObjectForKey:key];
     else merged[key] = value;
   }
   return merged;

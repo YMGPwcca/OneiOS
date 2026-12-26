@@ -228,8 +228,10 @@ static id hookedZoomPoints(id self, SEL cmd, id factors, id displayFactors, id c
         static atomic_uint seen;
         NSUInteger n = [displayFactors isKindOfClass:NSArray.class] ? [(NSArray *)displayFactors count] : 0;
         NSUInteger f = [factors isKindOfClass:NSArray.class] ? [(NSArray *)factors count] : 0;
-        unsigned shape = n == 5 ? 1 : n == 6 ? 2 : 3;
-        unsigned bit = 1u << ((mapped ? 0u : 3u) + shape - 1u);
+        double last = 0;
+        BOOL videoBound = n == 6 && numericValue(((NSArray *)displayFactors)[5], &last) && fabs(last - 24) <= 1e-6;
+        unsigned shape = n == 5 ? 1 : videoBound ? 2 : n == 6 ? 3 : 4;
+        unsigned bit = 1u << ((mapped ? 0u : 4u) + shape - 1u);
         if (!(atomic_fetch_or_explicit(&seen, bit, memory_order_relaxed) & bit)) {
             double d[6], v[6];
             for (NSUInteger i = 0; i < 6; ++i) {
@@ -241,6 +243,17 @@ static id hookedZoomPoints(id self, SEL cmd, id factors, id displayFactors, id c
                   @"factors[%lu]=%.4g,%.4g,%.4g,%.4g,%.4g,%.4g",
                   mapped ? @"mapped" : @"unchanged", (unsigned long)n,
                   d[0], d[1], d[2], d[3], d[4], d[5], (unsigned long)f, v[0], v[1], v[2], v[3], v[4], v[5]);
+            if (mapped) {
+                for (NSUInteger i = 0; i < 6; ++i) {
+                    double val;
+                    d[i] = i < n && numericValue(mappedDisplayFactors[i], &val) ? val : -1;
+                    v[i] = i < f && numericValue(mappedFactors[i], &val) ? val : -1;
+                }
+                NSLog(@"oneios-camera-zoom: output display[%lu]=%.4g,%.4g,%.4g,%.4g,%.4g,%.4g "
+                      @"factors[%lu]=%.4g,%.4g,%.4g,%.4g,%.4g,%.4g",
+                      (unsigned long)n, d[0], d[1], d[2], d[3], d[4], d[5],
+                      (unsigned long)f, v[0], v[1], v[2], v[3], v[4], v[5]);
+            }
         }
     }
     return original(self, cmd,
@@ -430,6 +443,17 @@ static NSString *loadedNotification(const char *symbol)
     return p ? *p : nil;
 }
 
+// Error codes and known domain names are enough to correlate Fig failures.
+// An arbitrary NSError description or userInfo may contain media/user data.
+static NSString *safeErrorDomain(NSError *error)
+{
+    NSString *domain = error.domain;
+    for (NSString *known in @[@"AVFoundationErrorDomain", @"NSOSStatusErrorDomain",
+                               @"NSPOSIXErrorDomain", @"NSMachErrorDomain", @"NSCocoaErrorDomain"])
+        if ([domain isEqualToString:known]) return known;
+    return @"other";
+}
+
 static void observeSessionEvents(void)
 {
     static bool installed[3];
@@ -446,9 +470,17 @@ static void observeSessionEvents(void)
             if (atomic_fetch_add_explicit(&counts[i], 1, memory_order_relaxed) >= 24) return;
             NSString *errorKey = i == 2 ? loadedNotification("AVCaptureSessionErrorKey") : nil;
             id error = errorKey ? note.userInfo[errorKey] : nil;
-            if ([error isKindOfClass:NSError.class])
-                NSLog(@"oneios-camera-graph: av-session=error code=%ld", (long)[(NSError *)error code]);
-            else
+            if ([error isKindOfClass:NSError.class]) {
+                NSError *outer = (NSError *)error;
+                // Keep the outer numeric code first for existing log readers.
+                id cause = outer.userInfo[NSUnderlyingErrorKey];
+                if ([cause isKindOfClass:NSError.class])
+                    NSLog(@"oneios-camera-graph: av-session=error code=%ld domain=%@ underlying-code=%ld underlying-domain=%@",
+                          (long)outer.code, safeErrorDomain(outer),
+                          (long)[(NSError *)cause code], safeErrorDomain((NSError *)cause));
+                else
+                    NSLog(@"oneios-camera-graph: av-session=error code=%ld domain=%@", (long)outer.code, safeErrorDomain(outer));
+            } else
                 NSLog(@"oneios-camera-graph: av-session=%@", i == 0 ? @"started" : i == 1 ? @"stopped" : @"error");
         }];
     }

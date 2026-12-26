@@ -25,6 +25,7 @@ static int oneios_set_movie_rate_locked(struct StreamState *state, CFTypeRef val
       }
     }
   }
+  oneios_scope_movie_bounds(&state->movieRateBounds, state->role, false);
   struct OneIOSRateBounds next = state->movieRateBounds;
   int fps = oneios_plan_movie_rate(&next, available, state->videoFPS, side, v);
   if (!fps) {

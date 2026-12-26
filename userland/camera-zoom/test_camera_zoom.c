@@ -68,6 +68,20 @@ int main(void)
             if (n == 5) assert(factors[5] == -99 && displays[5] == -99);
         }
     }
+    // Captured on 27.x: the Video factory uses the same five detents as
+    // Photo, but its terminal display/group coordinates are 24/48, not 40/80.
+    const double video24_displays[] = {.5, 1, 2, 4, 8, 24};
+    const double video24_factors[] = {1, 2, 4, 8, 16, 48};
+    struct OneIOSPhotoZoomPoints cap = s26;
+    cap.groupLimit = 100;
+    assert(oneios_camera_zoom_profiled_detents(video24_factors, 6, video24_displays, 6, &cap, factors, displays));
+    for (unsigned i = 0; i < 6; ++i) {
+        assert(fabs(displays[i] - (i == 5 ? 24.0 : expected_displays[i])) < 1e-6);
+        assert(fabs(factors[i] - displays[i] * s26.groupWide) < 1e-6);
+    }
+    assert(oneios_camera_zoom_profiled_detents(video24_factors, 6, video24_displays, 6, &s26, factors, displays));
+    assert(fabs(displays[5] - 12.0) < 1e-6 && fabs(factors[5] - s26.groupLimit) < 1e-6);
+
     // Partial/malformed profiles, unsupported shapes and coordinate mismatch pass
     // through unmodified. A fixed/short front or high-speed array stays untouched.
     for (unsigned i = 0; i < 6; ++i) factors[i] = displays[i] = -99;
@@ -77,6 +91,14 @@ int main(void)
     double odd[6] = {.5,1,2,4,8,40};
     odd[3] = 3;
     assert(!oneios_camera_zoom_profiled_detents(rear_factors, 5, odd, 5, &s26, factors, displays));
+    // Do not enable legacy, crossed, or unknown factory bounds (even pairs
+    // with the right ratio). Rejection must leave both output arrays untouched.
+    assert(!oneios_camera_zoom_map_rear_photo(video24_factors, 6, video24_displays, 6, factors, displays));
+    assert(!oneios_camera_zoom_profiled_detents(rear_factors, 6, video24_displays, 6, &s26, factors, displays));
+    assert(!oneios_camera_zoom_profiled_detents(video24_factors, 6, rear_display, 6, &s26, factors, displays));
+    const double other_displays[] = {.5, 1, 2, 4, 8, 25};
+    const double other_factors[] = {1, 2, 4, 8, 16, 50};
+    assert(!oneios_camera_zoom_profiled_detents(other_factors, 6, other_displays, 6, &s26, factors, displays));
     struct OneIOSPhotoZoomPoints bad = s26;
     bad.groupWide = NAN;
     assert(!oneios_camera_zoom_profiled_detents(rear_factors, 5, rear_display, 5, &bad, factors, displays));
