@@ -3,6 +3,10 @@
 #import <Foundation/Foundation.h>
 #import <CoreMedia/CoreMedia.h>
 #include <assert.h>
+#define ONEIOS_ROLE_FRONT 2u
+#include "movie_rates.inc"
+#include "../camera-zoom/route_inventory.inc"
+#include "../camera-zoom/route_metadata.inc"
 
 struct StreamState {
   NSArray *supportedFormats;
@@ -15,8 +19,13 @@ struct StreamState {
   BOOL pumping;
   bool separateVideoTransport, hasStillOutput, formatRestartPending;
   uint64_t session;
+  uint8_t role;
+  uint16_t zoomVideoMode;
+  struct OneIOSZoomInventory zoomInventory;
+  struct OneIOSRateBounds movieRateBounds;
 };
 #include "formats.inc"
+#include "movie_rate_set.inc"
 
 static NSDictionary *mode(int width, int height, int fps) {
   return @{@"SensorWidth": @(width), @"SensorHeight": @(height), @"MaxFrameRate": @(fps)};
@@ -134,6 +143,48 @@ static void test_all_named_modes_and_lower_rate(void) {
   [videoNames release];
 }
 
+static void test_movie_rate_writes_preserve_viewfinder_and_active_role(void) {
+  NSDictionary *formats = @{@"Photo": mode(4000,3000,30), @"1080p24": mode(1920,1080,24),
+    @"1080p30": mode(1920,1080,30), @"1080p60": mode(1920,1080,60),
+    @"1080p120": mode(1920,1080,120), @"720p120": mode(1280,720,120)};
+  NSMutableDictionary *deviceFormats = [NSMutableDictionary dictionary];
+  for (NSString *name in formats) deviceFormats[name] = @{@"CaptureStreamFormat":name};
+  struct StreamState s = {.role=1, .width=4000, .height=3000, .separateVideoTransport=true,
+                          .properties=[NSMutableDictionary dictionary]};
+  s.supportedFormats = oneios_supported_formats(formats, deviceFormats,
+      @{@"AVCaptureSessionPresetPhoto":@{@"DeviceFormat":@"Photo"}}, 4000,3000,
+      &s.videoFormatNames, &s.fallbackVideoWidth, &s.fallbackVideoHeight, &s.fallbackVideoFPS);
+  int idx = oneios_default_format_index(s.supportedFormats,s.videoFormatNames);
+  assert(oneios_select_format_locked(&s,idx,NULL));
+  s.zoomVideoMode = oneios_named_tuple(s.supportedFormats,s.videoFormatNames,s.formatIndex);
+  s.zoomInventory.hasModeTable = true;
+  s.zoomInventory.modes[1] = oneios_video_tuple(1920,1080,24) | oneios_video_tuple(1920,1080,30) |
+      oneios_video_tuple(1920,1080,60) | oneios_video_tuple(1280,720,120);
+  s.zoomInventory.modes[3] = oneios_video_tuple(1920,1080,120); // other lens is not a fallback
+  s.control=12; s.pumping=true; s.wireWidth=1920; s.wireHeight=1080; s.wireFPS=30;
+  NSDictionary *preview = @{@"PrimaryScaler":@{@"Width":@1280, @"Height":@720},
+                             @"SecondaryScaler":@{@"Width":@640, @"Height":@360}};
+  s.properties[@"VideoOutputConfigurations"] = preview;
+  s.movieRateBounds = (struct OneIOSRateBounds){.min=30, .max=30};
+  int retired=-1;
+  assert(oneios_set_movie_rate_locked(&s, (CFTypeRef)@60, OneIOSMinimum, &retired)==0);
+  assert(retired==-1 && s.control==12 && s.videoFPS==30 && s.formatIndex==idx);
+  assert(oneios_set_movie_rate_locked(&s, (CFTypeRef)@60, OneIOSMaximum, &retired)==0);
+  assert(retired==11 && s.control==0 && s.formatRestartPending && s.videoFPS==60);
+  assert(s.zoomVideoMode==oneios_video_tuple(1920,1080,60));
+  assert(s.properties[@"VideoOutputConfigurations"]==preview);
+  assert([s.properties[@"MinimumFrameRate"] intValue]==60 && [s.properties[@"MaximumFrameRate"] intValue]==60);
+  // Simulated new live stream. 120 is advertised on a different optic and at
+  // a different size, neither of which may replace this exact 1080p reader.
+  s.control=17; s.wireFPS=60; s.formatRestartPending=false;
+  assert(oneios_set_movie_rate_locked(&s, (CFTypeRef)@120, OneIOSMaximum, &retired)==0);
+  assert(oneios_set_movie_rate_locked(&s, (CFTypeRef)@120, OneIOSMinimum, &retired)==-12784);
+  assert(s.control==17 && retired==-1 && s.videoFPS==60 && !s.formatRestartPending);
+  assert([s.properties[@"MaximumFrameRate"] intValue]==60 && s.properties[@"VideoOutputConfigurations"]==preview);
+  assert(oneios_set_movie_rate_locked(&s, (CFTypeRef)@"60", OneIOSMaximum, &retired)==-12780);
+  [s.videoFormatNames release];
+}
+
 static void test_fold5_graph(int width, int height) {
   NSDictionary *formats = @{@"Photo": mode(width, height, 30), @"1080p30": mode(1920, 1080, 30)};
   NSDictionary *devices = @{
@@ -178,6 +229,10 @@ static void test_fold5_graph(int width, int height) {
   assert(oneios_update_outputs(graph, @{}).count == 0);
   // On the S26 Ultra, Photo uses a 4:3 HAL stream even when the same
   // 1920x1080 wire size is used for fixed-rate video.
+  // A shared transport can have a named format even while capturing a photo.
+  state.zoomInventory.hasModeTable = true;
+  state.zoomVideoMode = oneios_video_tuple(1920,1080,30);
+  assert(!oneios_profiled_movie_locked(&state));
   state.separateVideoTransport = true;
   int retired;
   assert(oneios_select_format_locked(&state, video, &retired));
@@ -256,6 +311,7 @@ int main(void) {
     assert(!oneios_stream_geometry_ok((@{@"SensorWidth": @1920.5, @"SensorHeight": @1080})));
     assert(oneios_stream_geometry_ok(mode(3840,2160,120)));
     test_all_named_modes_and_lower_rate();
+    test_movie_rate_writes_preserve_viewfinder_and_active_role();
     test_multiple_photo_presets_do_not_become_video();
     test_fold5_graph(3648, 2736);
     test_fold5_graph(4080, 3060);

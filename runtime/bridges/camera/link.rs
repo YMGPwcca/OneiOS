@@ -581,6 +581,46 @@ mod capture_intent_tests {
     use crate::proto::{fixed_video_mode_bit, FIXED_VIDEO_MAP_V1, OC_ROLE_WIDE};
 
     #[test]
+    fn profiled_video_sends_exact_supported_rate_and_never_falls_back_to_30() {
+        let (client, peer) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        // Start is sent synchronously. Never let a missing request hang this test.
+        xh_core::fd::set_nonblocking(peer.as_fd(), true).unwrap();
+        let camera = Camera::from_socket(client, 0).unwrap();
+        let optic = OcCamera { role: OC_ROLE_WIDE, ..OcCamera::default() };
+        // Model a normal-session camera with 1080p24/30/60 and 4K30, but not normal 120.
+        let modes = [(1920, 1080, 24), (1920, 1080, 30), (1920, 1080, 60), (3840, 2160, 30)];
+        let mask =
+            modes.iter().fold(0, |bits, &(w, h, fps)| bits | fixed_video_mode_bit(optic.role, w, h, fps).unwrap());
+        msg::send(
+            peer.as_fd(),
+            &Msg { a: 1, c: FIXED_VIDEO_MAP_V1, seq: mask, ..Msg::new(Kind::Cameras) },
+            optic.as_bytes(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(camera.list(1, Duration::from_secs(2)), vec![optic]);
+
+        for (w, h, fps) in modes {
+            camera.start_fixed_video(optic.role, w, h, fps).unwrap();
+            let mut start = Msg::default();
+            let (len, _) = msg::recv(peer.as_fd(), start.as_bytes_mut()).unwrap();
+            assert_eq!(len, std::mem::size_of::<Msg>());
+            assert_eq!(Kind::from_wire(start.kind), Some(Kind::Start));
+            assert_eq!((start.a, start.b, start.c, start.d), (optic.role, w, h, fps));
+            assert_eq!(start.seq, msg::START_FLAG_FIXED_FPS | msg::START_FLAG_EXACT_VIDEO);
+        }
+        // 60 at 1080p must not leak into 4K, nor may 120 silently start any lower rate.
+        for (w, h, fps) in [(1920, 1080, 120), (3840, 2160, 60)] {
+            assert_eq!(camera.start_fixed_video(optic.role, w, h, fps), Err(libc::ENOTSUP));
+            let mut packet = Msg::default();
+            assert_eq!(
+                msg::recv(peer.as_fd(), packet.as_bytes_mut()).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
     fn old_helper_keeps_fixed_ae_photo_and_cannot_accept_a_profiled_video() {
         for supports_v2 in [false, true] {
             let (client, peer) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();

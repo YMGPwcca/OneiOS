@@ -264,6 +264,12 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
   NSDictionary *format = state->supportedFormats[(NSUInteger)index];
   NSNumber *width = format[@"SensorWidth"], *height = format[@"SensorHeight"];
   if (![width isKindOfClass:[NSNumber class]] || ![height isKindOfClass:[NSNumber class]]) return NO;
+  BOOL sameMovieGeometry = state->separateVideoTransport &&
+      [state->properties[@"VideoOutputConfigurations"] isKindOfClass:[NSDictionary class]] &&
+      state->formatIndex >= 0 && (NSUInteger)state->formatIndex < state->supportedFormats.count &&
+      [state->videoFormatNames containsObject:state->supportedFormats[(NSUInteger)state->formatIndex][@"FormatName"]] &&
+      [state->videoFormatNames containsObject:format[@"FormatName"]] &&
+      state->videoWidth == [width intValue] && state->videoHeight == [height intValue];
   if (state->control && !oneios_can_keep_transport_locked(state, index)) {
     if (!retired || !state->pumping) return NO;
     *retired = oneios_retire_transport_locked(state);
@@ -289,7 +295,9 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
   }
   // Compatible live switches keep Fig's pool sizes and bindings. It sends
   // updates for individual outputs separately as the graph changes.
-  if (state->control) return YES;
+  // A cadence-only restart must keep the negotiated preview dimensions, pools,
+  // handlers and recording output. They need not be the sensor dimensions.
+  if (state->control || sameMovieGeometry) return YES;
   NSMutableDictionary *outputs = [state->properties[@"VideoOutputConfigurations"] isKindOfClass:[NSDictionary class]]
       ? [[state->properties[@"VideoOutputConfigurations"] mutableCopy] autorelease] : [NSMutableDictionary dictionary];
   for (NSString *key in @[@"PrimaryScaler", @"SecondaryScaler", @"IntermediateTap", @"Depth",

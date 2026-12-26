@@ -281,6 +281,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "// CameraUI's front '1x' on iPhone17,2 requests 1.585x; S26 has no front ultra-wide.\n",
             "#define ONEIOS_FRONT_UI_BASE_ZOOM 1.585f\n",
             include_str!("../../../../../userland/camera-zoom/route_inventory.inc"),
+            include_str!("../../../../../userland/ikernel-camera/movie_rates.inc"),
             "\n",
             "#define ONEIOS_OP_SELECT_ROLE 0x10u\n",
             "#define ONEIOS_OP_AF_MODE 0x14u\n",
@@ -334,6 +335,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  struct OneIOSZoomInventory zoomInventory;\n",
             "  uint8_t zoomGroupMask;\n",
             "  uint16_t zoomVideoMode;\n",
+            "  struct OneIOSRateBounds movieRateBounds;\n",
             "  float requestedDisplay, requestedOptical;\n",
             "  bool focusSensor;\n",
             "  uint32_t previewFeedback;\n",
@@ -382,6 +384,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         concat!(
             include_str!("../../../../../userland/camera-zoom/route_metadata.inc"),
             include_str!("../../../../../userland/ikernel-camera/formats.inc"),
+            include_str!("../../../../../userland/ikernel-camera/movie_rate_set.inc"),
             "\n",
             "static int stop_stream(CFTypeRef stream);\n",
             "static int oneios_start_session(CFTypeRef stream, uint64_t restart);\n",
@@ -1094,7 +1097,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "      return -12784;\n",
             "    }\n",
             "    BOOL selected = oneios_select_format_locked(state, wanted, &retired);\n",
-            "    if (selected) state->zoomVideoMode = mode;\n",
+            "    if (selected) { state->zoomVideoMode = mode; state->movieRateBounds = (struct OneIOSRateBounds){0}; }\n",
             "    if (retired >= 0) oneios_unpublish_locked(state);\n",
             "    pthread_mutex_unlock(&state->lock);\n",
             "    if (retired >= 0) { shutdown(retired, SHUT_RDWR); close(retired); }\n",
@@ -1105,6 +1108,23 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "      CFEqual(k, CFSTR(\"VideoOutputsEnabled\")) ||\n",
             "      CFEqual(k, CFSTR(\"MinimumFrameRate\")) || CFEqual(k, CFSTR(\"MaximumFrameRate\")))\n",
             "    os_log(OS_LOG_DEFAULT, \"oneios-mode: %{public}@=%{public}@\", (NSString *)k, (id)v);\n",
+            r#"  if (CFEqual(k, CFSTR("MinimumFrameRate")) || CFEqual(k, CFSTR("MaximumFrameRate"))) {
+    pthread_mutex_lock(&state->lock);
+    if (oneios_profiled_movie_locked(state)) {
+      int retired = -1;
+      enum OneIOSRateSide side = CFEqual(k, CFSTR("MinimumFrameRate")) ? OneIOSMinimum : OneIOSMaximum;
+      int err = oneios_set_movie_rate_locked(state, v, side, &retired);
+      if (retired >= 0) oneios_unpublish_locked(state);
+      os_log(OS_LOG_DEFAULT, "oneios-mode: movie-bound=%{public}@ requested=%{public}@ role=%{public}u size=%{public}dx%{public}d selected=%{public}d deferred=%{public}d retired=%{public}d err=%{public}d",
+             (NSString *)k, (id)v, state->role, state->videoWidth, state->videoHeight, state->videoFPS,
+             state->movieRateBounds.side != OneIOSNoBound, retired >= 0, err);
+      pthread_mutex_unlock(&state->lock);
+      if (retired >= 0) { shutdown(retired, SHUT_RDWR); close(retired); }
+      return err;
+    }
+    pthread_mutex_unlock(&state->lock);
+  }
+"#,
             "  if (!state->front && [oneiosSecondaryConfig isEqualToString:(NSString *)k]) {\n",
             "    // setMasterStream:allStreams: can write the per-port dictionary directly.\n",
             "    if ((id)v == [NSNull null]) v = NULL;\n",
@@ -1195,6 +1215,16 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         "pump handoff to new format",
     )?;
     if multiport {
+        // Only this pinned provider family has independently bound movie outputs.
+        out = replace_once(
+            &out,
+            "static int oneios_start_session(CFTypeRef stream, uint64_t restart) {",
+            concat!(
+                include_str!("../../../../../userland/ikernel-camera/movie_outputs.inc"),
+                "\nstatic int oneios_start_session(CFTypeRef stream, uint64_t restart) {"
+            ),
+            "profiled movie startup bindings",
+        )?;
         out = replace_once(
             &out,
             "  bool hasStillOutput;\n  if (!stream_outputs(state->properties, &hasStillOutput, true).count) {",
@@ -1206,9 +1236,32 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
   }
   // Fig can still be replacing the output dictionaries during a handoff.
   // The new pump collects those changes before delivery.
-  bool hasStillOutput = false;
-  if (!stream_outputs(state->properties, &hasStillOutput, !restart).count && !restart) {"#,
+  bool hasStillOutput = false, lateMovieStill = false;
+  bool validateMovieAtCommit = !restart && oneios_profiled_movie_locked(state);
+  if (restart) (void)stream_outputs(state->properties, &hasStillOutput, false);
+  if (!restart && !oneios_initial_graph_locked(state, &hasStillOutput, &lateMovieStill, false)) {"#,
             "single rear group transport",
+        )?;
+        out = replace_once(
+            &out,
+            "  state->control = control + 1;\n  state->pumping = true;",
+            r#"  if (validateMovieAtCommit) {
+    // The device was opened with the lock released. A graph update or Stop
+    // can invalidate the initial decision; never hand off old output bindings.
+    bool latestStill = false, stillDeferred = false;
+    if (!oneios_initial_graph_locked(state, &latestStill, &stillDeferred, true)) {
+      state->hasStillOutput = false;
+      pthread_mutex_unlock(&state->lock);
+      shutdown(fd, SHUT_RDWR); close(control); close(fd);
+      return -12780;
+    }
+    state->hasStillOutput = latestStill;
+    if (lateMovieStill || stillDeferred)
+      os_log(OS_LOG_DEFAULT, "oneios-start: movie realtime outputs ready, deferred still=%{public}d", stillDeferred);
+  }
+  state->control = control + 1;
+  state->pumping = true;"#,
+            "revalidate late movie still after open",
         )?;
         out = replace_once(
             &out,
@@ -1629,6 +1682,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  state->control = 0;\n",
             "  state->formatRestartPending = false;\n",
             "  state->outputWrites = 0;\n",
+            "  state->movieRateBounds = (struct OneIOSRateBounds){0};\n",
             "  state->standbyPort = false;\n",
             "  state->clientZoom = 0;\n",
             "  state->requestedDisplay = state->requestedOptical = 0;\n",
@@ -5467,6 +5521,24 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert!(status.success());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn camera_provider_negotiates_fixed_movie_rate_bounds() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
+        let exe = std::env::temp_dir().join(format!("oneios-camera-rates-{}", std::process::id()));
+        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        let output = Command::new(cc)
+            .current_dir(dir)
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "movie_rates_test.c", "-lm", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let status = Command::new(&exe).status().unwrap();
+        let _ = fs::remove_file(exe);
+        assert!(status.success());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn camera_provider_selects_profile_named_formats() {
@@ -6236,6 +6308,11 @@ int main(void) {
             "oneios_pick_stream_format",
             "oneios_update_outputs(base, (NSDictionary *)v)",
             "oneios_select_format_locked(state, wanted, &retired)",
+            "oneios_profiled_movie_locked(state)",
+            "oneios_has_movie_contract(state->zoomInventory.hasModeTable, state->separateVideoTransport,",
+            "oneios_set_movie_rate_locked(state, v, side, &retired)",
+            "oneios_named_tuple(state->supportedFormats, state->videoFormatNames, (int)i) == tuple",
+            "state->movieRateBounds = (struct OneIOSRateBounds){0};",
             "shutdown(retired, SHUT_RDWR)",
             "oneios_start_session(stream, session)",
             "oneios_restart_due_locked(state, restart)",

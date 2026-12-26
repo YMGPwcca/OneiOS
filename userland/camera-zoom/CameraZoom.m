@@ -3,7 +3,9 @@
 #import <dispatch/dispatch.h>
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
+#include <dlfcn.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,21 +45,86 @@ static id numericObject(double value, id prototype)
     return @(value);
 }
 
-// This optional shim is installed only for the previously qualified V54 Photo
-// layout. Source zoom points from the same generated camera profile as Fig;
-// the provider/host never depend on CameraUI, and no video device is rewritten.
+// Use the profile, factory ABI and point data as the compatibility contract.
+// Neither camera role nor capture mode is inferred from a private enum.
 static BOOL hasProfileZoomTable;
 static BOOL qualifiedLegacyPhoto;
+static BOOL explicitDisplayProfile;
+static BOOL legacyCalibratedProfile;
+static BOOL profileDisablesFraming;
+enum ZoomUIProfile { ZoomUIUnknown, ZoomUILegacy, ZoomUIProfiled };
+static enum ZoomUIProfile uiProfile;
 static struct OneIOSPhotoZoomPoints profilePoints;
+
+// Match firmware preparation's target/board precedence. Never use another board's
+// calibration just because it contains our keys. A future unrecognized layout is stock.
+static id activeCameraProfile(void)
+{
+    NSString *base = @"/System/Library/PrivateFrameworks/CMCapture.framework";
+    NSString *identity = [NSString stringWithContentsOfFile:@"/System/Library/Caches/idroid/identity"
+                                                    encoding:NSUTF8StringEncoding error:NULL];
+    NSArray *lines = [identity componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet];
+    NSMutableOrderedSet<NSString *> *targets = [NSMutableOrderedSet orderedSet];
+    NSCharacterSet *invalid = [[NSCharacterSet characterSetWithCharactersInString:
+                                  @"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"] invertedSet];
+    for (NSString *prefix in @[@"target_type=", @"board="]) {
+        for (NSString *line in lines) {
+            if (![line hasPrefix:prefix]) continue;
+            NSString *s = [[[line substringFromIndex:prefix.length]
+                            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] uppercaseString];
+            if (!s.length || s.length > 32 || [s rangeOfCharacterFromSet:invalid].location != NSNotFound) continue;
+            [targets addObject:s];
+            for (NSString *suffix in @[@"AP", @"DEV"])
+                if (s.length > suffix.length && [s hasSuffix:suffix])
+                    [targets addObject:[s substringToIndex:s.length - suffix.length]];
+        }
+    }
+    [targets addObjectsFromArray:@[@"V54", @"V68", @"D27"]];
+    for (NSString *target in targets) {
+        NSString *file = [[base stringByAppendingPathComponent:target] stringByAppendingPathComponent:@"AVCaptureSession.plist"];
+        NSData *data = [NSData dataWithContentsOfFile:file];
+        if (!data) continue;
+        return [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:NULL];
+    }
+    return nil;
+}
+
+// The zoom factory's optional sixth slot has also been observed as a terminal
+// bound. Do not invent a 10x digital "lens": use the lowest shared format limit.
+static double commonGroupLimit(NSDictionary *camera)
+{
+    id multi = camera[@"MultiStream"];
+    if (![multi isKindOfClass:NSDictionary.class]) return 0;
+    id formats = multi[@"AVCaptureDeviceFormats"];
+    if (![formats isKindOfClass:NSDictionary.class]) return 0;
+    double limit = INFINITY;
+    for (id key in formats) {
+        if ([key isEqual:@"Common"]) continue;
+        id row = formats[key];
+        double maximum;
+        if (![row isKindOfClass:NSDictionary.class] ||
+            !numericValue(row[@"VideoMaxZoomFactor"], &maximum) || maximum <= 0) return 0;
+        limit = fmin(limit, maximum);
+    }
+    return isfinite(limit) ? limit : 0;
+}
 
 static void readProfileZoomPoints(void)
 {
-    NSData *data = [NSData dataWithContentsOfFile:@"/System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist"];
-    id profile = data ? [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable
-                                                                    format:NULL error:NULL] : nil;
+    id profile = activeCameraProfile();
     if (![profile isKindOfClass:NSDictionary.class]) return;
     id devices = profile[@"AVCaptureDevices"];
     if (![devices isKindOfClass:NSArray.class]) return;
+    // The old framing workaround changes process-wide getters. Retain it only on
+    // a legacy profile in which EVERY camera (also front) explicitly rejects framing.
+    BOOL sawCamera = NO, allDisableFraming = YES;
+    for (id d in devices) {
+        if (![d isKindOfClass:NSDictionary.class] || ![d[@"mediaType"] isEqual:@"vide"]) continue;
+        sawCamera = YES;
+        allDisableFraming &= [d[@"CenterStageSupported"] isEqual:@NO] &&
+            [d[@"CinematicFramingSupported"] isEqual:@NO] && [d[@"SmartFramingSupported"] isEqual:@NO];
+    }
+    profileDisablesFraming = sawCamera && allDisableFraming;
     unsigned legacyRoles = 0;
     for (id d in devices) {
         if (![d isKindOfClass:NSDictionary.class]) continue;
@@ -77,18 +144,35 @@ static void readProfileZoomPoints(void)
         NSArray<NSString *> *roles = @[@"3", @"1", @"4", @"5"];
         double stops[4], groupWide;
         BOOL complete = YES;
+        unsigned labels = 0;
         for (unsigned i = 0; i < 4; ++i) {
             id row = routes[roles[i]];
             // Recent profiles label their physical detent separately from HAL/EXIF
             // optics. Legacy profiles have only their calibrated field to display.
-            if (![row isKindOfClass:NSDictionary.class]
-                || !numericValue(row[@"displayZoomFactor"] ?: row[@"zoomFactor"], &stops[i])) {
+            if (![row isKindOfClass:NSDictionary.class]) { complete = NO; break; }
+            labels += row[@"displayZoomFactor"] != nil;
+            if (!numericValue(row[@"displayZoomFactor"] ?: row[@"zoomFactor"], &stops[i])) {
                 complete = NO;
                 break;
             }
         }
         if (complete && numericValue(bases[@"PortTypeBack"], &groupWide)) {
-            profilePoints = (struct OneIOSPhotoZoomPoints){stops[0], stops[1], stops[2], stops[3], groupWide};
+            // Never silently mix missing labels with optical EXIF values. A partly
+            // generated inventory is neither an explicit nor a legacy profile.
+            if (labels && labels != 4) return;
+            explicitDisplayProfile = labels == 4;
+            legacyCalibratedProfile = labels == 0;
+            double groupUltra = 0, groupTele = 0;
+            if (explicitDisplayProfile &&
+                (!numericValue(bases[@"PortTypeBackSuperWide"], &groupUltra) ||
+                 !numericValue(bases[@"PortTypeBackTelephoto"], &groupTele))) {
+                explicitDisplayProfile = NO;
+                return;
+            }
+            profilePoints = (struct OneIOSPhotoZoomPoints){
+                .ultra=stops[0], .wide=stops[1], .tele=stops[2], .supertele=stops[3], .groupWide=groupWide,
+                .groupUltra=groupUltra, .groupTele=groupTele, .groupLimit=explicitDisplayProfile ? commonGroupLimit(d) : 0
+            };
             return;
         }
     }
@@ -97,25 +181,33 @@ static void readProfileZoomPoints(void)
 
 }
 
-static BOOL mapRearPhotoArrays(id factors, id displayFactors, NSArray **mappedFactors, NSArray **mappedDisplayFactors)
+static BOOL mapRearArrays(id factors, id displayFactors, NSArray **mappedFactors, NSArray **mappedDisplayFactors)
 {
-    if (![factors isKindOfClass:NSArray.class] || ![displayFactors isKindOfClass:NSArray.class]
-        || [(NSArray *)factors count] != 6 || [(NSArray *)displayFactors count] != 6) return NO;
-
+    if (![factors isKindOfClass:NSArray.class] || ![displayFactors isKindOfClass:NSArray.class]) return NO;
+    const NSUInteger count = [(NSArray *)factors count];
+    if ((count != 6 && !(uiProfile == ZoomUIProfiled && count == 5)) ||
+        [(NSArray *)displayFactors count] != count) return NO;
     double inputFactors[6], inputDisplays[6], outputFactors[6], outputDisplays[6];
-    for (NSUInteger i = 0; i < 6; ++i) {
+    for (NSUInteger i = 0; i < count; ++i) {
         id factor = ((NSArray *)factors)[i];
         id display = ((NSArray *)displayFactors)[i];
         if (!numericValue(factor, &inputFactors[i]) || !numericValue(display, &inputDisplays[i])) return NO;
     }
-    BOOL mapped = hasProfileZoomTable
-        ? oneios_camera_zoom_from_profile(inputFactors, 6, inputDisplays, 6, &profilePoints, outputFactors, outputDisplays)
-        : qualifiedLegacyPhoto && oneios_camera_zoom_map_rear_photo(inputFactors, 6, inputDisplays, 6, outputFactors, outputDisplays);
+    BOOL mapped = NO;
+    if (uiProfile == ZoomUIProfiled) {
+        mapped = explicitDisplayProfile &&
+            oneios_camera_zoom_profiled_detents(inputFactors, count, inputDisplays, count, &profilePoints,
+                                                outputFactors, outputDisplays);
+    } else if (uiProfile == ZoomUILegacy) {
+        mapped = hasProfileZoomTable
+            ? oneios_camera_zoom_from_profile(inputFactors, count, inputDisplays, count, &profilePoints, outputFactors, outputDisplays)
+            : qualifiedLegacyPhoto && oneios_camera_zoom_map_rear_photo(inputFactors, count, inputDisplays, count, outputFactors, outputDisplays);
+    }
     if (!mapped) return NO;
 
-    NSMutableArray *factorArray = [NSMutableArray arrayWithCapacity:6];
-    NSMutableArray *displayArray = [NSMutableArray arrayWithCapacity:6];
-    for (NSUInteger i = 0; i < 6; ++i) {
+    NSMutableArray *factorArray = [NSMutableArray arrayWithCapacity:count];
+    NSMutableArray *displayArray = [NSMutableArray arrayWithCapacity:count];
+    for (NSUInteger i = 0; i < count; ++i) {
         [factorArray addObject:numericObject(outputFactors[i], ((NSArray *)factors)[i])];
         [displayArray addObject:numericObject(outputDisplays[i], ((NSArray *)displayFactors)[i])];
     }
@@ -129,17 +221,51 @@ static id hookedZoomPoints(id self, SEL cmd, id factors, id displayFactors, id c
     ZoomPointsIMP original = atomic_load_explicit(&originalZoomPoints, memory_order_acquire);
     NSArray *mappedFactors = nil;
     NSArray *mappedDisplayFactors = nil;
-    BOOL mapped = mapRearPhotoArrays(factors, displayFactors, &mappedFactors, &mappedDisplayFactors);
+    BOOL mapped = mapRearArrays(factors, displayFactors, &mappedFactors, &mappedDisplayFactors);
+    // Log only bounded numeric shapes, never lens-group objects, app paths or capture data.
+    // A later matching invocation must be visible even if an earlier one was rejected.
+    if (uiProfile == ZoomUIProfiled) {
+        static atomic_uint seen;
+        NSUInteger n = [displayFactors isKindOfClass:NSArray.class] ? [(NSArray *)displayFactors count] : 0;
+        NSUInteger f = [factors isKindOfClass:NSArray.class] ? [(NSArray *)factors count] : 0;
+        unsigned shape = n == 5 ? 1 : n == 6 ? 2 : 3;
+        unsigned bit = 1u << ((mapped ? 0u : 3u) + shape - 1u);
+        if (!(atomic_fetch_or_explicit(&seen, bit, memory_order_relaxed) & bit)) {
+            double d[6], v[6];
+            for (NSUInteger i = 0; i < 6; ++i) {
+                double val;
+                d[i] = i < n && numericValue(((NSArray *)displayFactors)[i], &val) ? val : -1;
+                v[i] = i < f && numericValue(((NSArray *)factors)[i], &val) ? val : -1;
+            }
+            NSLog(@"oneios-camera-zoom: %@ display[%lu]=%.4g,%.4g,%.4g,%.4g,%.4g,%.4g "
+                  @"factors[%lu]=%.4g,%.4g,%.4g,%.4g,%.4g,%.4g",
+                  mapped ? @"mapped" : @"unchanged", (unsigned long)n,
+                  d[0], d[1], d[2], d[3], d[4], d[5], (unsigned long)f, v[0], v[1], v[2], v[3], v[4], v[5]);
+        }
+    }
     return original(self, cmd,
                               mapped ? mappedFactors : factors,
                               mapped ? mappedDisplayFactors : displayFactors,
                               customLensGroup);
 }
 
+// Test the call ABI, not Clang's layout offsets or quoted class names.
+static BOOL objectType(const char *t)
+{
+    return t && t[0] == '@' && (t[1] == '\0' || t[1] == '"');
+}
+
 static BOOL hasFactoryEncoding(Method method)
 {
-    const char *encoding = method ? method_getTypeEncoding(method) : NULL;
-    return encoding && strcmp(encoding, "@40@0:8@16@24@32") == 0;
+    if (!method || method_getNumberOfArguments(method) != 5) return NO;
+    char t[128] = {0};
+    method_getReturnType(method, t, sizeof(t));
+    if (!objectType(t)) return NO;
+    for (unsigned i = 0; i < 5; i++) {
+        method_getArgumentType(method, i, t, sizeof(t));
+        if (i == 1 ? strcmp(t, ":") != 0 : !objectType(t)) return NO;
+    }
+    return YES;
 }
 
 static BOOL returnNO(id self, SEL cmd)
@@ -157,11 +283,22 @@ static void ignoreBoolSetter(id self, SEL cmd, BOOL value)
 }
 
 
+// Only mutate selectors declared by CameraUI itself, never a method inherited
+// from someone else's class in the same process.
+static BOOL ownsCameraUIMethod(Class cls, SEL selector)
+{
+    const char *image = class_getImageName(cls);
+    if (!image || !strstr(image, "/CameraUI.framework/")) return NO;
+    Class parent = class_getSuperclass(cls);
+    Method m = class_getInstanceMethod(cls, selector);
+    return m && (!parent || m != class_getInstanceMethod(parent, selector));
+}
+
 static void installFalseBoolMethod(Class cls, SEL selector)
 {
     Method method = class_getInstanceMethod(cls, selector);
     const char *encoding = method ? method_getTypeEncoding(method) : NULL;
-    if (method && method_getNumberOfArguments(method) == 2 && encoding &&
+    if (ownsCameraUIMethod(cls, selector) && method_getNumberOfArguments(method) == 2 && encoding &&
         (encoding[0] == 'B' || encoding[0] == 'c') &&
         method_getImplementation(method) != (IMP)returnNO) {
         method_setImplementation(method, (IMP)returnNO);
@@ -175,7 +312,7 @@ static void installNoopSetter(Class cls, SEL selector)
     char argument[16] = {0};
     if (method && method_getNumberOfArguments(method) == 3)
         method_getArgumentType(method, 2, argument, sizeof(argument));
-    if (method && encoding && encoding[0] == 'v' &&
+    if (ownsCameraUIMethod(cls, selector) && encoding && encoding[0] == 'v' &&
         (!strcmp(argument, "B") || !strcmp(argument, "c")) &&
         method_getImplementation(method) != (IMP)ignoreBoolSetter) {
         method_setImplementation(method, (IMP)ignoreBoolSetter);
@@ -188,7 +325,6 @@ static void installCameraFeatureHooks(void)
     if (!NSClassFromString(@"CAMZoomPoint")) return;
     if (atomic_flag_test_and_set_explicit(&featureHookLock, memory_order_acquire)) return;
     static const char *const falseBoolSelectors[] = {
-        "isAspectRatioCropSupported",
         "isSmartFramingSupported",
         "isSmartFramingAutoZoomSupported",
         "isSmartFramingAutoRotationSupported",
@@ -225,23 +361,146 @@ static void installCameraFeatureHooks(void)
     free(classes);
 }
 
+// Stock graph diagnostics only. Each getter is called JUST as Camera requested.
+// Return its original result unmodified; do not reinterpret private enum values,
+// call a second getter, manufacture a connection or switch a lens.
+typedef int64_t (*GraphScalarIMP)(id, SEL);
+static _Atomic(GraphScalarIMP) graphOriginal[4];
+static _Atomic int64_t graphLast[4] = {INT64_MIN,INT64_MIN,INT64_MIN,INT64_MIN};
+static atomic_uint graphCount[4];
+
+static int64_t observeGraphGetter(unsigned slot, id receiver, SEL selector)
+{
+    GraphScalarIMP original = atomic_load_explicit(&graphOriginal[slot], memory_order_acquire);
+    int64_t value = original(receiver, selector);
+    // Avoid log spam even if Camera repeatedly queries the same state at 120 Hz.
+    if (atomic_load_explicit(&graphCount[slot], memory_order_relaxed) < 24 &&
+        atomic_exchange_explicit(&graphLast[slot], value, memory_order_relaxed) != value &&
+        atomic_fetch_add_explicit(&graphCount[slot], 1, memory_order_relaxed) < 24)
+        NSLog(@"oneios-camera-graph: stage=%@ getter=%@ value=%lld unchanged",
+              slot < 2 ? @"capture-config" : @"graph-config", slot % 2 ? @"device" : @"mode", (long long)value);
+    return value;
+}
+
+static int64_t captureMode(id r, SEL s) { return observeGraphGetter(0, r, s); }
+static int64_t captureDevice(id r, SEL s) { return observeGraphGetter(1, r, s); }
+static int64_t graphMode(id r, SEL s) { return observeGraphGetter(2, r, s); }
+static int64_t graphDevice(id r, SEL s) { return observeGraphGetter(3, r, s); }
+
+static void observeGraphClasses(void)
+{
+    static const GraphScalarIMP hooks[] = {captureMode, captureDevice, graphMode, graphDevice};
+    static unsigned noted[2];
+    for (unsigned i = 0; i < 2; i++) {
+        Class cls = NSClassFromString(i ? @"CAMCaptureGraphConfiguration" : @"CAMCaptureConfiguration");
+        if (!cls) continue; // another add-image callback may deliver the class
+        unsigned installed = 0;
+        for (unsigned getter = 0; getter < 2; getter++) {
+            unsigned slot = 2*i+getter;
+            if (atomic_load_explicit(&graphOriginal[slot], memory_order_acquire)) { installed++; continue; }
+            SEL selector = sel_registerName(getter ? "device" : "mode");
+            Method m = class_getInstanceMethod(cls, selector);
+            if (!m || method_getNumberOfArguments(m) != 2 ||
+                m == class_getInstanceMethod(class_getSuperclass(cls), selector)) continue;
+            char ret[32] = {0}, selfType[32] = {0}, cmd[32] = {0};
+            method_getReturnType(m, ret, sizeof(ret));
+            method_getArgumentType(m, 0, selfType, sizeof(selfType));
+            method_getArgumentType(m, 1, cmd, sizeof(cmd));
+            if (strcmp(ret, "q") != 0 || !objectType(selfType) || strcmp(cmd, ":") != 0) continue;
+            IMP old = method_getImplementation(m);
+            if (!old || old == (IMP)hooks[slot]) continue;
+            atomic_store_explicit(&graphOriginal[slot], (GraphScalarIMP)old, memory_order_release);
+            method_setImplementation(m, (IMP)hooks[slot]);
+            installed++;
+        }
+        if (noted[i] != installed+1) {
+            noted[i] = installed+1;
+            NSLog(@"oneios-camera-graph: stage=%@ observable-getters=%u/2",
+                  i ? @"graph-config" : @"capture-config", installed);
+        }
+    }
+}
+
+// Register only public AVFoundation notification symbols that are actually
+// present. Do not load extra frameworks, retain sessions, query camera data,
+// include an error description, or assert which private graph emitted an event.
+static NSString *loadedNotification(const char *symbol)
+{
+    NSString * __unsafe_unretained const *p = (NSString * __unsafe_unretained const *)dlsym(RTLD_DEFAULT, symbol);
+    return p ? *p : nil;
+}
+
+static void observeSessionEvents(void)
+{
+    static bool installed[3];
+    static atomic_uint counts[3];
+    const char *symbols[] = {"AVCaptureSessionDidStartRunningNotification",
+                             "AVCaptureSessionDidStopRunningNotification",
+                             "AVCaptureSessionRuntimeErrorNotification"};
+    for (unsigned i = 0; i < 3; i++) {
+        if (installed[i]) continue;
+        NSString *name = loadedNotification(symbols[i]);
+        if (!name) continue;
+        installed[i] = true;
+        [[NSNotificationCenter defaultCenter] addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+            if (atomic_fetch_add_explicit(&counts[i], 1, memory_order_relaxed) >= 24) return;
+            NSString *errorKey = i == 2 ? loadedNotification("AVCaptureSessionErrorKey") : nil;
+            id error = errorKey ? note.userInfo[errorKey] : nil;
+            if ([error isKindOfClass:NSError.class])
+                NSLog(@"oneios-camera-graph: av-session=error code=%ld", (long)[(NSError *)error code]);
+            else
+                NSLog(@"oneios-camera-graph: av-session=%@", i == 0 ? @"started" : i == 1 ? @"stopped" : @"error");
+        }];
+    }
+}
+
 static void installCameraZoomFactory(void)
 {
     static dispatch_once_t profileOnce;
-    dispatch_once(&profileOnce, ^{ readProfileZoomPoints(); });
-    installCameraFeatureHooks();
+    dispatch_once(&profileOnce, ^{
+        if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 27) return;
+        readProfileZoomPoints();
+        // A partial/inapplicable new inventory is not a legacy camera.
+        if (explicitDisplayProfile) uiProfile = ZoomUIProfiled;
+        else if ((!hasProfileZoomTable && qualifiedLegacyPhoto) ||
+                 (legacyCalibratedProfile && profilePoints.groupWide > 0)) uiProfile = ZoomUILegacy;
+        NSLog(@"oneios-camera-ui-v27-v1: profile=%@",
+              uiProfile == ZoomUIProfiled ? @"explicit" :
+              uiProfile == ZoomUILegacy ? @"legacy" : @"incomplete; leaving stock points");
+    });
+    if (uiProfile == ZoomUIUnknown) return;
     if (atomic_flag_test_and_set_explicit(&installLock, memory_order_acquire)) return;
 
+    if (uiProfile == ZoomUIProfiled) {
+        observeGraphClasses();
+        observeSessionEvents();
+    }
     Class pointClass = NSClassFromString(@"CAMZoomPoint");
     SEL selector = sel_registerName("zoomPointsWithFactors:displayZoomFactors:customLensGroup:");
     Method method = pointClass ? class_getClassMethod(pointClass, selector) : NULL;
-    if (hasFactoryEncoding(method) && method_getImplementation(method) != (IMP)hookedZoomPoints) {
+    Class parent = pointClass ? class_getSuperclass(pointClass) : Nil;
+    // Never replace a superclass implementation if Apple moves the factory.
+    BOOL compatible = method && (!parent || method != class_getClassMethod(parent, selector)) &&
+        hasFactoryEncoding(method);
+    if (!pointClass && uiProfile == ZoomUIProfiled) {
+        static atomic_flag waiting = ATOMIC_FLAG_INIT;
+        if (!atomic_flag_test_and_set_explicit(&waiting, memory_order_relaxed))
+            NSLog(@"oneios-camera-zoom: waiting for CameraUI zoom factory");
+    }
+    if (pointClass && !compatible && uiProfile == ZoomUIProfiled) {
+        static atomic_flag logged = ATOMIC_FLAG_INIT;
+        if (!atomic_flag_test_and_set_explicit(&logged, memory_order_relaxed))
+            NSLog(@"oneios-camera-zoom: stock factory absent or incompatible; not installed");
+    }
+    if (compatible && uiProfile == ZoomUILegacy && profileDisablesFraming) installCameraFeatureHooks();
+    if (compatible && method_getImplementation(method) != (IMP)hookedZoomPoints) {
         IMP original = method_getImplementation(method);
         if (original) {
             // Install is deferred, so Camera can already be calling the factory.
             // Publish the continuation before any caller can reach our replacement.
             atomic_store_explicit(&originalZoomPoints, (ZoomPointsIMP)original, memory_order_release);
             method_setImplementation(method, (IMP)hookedZoomPoints);
+            if (uiProfile == ZoomUIProfiled) NSLog(@"oneios-camera-zoom: stock factory installed");
         }
     }
     atomic_flag_clear_explicit(&installLock, memory_order_release);

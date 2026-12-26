@@ -24,10 +24,18 @@ A logical Android camera ID may select a constituent sensor internally: a
 role label alone does not prove which sensor captured a frame. Retain the
 physical ID (or capture-result active physical ID on a logical route) for
 claims about hardware. A role opening does not demonstrate that an iOS build
-shows a button for that role. The optional legacy Camera.app shim remains scoped
-to S26 Ultra / `24B156`; the V54 provider/profile logic is not that shim and does
-not require enabling it on `24C69`. Native Camera UI presentation on each build
-still needs on-device validation.
+shows a button for that role.
+
+**Camera UI on iOS 27.x.** The V54 profile supplies the lens roles and zoom
+coordinates; the optional Camera.app adapter only maps compatible controls to
+those coordinates. It does not create a physical lens or change the device
+type. On an S26 Ultra the new adapter is selected using the target guest’s
+iOS product version rather than a list of build numbers. It still has to
+recognize the CameraUI interface, the layout passed to it, and the generated
+rear profile. An unrecognized layout remains Apple’s, not a claim of working
+native zoom on a new iOS release. The ordinary camera bridge and front camera
+do not require this adapter. Older runtime packages without the new adapter
+do not gain 27.x compatibility by updating the host tool alone.
 
 On the wire, the legacy `SET_FPS` / fixed-AE bit (`2`) is **not** a
 recording-mode promise; Photo can use it and retain its dedicated still
@@ -36,6 +44,13 @@ negotiates the per-route `FVM1` fixed-video map and sets both fixed AE and
 exact-video (`4`) on the helper start. If the map is absent or the tuple
 is not listed, the exact mode is refused; legacy preview and Photo remain
 available. The two `4`s belong to different protocols.
+
+Fig may change a movie’s frame-rate limits after selecting its format. The
+provider treats those numbers as bounds, not a promise to capture at the
+upper limit. A fixed 24, 30, 60 or 120 request can change to another listed
+mode only at the same resolution on the current lens. If that tuple is
+unavailable the current stream stays live; neither a local property write
+nor a 120 Hz display establishes 120 FPS capture.
 
 ## Recording matrix and proof
 

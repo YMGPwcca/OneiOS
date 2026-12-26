@@ -134,7 +134,7 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   `ranlib` cache is set to the NDK tool.
   The macOS `bundle-mac` output ad-hoc signs the complete bundle; its wire-version marker lives in
   `Contents/Resources` so codesign seals it.
-  `camera-zoom` is a signed Camera.app-only zoom-stop shim; V54 preparation installs it only after reading a matching `SM-S948*` Android model on 24B156, and skips it on other models or builds. The [camera provider](../../docs/port-handoff/boot39-camera.md)
+  `camera-zoom` is a Camera.app-only zoom adapter for the S26 Ultra. On verified V54 guests, a current runtime selects it by the target iOS 27.x product version; the adapter checks the profile and the CameraUI ABI before mapping any zoom points. An older runtime package does not acquire this behavior from a tool-only update. The [camera provider](../../docs/port-handoff/boot39-camera.md)
   supplies the per-stream rear configuration. Build the [Island dylib and companion](../../docs/port-handoff/island-boot39.md)
   together when updating layout controls.
 - **TCP comparison.** `netbench` compiles the [same source](../../runtime/ikernel/tests/netbench.c)

@@ -713,7 +713,7 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
             if root == stage.join("ikernel-root") && guest::v54(stage, &root)? {
                 let model = guest::android_model()?;
                 let os_build = install::root_build(&root).map_err(|e| anyhow::anyhow!("{e}"))?;
-                let payload = guest::Payload::load(stage, &config, &model, &os_build)?;
+                let payload = guest::Payload::for_root(stage, &config, &model, &os_build, &root)?;
                 if !payload.current(&root)? {
                     if check {
                         println!("iKernel root needs preparation before takeover (V54 guest update)");
@@ -764,7 +764,7 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
         );
     }
     let model = guest::android_model()?;
-    let payload = guest::Payload::load(stage, &config, &model, spec.build)?;
+    guest::Payload::preflight(stage, &config, &model, spec.build)?;
     let tree = tree_source(stage, spec)?;
     disk_space(&lock.0, 24)?;
     if check {
@@ -800,6 +800,7 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
         "unexpected System build extracted from {} image",
         spec.build
     );
+    let payload = guest::Payload::for_root(stage, &config, &model, spec.build, &tmp)?;
     configure(&tmp, &config)?;
     payload.install(stage, &tmp, &config)?;
     verify_root(&kernel, &tmp)?;
@@ -893,7 +894,7 @@ fn local_from_firmware_locked(
             if root == stage.join("ikernel-root") && guest::v54(stage, &root)? {
                 let model = guest::android_model()?;
                 let os_build = install::root_build(&root).map_err(|e| anyhow::anyhow!("{e}"))?;
-                let payload = guest::Payload::load(stage, &config, &model, &os_build)?;
+                let payload = guest::Payload::for_root(stage, &config, &model, &os_build, &root)?;
                 if !payload.current(&root)? {
                     if check {
                         println!("iKernel root needs preparation before takeover (V54 guest update)");
@@ -946,7 +947,7 @@ fn local_from_firmware_locked(
     };
     verify_firmware_volume_pins(spec, &system, &cryptex, app_cryptex.as_deref(), false)?;
     let model = guest::android_model()?;
-    let payload = guest::Payload::load(stage, &config, &model, spec.build)?;
+    guest::Payload::preflight(stage, &config, &model, spec.build)?;
     disk_space(&lock.0, 24)?;
     if check {
         println!(
@@ -982,6 +983,7 @@ fn local_from_firmware_locked(
         "unexpected System build extracted from {} firmware",
         spec.build
     );
+    let payload = guest::Payload::for_root(stage, &config, &model, spec.build, &tmp)?;
     configure(&tmp, &config)?;
     payload.install(stage, &tmp, &config)?;
     verify_root(kernel, &tmp)?;
@@ -1013,7 +1015,7 @@ fn local_download_and_prepare_24c69(stage: &Path, check: bool) -> Result<()> {
         "an interrupted .ikernel-prepare directory exists. Inspect and move it aside before retrying"
     );
     let model = guest::android_model()?;
-    let _payload = guest::Payload::load(stage, &config, &model, install::V54_24C69_BUILD)?;
+    guest::Payload::preflight(stage, &config, &model, install::V54_24C69_BUILD)?;
     let fw_dir = stage.join(".v54-firmware-24C69");
     let download_total = install::V54_24C69_SYSTEM_SIZE
         + install::V54_24C69_CRYPTEX_SIZE
