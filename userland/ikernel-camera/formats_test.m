@@ -25,26 +25,31 @@ static NSDictionary *mode(int width, int height, int fps) {
 static void test_all_named_modes_and_lower_rate(void) {
   NSDictionary *formats = @{
     @"4000x3000": mode(4000, 3000, 30),
-    @"720p24": mode(1280, 720, 24), @"720p30": mode(1280, 720, 30), @"720p60": mode(1280, 720, 60),
-    @"1080p24": mode(1920, 1080, 24), @"1080p30": mode(1920, 1080, 30), @"1080p60": mode(1920, 1080, 60),
-    @"2160p24": mode(3840, 2160, 24), @"2160p30": mode(3840, 2160, 30), @"2160p60": mode(3840, 2160, 60)
+    @"720p24": mode(1280, 720, 24), @"720p30": mode(1280, 720, 30), @"720p60": mode(1280, 720, 60), @"720p120": mode(1280, 720, 120),
+    @"1080p24": mode(1920, 1080, 24), @"1080p30": mode(1920, 1080, 30), @"1080p60": mode(1920, 1080, 60), @"1080p120": mode(1920, 1080, 120),
+    @"2160p24": mode(3840, 2160, 24), @"2160p30": mode(3840, 2160, 30), @"2160p60": mode(3840, 2160, 60), @"2160p120": mode(3840, 2160, 120)
   };
   NSMutableDictionary *deviceFormats = [NSMutableDictionary dictionaryWithObject:
       @{@"CaptureStreamFormat": @"4000x3000"} forKey:@"Photo"];
-  for (NSString *name in @[@"720p24", @"720p30", @"720p60", @"1080p24", @"1080p30", @"1080p60",
-                            @"2160p24", @"2160p30", @"2160p60"])
+  for (NSString *name in @[@"720p24", @"720p30", @"720p60", @"720p120", @"1080p24", @"1080p30", @"1080p60", @"1080p120",
+                            @"2160p24", @"2160p30", @"2160p60", @"2160p120"])
     deviceFormats[name] = @{@"CaptureStreamFormat": name};
   NSDictionary *presets = @{@"AVCaptureSessionPresetPhoto": @{@"DeviceFormat": @"Photo"}};
   NSSet *videoNames = nil;
   int fallbackWidth, fallbackHeight, fallbackFps;
   NSArray *supported = oneios_supported_formats(formats, deviceFormats, presets, 4000, 3000, &videoNames,
                                                   &fallbackWidth, &fallbackHeight, &fallbackFps);
-  assert(supported.count == 10);
-  assert(videoNames.count == 9);
+  assert(supported.count == 13);
+  assert(videoNames.count == 12);
 
+  assert([supported[(NSUInteger)oneios_default_format_index(supported, videoNames)][@"FormatName"] isEqual:@"1080p30"]);
+  int photoDefault = oneios_initial_mode_index(supported, videoNames, @"4000x3000", true);
+  assert([supported[(NSUInteger)photoDefault][@"FormatName"] isEqual:@"4000x3000"]);
+  int videoDefault = oneios_initial_mode_index(supported, videoNames, @"4000x3000", false);
+  assert([supported[(NSUInteger)videoDefault][@"FormatName"] isEqual:@"1080p30"]);
   // Every advertised 720p/1080p/4K rate maps to its actual dimensions and rate.
-  for (NSString *name in @[@"720p24", @"720p30", @"720p60", @"1080p24", @"1080p30", @"1080p60",
-                            @"2160p24", @"2160p30", @"2160p60"]) {
+  for (NSString *name in @[@"720p24", @"720p30", @"720p60", @"720p120", @"1080p24", @"1080p30", @"1080p60", @"1080p120",
+                            @"2160p24", @"2160p30", @"2160p60", @"2160p120"]) {
     NSUInteger modeIndex = [supported indexOfObjectPassingTest:^BOOL(NSDictionary *format, NSUInteger idx, BOOL *stop) {
       (void)idx; (void)stop;
       return [format[@"FormatName"] isEqualToString:name];
@@ -53,16 +58,16 @@ static void test_all_named_modes_and_lower_rate(void) {
     NSDictionary *format = supported[modeIndex];
     int expectedWidth = [name hasPrefix:@"720p"] ? 1280 : ([name hasPrefix:@"1080p"] ? 1920 : 3840);
     int expectedHeight = [name hasPrefix:@"720p"] ? 720 : ([name hasPrefix:@"1080p"] ? 1080 : 2160);
-    int expectedFps = [[name substringFromIndex:name.length - 2] intValue];
+    int expectedFps = [[[name componentsSeparatedByString:@"p"] lastObject] intValue];
     assert([format[@"SensorWidth"] intValue] == expectedWidth);
     assert([format[@"SensorHeight"] intValue] == expectedHeight);
     CMVideoFormatDescriptionRef description = (CMVideoFormatDescriptionRef)format[@"FormatDescription"];
     assert(description != NULL);
     assert(CMVideoFormatDescriptionGetDimensions(description).width == expectedWidth);
     assert(CMVideoFormatDescriptionGetDimensions(description).height == expectedHeight);
-    assert([format[@"VideoMinFrameRate"] doubleValue] == 2.0);
+    assert([format[@"VideoMinFrameRate"] doubleValue] == expectedFps);
     assert([format[@"VideoMaxFrameRate"] intValue] == expectedFps);
-    assert([format[@"VideoMaxIntegrationTime"] intValue] == 1000000 / 15);
+    assert([format[@"VideoMaxIntegrationTime"] intValue] == 1000000 / expectedFps);
   }
 
   struct StreamState state = {.supportedFormats = supported, .videoFormatNames = videoNames,
@@ -229,9 +234,29 @@ static void test_legacy_photo_key_uses_video_preset_fallback(void) {
   assert([state.properties[@"MaximumFrameRate"] intValue] == 24);
 }
 
+static void test_multiple_photo_presets_do_not_become_video(void) {
+  NSDictionary *formats = @{@"primary-still": mode(3264,2448,30), @"small-still": mode(2592,1936,30),
+                            @"2160p120": mode(3840,2160,120)};
+  NSDictionary *device = @{@"photo": @{@"CaptureStreamFormat": @"primary-still"},
+                           @"photo-small": @{@"CaptureStreamFormat": @"small-still"},
+                           @"movie": @{@"CaptureStreamFormat": @"2160p120"}};
+  NSDictionary *presets = @{@"AVCaptureSessionPresetPhoto": @{@"DeviceFormat": @"photo"},
+                            @"AVCaptureSessionPresetPhoto2592x1936": @{@"DeviceFormat": @"photo-small"}};
+  NSSet *video = nil;
+  NSArray *supported = oneios_supported_formats(formats, device, presets, 3264,2448, &video, NULL,NULL,NULL);
+  assert(video.count == 1 && [video containsObject:@"2160p120"]);
+  int primary = oneios_initial_mode_index(supported, video, @"primary-still", true);
+  assert([supported[(NSUInteger)primary][@"FormatName"] isEqual:@"primary-still"]);
+  [video release];
+}
+
 int main(void) {
   @autoreleasepool {
+    assert(!oneios_stream_geometry_ok(mode(16320,12240,30)));
+    assert(!oneios_stream_geometry_ok((@{@"SensorWidth": @1920.5, @"SensorHeight": @1080})));
+    assert(oneios_stream_geometry_ok(mode(3840,2160,120)));
     test_all_named_modes_and_lower_rate();
+    test_multiple_photo_presets_do_not_become_video();
     test_fold5_graph(3648, 2736);
     test_fold5_graph(4080, 3060);
     test_legacy_photo_key_uses_video_preset_fallback();

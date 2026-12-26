@@ -80,13 +80,17 @@ impl Ended {
 
 fn send_state(channel: BorrowedFd<'_>, core: &Core, status: i32) {
     let still_packed = core.still_size().map_or(0, |(w, h)| msg::pack_dims(w as u32, h as u32));
+    // FVM1: upper half carries the last sequence *before* this stream. The host
+    // discards old in-flight publications even when restarting the very same role.
+    let stats = core.stats();
+    let start_floor = stats.sequence.saturating_sub(stats.frames);
     let state = Msg {
         status: status as u32,
         a: u32::from(core.running()),
         b: core.width() as u32,
         c: core.height() as u32,
         d: core.fps() as u32,
-        seq: u64::from(still_packed),
+        seq: (start_floor << 32) | u64::from(still_packed),
         ..Msg::new(Kind::State)
     };
     let _ = msg::send(channel, &state, &[], None);
@@ -194,16 +198,31 @@ pub fn main() -> i32 {
         return 1;
     }
     // One camera per role goes to the guest; the cameras without a role stay the helper's.
+    let mut fixed_video_map = 0;
     let list: Vec<OcCamera> = core
         .cameras()
         .iter()
         .filter(|c| c.role != Role::Other && c.role != Role::None)
         .take(OC_MAX_CAMERAS as usize)
-        .map(|c| c.to_wire())
+        .map(|c| {
+            fixed_video_map |= c.fixed_video_map();
+            c.to_wire()
+        })
         .collect();
     let payload: Vec<u8> = list.iter().flat_map(|c| c.as_bytes().to_vec()).collect();
     let steps = core.default_torch_camera().map_or(0, |i| core.cameras()[i].flash_max_level.max(1) as u32);
-    let _ = msg::send(channel, &Msg { a: list.len() as u32, b: steps, ..Msg::new(Kind::Cameras) }, &payload, None);
+    let _ = msg::send(
+        channel,
+        &Msg {
+            a: list.len() as u32,
+            b: steps,
+            c: crate::proto::FIXED_VIDEO_MAP_V1,
+            seq: fixed_video_map,
+            ..Msg::new(Kind::Cameras)
+        },
+        &payload,
+        None,
+    );
 
     while !QUIT.load(Ordering::Relaxed) {
         let mut wait = [
@@ -239,15 +258,20 @@ pub fn main() -> i32 {
         match Kind::from_wire(message.kind) {
             Some(Kind::Start) => {
                 let still = msg::unpack_dims(message.status).map(|(w, h)| (w as i32, h as i32));
+                let fixed = message.seq & msg::START_FLAG_FIXED_FPS != 0;
+                let raw = message.seq & msg::START_FLAG_RAW_STILL != 0;
+                let exact = message.seq & msg::START_FLAG_EXACT_VIDEO != 0;
                 let rc = match core.by_role(message.a) {
+                    Some(_) if exact && (!fixed || raw || still.is_some()) => Err(libc::EINVAL),
+                    Some(i) if exact => core.start_fixed_video(i, message.b as i32, message.c as i32, message.d as i32),
                     Some(i) => core.start_with_raw_still_and_fps(
                         i,
                         message.b as i32,
                         message.c as i32,
                         message.d as i32,
                         still,
-                        message.seq & msg::START_FLAG_RAW_STILL != 0,
-                        message.seq & msg::START_FLAG_FIXED_FPS != 0,
+                        raw,
+                        fixed,
                     ),
                     None => Err(libc::ENODEV),
                 };
