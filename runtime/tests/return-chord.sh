@@ -66,10 +66,18 @@ SH
 cat > "$T/bin/sleep" <<'SH'
 #!/bin/sh
 set -eu
-if [ "$1" = 0.25 ] && [ "$SCENARIO" = key-removed ]; then
+if [ "$1" = 1 ] && [ "$SCENARIO" = key-removed ]; then
     n=$(($(cat "$TEST_STAGE/remove-count" 2>/dev/null || echo 0) + 1))
     echo "$n" > "$TEST_STAGE/remove-count"
-    [ "$n" -lt 2 ] || rm -f "$ONEIOS_TEST_ROOT/dev/input/event2"
+    if [ "$n" -ge 2 ]; then
+        # The reader may start before getevent has written its pid; bound the wait.
+        n=0
+        while [ ! -s "$TEST_STAGE/getevent.pid" ] && [ "$n" -lt 20 ]; do
+            command sleep 0.05
+            n=$((n + 1))
+        done
+        rm -f "$ONEIOS_TEST_ROOT/dev/input/event2"
+    fi
     exit 0
 fi
 [ "$1" = 0.5 ] || exit 0  # ask_return's wait; state is deliberately never running

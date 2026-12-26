@@ -26,7 +26,7 @@ const CAM: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCa
 const CAM_ORIG: &str =
     "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist.idroid-original";
 const REGISTRY: &str = "System/Library/Caches/idroid/registry.bin";
-const SMS_RECORD_STORE: &str = "private/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist";
+const SMS_RECORD_STORE: &str = oneios_fwprep::data::NATIVE_CELLULAR_MIGRATION_PREFS;
 const ICON_STATES: [&str; 2] = [
     "private/var/mobile/Library/SpringBoard/IconState.plist",
     "private/var/mobile/Library/SpringBoard/DesiredIconState.plist",
@@ -62,6 +62,7 @@ pub(super) struct Payload {
     stamp: String,
     camera_zoom: bool,
     native_cellular_dual_sim_patch: Option<bool>,
+    native_cellular: bool,
     jailbreak: bool,
     nativemetal: bool,
     synthesized_sums: bool,
@@ -209,6 +210,13 @@ pub fn write_runtime_sha256(runtime_dir: &Path, sha_path: &Path) -> Result<Strin
     Ok(sums)
 }
 
+fn native_cellular_stamp(mut stamp: String, enabled: bool) -> String {
+    if enabled {
+        stamp.push_str(":native-cell");
+    }
+    stamp
+}
+
 fn verify_runtime_file(sums: &str, file: &str, path: &Path) -> Result<()> {
     let hash = oneios_common::sha256_file(path)?.1;
     let mut entries = sums.lines().filter_map(|line| {
@@ -275,6 +283,7 @@ impl Payload {
         if nativemetal {
             stamp.push_str(":nm");
         }
+        stamp = native_cellular_stamp(stamp, native_cellular);
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
             stamp.push_str(":stock-grid");
         }
@@ -284,7 +293,16 @@ impl Payload {
         }
         let marker = stage.join("ikernel-root/private/var/jb/.oneios_jb_enabled");
         let jailbreak = super::super::session_flag(config, "ikernel-jailbreak", marker.is_file())?;
-        Ok(Self { files, stamp, camera_zoom, native_cellular_dual_sim_patch, jailbreak, nativemetal, synthesized_sums })
+        Ok(Self {
+            files,
+            stamp,
+            camera_zoom,
+            native_cellular_dual_sim_patch,
+            native_cellular,
+            jailbreak,
+            nativemetal,
+            synthesized_sums,
+        })
     }
 
     fn runtime_sums(&self, stage: &Path) -> Result<String> {
@@ -303,6 +321,10 @@ impl Payload {
             "runtime changed during iOS preparation. Try again"
         );
         Ok(sums)
+    }
+
+    pub(super) fn native_cellular_enabled(&self) -> bool {
+        self.native_cellular
     }
 
     fn has_companion(&self) -> bool {
@@ -459,17 +481,11 @@ impl Payload {
                 fs::copy(root.join(rel), path)?;
             }
         }
+        ensure!(tmp.join(LAUNCHD).is_file(), "missing native launchd cache");
         let native_cellular =
             super::super::sync_native_cellular_for_host(config, super::super::current_s26_ultra_host_match())?;
         if native_cellular {
-            let version = plist::Value::from_file(root.join("System/Library/CoreServices/SystemVersion.plist"))
-                .context("read SystemVersion.plist")?;
-            let build = version
-                .as_dictionary()
-                .and_then(|dict| dict.get("ProductBuildVersion"))
-                .and_then(plist::Value::as_string)
-                .filter(|build| !build.is_empty())
-                .context("SystemVersion.plist: missing ProductBuildVersion")?;
+            let build = oneios_fwprep::install::root_build(root).map_err(|e| anyhow::anyhow!("{e}"))?;
             let sms = root.join(SMS_RECORD_STORE);
             let existing = if optional(&sms)?.is_some() {
                 regular(&sms)?;
@@ -477,14 +493,19 @@ impl Payload {
             } else {
                 None
             };
-            if let Some(bytes) = messages_migration_default(existing.as_deref(), build, true)? {
+            if let Some(bytes) = oneios_fwprep::data::preference_default(
+                existing.as_deref(),
+                oneios_fwprep::data::NATIVE_CELLULAR_MIGRATION_KEY,
+                oneios_fwprep::plistx::s(&build),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            {
                 let target = tmp.join(SMS_RECORD_STORE);
                 fs::create_dir_all(target.parent().unwrap())?;
                 fs::write(target, bytes)?;
                 updates.push((SMS_RECORD_STORE, 0o600));
             }
         }
-        ensure!(tmp.join(LAUNCHD).is_file(), "missing native launchd cache");
         launchd::restore_pruned_jobs(&tmp, native_cellular).map_err(|e| anyhow::anyhow!("{e}"))?;
         launchd::ensure_own_jobs(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
         let uicache = root.join(format!("private{UICACHE}"));
@@ -644,26 +665,6 @@ fn publish(cleanup: oneios_common::job::Temp, root: &Path, updates: &[(&str, u32
         return Err(error);
     }
     Ok(())
-}
-
-const SMS_MIGRATION_KEY: &str = "kIMDPersistenceLastBuild";
-
-fn messages_migration_default(existing: Option<&[u8]>, build: &str, enabled: bool) -> Result<Option<Vec<u8>>> {
-    if !enabled {
-        return Ok(None);
-    }
-    let mut value = match existing {
-        Some(raw) => plist::Value::from_reader(std::io::Cursor::new(raw)).context("parse SMS record-store plist")?,
-        None => plist::Value::Dictionary(plist::Dictionary::new()),
-    };
-    let dict = value.as_dictionary_mut().context("SMS record-store plist is not a dictionary")?;
-    if dict.contains_key(SMS_MIGRATION_KEY) {
-        return Ok(None);
-    }
-    dict.insert(SMS_MIGRATION_KEY.into(), plist::Value::String(build.into()));
-    let mut bytes = Vec::new();
-    value.to_writer_xml(&mut bytes).context("serialize SMS record-store plist")?;
-    Ok(Some(bytes))
 }
 
 pub(super) fn android_model() -> Result<String> {
@@ -881,6 +882,30 @@ fn remove_files(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_cellular_stamp_refreshes_existing_root_on_both_toggles() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        let disabled = native_cellular_stamp("runtime".into(), false);
+        let enabled = native_cellular_stamp("runtime".into(), true);
+        let payload = |stamp: String, native_cellular| Payload {
+            files: Vec::new(),
+            stamp,
+            camera_zoom: false,
+            native_cellular_dual_sim_patch: None,
+            native_cellular,
+            jailbreak: false,
+            nativemetal: false,
+            synthesized_sums: false,
+        };
+        member(&root, STAMP, disabled.as_bytes());
+        assert!(!payload(enabled.clone(), true).current(&root).unwrap());
+        fs::write(root.join(STAMP), &enabled).unwrap();
+        assert!(payload(enabled, true).current(&root).unwrap());
+        assert!(!payload(disabled, false).current(&root).unwrap());
+    }
+
     use super::*;
     use std::os::unix::fs::symlink;
 
@@ -1219,6 +1244,7 @@ mod tests {
             files: Vec::new(),
             stamp: "current-runtime".into(),
             camera_zoom: false,
+            native_cellular: false,
             native_cellular_dual_sim_patch: None,
             jailbreak: false,
             nativemetal: false,
@@ -1259,41 +1285,7 @@ mod tests {
         assert_eq!(fs::read(root.join("existing")).unwrap(), b"old");
         assert!(!root.join("helper").exists());
         assert!(!root.join(STAMP).exists());
-    }
-
-    #[test]
-    fn sms_migration_seeds_empty_domain_and_preserves_other_keys() {
-        let empty = plist::Value::Dictionary(plist::Dictionary::new());
-        let mut raw = Vec::new();
-        empty.to_writer_binary(&mut raw).unwrap();
-        let seeded = messages_migration_default(Some(&raw), "24C69", true).unwrap().unwrap();
-        let value = plist::Value::from_reader(std::io::Cursor::new(seeded)).unwrap();
-        let dict = value.as_dictionary().unwrap();
-        assert_eq!(dict.len(), 1);
-        assert_eq!(dict.get(SMS_MIGRATION_KEY).and_then(plist::Value::as_string), Some("24C69"));
-
-        let populated =
-            plist::Value::Dictionary(plist::Dictionary::from_iter([("Other", plist::Value::String("keep".into()))]));
-        let mut raw = Vec::new();
-        populated.to_writer_binary(&mut raw).unwrap();
-        let seeded = messages_migration_default(Some(&raw), "24C69", true).unwrap().unwrap();
-        let value = plist::Value::from_reader(std::io::Cursor::new(seeded)).unwrap();
-        let dict = value.as_dictionary().unwrap();
-        assert_eq!(dict.get("Other").and_then(plist::Value::as_string), Some("keep"));
-        assert_eq!(dict.get(SMS_MIGRATION_KEY).and_then(plist::Value::as_string), Some("24C69"));
-    }
-
-    #[test]
-    fn sms_migration_never_overrides_key_and_refuses_malformed_or_disabled_input() {
-        let existing = plist::Value::Dictionary(plist::Dictionary::from_iter([(
-            SMS_MIGRATION_KEY,
-            plist::Value::String("24B156".into()),
-        )]));
-        let mut raw = Vec::new();
-        existing.to_writer_binary(&mut raw).unwrap();
-        assert!(messages_migration_default(Some(&raw), "24C69", true).unwrap().is_none());
-        assert!(messages_migration_default(Some(b"not a plist"), "24C69", true).is_err());
-        assert!(messages_migration_default(None, "24C69", false).unwrap().is_none());
+        assert!(!stage.join("file").exists());
     }
 
     #[test]
@@ -1314,6 +1306,7 @@ mod tests {
             files: Vec::new(),
             stamp: "installed".into(),
             camera_zoom: false,
+            native_cellular: false,
             native_cellular_dual_sim_patch: None,
             jailbreak: false,
             nativemetal: false,

@@ -2621,8 +2621,9 @@ case "$MODE" in
             while command kill -0 "$ge" 2>/dev/null; do
                 current=$(stat -c '%d:%i' "$node" 2>/dev/null) || current=
                 [ "$current" = "$identity" ] || { command kill -TERM "$ge" 2>/dev/null; break; }
-                [ "$(cat "$KS/session" 2>/dev/null)" = "$tok" ] || { command kill -TERM "$ge" 2>/dev/null; break; }
-                sleep 0.25
+                cur=""; IFS= read -r cur 2>/dev/null < "$KS/session" || :
+                [ "$cur" = "$tok" ] || { command kill -TERM "$ge" 2>/dev/null; break; }
+                sleep 1
             done
             wait "$ge" 2>/dev/null
         }

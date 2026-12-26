@@ -10,7 +10,7 @@ clap.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 libc.workspace = true
-plist = { version = "1", default-features = false }
+
 zeroize = "1"
 oneios-common.workspace = true
 oneios-conf.workspace = true

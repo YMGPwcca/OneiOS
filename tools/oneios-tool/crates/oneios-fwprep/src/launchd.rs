@@ -293,10 +293,10 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     CALLSERVICESD,
     "com.apple.callverificationd",
     "com.apple.voicemail.vmd",
-    "com.apple.imagent",
-    "com.apple.StatusKitAgent",
+    IMAGENT,
+    STATUSKIT,
     "com.apple.sociallayerd",
-    "com.apple.cmfsyncagent",
+    CMFSYNC,
     // iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
     "com.apple.backupd",
     "com.apple.ind",
