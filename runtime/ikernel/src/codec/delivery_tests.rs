@@ -588,10 +588,15 @@ fn raw_encoder_tx_budget_counts_partial_packet_and_preserves_stop_order() {
     let io = stability_mem_io();
     let first = Arc::new(vec![1; 20]);
     let next = Arc::new(vec![2; 20]);
-    assert!(io.enqueue_tx(first, Some(32)));
+    let mut stats = EncodeFrameStats::default();
+    let sent = io.enqueue_tx(first, Some(32));
+    assert_eq!(sent, Ok(20));
+    assert!(stats.note_feed(sent));
     io.tx.lock().unwrap().front_mut().unwrap().1 = 19;
     // Only one byte remains to send, but the entire allocation is retained.
-    assert!(!io.enqueue_tx(next.clone(), Some(32)));
+    let refused = io.enqueue_tx(next.clone(), Some(32));
+    assert_eq!(refused, Err(TxError::Budget { resident_bytes: 20, attempted_bytes: 40 }));
+    assert!(!stats.note_feed(refused));
     let drain = ocdc_message(MSG_ENC_DRAIN, 7, &[]);
     assert!(io.send(drain));
     let mut tx = io.tx.lock().unwrap();
@@ -601,5 +606,60 @@ fn raw_encoder_tx_budget_counts_partial_packet_and_preserves_stop_order() {
     tx.pop_front();
     tx.pop_front();
     drop(tx);
-    assert!(io.enqueue_tx(next, Some(32)));
+    assert!(stats.note_feed(io.enqueue_tx(next.clone(), Some(32))));
+    io.dead.store(true, Ordering::Release);
+    let refused = io.enqueue_tx(next, Some(32));
+    assert_eq!(refused, Err(TxError::DeadLink));
+    assert!(!stats.note_feed(refused));
+    assert_eq!(stats.queued_to_host_link, 2);
+    assert_eq!((stats.raw_tx_budget, stats.raw_tx_dead), (1, 1));
+    assert_eq!((stats.raw_tx_resident_peak_bytes, stats.raw_tx_rejected_peak_bytes), (20, 40));
+}
+
+#[test]
+fn encoder_diagnostics_distinguish_surface_access_pack_and_finish_outcome() {
+    let mut stats = EncodeFrameStats::default();
+    assert!(stats.note_surface(Some(true)));
+    assert!(!stats.note_surface(None));
+    assert!(!stats.note_surface(Some(false)));
+    stats.note_finish(VT_ENCODER_MALFUNCTION);
+    stats.note_finish(0);
+    assert_eq!(
+        stats,
+        EncodeFrameStats {
+            surface_access_failed: 1,
+            surface_pack_failed: 1,
+            finish_ok: 1,
+            finish_error: 1,
+            last_finish_error: Some(VT_ENCODER_MALFUNCTION),
+            ..EncodeFrameStats::default()
+        },
+    );
+}
+
+#[test]
+fn encoder_diagnostic_lines_fit_fixed_bridge_log_buffer() {
+    // Account for the "ikernel: codec: " prefix plus newline.
+    let stats = EncodeFrameStats {
+        queued_to_host_link: u64::MAX,
+        pts_invalid: u64::MAX,
+        surface_access_failed: u64::MAX,
+        surface_pack_failed: u64::MAX,
+        raw_tx_budget: u64::MAX,
+        raw_tx_dead: u64::MAX,
+        control_tx_dead: u64::MAX,
+        raw_tx_resident_peak_bytes: usize::MAX,
+        raw_tx_rejected_peak_bytes: usize::MAX,
+        host_fault_frames: u64::MAX,
+        finish_timeout_frames: u64::MAX,
+        eos_unreturned_frames: u64::MAX,
+        output_description_failed: u64::MAX,
+        output_delivery_failed: u64::MAX,
+        finish_ok: u64::MAX,
+        finish_error: u64::MAX,
+        last_finish_error: Some(i32::MIN),
+    };
+    for line in stats.summary(u32::MAX, usize::MAX) {
+        assert!(line.len() + b"ikernel: codec: ".len() + 1 <= 320, "truncated diagnostic: {line}");
+    }
 }

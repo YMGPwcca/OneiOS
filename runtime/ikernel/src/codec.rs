@@ -2663,33 +2663,47 @@ struct LinkIo {
     session_routes: Mutex<HashMap<u32, (bool, Arc<(Mutex<SessionShared>, Condvar)>)>>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TxError {
+    DeadLink,
+    Budget { resident_bytes: usize, attempted_bytes: usize },
+}
+
 impl LinkIo {
     fn send(&self, bytes: impl Into<Arc<Vec<u8>>>) -> bool {
-        self.enqueue_tx(bytes.into(), None)
+        self.enqueue_tx(bytes.into(), None).is_ok()
     }
 
-    fn send_encode_frame(&self, packet: Arc<Vec<u8>>) -> bool {
+    fn send_encode_frame(&self, packet: Arc<Vec<u8>>) -> Result<usize, TxError> {
         self.enqueue_tx(packet, Some(ENCODE_TX_BUDGET))
     }
 
-    fn enqueue_tx(&self, bytes: Arc<Vec<u8>>, budget: Option<usize>) -> bool {
+    // Report charged queue size on budgeted admission; control sends don't
+    // need to sum the queue or compete with the raw-frame budget.
+    fn enqueue_tx(&self, bytes: Arc<Vec<u8>>, budget: Option<usize>) -> Result<usize, TxError> {
         if self.dead.load(Ordering::Acquire) {
-            return false;
+            return Err(TxError::DeadLink);
         }
-        {
+        let charged = {
             let mut tx = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
             // Partial writes still own the whole allocation. Charge capacity,
-            // not remaining length. Stop/Close/control messages don't compete
-            // for the raw-frame budget and keep their original FIFO position.
-            if budget.is_some_and(|limit| {
-                tx.iter().fold(bytes.capacity(), |total, (packet, _)| total.saturating_add(packet.capacity())) > limit
-            }) {
-                return false;
-            }
+            // not remaining length. Stop/Close/control keep their FIFO position.
+            let charged = if let Some(limit) = budget {
+                let resident_bytes =
+                    tx.iter().fold(0usize, |total, (packet, _)| total.saturating_add(packet.capacity()));
+                let attempted_bytes = resident_bytes.saturating_add(bytes.capacity());
+                if attempted_bytes > limit {
+                    return Err(TxError::Budget { resident_bytes, attempted_bytes });
+                }
+                attempted_bytes
+            } else {
+                0
+            };
             tx.push_back((bytes, 0));
-        }
+            charged
+        };
         wake_eventfd(self.wake.as_raw_fd());
-        true
+        Ok(charged)
     }
 
     fn open_decode_sync(&self, codec_idx: u32, width: u32, height: u32) -> (u32, i32) {
@@ -3350,6 +3364,96 @@ fn emit_encoded_frame(
     }
 }
 
+/// Session-local, constant-size diagnostics. Link admission does not prove
+/// helper acceptance: xnuhost reports the host's fed count independently.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct EncodeFrameStats {
+    queued_to_host_link: u64,
+    pts_invalid: u64,
+    surface_access_failed: u64,
+    surface_pack_failed: u64,
+    raw_tx_budget: u64,
+    raw_tx_dead: u64,
+    control_tx_dead: u64,
+    raw_tx_resident_peak_bytes: usize,
+    raw_tx_rejected_peak_bytes: usize,
+    host_fault_frames: u64,
+    finish_timeout_frames: u64,
+    eos_unreturned_frames: u64,
+    output_description_failed: u64,
+    output_delivery_failed: u64,
+    finish_ok: u64,
+    finish_error: u64,
+    last_finish_error: Option<i32>,
+}
+
+impl EncodeFrameStats {
+    fn note_surface(&mut self, copied: Option<bool>) -> bool {
+        match copied {
+            Some(true) => true,
+            Some(false) => {
+                self.surface_pack_failed += 1;
+                false
+            }
+            None => {
+                self.surface_access_failed += 1;
+                false
+            }
+        }
+    }
+
+    fn note_feed(&mut self, sent: Result<usize, TxError>) -> bool {
+        match sent {
+            Ok(charged) => {
+                self.queued_to_host_link += 1;
+                self.raw_tx_resident_peak_bytes = self.raw_tx_resident_peak_bytes.max(charged);
+                true
+            }
+            Err(TxError::Budget { resident_bytes, attempted_bytes }) => {
+                self.raw_tx_budget += 1;
+                self.raw_tx_resident_peak_bytes = self.raw_tx_resident_peak_bytes.max(resident_bytes);
+                self.raw_tx_rejected_peak_bytes = self.raw_tx_rejected_peak_bytes.max(attempted_bytes);
+                false
+            }
+            Err(TxError::DeadLink) => {
+                self.raw_tx_dead += 1;
+                false
+            }
+        }
+    }
+
+    fn note_finish(&mut self, status: i32) {
+        if status == 0 {
+            self.finish_ok += 1;
+        } else {
+            self.finish_error += 1;
+            self.last_finish_error = Some(status);
+        }
+    }
+
+    // log_line has a fixed 320-byte buffer. Use separate compact records so
+    // the high-water and finish counters are not lost to silent truncation.
+    fn summary(&self, session: u32, pending: usize) -> [String; 3] {
+        [
+            format!(
+                "encode session {session} closed: input queued_to_host_link={} pts_invalid={} surface_access_failed={} surface_pack_failed={} raw_tx_budget={} raw_tx_dead={} control_tx_dead={}",
+                self.queued_to_host_link, self.pts_invalid, self.surface_access_failed, self.surface_pack_failed,
+                self.raw_tx_budget, self.raw_tx_dead, self.control_tx_dead,
+            ),
+            format!(
+                "encode session {session} closed: output paths host_fault_frames={} finish_timeout_frames={} eos_unreturned_frames={} output_description_failed={} output_delivery_failed={}",
+                self.host_fault_frames, self.finish_timeout_frames, self.eos_unreturned_frames,
+                self.output_description_failed, self.output_delivery_failed,
+            ),
+            format!(
+                "encode session {session} closed: raw_tx_resident_peak_bytes={} raw_tx_rejected_peak_bytes={} finish_ok={} finish_error={} last_finish_error={:?} pending_on_close={pending}",
+                self.raw_tx_resident_peak_bytes, self.raw_tx_rejected_peak_bytes, self.finish_ok, self.finish_error,
+                self.last_finish_error,
+            ),
+        ]
+    }
+}
+
 extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
     // SAFETY: boxed in `open_encoder_session` and owned exclusively by this worker thread.
     let mut arg = unsafe { Box::from_raw(raw.cast::<EncodeWorkerArg>()) };
@@ -3378,6 +3482,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
     // Count acknowledgements and IDR slices separately from helper output (which includes config packets).
     let (mut delivered, mut idrs, mut parsed_idrs, mut failed) = (0u64, 0u64, 0u64, 0u64);
     let mut delivery_stats = DeliveryStats::default();
+    let mut frame_stats = EncodeFrameStats::default();
 
     loop {
         let ev = {
@@ -3385,11 +3490,16 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
             g.encoder_working = false;
             loop {
                 if g.stopping {
+                    let pending_on_close = g.enc_frames.len()
+                        + g.events.iter().filter(|e| matches!(e, SessionEvent::EncodeFrame(_))).count();
                     drop(g);
                     host_bridge::log_line(&format!(
                         "encode session {} closed: delivered {delivered}, IDR {idrs}, failed {failed}, AVC DPB {snapshots}, restores {restores}, final bps {bitrate}; parsed IDR {parsed_idrs}, guest output: {delivery_stats:?}",
                         arg.host_session
                     ));
+                    for line in frame_stats.summary(arg.host_session, pending_on_close) {
+                        host_bridge::log_line(&line);
+                    }
                     return ptr::null_mut();
                 }
                 if let Some(ev) = g.next_encode_event() {
@@ -3400,9 +3510,9 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     let now = Instant::now();
                     let complete = !g.draining && g.enc_frames.is_empty();
                     if complete || now >= deadline {
-                        let unacknowledged = delivery_stats.take_failed();
+                        let failed_epoch = delivery_stats.take_failed();
                         let status = g.encoder_fault.unwrap_or_else(|| {
-                            if complete && !unacknowledged {
+                            if complete && !failed_epoch {
                                 0
                             } else {
                                 VT_ENCODER_MALFUNCTION
@@ -3414,10 +3524,12 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                         g.draining = false;
                         g.encoder_working = true;
                         drop(g);
+                        frame_stats.finish_timeout_frames += remaining.len() as u64;
                         for f in &remaining {
                             failed += 1;
                             delivery::queue_frame_error(&arg, f, VT_ENCODER_MALFUNCTION);
                         }
+                        frame_stats.note_finish(status);
                         send_reply_status(&arg.queue, msg_type, &arg.uuid, req_id, status);
                         g = lock.lock().unwrap_or_else(PoisonError::into_inner);
                         g.encoder_working = false;
@@ -3426,6 +3538,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     if !g.draining && now >= drain_at {
                         g.draining = true;
                         if !arg.io.send(ocdc_message(MSG_ENC_DRAIN, arg.host_session, &[])) {
+                            frame_stats.control_tx_dead += 1;
                             g.encoder_working = true;
                             break SessionEvent::EncodeError(VT_ENCODER_MALFUNCTION);
                         }
@@ -3458,6 +3571,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 let fault = lock.lock().unwrap_or_else(PoisonError::into_inner).encoder_fault;
                 if let Some(err) = fault {
                     failed += 1;
+                    frame_stats.host_fault_frames += 1;
                     delivery_stats.mark_failed();
                     delivery::queue_frame_error(&arg, &item, err);
                     continue;
@@ -3469,6 +3583,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     });
                     let Some(pts) = display::next_pts_us(last_pts_us.unwrap_or(0), elapsed_us) else {
                         failed += 1;
+                        frame_stats.pts_invalid += 1;
                         emit_encoded_frame(&arg, &item, Err(VT_PARAMETER_ERR), &mut delivery_stats);
                         continue;
                     };
@@ -3478,6 +3593,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     if !arg.tiles {
                         let Some(pts) = encoder_pts_us(last_pts_us, &item.pts, &item.duration, arg.controls.fps) else {
                             failed += 1;
+                            frame_stats.pts_invalid += 1;
                             emit_encoded_frame(&arg, &item, Err(VT_PARAMETER_ERR), &mut delivery_stats);
                             continue;
                         };
@@ -3522,9 +3638,8 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                         item.area_w,
                         item.area_h,
                     )
-                })
-                .unwrap_or(false);
-                if !copied {
+                });
+                if !frame_stats.note_surface(copied) {
                     failed += 1;
                     emit_encoded_frame(&arg, &item, Err(VT_ENCODER_MALFUNCTION), &mut delivery_stats);
                     continue;
@@ -3536,6 +3651,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 if item.bitrate != 0 && item.bitrate != bitrate {
                     if !arg.io.send(ocdc_message(MSG_ENC_SET_BITRATE, arg.host_session, &item.bitrate.to_le_bytes())) {
                         failed += 1;
+                        frame_stats.control_tx_dead += 1;
                         emit_encoded_frame(&arg, &item, Err(VT_ENCODER_MALFUNCTION), &mut delivery_stats);
                         continue;
                     }
@@ -3545,11 +3661,12 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 let fault = lock.lock().unwrap_or_else(PoisonError::into_inner).encoder_fault;
                 if let Some(err) = fault {
                     failed += 1;
+                    frame_stats.host_fault_frames += 1;
                     delivery_stats.mark_failed();
                     delivery::queue_frame_error(&arg, &item, err);
                     continue;
                 }
-                if arg.io.send_encode_frame(packet.clone()) {
+                if frame_stats.note_feed(arg.io.send_encode_frame(packet.clone())) {
                     since_sync = if flags != 0 { 1 } else { since_sync.saturating_add(1) };
                     if restore {
                         pending_restore = Some(item.host_pts_us);
@@ -3673,6 +3790,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                                 Ok(record) => configuration = record,
                                 Err(err) => {
                                     failed += 1;
+                                    frame_stats.output_description_failed += 1;
                                     emit_encoded_frame(&arg, &frame, Err(err), &mut delivery_stats);
                                     request_sync = true;
                                     continue;
@@ -3702,6 +3820,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                             idrs += u64::from(idr);
                         } else {
                             failed += 1;
+                            frame_stats.output_delivery_failed += 1;
                             request_sync = true;
                         }
                     }
@@ -3743,6 +3862,11 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 if status != 0 || !pending.0.is_empty() {
                     delivery_stats.mark_failed();
                 }
+                if status == 0 {
+                    frame_stats.eos_unreturned_frames += pending.0.len() as u64;
+                } else {
+                    frame_stats.host_fault_frames += pending.0.len() as u64;
+                }
                 for f in &pending.0 {
                     failed += 1;
                     delivery::queue_frame_error(&arg, f, err_code);
@@ -3754,6 +3878,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     } else {
                         status
                     };
+                    frame_stats.note_finish(finish_status);
                     send_reply_status(&arg.queue, msg_type, &arg.uuid, req_id, finish_status);
                 }
             }
