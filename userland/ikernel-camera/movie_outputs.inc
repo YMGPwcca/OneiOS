@@ -46,7 +46,7 @@ static bool oneios_initial_graph_locked(struct StreamState *state, bool *hasStil
   *lateStill = false;
   NSUInteger strict = stream_outputs(state->properties, hasStill, true).count;
   if (!oneios_profiled_movie_locked(state))
-    return !rechecking && strict != 0; // Photo/legacy: keep the existing startup contract.
+    return strict != 0; // Photo/legacy: validate the current graph on both passes.
   unsigned mask = oneios_movie_output_mask(state->properties[@"VideoOutputsEnabled"]);
   // If StillImage acquired its pool while open() released the lock, do not let
   // it hide a newly unbound realtime port in this already-deferred session.

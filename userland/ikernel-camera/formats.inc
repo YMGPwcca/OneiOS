@@ -305,6 +305,13 @@ static bool oneios_can_emit(uint64_t currentSession, uint64_t session, int contr
   return currentSession == session && control != 0 && !outputsChanged;
 }
 
+// outputsChanged is a wakeup flag consumed by the pump. A queued callback
+// must also compare the revision; another frame can clear the wakeup flag.
+static bool oneios_can_emit_revision(uint64_t currentSession, uint64_t session, int control,
+                                    uint64_t currentRevision, uint64_t snapshotRevision) {
+  return oneios_can_emit(currentSession, session, control, currentRevision != snapshotRevision);
+}
+
 // Closing the duplicate control fd wakes the pump via shutdown. Retain the
 // graph and let its one existing pump reopen after it releases the old pools.
 // A real Stop cancels this handoff and advances session, even during open().
@@ -437,6 +444,10 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
     if (!retired || !state->pumping) return NO;
     *retired = oneios_retire_transport_locked(state);
   }
+  if (state->formatIndex != index) {
+    ++state->outputRevision;
+    state->outputsChanged = true;
+  }
   state->formatIndex = index;
   BOOL videoMode = [state->videoFormatNames containsObject:format[@"FormatName"]];
   BOOL preserveLegacyConfiguration = !videoMode && state->videoFormatNames.count == 0 &&
@@ -493,6 +504,11 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
   }
   if (![still[@"PixelFormat"] isKindOfClass:[NSNumber class]]) still[@"PixelFormat"] = @0x34323066;
   outputs[@"StillImage"] = still;
+  // A repeated FormatIndex outside the pump may still replace a pool.
+  if (![state->properties[@"VideoOutputConfigurations"] isEqual:outputs]) {
+    ++state->outputRevision;
+    state->outputsChanged = true;
+  }
   state->properties[@"VideoOutputConfigurations"] = outputs;
   return YES;
 }

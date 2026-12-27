@@ -66,8 +66,9 @@ S24 Ultra only, and did not send the frame's event. Both came with the
   check and the stop check after each handler.
 * Camera encoder: [#2746](https://github.com/tiann/iDroid/commit/889bb6c) adds `encoder.m`, which opens
   `/dev/idroid-camera-encoder`. The Rust iKernel has no such device. So the camera unit leaves
-  `encoder.m` out, and `cameraEncoderStarting()` always answers false. The provider gets `base.h`
-  next to it.
+  `encoder.m` out. The standalone provider cannot observe the encoder startup hook; it keeps the
+  bounded capture pool and reports allocation pressure rather than assuming the encoder needs
+  more buffers. The provider gets `base.h` next to it.
 * DNS bridge: the UDP bridge takes the retry after a failed UDP bind
   ([#2565](https://github.com/tiann/iDroid/commit/b611f72)). It leaves out the host resolver list from
   `net.idroid.dns4` ([#2317](https://github.com/tiann/iDroid/commit/2efbaf1)) and the proxy publisher

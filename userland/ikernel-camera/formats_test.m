@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <os/log.h>
 #include <assert.h>
 #define ONEIOS_ROLE_WIDE 1u
 #define ONEIOS_ROLE_FRONT 2u
@@ -23,7 +24,8 @@ struct StreamState {
   int control;
   BOOL pumping;
   bool separateVideoTransport, hasStillOutput, formatRestartPending, opening;
-  uint64_t session;
+  uint64_t session, outputRevision;
+  bool outputsChanged;
   uint8_t role, physicalRole;
   uint16_t zoomVideoMode, standbyVideoModes;
   struct OneIOSZoomInventory zoomInventory;
@@ -31,6 +33,38 @@ struct StreamState {
 };
 #include "formats.inc"
 #include "movie_rate_set.inc"
+
+// No Fig/CMCapture plugin on the host: model the outputs observed at the two
+// startup lock acquisitions. Exercise the production graph-policy helper.
+static NSArray *stream_outputs(NSDictionary *props, bool *still, bool starting) {
+  *still = [props[@"TestStillBound"] boolValue];
+  NSUInteger count = [props[starting ? @"TestStrictCount" : @"TestLooseCount"] unsignedIntegerValue];
+  NSMutableArray *bound = [NSMutableArray array];
+  for (NSUInteger i = 0; i < count; ++i) [bound addObject:@(i)];
+  return bound;
+}
+#include "movie_outputs.inc"
+
+static void test_current_graph_after_open(void) {
+  struct StreamState s = {.separateVideoTransport=true,.properties=[NSMutableDictionary dictionary]};
+  s.zoomInventory.hasModeTable = true;
+  s.properties[@"TestStrictCount"] = @1;
+  s.properties[@"VideoOutputsEnabled"] = @{@"PrimaryScaler": @YES};
+  bool still = false, deferred = false;
+  assert(oneios_initial_graph_locked(&s,&still,&deferred,false)); // initially Photo
+  // Format and enabled outputs changed while device open released the lock.
+  s.zoomVideoMode = oneios_video_tuple(1920,1080,30);
+  s.properties[@"VideoOutputsEnabled"] = @{@"PrimaryScaler": @YES, @"SecondaryScaler": @YES};
+  assert(!oneios_initial_graph_locked(&s,&still,&deferred,true)); // missing recorder
+  s.properties[@"TestStrictCount"] = @2;
+  assert(oneios_initial_graph_locked(&s,&still,&deferred,true));
+  // The opposite transition is valid with a complete Photo graph.
+  s.zoomVideoMode = 0;
+  s.properties[@"TestStrictCount"] = @1;
+  assert(oneios_initial_graph_locked(&s,&still,&deferred,true));
+  s.properties[@"TestStrictCount"] = @0;
+  assert(!oneios_initial_graph_locked(&s,&still,&deferred,true));
+}
 
 static NSDictionary *mode(int width, int height, int fps) {
   return @{@"SensorWidth": @(width), @"SensorHeight": @(height), @"MaxFrameRate": @(fps)};
@@ -128,7 +162,10 @@ static void test_all_named_modes_and_lower_rate(void) {
   assert(retired == -1 && state.control == 3);
   assert(!oneios_select_format_locked(&state, -1, &retired));
   assert(state.formatIndex == (int)photoIndex && state.control == 3);
+  uint64_t oldRevision = state.outputRevision;
   assert(oneios_select_format_locked(&state, (int)index, &retired));
+  assert(state.outputRevision != oldRevision && state.outputsChanged);
+  assert(!oneios_can_emit_revision(8, 8, 3, state.outputRevision, oldRevision));
   assert(retired == 2 && state.control == 0 && state.formatRestartPending);
   assert(!oneios_can_emit(8, 8, state.control, false));
   assert(!oneios_restart_due_locked(&state, 8));
@@ -529,6 +566,7 @@ int main(void) {
     assert(!oneios_stream_geometry_ok(mode(16320,12240,30)));
     assert(!oneios_stream_geometry_ok((@{@"SensorWidth": @1920.5, @"SensorHeight": @1080})));
     assert(oneios_stream_geometry_ok(mode(3840,2160,120)));
+    test_current_graph_after_open();
     test_all_named_modes_and_lower_rate();
     test_standby_uhd_graph_config_is_not_physical_capability();
     test_movie_rate_writes_preserve_viewfinder_and_active_role();

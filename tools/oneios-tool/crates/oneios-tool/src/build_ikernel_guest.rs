@@ -267,12 +267,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
     let encoder_hook = "extern bool cameraEncoderStarting(void);";
     let without_encoder;
     let source = if source.contains(encoder_hook) {
-        without_encoder = replace_once(
-            source,
-            encoder_hook,
-            "static bool cameraEncoderStarting(void) { return false; }",
-            "camera encoder startup hook",
-        )?;
+        without_encoder = replace_once(source, encoder_hook, "", "standalone camera encoder startup hook")?;
         without_encoder.as_str()
     } else {
         source
@@ -375,6 +370,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  int formatIndex, videoWidth, videoHeight, videoFPS;\n",
             "  int wireWidth, wireHeight, wireFPS; // Snapshot at Start, before later graph writes.\n",
             "  unsigned outputWrites; // Maps supplied since the last Stop.\n",
+            "  uint64_t outputRevision; // Monotonic admission token, not consumed by pump.\n",
             "  bool separateVideoTransport;\n",
             "  bool formatRestartPending;\n",
             "  bool opening;\n",
@@ -1226,7 +1222,11 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
     state->outputWrites |= map;
     if (v) state->properties[key] = oneios_update_outputs(base, (NSDictionary *)v);
     else [state->properties removeObjectForKey:key];
-    state->outputsChanged = true;
+    NSDictionary *next = state->properties[key];
+    if (previous != next && ![previous isEqual:next]) {
+      ++state->outputRevision;
+      state->outputsChanged = true;
+    }
     pthread_mutex_unlock(&state->lock);
     [previous release];
     return 0;
@@ -1389,7 +1389,6 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
   // Fig can still be replacing the output dictionaries during a handoff.
   // The new pump collects those changes before delivery.
   bool hasStillOutput = false, lateMovieStill = false;
-  bool validateMovieAtCommit = !restart && oneios_profiled_movie_locked(state);
   if (restart) (void)stream_outputs(state->properties, &hasStillOutput, false);
   if (!restart && !oneios_initial_graph_locked(state, &hasStillOutput, &lateMovieStill, false)) {"#,
             "single rear group transport",
@@ -1398,19 +1397,24 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             &out,
             publish_controls,
             &[
-                r#"  if (validateMovieAtCommit) {
-    // The device was opened with the lock released. A graph update or Stop
-    // can invalidate the initial decision; never hand off old output bindings.
+                r#"  {
+    // open() releases the lock, so the current graph may no longer be the
+    // Photo/Movie graph validated before open. Validate the latest bindings.
     bool latestStill = false, stillDeferred = false;
-    if (!oneios_initial_graph_locked(state, &latestStill, &stillDeferred, true)) {
+    bool ready = oneios_initial_graph_locked(state, &latestStill, &stillDeferred, true);
+    if (!ready && !restart) {
       state->hasStillOutput = false;
       if (state->opening && state->openingSession == expectedSession) state->opening = false;
       pthread_mutex_unlock(&state->lock);
       shutdown(fd, SHUT_RDWR); close(control); close(fd);
       return -12780;
     }
+    // During a format restart Fig may bind new pools only after Start.
+    // Refresh from the latest graph, but allow its existing deferred handoff.
+    // The pump admits individual bound outputs and not stale snapshots.
+    if (!ready) (void)stream_outputs(state->properties, &latestStill, false);
     state->hasStillOutput = latestStill;
-    if (lateMovieStill || stillDeferred)
+    if (ready && (lateMovieStill || stillDeferred) && oneios_profiled_movie_locked(state))
       os_log(OS_LOG_DEFAULT, "oneios-start: movie realtime outputs ready, deferred still=%{public}d", stillDeferred);
   }
 "#,
@@ -1580,12 +1584,12 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    NSDictionary *crop[2] = {nil, nil};\n",
             "    float cropZoom[2] = {0, 0};\n",
             "    uint32_t captureID = 0;\n",
-            "    // The viewfinder and recorder both retain buffers from this continuous output.\n",
-            "    // Bound the backlog without limiting individual still requests.\n",
+            "    // The standalone provider cannot observe the VT encoder startup;\n",
+            "    // keep the existing cap and measure pressure before increasing it.\n",
             "    NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @6};\n",
-            "    // VT holds source buffers while MediaCodec starts and returns its parameter sets.\n",
-            "    NSDictionary *startupLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};\n",
-            "    int drainFrames = 0;\n",
+            "    uint64_t pumpStarted = torch_now_ns();\n",
+            "    uint64_t received[2] = {0}, unbound[2] = {0};\n",
+            "    struct { uint64_t attempted, admitted, pool, threshold, conversion, stale, firstPressureMs; } frameStats[3] = {0};\n",
             "    while (buf && active) {\n",
             "      uint8_t tag = 0;\n",
             "      if (!read_all(fd, &tag, 1)) break;\n",
@@ -1630,6 +1634,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "        }\n",
             "        state->outputsChanged = false;\n",
             "      }\n",
+            "      const uint64_t frameOutputRevision = state->outputRevision;\n",
             "      uint32_t feedback = state->previewFeedback;\n",
             "      int frameFocusPosition = (feedback & 0x100) ? (int)(feedback & 255) :\n",
             "          (state->hasFocusPosition ? (int)lroundf(state->focusPosition * 255.0f) : -1);\n",
@@ -1645,6 +1650,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "      pthread_mutex_unlock(&state->lock);\n",
             "      [previous release];\n",
             "      if (!active) break;\n",
+            "      ++received[tag];\n",
             "      @autoreleasepool {\n",
             "        NSData *mosaic = nil;\n",
             "        bool hasDNG = sensor && oneios_dng_header(sensor, sensorMetadata, sensorSize[0], sensorSize[1]);\n",
@@ -1669,26 +1675,31 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "          pts = CMTimeAdd(lastPts[tag], CMTimeMake(1, 1000000000));\n",
             "        }\n",
             "        lastPts[tag] = pts;\n",
-            "        NSDictionary *limits = captureLimits;\n",
-            "        if (tag == 0) {\n",
-            "          if (cameraEncoderStarting()) {\n",
-            "            drainFrames = 3;\n",
-            "            limits = startupLimits;\n",
-            "          } else if (drainFrames) {\n",
-            "            --drainFrames;\n",
-            "            limits = startupLimits;\n",
-            "          }\n",
-            "        }\n",
+            "        bool anyBound = false;\n",
             "        for (NSDictionary *output in outputs) {\n",
             "          BOOL still = [output[@\"StillImage\"] boolValue];\n",
             "          if (still != (tag == 1))\n",
             "            continue;\n",
+            "          anyBound = true;\n",
+            "          // 0: primary preview, 1: auxiliary realtime, 2: still (enqueued).\n",
+            "          unsigned stats = still ? 2 : [output[@\"Preview\"] boolValue] ? 0 : 1;\n",
+            "          ++frameStats[stats].attempted;\n",
             "          CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@\"BufferPool\"];\n",
             "          FrameHandler emit = output[@\"PixelBufferHandler\"];\n",
             "          CVPixelBufferRef pixel = NULL;\n",
-            "          if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(\n",
-            "                  NULL, pool, still ? NULL : (CFDictionaryRef)limits, &pixel))\n",
-            "            continue;  // a busy pool must not starve the other consumers\n",
+            "          CVReturn allocation = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(\n",
+            "                  NULL, pool, still ? NULL : (CFDictionaryRef)captureLimits, &pixel);\n",
+            "          if (allocation || !pixel) {\n",
+            "            if (pixel) CVPixelBufferRelease(pixel);\n",
+            "            ++frameStats[stats].pool;\n",
+            "            if (allocation == kCVReturnWouldExceedAllocationThreshold) {\n",
+            "              if (++frameStats[stats].threshold == 1) {\n",
+            "                uint64_t now = torch_now_ns();\n",
+            "                if (pumpStarted && now >= pumpStarted) frameStats[stats].firstPressureMs = (now - pumpStarted) / 1000000u;\n",
+            "              }\n",
+            "            }\n",
+            "            continue; // A busy pool must not starve other consumers.\n",
+            "          }\n",
             "          if (mosaic) {\n",
             "            uint8_t rendered = 0;\n",
             "            if (hasDNG) rendered = oneios_system_render(mosaic, sensorMetadata, pixel);\n",
@@ -1699,8 +1710,9 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "            pthread_mutex_lock(&state->lock);\n",
             "            if (state->session == session && state->control) oneios_send_u8_ctrl(fd, 0x24u, rendered);\n",
             "            pthread_mutex_unlock(&state->lock);\n",
-            "            if (!rendered) { CVPixelBufferRelease(pixel); continue; }\n",
+            "            if (!rendered) { ++frameStats[stats].conversion; CVPixelBufferRelease(pixel); continue; }\n",
             "          } else if (!oneios_processed_nv12_output(pixel) || !fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
+            "            ++frameStats[stats].conversion;\n",
             "            CVPixelBufferRelease(pixel);\n",
             "            continue;\n",
             "          }\n",
@@ -1762,18 +1774,25 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "                                kCVAttachmentMode_ShouldPropagate);\n",
             "          // Stop or reconfiguration can race conversion or an outstanding still callback.\n",
             "          pthread_mutex_lock(&state->lock);\n",
-            "          bool current = oneios_can_emit(state->session, session, state->control, state->outputsChanged);\n",
+            "          bool current = oneios_can_emit_revision(state->session, session, state->control, state->outputRevision, frameOutputRevision);\n",
             "          pthread_mutex_unlock(&state->lock);\n",
-            "          if (!current) { CVPixelBufferRelease(pixel); break; }\n",
+            "          if (!current) { ++frameStats[stats].stale; CVPixelBufferRelease(pixel); break; }\n",
+            "          ++frameStats[stats].admitted;\n",
             "          if (still && stillQueue) {\n",
             "            CFRetain(stream);\n",
             "            CVPixelBufferRetain(pixel);\n",
             "            FrameHandler copiedEmit = Block_copy(emit);\n",
             "            dispatch_async(stillQueue, ^{\n",
             "              pthread_mutex_lock(&state->lock);\n",
-            "              bool live = state->session == session && state->control != 0;\n",
+            "              bool live = oneios_can_emit_revision(state->session, session, state->control, state->outputRevision, frameOutputRevision);\n",
             "              pthread_mutex_unlock(&state->lock);\n",
+            "              // Never hold the state lock through a reentrant Fig callback.\n",
             "              if (live) copiedEmit(pixel, pts);\n",
+            "              else {\n",
+            "                static unsigned discardedStill;\n",
+            "                if (__atomic_fetch_add(&discardedStill, 1u, __ATOMIC_RELAXED) < 16u)\n",
+            "                  os_log(OS_LOG_DEFAULT, \"oneios-frame: discarded superseded queued still\");\n",
+            "              }\n",
             "              CFRelease(stream);\n",
             "              CVPixelBufferRelease(pixel);\n",
             "              Block_release(copiedEmit);\n",
@@ -1792,8 +1811,21 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "            if (!active) break;\n",
             "          }\n",
             "        }\n",
+            "        if (!anyBound) ++unbound[tag];\n",
+            "      }\n",
+            "      if ((received[0] + received[1]) % 120 == 0) {\n",
+            "        for (unsigned i = 0; i < 3; ++i) {\n",
+            "          if (!frameStats[i].attempted) continue;\n",
+            "          os_log(OS_LOG_DEFAULT, \"oneios-frame: progress output=%{public}u attempted=%{public}llu admitted=%{public}llu pool_error=%{public}llu threshold=%{public}llu conversion=%{public}llu stale=%{public}llu first_pressure_ms=%{public}llu\", i, (unsigned long long)frameStats[i].attempted, (unsigned long long)frameStats[i].admitted, (unsigned long long)frameStats[i].pool, (unsigned long long)frameStats[i].threshold, (unsigned long long)frameStats[i].conversion, (unsigned long long)frameStats[i].stale, (unsigned long long)frameStats[i].firstPressureMs);\n",
+            "        }\n",
+            "        os_log(OS_LOG_DEFAULT, \"oneios-frame: progress received_video=%{public}llu received_still=%{public}llu unbound_video=%{public}llu unbound_still=%{public}llu\", (unsigned long long)received[0], (unsigned long long)received[1], (unsigned long long)unbound[0], (unsigned long long)unbound[1]);\n",
             "      }\n",
             "    }\n",
+            "    for (unsigned i = 0; i < 3; ++i) {\n",
+            "      if (!frameStats[i].attempted) continue;\n",
+            "      os_log(OS_LOG_DEFAULT, \"oneios-frame: final output=%{public}u attempted=%{public}llu admitted=%{public}llu pool_error=%{public}llu threshold=%{public}llu conversion=%{public}llu stale=%{public}llu first_pressure_ms=%{public}llu\", i, (unsigned long long)frameStats[i].attempted, (unsigned long long)frameStats[i].admitted, (unsigned long long)frameStats[i].pool, (unsigned long long)frameStats[i].threshold, (unsigned long long)frameStats[i].conversion, (unsigned long long)frameStats[i].stale, (unsigned long long)frameStats[i].firstPressureMs);\n",
+            "    }\n",
+            "    os_log(OS_LOG_DEFAULT, \"oneios-frame: final received_video=%{public}llu received_still=%{public}llu unbound_video=%{public}llu unbound_still=%{public}llu\", (unsigned long long)received[0], (unsigned long long)received[1], (unsigned long long)unbound[0], (unsigned long long)unbound[1]);\n",
             "    [crop[0] release]; [crop[1] release];"
         ).replace("$PORT", meta_port),
         "pump monotonic PTS, still queue, and MetadataDictionary",
@@ -1807,7 +1839,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             bool filled = nv12 ? fill_nv12(pixel, buf + 8, frameWidth, frameHeight$CROP)
                                : !still && format == kCVPixelFormatType_32BGRA &&
                                  fill_bgra(pixel, buf + 8, frameWidth, frameHeight, &scratch$CROP);
-            if (!filled) { CVPixelBufferRelease(pixel); continue; }
+            if (!filled) { ++frameStats[stats].conversion; CVPixelBufferRelease(pixel); continue; }
           }
           if (CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_32BGRA)
   "#
@@ -6233,6 +6265,11 @@ int main(void) {
   assert(!oneios_can_emit(3, 3, 0, false));
   assert(!oneios_can_emit(4, 3, 4, false));
   assert(!oneios_can_emit(3, 3, 4, true));
+  // Output snapshots cannot be revived when a later pump consumes outputsChanged.
+  assert(oneios_can_emit_revision(4, 4, 5, 12, 12));
+  assert(!oneios_can_emit_revision(4, 4, 5, 13, 12));
+  assert(!oneios_can_emit_revision(5, 4, 5, 12, 12));
+  assert(!oneios_can_emit_revision(4, 4, 0, 12, 12));
   // Boot 47: three preview sources, one or two real still inputs. Never lose
   // a primary, an independently selected physical lens, or a foreign graph.
   assert(oneios_still_port_mask(7, STILL_WIDE, 0) == STILL_WIDE);
@@ -6993,7 +7030,9 @@ int main(void) {
             "oneios_group_movie_route_allowed(&owner->zoomInventory",
             "iDroidSeparateVideoTransport",
             "state->outputWrites = 0;",
-            "oneios_can_emit(state->session, session, state->control, state->outputsChanged)",
+            "oneios_can_emit_revision(state->session, session, state->control, state->outputRevision, frameOutputRevision)",
+            "frameStats[stats].threshold",
+            "oneios-frame: final received_video=",
             "if (live) copiedEmit(pixel, pts)",
             "CMVideoFormatDescriptionCreate(NULL, 0x34323066u, previewWidth, previewHeight",
             "oneios_install_still_sink();",
@@ -7032,10 +7071,15 @@ int main(void) {
         }
         if raw.contains("  CFStringRef unique;") {
             assert!(patched.contains("state->session != requestedSession"));
-            let (_, validation) = patched.split_once("  if (validateMovieAtCommit) {").unwrap();
+            assert!(!patched.contains("validateMovieAtCommit"));
+            let (_, validation) = patched.split_once("// open() releases the lock, so the current graph").unwrap();
             let (before_start, _) =
                 validation.split_once("oneios_initial_options(opts, strict, state->role, wire)").unwrap();
             assert!(before_start.contains("oneios_initial_graph_locked(state, &latestStill, &stillDeferred, true)"));
+            assert!(before_start.contains("if (!ready && !restart)"));
+            assert!(before_start.contains("state->hasStillOutput = latestStill"));
+            assert!(!patched.contains("cameraEncoderStarting()"));
+            assert!(!patched.contains("startupLimits"));
         }
         assert!(!patched.contains("MSG_NOSIGNAL"), "iOS lacks MSG_NOSIGNAL; must use SO_NOSIGPIPE");
         assert!(!patched.contains("CMCapture.framework/D27/AVCaptureSession.plist"));
