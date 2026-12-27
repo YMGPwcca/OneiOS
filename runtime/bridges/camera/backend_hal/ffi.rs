@@ -370,6 +370,7 @@ struct Stream {
     /// Queue shared by logical and physical results for this session only.
     result_queue: Option<fmq::ResultQueue>,
     physical_id: String,
+    physical_trace: ActivePhysicalTrace,
     /// Continuously tracked control metadata from CaptureResults.
     ae: ResultAe,
     /// one-shot bitmask for inline/FMQ result metadata logging (bit 0 = FMQ, bit 1 = inline)
@@ -484,6 +485,7 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     stills: StillPlan::new(),
     result_queue: None,
     physical_id: String::new(),
+    physical_trace: ActivePhysicalTrace::new(),
     ae: ResultAe::new(),
     results_said: 0,
     flushed: 0,
@@ -838,6 +840,13 @@ fn result_meta(frame: u32, physical: Option<&str>, fmq: i64, inline: &[u8]) {
             cam_log!("hal: result metadata inline from frame {frame} ({} bytes)", meta.len());
         }
     }
+    // Never confuse the configured physical output with the HAL's independently
+    // reported primary for its logical output. Only a top-level result is eligible.
+    let observed = if verbose() != 0 && st.running {
+        st.physical_trace.observe(frame, physical, meta).map(|id| (st.active_id.clone(), st.physical_id.clone(), id))
+    } else {
+        None
+    };
     st.ae.update_from_metadata(frame, meta);
     if let Some(sensor) = st.raw_sensor.as_mut() {
         sensor.update(frame, meta);
@@ -874,6 +883,12 @@ fn result_meta(frame: u32, physical: Option<&str>, fmq: i64, inline: &[u8]) {
             st.ae.iso,
             st.ae.exposure_ns / 1000,
             st.ae.zoom_ratio
+        );
+    }
+    drop(st);
+    if let Some((parent, bound, observed)) = observed {
+        cam_log!(
+            "hal: lens-result frame={frame} parent={parent:?} output_binding={bound:?} logical_active_physical={observed:?}"
         );
     }
 }
@@ -1965,11 +1980,22 @@ impl HalBackend {
         let session = std::mem::replace(&mut stream().session, null_mut());
         let configured = std::mem::replace(&mut self.streams_configured, false);
         if !session.is_null() {
+            let begin = (verbose() != 0).then(std::time::Instant::now);
             if configured {
                 drop(call(session, SESSION_FLUSH, "flush", |_| {}));
             }
+            let after_flush = begin.map(|_| std::time::Instant::now());
             drop(call(session, SESSION_CLOSE, "close", |_| {})); // returns when the HAL holds nothing of ours
-                                                                 // SAFETY: our reference to the session, given back once.
+            if let (Some(start), Some(flushed)) = (begin, after_flush) {
+                let close_us = flushed.elapsed().as_micros();
+                let (parent, bound) = {
+                    let st = stream();
+                    (st.active_id.clone(), st.physical_id.clone())
+                };
+                cam_log!("hal: lens-close parent={parent:?} output_binding={bound:?} configured={configured} flush_us={} close_us={close_us}",
+                         flushed.duration_since(start).as_micros());
+            }
+            // SAFETY: our reference to the session, given back once.
             unsafe { AIBinder_decStrong(session) };
         }
         self.req_queue = None;
@@ -2190,6 +2216,7 @@ impl HalBackend {
         );
         flush_stderr();
 
+        let begin = (verbose() != 0).then(std::time::Instant::now);
         let callback = self.callback as *mut AIBinder;
         let reply = call_with_status(device, DEVICE_OPEN, "open", |p| p.write_binder(callback)).map_err(|f| {
             if f.is_dead_object() {
@@ -2198,6 +2225,7 @@ impl HalBackend {
                 OpenErr::step("")
             }
         })?;
+        let opened = begin.map(|_| std::time::Instant::now());
         let session = AParcelRef(reply.0 .0).read_binder().ok_or_else(|| OpenErr::step("open"))?;
         stream().session = session;
         drop(reply);
@@ -2268,6 +2296,7 @@ impl HalBackend {
         flush_stderr();
 
         let step = "configureStreams";
+        let config_begin = begin.map(|_| std::time::Instant::now());
         let plan = configure_stream_plan(session_version, session_configurable, !session_params.is_empty());
         let still_req = self.still_wanted;
         let try_with_still_ladder = |this: &mut Self, route: StreamBinding| {
@@ -2425,6 +2454,7 @@ impl HalBackend {
                 });
             }
         };
+        let config_end = begin.map(|_| std::time::Instant::now());
         self.streams_configured = true;
         let hal_buffers = resolve_hal_buffers(hal.hal_buffers, camera.hal_buffers);
         let max_inflight = (hal.max_buffers.max(1) as usize).min(MAX_BUFFERS - 1);
@@ -2529,6 +2559,18 @@ impl HalBackend {
         st.still = negotiated_still;
         st.max_inflight = max_inflight;
         st.buffers = allocated;
+        drop(st);
+        if let (Some(start), Some(opened), Some(config_begin), Some(config_end)) =
+            (begin, opened, config_begin, config_end)
+        {
+            // Includes optional still/RAW negotiation and retries; the tail includes gralloc.
+            // These phases stop BEFORE the first preview frame, and never enter its timestamps.
+            cam_log!(
+                "hal: lens-open requested={:?} parent={open_id:?} device_open_us={} setup_us={} negotiate_us={} buffers_setup_us={}",
+                camera.id, opened.duration_since(start).as_micros(), config_begin.duration_since(opened).as_micros(),
+                config_end.duration_since(config_begin).as_micros(), config_end.elapsed().as_micros()
+            );
+        }
         Ok(())
     }
 }
@@ -2696,6 +2738,7 @@ impl Backend for HalBackend {
                     let mut st = stream();
                     (st.width, st.height, st.next_frame) = (width as usize, height as usize, 0);
                     st.active_id = open_id.to_owned();
+                    st.physical_trace = ActivePhysicalTrace::new();
                     st.lock_err_logged = false;
                     st.flushed = 0;
                     st.results_said = 0;

@@ -1193,6 +1193,46 @@ pub const TAG_SCALER_CROP_REGION: u32 = 0x000d_0000; // int32[4] ([x, y, width, 
 pub const TAG_SENSOR_EXPOSURE_TIME: u32 = 0x000e_0000; // int64 (nanoseconds)
 pub const TAG_SENSOR_SENSITIVITY: u32 = 0x000e_0002; // int32 (ISO)
 
+// AOSP system/media/camera: LOGICAL_MULTI_CAMERA_START + 2 (a single UTF-8 C string).
+// This identifies the logical output's primary physical camera, NOT a pinned physical output.
+#[cfg(any(target_os = "android", test))]
+const TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID: u32 = 0x001a_0002;
+
+#[cfg(any(target_os = "android", test))]
+struct ActivePhysicalTrace {
+    last: String,
+    frame: Option<u32>,
+    emitted: u8,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl ActivePhysicalTrace {
+    const fn new() -> Self {
+        Self { last: String::new(), frame: None, emitted: 0 }
+    }
+
+    /// Only ordered, valid logical results are evidence. Missing tags, partial results and
+    /// individual physical result records do not establish a switch. Never affect routing.
+    fn observe<'a>(&mut self, frame: u32, physical_record: Option<&str>, metadata: &'a [u8]) -> Option<&'a str> {
+        if physical_record.is_some() || self.emitted >= 8 || self.frame.is_some_and(|last| frame <= last) {
+            return None;
+        }
+        let value = crate::meta::find(metadata, TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID).ok()?;
+        // Bound diagnostic state; never log a truncated ID as another lens.
+        if value.ty != crate::meta::CAM_META_BYTE || !(2..=128).contains(&value.count) {
+            return None;
+        }
+        let id = std::ffi::CStr::from_bytes_with_nul(value.data).ok()?.to_str().ok()?;
+        self.frame = Some(frame);
+        if self.last == id {
+            return None;
+        }
+        id.clone_into(&mut self.last);
+        self.emitted += 1;
+        Some(id)
+    }
+}
+
 const META_TYPE_SIZE: [usize; 6] = [1, 4, 4, 8, 8, 8];
 const META_FLAG_SORTED: u32 = 1;
 
@@ -3220,6 +3260,33 @@ pub(crate) mod tests {
         );
         assert_eq!(results, [(5, None, 1500), (5, Some("5".into()), 800), (5, Some("7".into()), 650), (6, None, 1500)]);
         assert_eq!(buffers, [5, 6]);
+    }
+
+    #[test]
+    fn active_physical_trace_only_accepts_single_logical_id_and_newer_changes() {
+        use crate::meta::tests::Builder;
+        let tag = TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID;
+        let make = |data: &[u8]| Builder::new().bytes(tag, data).finish();
+        let mut trace = ActivePhysicalTrace::new();
+        let a = make(b"camera.6\0");
+        let b = make(b"7\0");
+        assert!(trace.observe(4, Some("7"), &b).is_none());
+        assert!(trace.observe(4, None, &Builder::new().finish()).is_none());
+        assert_eq!(trace.observe(4, None, &a), Some("camera.6"));
+        assert!(trace.observe(5, None, &a).is_none());
+        assert!(trace.observe(3, None, &b).is_none());
+        assert!(trace.observe(5, None, &b).is_none());
+        for bad in [b"".as_slice(), b"\0", b"7", b"7\0x", b"a\0b\0", b"\xff\0", &[b'A'; 129]] {
+            assert!(trace.observe(6, None, &make(bad)).is_none());
+        }
+        assert!(trace.observe(6, None, &Builder::new().i32s(tag, &[7]).finish()).is_none());
+        assert_eq!(trace.observe(6, None, &b), Some("7"));
+        // A misbehaving HAL alternating IDs cannot flood logs. New sessions get a fresh budget.
+        for frame in 7..13 {
+            assert!(trace.observe(frame, None, if frame % 2 == 1 { &a } else { &b }).is_some());
+        }
+        assert!(trace.observe(13, None, &a).is_none());
+        assert_eq!(ActivePhysicalTrace::new().observe(0, None, &a), Some("camera.6"));
     }
 
     #[test]
