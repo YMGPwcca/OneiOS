@@ -102,6 +102,8 @@ pub const OCDC_MAGIC: [u8; 4] = *b"OCDC";
 pub const OCDC_VERSION: u32 = 1;
 pub const OCDC_HEADER_LEN: usize = 16;
 pub const OCDC_MAX_PAYLOAD: usize = 32 << 20;
+// Bound allocations retained by the socket writer under 4K encoder pressure.
+const ENCODE_TX_BUDGET: usize = 64 << 20;
 
 pub const MSG_HELLO: u16 = 0x0001;
 pub const MSG_OPEN: u16 = 0x0002;
@@ -2488,6 +2490,8 @@ struct EncodeFrameItem {
 struct SessionShared {
     stopping: bool,
     encoder_fault: Option<i32>,
+    // True while the worker owns an event outside the shared lock.
+    encoder_working: bool,
     space_epoch: u64,
     events: VecDeque<SessionEvent>,
     outstanding: Vec<i64>,
@@ -2578,7 +2582,7 @@ struct Session {
     coded_h: u32,
     output_sample_bytes: usize,
     ten_bit: bool,
-    encode_open_error: i32,
+    encode_open_error: Option<(u32, i32)>,
     properties: EncoderProperties,
     bitrate: u32,
     sync_interval: u32,
@@ -2605,7 +2609,7 @@ impl Session {
             coded_h: 0,
             output_sample_bytes: 1,
             ten_bit: false,
-            encode_open_error: 0,
+            encode_open_error: None,
             properties: EncoderProperties::default(),
             bitrate: 0,
             sync_interval: u32::MAX,
@@ -2620,6 +2624,7 @@ impl Session {
                 Mutex::new(SessionShared {
                     stopping: false,
                     encoder_fault: None,
+                    encoder_working: false,
                     space_epoch: 0,
                     events: VecDeque::new(),
                     outstanding: Vec::new(),
@@ -2660,12 +2665,28 @@ struct LinkIo {
 
 impl LinkIo {
     fn send(&self, bytes: impl Into<Arc<Vec<u8>>>) -> bool {
+        self.enqueue_tx(bytes.into(), None)
+    }
+
+    fn send_encode_frame(&self, packet: Arc<Vec<u8>>) -> bool {
+        self.enqueue_tx(packet, Some(ENCODE_TX_BUDGET))
+    }
+
+    fn enqueue_tx(&self, bytes: Arc<Vec<u8>>, budget: Option<usize>) -> bool {
         if self.dead.load(Ordering::Acquire) {
             return false;
         }
         {
             let mut tx = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
-            tx.push_back((bytes.into(), 0));
+            // Partial writes still own the whole allocation. Charge capacity,
+            // not remaining length. Stop/Close/control messages don't compete
+            // for the raw-frame budget and keep their original FIFO position.
+            if budget.is_some_and(|limit| {
+                tx.iter().fold(bytes.capacity(), |total, (packet, _)| total.saturating_add(packet.capacity())) > limit
+            }) {
+                return false;
+            }
+            tx.push_back((bytes, 0));
         }
         wake_eventfd(self.wake.as_raw_fd());
         true
@@ -3228,6 +3249,11 @@ fn emit_encoded_frame(
     let hevc = is_hevc(arg.codec);
     let avc_stream = !hevc && !arg.tiles;
     let error = sample.as_ref().err().copied().unwrap_or(0);
+    // Acknowledgement means only that the guest consumed the callback. A
+    // frame whose copy/pack/submit failed still makes its completion fail.
+    if error != 0 {
+        stats.mark_failed();
+    }
     let sbuf = if let Ok(EncodedSample { data, key, configuration, picture }) = sample {
         let mut a = AtomOut::new(data.len() + 2048);
         let top = a.begin(cc(b"sbuf"));
@@ -3356,6 +3382,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
     loop {
         let ev = {
             let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            g.encoder_working = false;
             loop {
                 if g.stopping {
                     drop(g);
@@ -3366,6 +3393,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     return ptr::null_mut();
                 }
                 if let Some(ev) = g.next_encode_event() {
+                    g.encoder_working = true;
                     break ev;
                 }
                 if let Some((msg_type, req_id, deadline)) = g.finish_req {
@@ -3384,6 +3412,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                         let remaining: Vec<_> = g.enc_frames.drain(..).collect();
                         g.finish_req = None;
                         g.draining = false;
+                        g.encoder_working = true;
                         drop(g);
                         for f in &remaining {
                             failed += 1;
@@ -3391,11 +3420,13 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                         }
                         send_reply_status(&arg.queue, msg_type, &arg.uuid, req_id, status);
                         g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        g.encoder_working = false;
                         continue;
                     }
                     if !g.draining && now >= drain_at {
                         g.draining = true;
                         if !arg.io.send(ocdc_message(MSG_ENC_DRAIN, arg.host_session, &[])) {
+                            g.encoder_working = true;
                             break SessionEvent::EncodeError(VT_ENCODER_MALFUNCTION);
                         }
                     }
@@ -3518,7 +3549,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     delivery::queue_frame_error(&arg, &item, err);
                     continue;
                 }
-                if arg.io.send(packet.clone()) {
+                if arg.io.send_encode_frame(packet.clone()) {
                     since_sync = if flags != 0 { 1 } else { since_sync.saturating_add(1) };
                     if restore {
                         pending_restore = Some(item.host_pts_us);
@@ -3532,7 +3563,10 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     // This worker consumes the reply event only after recording the frame.
                     lock.lock().unwrap_or_else(PoisonError::into_inner).enc_frames.push_back(item);
                 } else {
+                    // The raw frame was never queued; finish reports failure
+                    // rather than silently losing a sample under backpressure.
                     failed += 1;
+                    request_sync = true;
                     emit_encoded_frame(&arg, &item, Err(VT_ENCODER_MALFUNCTION), &mut delivery_stats);
                 }
             }
@@ -3872,6 +3906,34 @@ impl Client {
         self.send_guest(&w.into_bytes())
     }
 
+    /// Called under the client's selector lock: never wait for a guest ACK
+    /// here (the ACK arrives through another selector of the same client).
+    /// Instead keep the old encoder fully operational until the guest retries
+    /// with no pending inputs, callbacks or completion requests.
+    fn retire_encoder(io: &Arc<LinkIo>, queue: &Arc<Mutex<GuestQueue>>, s: &mut Session, uuid: &[u8; 16]) -> bool {
+        {
+            let mut g = s.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if g.encoder_working
+                || !g.enc_frames.is_empty()
+                || !g.events.is_empty()
+                || g.draining
+                || g.awaited_request != 0
+                || g.finish_req.is_some()
+                || q.has_output(uuid)
+                || q.has_finish(uuid)
+            {
+                return false;
+            }
+            // Freeze the idle epoch while owning the lock used by the worker.
+            // No worker may publish a late callback once this check succeeds.
+            g.stopping = true;
+            s.shared.1.notify_all();
+        }
+        Self::teardown_session(io, s);
+        true
+    }
+
     fn teardown_session(io: &Arc<LinkIo>, s: &mut Session) {
         if let Some(tid) = s.worker.take() {
             let (lock, cv) = &*s.shared;
@@ -3893,6 +3955,7 @@ impl Client {
         let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
         g.stopping = false;
         g.encoder_fault = None;
+        g.encoder_working = false;
         g.events.clear();
         g.outstanding.clear();
         g.given_at.clear();
@@ -4556,15 +4619,8 @@ impl Client {
         }
         let fourcc = if ten_bit { MEDIA_PIXFMT_P010 } else { MEDIA_PIXFMT_NV12 };
 
-        // Joining closes the admission race: the old worker cannot publish a
-        // final Eemt after this epoch check, including late bit-depth reopens.
-        Self::teardown_session(&self.io, s);
-        {
-            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            q.cancel_finishes(uuid);
-            if q.has_output(uuid) {
-                return VT_ENCODER_MALFUNCTION;
-            }
+        if !Self::retire_encoder(&self.io, &self.queue, s, uuid) {
+            return VT_ENCODER_MALFUNCTION;
         }
         let mut controls = if tiles { EncoderControls::TILE } else { s.properties.controls() };
         if codec == FTVC {
@@ -4678,22 +4734,15 @@ impl Client {
             return VT_PARAMETER_ERR;
         }
         let s = self.sessions.get_mut(uuid).unwrap();
-        // Joining closes the admission race: the old worker cannot publish a
-        // final Eemt after this epoch check, including late bit-depth reopens.
-        Self::teardown_session(&self.io, s);
-        {
-            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            q.cancel_finishes(uuid);
-            if q.has_output(uuid) {
-                return VT_ENCODER_MALFUNCTION;
-            }
+        if !Self::retire_encoder(&self.io, &self.queue, s, uuid) {
+            return VT_ENCODER_MALFUNCTION;
         }
         s.width = w;
         s.height = h;
         s.tiles = tiles;
         s.ten_bit = false;
         s.output_sample_bytes = 1;
-        s.encode_open_error = 0;
+        s.encode_open_error = None;
         let req = s.alloc_host_req();
         if display && self.ensure_encoder(uuid, cc(b"420v")) != 0 {
             // Let VideoToolbox select its software encoder before issuing
@@ -4719,16 +4768,22 @@ impl Client {
         if let Some(err) = s.shared.0.lock().unwrap_or_else(PoisonError::into_inner).encoder_fault {
             return err;
         }
-        if s.encode_open_error != 0 {
-            return s.encode_open_error;
-        }
         if s.host_session != 0 && (surface_sample_bytes(fmt) != 2 || s.ten_bit || s.tiles) {
             return 0;
         }
+        if let Some((failed_format, err)) = s.encode_open_error {
+            if fmt == failed_format {
+                return err;
+            }
+        }
         let err = self.open_encoder_session(uuid, fmt);
-        if err != 0 {
-            if let Some(s) = self.sessions.get_mut(uuid) {
-                s.encode_open_error = err;
+        // A temporary busy epoch, transport failure, or allocation failure
+        // must not poison all future frames until the guest recreates a session.
+        if let Some(s) = self.sessions.get_mut(uuid) {
+            if matches!(err, VT_NO_ENCODER | VT_PARAMETER_ERR) {
+                s.encode_open_error = Some((fmt, err));
+            } else if err == 0 {
+                s.encode_open_error = None;
             }
         }
         err

@@ -59,6 +59,10 @@ impl GuestQueue {
         self.awaiting_output.range((*uuid, 0)..=(*uuid, u64::MAX)).next().is_some()
     }
 
+    pub(super) fn has_finish(&self, uuid: &[u8; 16]) -> bool {
+        self.finish_slots.range((*uuid, 0)..=(*uuid, u64::MAX)).next().is_some()
+    }
+
     pub(super) fn reserve_finish(&mut self, uuid: &[u8; 16], req: u64, kind: u32) -> bool {
         self.pump();
         let key = (*uuid, req);

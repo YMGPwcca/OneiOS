@@ -217,9 +217,31 @@ fn message_within(fd: i32, ms: i32) -> bool {
     unsafe { libc::poll(&mut p, 1, ms) != 0 }
 }
 
+/// MediaCodec EAGAIN means no EOS input buffer has been acquired yet.
+/// Pump output before retrying, but never retry a successful drain or an
+/// uncertain queue_input/flush error. The overall drain still has one budget.
+fn submit_drain(
+    enc: &mut dyn Session,
+    deadline: Instant,
+    mut pump: impl FnMut(&mut dyn Session) -> Result<u64, i32>,
+) -> Result<(), i32> {
+    const MAX_ATTEMPTS: usize = 8;
+    for attempt in 0..MAX_ATTEMPTS {
+        if Instant::now() >= deadline {
+            return Err(libc::ETIMEDOUT);
+        }
+        match enc.drain() {
+            Err(e) if e == libc::EAGAIN && attempt + 1 < MAX_ATTEMPTS => {
+                pump(enc)?;
+            }
+            other => return other,
+        }
+    }
+    unreachable!()
+}
+
 /// After a drain, report EOS only when the backend actually emitted it.
-fn after_drain(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) -> Result<(), i32> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+fn after_drain(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8], deadline: Instant) -> Result<(), i32> {
     loop {
         let p = enc.poll(coded)?;
         if p.bytes > 0 {
@@ -686,7 +708,11 @@ pub fn main() -> i32 {
             (ENC_MSG_DRAIN, Some(i)) => {
                 let (_, enc, waiting, terminal_errors) = &mut sessions[i];
                 if *terminal_errors {
-                    match enc.drain().and_then(|()| after_drain(&link, m.session, enc.as_mut(), &mut coded)) {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let result =
+                        submit_drain(enc.as_mut(), deadline, |enc| after_feed(&link, m.session, enc, &mut coded, true))
+                            .and_then(|()| after_drain(&link, m.session, enc.as_mut(), &mut coded, deadline));
+                    match result {
                         Ok(()) => *waiting = 0,
                         Err(err) => {
                             encoder_failed(&link, m.session, err);
@@ -789,6 +815,59 @@ mod failure_tests {
             Err(libc::EIO)
         );
         assert_eq!(s.calls.len(), 1);
+    }
+
+    struct DrainScript {
+        results: VecDeque<Result<(), i32>>,
+        attempts: usize,
+        eos_submitted: usize,
+    }
+
+    impl Session for DrainScript {
+        fn feed(&mut self, _: &[u8], _: i64, _: bool) -> Result<(), i32> {
+            unreachable!()
+        }
+        fn drain(&mut self) -> Result<(), i32> {
+            self.attempts += 1;
+            let result = self.results.pop_front().unwrap();
+            self.eos_submitted += usize::from(result.is_ok());
+            result
+        }
+        fn poll(&mut self, _: &mut [u8]) -> Result<Polled, i32> {
+            Ok(Polled::default())
+        }
+    }
+
+    #[test]
+    fn drain_retries_only_pre_submit_busy_and_never_duplicates_eos() {
+        let mut enc = DrainScript {
+            results: [Err(libc::EAGAIN), Err(libc::EAGAIN), Ok(())].into(),
+            attempts: 0,
+            eos_submitted: 0,
+        };
+        let mut pumped = 0;
+        assert_eq!(
+            submit_drain(&mut enc, Instant::now() + Duration::from_secs(1), |_| {
+                pumped += 1;
+                Ok(1)
+            }),
+            Ok(())
+        );
+        assert_eq!((enc.attempts, enc.eos_submitted, pumped), (3, 1, 2));
+
+        let mut enc =
+            DrainScript { results: VecDeque::from(vec![Err(libc::EAGAIN); 8]), attempts: 0, eos_submitted: 0 };
+        assert_eq!(submit_drain(&mut enc, Instant::now() + Duration::from_secs(1), |_| Ok(0)), Err(libc::EAGAIN));
+        assert_eq!((enc.attempts, enc.eos_submitted), (8, 0));
+
+        let mut enc = DrainScript { results: [Err(libc::EIO)].into(), attempts: 0, eos_submitted: 0 };
+        assert_eq!(
+            submit_drain(&mut enc, Instant::now() + Duration::from_secs(1), |_| panic!("uncertain EOS must not retry")),
+            Err(libc::EIO)
+        );
+        assert_eq!(enc.attempts, 1);
+        assert_eq!(submit_drain(&mut enc, Instant::now(), |_| unreachable!()), Err(libc::ETIMEDOUT));
+        assert_eq!(enc.attempts, 1);
     }
 
     #[test]

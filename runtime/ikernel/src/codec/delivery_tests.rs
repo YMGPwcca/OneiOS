@@ -399,3 +399,207 @@ fn terminal_host_encoder_error_rejects_new_inputs_and_returns_accepted_ones_once
     assert!(g.next_encode_event().is_none());
     assert!(other.session.shared.0.lock().unwrap().can_queue_encode());
 }
+
+fn stability_mem_fd() -> OwnedFd {
+    std::fs::OpenOptions::new().read(true).write(true).open("/dev/null").unwrap().into()
+}
+
+fn stability_mem_io() -> Arc<LinkIo> {
+    Arc::new(LinkIo {
+        sock: stability_mem_fd(),
+        wake: stability_mem_fd(),
+        stop: AtomicBool::new(false),
+        dead: AtomicBool::new(false),
+        tx: Mutex::new(VecDeque::new()),
+        next_tag: AtomicU32::new(1),
+        pending_opens: Mutex::new(HashMap::new()),
+        session_routes: Mutex::new(HashMap::new()),
+    })
+}
+
+#[test]
+fn acknowledged_frame_error_still_fails_its_completion_only() {
+    let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let f = DeliveryFixture::new();
+    let uuid = [0xa3; 16];
+    let surf = 2000090;
+    install_streaming_test_surface(surf);
+    host_bridge::test_surfaces().lock().unwrap().get_mut(&surf).unwrap().layout.plane_count = 1;
+    for req in [4, 5] {
+        assert!(f.queue.lock().unwrap().reserve_finish(&uuid, req, cc(b"ecfr")));
+    }
+    let controls = f.session.properties.controls();
+    let shared = f.session.shared.clone();
+    let queue = f.queue.clone();
+    let io = stability_mem_io();
+    {
+        let mut g = shared.0.lock().unwrap();
+        g.events.push_back(SessionEvent::EncodeFrame(EncodeFrameItem {
+            force_key: true,
+            restore: false,
+            airplay_flags: false,
+            sync_interval: u32::MAX,
+            bitrate: 0,
+            frame_id: 1,
+            host_pts_us: 0,
+            uuid: [8; 16],
+            pts: test_time(1, 30, 1),
+            duration: test_time(1, 30, 1),
+            surface_id: surf,
+            origin_x: 0,
+            origin_y: 0,
+            area_w: 128,
+            area_h: 128,
+        }));
+        for request in [4, 5] {
+            g.events.push_back(SessionEvent::EncodeFinish {
+                msg_type: cc(b"ecfr"), request, deadline: Instant::now() + HOST_WAIT_TIMEOUT,
+            });
+        }
+    }
+    let worker = std::thread::spawn(move || {
+        let arg = Box::new(EncodeWorkerArg {
+            mirror_rate: None,
+            controls,
+            uuid,
+            codec: cc(b"avc1"),
+            tiles: false,
+            width: 128,
+            height: 128,
+            coded_w: 128,
+            coded_h: 128,
+            output_sample_bytes: 1,
+            host_session: 77,
+            shared,
+            queue,
+            io,
+            next_req: Arc::new(AtomicU64::new(170)),
+        });
+        encode_worker_entry(Box::into_raw(arg).cast());
+    });
+    let frame = dequeue_guest(f.addr);
+    let msg = parse_vt_header(&frame).unwrap();
+    assert_eq!(msg.msg_type, cc(b"Eemt"));
+    assert_eq!(param_s32(&frame, cc(b",err")), Some(VT_ENCODER_MALFUNCTION));
+    f.queue.lock().unwrap().ack_output(&uuid, msg.request);
+    assert!(f.session.shared.0.lock().unwrap().accept_reply(msg.request, GuestReply {
+        error: 0, uuid: [0; 16], surface_id: None,
+    }));
+    f.session.shared.1.notify_all();
+    for (req, err) in [(4, VT_ENCODER_MALFUNCTION), (5, 0)] {
+        let fin = dequeue_guest(f.addr);
+        let h = parse_vt_header(&fin).unwrap();
+        assert_eq!((h.msg_type, h.request), (cc(b"ecfr"), req));
+        assert_eq!(param_s32(&fin, cc(b",err")), Some(err));
+    }
+    f.session.shared.0.lock().unwrap().stopping = true;
+    f.session.shared.1.notify_all();
+    worker.join().unwrap();
+    host_bridge::test_surfaces().lock().unwrap().remove(&surf);
+}
+
+#[test]
+fn format_reopen_busy_preserves_epoch_and_succeeds_after_old_ack() {
+    let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut f = DeliveryFixture::new();
+    let uuid = [0xc3; 16];
+    f.session.host_session = 77;
+    f.session.width = 128;
+    f.session.height = 128;
+    f.queue.lock().unwrap().awaiting_output.insert((uuid, 123));
+    let io = stability_mem_io();
+    let mut sessions = HashMap::new();
+    sessions.insert(uuid, f.session);
+    let mut c = Client {
+        next_callback: Arc::new(AtomicU64::new(200)),
+        submit_reply_lost: false,
+        send_addr: 0,
+        send_cap: 0,
+        queue: f.queue.clone(),
+        decode_codecs: 0,
+        encode_codecs: 3,
+        avconferenced: false,
+        display_avc: false,
+        backend_name: String::from("memory fixture"),
+        pool: Arc::new(ReadonlyPool { base: ptr::null(), size: 0, _fd: stability_mem_fd() }),
+        io: io.clone(),
+        io_thread: None,
+        sessions,
+        registered_uuids: 0,
+    };
+    assert_eq!(c.ensure_encoder(&uuid, cc(b"x420")), VT_ENCODER_MALFUNCTION);
+    assert_eq!(c.sessions[&uuid].host_session, 77);
+    assert!(c.sessions[&uuid].encode_open_error.is_none());
+    assert!(io.tx.lock().unwrap().is_empty());
+    let mut ack = VtWriter::new(cc(b"Eemt"), FLAG_GUEST_REPLY, &uuid, 123);
+    ack.s32(cc(b",err"), 0);
+    c.handle_message(&ack.into_bytes(), &[]);
+    assert!(!f.queue.lock().unwrap().has_output(&uuid));
+    // An event owned by the worker can still publish an output. No old ACK
+    // alone may allow that active epoch to be retired.
+    let shared = c.sessions[&uuid].shared.clone();
+    shared.0.lock().unwrap().encoder_working = true;
+    assert_eq!(c.ensure_encoder(&uuid, cc(b"x420")), VT_ENCODER_MALFUNCTION);
+    assert!(io.tx.lock().unwrap().is_empty());
+    shared.0.lock().unwrap().encoder_working = false;
+    // The reservation remains authoritative until the terminal status is
+    // queued, even if there are no pending pixel inputs or output callbacks.
+    assert!(f.queue.lock().unwrap().reserve_finish(&uuid, 124, cc(b"ecfr")));
+    assert_eq!(c.ensure_encoder(&uuid, cc(b"x420")), VT_ENCODER_MALFUNCTION);
+    assert!(io.tx.lock().unwrap().is_empty());
+    assert!(f.queue.lock().unwrap().enqueue_status(cc(b"ecfr"), &uuid, 124, 0));
+
+    let responder = io.clone();
+    let host = std::thread::spawn(move || {
+        let deadline = Instant::now() + HOST_WAIT_TIMEOUT;
+        loop {
+            let tag = {
+                let tx = responder.tx.lock().unwrap();
+                tx.iter().find_map(|(packet, _)| {
+                    let h = OcdcHeader::decode(packet)?;
+                    (h.kind == MSG_ENC_OPEN).then_some(h.session)
+                })
+            };
+            if let Some(tag) = tag {
+                let mut payload = Vec::new();
+                payload.extend_from_slice(&tag.to_le_bytes());
+                payload.extend_from_slice(&0i32.to_le_bytes());
+                payload.extend_from_slice(&1u32.to_le_bytes());
+                dispatch_host_message(&responder, OcdcHeader { kind: MSG_ENC_OPENED, flags: 0, session: 78, len: 12 }, &payload);
+                break;
+            }
+            assert!(Instant::now() < deadline, "new encoder was never opened");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    assert_eq!(c.ensure_encoder(&uuid, cc(b"x420")), 0);
+    host.join().unwrap();
+    assert!(c.sessions[&uuid].ten_bit);
+    assert_eq!(c.sessions[&uuid].host_session, 78);
+    let tx = io.tx.lock().unwrap();
+    let kinds: Vec<_> = tx.iter().map(|(packet, _)| OcdcHeader::decode(packet).unwrap().kind).collect();
+    assert_eq!(kinds, [MSG_ENC_CLOSE, MSG_ENC_OPEN]);
+    drop(tx);
+    Client::teardown_session(&io, c.sessions.get_mut(&uuid).unwrap());
+}
+
+#[test]
+fn raw_encoder_tx_budget_counts_partial_packet_and_preserves_stop_order() {
+    let io = stability_mem_io();
+    let first = Arc::new(vec![1; 20]);
+    let next = Arc::new(vec![2; 20]);
+    assert!(io.enqueue_tx(first, Some(32)));
+    io.tx.lock().unwrap().front_mut().unwrap().1 = 19;
+    // Only one byte remains to send, but the entire allocation is retained.
+    assert!(!io.enqueue_tx(next.clone(), Some(32)));
+    let drain = ocdc_message(MSG_ENC_DRAIN, 7, &[]);
+    assert!(io.send(drain));
+    let mut tx = io.tx.lock().unwrap();
+    assert_eq!(tx.len(), 2);
+    assert_eq!(tx[0].0[0], 1);
+    assert_eq!(OcdcHeader::decode(&tx[1].0).unwrap().kind, MSG_ENC_DRAIN);
+    tx.pop_front();
+    tx.pop_front();
+    drop(tx);
+    assert!(io.enqueue_tx(next, Some(32)));
+}

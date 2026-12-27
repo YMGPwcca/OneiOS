@@ -599,7 +599,7 @@ impl<C: Codec> Session for CodecSession<C> {
         self.restart()?; // a drain after a drain: its own end of stream
         let ix = self.codec.dequeue_input(10_000);
         if ix < 0 {
-            return Err(libc::EAGAIN);
+            return Err(if ix == INFO_TRY_AGAIN_LATER { libc::EAGAIN } else { libc::EIO });
         }
         self.eos_queued = self.codec.queue_input(ix as usize, 0, 0, BUFFER_FLAG_END_OF_STREAM);
         if self.eos_queued {
