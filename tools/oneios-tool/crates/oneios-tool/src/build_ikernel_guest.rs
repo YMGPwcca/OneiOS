@@ -1352,6 +1352,14 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
   }"#,
         "pump handoff to new format",
     )?;
+    // Metering-capable iDroid publishes control through start_controls(), older
+    // sources assign the descriptor inline. Both revalidation and final wire
+    // publication must refer to the identical, checked anchor.
+    let publish_controls = if metering {
+        "  start_controls(state, control);\n  state->pumping = true;"
+    } else {
+        "  state->control = control + 1;\n  state->pumping = true;"
+    };
     if multiport {
         // Only this pinned provider family has independently bound movie outputs.
         out = replace_once(
@@ -1388,8 +1396,9 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         )?;
         out = replace_once(
             &out,
-            "  state->control = control + 1;\n  state->pumping = true;",
-            r#"  if (validateMovieAtCommit) {
+            publish_controls,
+            &[
+                r#"  if (validateMovieAtCommit) {
     // The device was opened with the lock released. A graph update or Stop
     // can invalidate the initial decision; never hand off old output bindings.
     bool latestStill = false, stillDeferred = false;
@@ -1404,8 +1413,10 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
     if (lateMovieStill || stillDeferred)
       os_log(OS_LOG_DEFAULT, "oneios-start: movie realtime outputs ready, deferred still=%{public}d", stillDeferred);
   }
-  state->control = control + 1;
-  state->pumping = true;"#,
+"#,
+                publish_controls,
+            ]
+            .concat(),
             "revalidate late movie still after open",
         )?;
         out = replace_once(
@@ -1791,8 +1802,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         let crop = source.contains("uint16_t *cropW, uint16_t *cropH");
         let fill = r#"          } else {
             OSType format = CVPixelBufferGetPixelFormatType(pixel);
-            bool nv12 = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-                        format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+            bool nv12 = oneios_processed_nv12_output(pixel);
             uint16_t cropW = frameWidth, cropH = frameHeight;
             bool filled = nv12 ? fill_nv12(pixel, buf + 8, frameWidth, frameHeight$CROP)
                                : !still && format == kCVPixelFormatType_32BGRA &&
@@ -1806,7 +1816,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             &out,
             section(
                 &out,
-                "          } else if ((CVPixelBufferGetPixelFormatType(pixel) !=",
+                "          } else if (!oneios_processed_nv12_output(pixel) || !fill_nv12(",
                 "          CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,",
             )?,
             &fill,
@@ -1850,11 +1860,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
     )?;
     out = replace_once(
         &out,
-        if metering {
-            "  start_controls(state, control);\n  state->pumping = true;"
-        } else {
-            "  state->control = control + 1;\n  state->pumping = true;"
-        },
+        publish_controls,
         concat!(
             "  // Commit the latest requested mode after open() and both session checks.\n",
             "  int wire[3] = {0};\n",
@@ -6816,6 +6822,7 @@ int main(void) {
         assert!(!patched.contains("\"encoder.h\""));
         assert!(!patched.contains("registerVideoEncoder("));
         if raw.contains("#include \"nv12.h\"") {
+            assert!(patched.contains("bool nv12 = oneios_processed_nv12_output(pixel);"));
             assert!(patched.contains("!still && format == kCVPixelFormatType_32BGRA"));
             assert!(patched.contains("fill_bgra(pixel, buf + 8"));
             assert_eq!(patched.matches("free(scratch.bytes)").count(), 1);
@@ -6991,6 +6998,10 @@ int main(void) {
         }
         if raw.contains("  CFStringRef unique;") {
             assert!(patched.contains("state->session != requestedSession"));
+            let (_, validation) = patched.split_once("  if (validateMovieAtCommit) {").unwrap();
+            let (before_start, _) =
+                validation.split_once("oneios_initial_options(opts, strict, state->role, wire)").unwrap();
+            assert!(before_start.contains("oneios_initial_graph_locked(state, &latestStill, &stillDeferred, true)"));
         }
         assert!(!patched.contains("MSG_NOSIGNAL"), "iOS lacks MSG_NOSIGNAL; must use SO_NOSIGPIPE");
         assert!(!patched.contains("CMCapture.framework/D27/AVCaptureSession.plist"));
