@@ -4130,6 +4130,7 @@ pub(crate) fn plan_units(
                     extra_inputs: vec![
                         require_file(&dir.join("camera_zoom_mapping.h"))?,
                         require_file(&dir.join("pal_picker.inc"))?,
+                        require_file(&dir.join("zoom_factory_install.inc"))?,
                     ],
                     entitlements: None,
                     plist_copy: None,
@@ -5639,6 +5640,7 @@ int main(void) {
             ("userland/camera-zoom/camera_zoom_mapping.c", ""),
             ("userland/camera-zoom/camera_zoom_mapping.h", ""),
             ("userland/camera-zoom/pal_picker.inc", ""),
+            ("userland/camera-zoom/zoom_factory_install.inc", ""),
             ("runtime/ikernel/tests/netbench.c", ""),
             ("runtime/ikernel/tests/clockcheck.c", ""),
             ("runtime/ikernel/tests/aiocheck.c", ""),
@@ -5882,7 +5884,11 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         );
         assert_eq!(
             camera_zoom.extra_inputs,
-            [dir.join("userland/camera-zoom/camera_zoom_mapping.h"), dir.join("userland/camera-zoom/pal_picker.inc")]
+            [
+                dir.join("userland/camera-zoom/camera_zoom_mapping.h"),
+                dir.join("userland/camera-zoom/pal_picker.inc"),
+                dir.join("userland/camera-zoom/zoom_factory_install.inc")
+            ]
         );
         assert!(camera_zoom.flags.windows(2).any(|f| f == ["-framework", "CoreFoundation"]));
         assert!(camera_zoom.entitlements.is_none());

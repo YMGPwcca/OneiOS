@@ -269,6 +269,8 @@ static id hookedZoomPoints(id self, SEL cmd, id factors, id displayFactors, id c
                               customLensGroup);
 }
 
+#include "zoom_factory_install.inc"
+
 // Test the call ABI, not Clang's layout offsets or quoted class names.
 static BOOL objectType(const char *t)
 {
@@ -556,16 +558,8 @@ static void installCameraZoomFactory(void)
             NSLog(@"oneios-camera-zoom: stock factory absent or incompatible; not installed");
     }
     if (compatible && uiProfile == ZoomUILegacy && profileDisablesFraming) installCameraFeatureHooks();
-    if (compatible && method_getImplementation(method) != (IMP)hookedZoomPoints) {
-        IMP original = method_getImplementation(method);
-        if (original) {
-            // Install is deferred, so Camera can already be calling the factory.
-            // Publish the continuation before any caller can reach our replacement.
-            atomic_store_explicit(&originalZoomPoints, (ZoomPointsIMP)original, memory_order_release);
-            method_setImplementation(method, (IMP)hookedZoomPoints);
-            if (uiProfile == ZoomUIProfiled) NSLog(@"oneios-camera-zoom: stock factory installed");
-        }
-    }
+    if (compatible && installZoomPointFactoryOnce(method) && uiProfile == ZoomUIProfiled)
+        NSLog(@"oneios-camera-zoom: stock factory installed");
     atomic_flag_clear_explicit(&installLock, memory_order_release);
 }
 
