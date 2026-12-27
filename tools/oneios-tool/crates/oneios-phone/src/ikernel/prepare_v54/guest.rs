@@ -18,15 +18,16 @@ use std::process::Command;
 
 const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
 // Profile generation also depends on fwprep, even when the runtime and CameraUI shim bytes are unchanged.
-const S26_ZOOM_PROFILE: &str = ":s26-zoom-v8=";
-const PREVIOUS_S26_ZOOM_PROFILES: [&str; 5] =
-    [":s26-zoom-v3=", ":s26-zoom-v4=", ":s26-zoom-v5=", ":s26-zoom-v6=", ":s26-zoom-v7="];
+const S26_ZOOM_PROFILE: &str = ":s26-zoom-v9=";
+const PREVIOUS_S26_ZOOM_PROFILES: [&str; 6] =
+    [":s26-zoom-v3=", ":s26-zoom-v4=", ":s26-zoom-v5=", ":s26-zoom-v6=", ":s26-zoom-v7=", ":s26-zoom-v8="];
 const CAMERA_PROVIDER: &str = "System/Library/MediaCapture/ISP.mediacapture";
 const CAMERA_STANDBY_PROFILE_KEY: &[u8] = b"iDroidStandbyVideoModes";
 const CAMERA_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v1";
 // Old v7 suffix only: never written by this runtime.
 const CAMERA_FHD25_ALIAS_STAMP: &str = ":camera-fhd25-alias=v1";
 const ZOOM_V27_MARKER: &[u8] = b"oneios-camera-ui-v27-v1";
+const MOVIE_PICKER_MARKER: &[u8] = b"oneios-camera-pal-picker-v1";
 const SYSTEM_VERSION: &str = "System/Library/CoreServices/SystemVersion.plist";
 const CAMERA_PENDING: &str = ":camera-pending";
 pub(super) const TREE: &str = "System/Library/Caches/idroid/DeviceTree";
@@ -280,6 +281,7 @@ enum StagedCameraUi {
     Absent,
     Legacy,
     V27,
+    V27MoviePicker,
 }
 
 fn staged_camera_ui(runtime: &Path, sums: &str) -> Result<StagedCameraUi> {
@@ -293,8 +295,12 @@ fn staged_camera_ui(runtime: &Path, sums: &str) -> Result<StagedCameraUi> {
     }
     ensure!(regular(&path).context("incomplete staged Camera UI kit")? > 0, "empty staged Camera UI library");
     verify_runtime_file(sums, &rel, &path).context("staged Camera UI integrity")?;
-    Ok(if binary_has_marker(fs::File::open(path)?, ZOOM_V27_MARKER)? {
-        StagedCameraUi::V27
+    Ok(if binary_has_marker(fs::File::open(&path)?, ZOOM_V27_MARKER)? {
+        if binary_has_marker(fs::File::open(&path)?, MOVIE_PICKER_MARKER)? {
+            StagedCameraUi::V27MoviePicker
+        } else {
+            StagedCameraUi::V27
+        }
     } else {
         StagedCameraUi::Legacy
     })
@@ -341,8 +347,9 @@ impl Payload {
         };
         // Only the *old binary* is build-specific. A tagged 27.x-aware library
         // validates the guest CameraUI interface and profile before changing any UI.
-        let camera_zoom =
-            qualified && (staged == StagedCameraUi::V27 || (staged == StagedCameraUi::Legacy && os_build == "24B156"));
+        let camera_zoom = qualified
+            && (matches!(staged, StagedCameraUi::V27 | StagedCameraUi::V27MoviePicker)
+                || (staged == StagedCameraUi::Legacy && os_build == "24B156"));
         // A tool-only refresh may otherwise publish standby rows against an old
         // ISP. Verify both the staged matching provider and, on profile-only
         // refresh, its installed counterpart before enabling the new contract.
@@ -396,6 +403,7 @@ impl Payload {
             // Includes the tool's selection policy, not just the package digest: a
             // previous tool could certify the same manifest after removing the dylib.
             stamp.push_str(match (qualified, staged, camera_zoom) {
+                (true, StagedCameraUi::V27MoviePicker, true) => ":camera-ui=v27.2",
                 (true, StagedCameraUi::V27, true) => ":camera-ui=v27.1",
                 (true, StagedCameraUi::Legacy, true) => ":camera-ui=legacy",
                 (true, _, false) => ":camera-ui=unavailable",
@@ -613,7 +621,7 @@ impl Payload {
             } else {
                 Vec::new()
             };
-            // Do not trust an exact v8 stamp after a System restore/manual
+            // Do not trust an exact current stamp after a System restore/manual
             // profile replacement. Legacy PAL/HFR declarations also forbid a
             // pending takeover on the second native prepare check.
             if state == InstalledGuest::Current && !camera::s26_movie_profile_current(&bytes)
@@ -644,6 +652,8 @@ impl Payload {
         ensure!(v54(stage, root)?, "unexpected iKernel DeviceTree");
         if self.stamp.contains(":camera-ui=unavailable") {
             eprintln!("iKernel: optional Camera UI compatibility unavailable in this runtime; retaining stock lens UI");
+        } else if self.stamp.contains(":camera-ui=v27.1") {
+            eprintln!("iKernel: staged S26 Ultra camera adapter handles zoom only; retaining stock PAL picker");
         }
         let base = stage.join(".ikernel-guest-update");
         DirBuilder::new().mode(0o700).create(&base).context("check for an interrupted .ikernel-guest-update")?;
@@ -1662,6 +1672,13 @@ mod tests {
             assert!(!Payload::for_root(&stage, "", "SM-S928B", build, &root).unwrap().camera_zoom);
             assert!(!Payload::preflight(&stage, "", "SM-S948B", build).unwrap().camera_zoom);
         }
+        // An older attested shim still handles zoom, but never claim the PAL feature from the host tool alone.
+        binary.extend_from_slice(MOVIE_PICKER_MARKER);
+        member(&guest, shim, &binary);
+        attest_zoom(&stage, &guest);
+        system_version(&root, "iPhone OS", "27.3", "24C69");
+        assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().stamp.contains(":camera-ui=v27.2"));
+        assert!(!Payload::for_root(&stage, "", "SM-S942B", "24C69", &root).unwrap().camera_zoom);
         for (platform, version) in [
             ("macOS", "27.3"),
             ("", "27"),
@@ -1690,7 +1707,7 @@ mod tests {
         )
         .unwrap();
         member(&root, NATIVEMETAL_PUBLISH, b"1\n");
-        let previous = selected.stamp.replace(":camera-ui=v27.1", "");
+        let previous = selected.stamp.replace(":camera-ui=v27.2", "");
         member(&root, STAMP, previous.as_bytes());
         assert!(!selected.current(&root).unwrap());
         member(&root, STAMP, selected.stamp.as_bytes());
@@ -1706,7 +1723,7 @@ mod tests {
             member(&root, STAMP, old_profile.as_bytes());
             assert!(selected.installed_guest(&root).unwrap() == InstalledGuest::Stale, "{old} needs full preparation");
         }
-        assert!(selected.stamp.contains(":s26-zoom-v8="));
+        assert!(selected.stamp.contains(":s26-zoom-v9="));
         for old in PREVIOUS_S26_ZOOM_PROFILES {
             member(&root, STAMP, selected.stamp.replace(S26_ZOOM_PROFILE, old).as_bytes());
             let state = selected.installed_guest(&root).unwrap();

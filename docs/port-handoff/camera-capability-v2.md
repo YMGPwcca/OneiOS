@@ -37,6 +37,26 @@ native zoom on a new iOS release. The ordinary camera bridge and front camera
 do not require this adapter. Older runtime packages without the new adapter
 do not gain 27.x compatibility by updating the host tool alone.
 
+**Normal Video picker (S26 Ultra only).** Publishing HD/4K presets does not
+remove CameraUI's PAL group. The v9 profile declares
+`iDroidMoviePALSupported = false`. Only Camera.app reads the override: if the
+two exact CameraUI-owned boolean getters for supported/enabled PAL Video
+are present with the expected ABI, their effective answers are false. The
+[24C69 CameraUI method inventory](https://ravel.dbg.re/binary?build=24C69&domain=dyld_cache&path=%2FSystem%2FLibrary%2FPrivateFrameworks%2FCameraUI.framework%2FCameraUI)
+documents both instance methods on that build; no build number, private
+format enum or code address selects the behavior. If either contract is
+missing or has changed, both remain stock. Rebuild and stage the matching
+Camera UI dylib and profile: the guest stamp identifies a verified new
+dylib as `camera-ui=v27.2`; a v27.1 zoom-only dylib does not gain the
+picker fix from the host tool. When consulted, each getter logs its first
+query once; installation alone is not evidence the picker called it.
+This does not write PAL preferences (including in Settings), switch a selected
+format itself, or change the provider’s Slo-mo rates or the encoder. The
+effective getters are Camera.app-wide; other controls in that app may also
+consult them.
+Check both opening the Video picker and reopening Camera with a previously
+selected PAL mode on the target firmware; host tests are not a UI test.
+
 On the wire, the legacy `SET_FPS` / fixed-AE bit (`2`) is **not** a
 recording-mode promise; Photo can use it and retain its dedicated still
 surface. Only an atomic named Video request (begin options `4`, end `6`)

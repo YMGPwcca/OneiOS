@@ -401,6 +401,8 @@ fn physical_camera_video_modes(name: &str, lens: &CameraLens, s26_ultra: bool) -
 pub const CAMERA_STANDBY_VIDEO_MARKER: &str = "oneios-camera-standby-video-v1";
 /// Legacy v7 profile key; only retained to migrate already installed profiles.
 pub const CAMERA_FHD25_ALIAS_KEY: &str = "iDroidFHD25Alias";
+/// Process-local CameraUI policy, not a persistent com.apple.camera preference.
+const S26U_MOVIE_PAL_SUPPORTED: &str = "iDroidMoviePALSupported";
 
 fn is_group_uhd_video((w, h, fps): VideoConfiguration) -> bool {
     (w, h) == (3840, 2160) && matches!(fps, 24 | 30 | 60)
@@ -1049,7 +1051,10 @@ pub fn s26_movie_profile_has_retired_options(source: &[u8]) -> Result<bool> {
 /// including an explicit named preset for every published HD/UHD format.
 pub fn s26_movie_profile_current(source: &[u8]) -> bool {
     let Ok(profile) = unmarshal(source) else { return false };
-    if has_retired_movie_value(&profile) {
+    if profile.as_dictionary().and_then(|d| d.get(S26U_MOVIE_PAL_SUPPORTED)).and_then(PlistValue::as_boolean)
+        != Some(false)
+        || has_retired_movie_value(&profile)
+    {
         return false;
     }
     let Some(devices) = profile.as_dictionary().and_then(|d| d.get("AVCaptureDevices")).and_then(PlistValue::as_array)
@@ -1643,6 +1648,13 @@ pub fn configure_camera_profile_with_standby_video(
     }
     active.extend(mic);
     profile.insert("AVCaptureDevices".into(), PlistValue::Array(active));
+    // The guest's CameraUI has a separate PAL picker even when the provider
+    // publishes no PAL presets. Only the S26 Ultra native-rate policy opts out.
+    if s26_ultra {
+        profile.insert(S26U_MOVIE_PAL_SUPPORTED.into(), b(false));
+    } else {
+        profile.remove(S26U_MOVIE_PAL_SUPPORTED);
+    }
     // Trim the firmware's large initial camera memory pools and turn off Apple-ISP/Neural/Prewarm
     // effects (Portrait blur/lighting, SmartStyle/TextureStyle, SemanticRendering, SoftISP, DeepFusion,
     // Demosaic, DeferredProcessing, boot shader prewarming) so cameracaptured stays idle at boot and fits
@@ -3128,7 +3140,26 @@ mod tests {
         assert!(s26_movie_profile_current(&out));
         assert!(!s26_movie_profile_current(&source));
         assert!(s26_movie_profile_has_retired_options(&source).unwrap());
+        // A v8 profile, a true value or the number 0 does not authorize a UI override.
+        for value in [None, Some(b(true)), Some(int(0)), Some(s("false"))] {
+            let mut old = unmarshal(&out).unwrap();
+            let d = old.as_dictionary_mut().unwrap();
+            d.remove(S26U_MOVIE_PAL_SUPPORTED);
+            if let Some(value) = value {
+                d.insert(S26U_MOVIE_PAL_SUPPORTED.into(), value);
+            }
+            assert!(!s26_movie_profile_current(&marshal_binary(&old).unwrap()));
+        }
+        // Even input copied from this S26 Ultra must not carry the policy onto
+        // a base Galaxy S26 or older Ultra. Preserve their normal PAL behavior.
+        for model in ["SM-S942B", "SM-S928B"] {
+            let other =
+                configure_camera_profile_with_standby_video(&out, &lenses, model, CameraMicrophone::Disabled, true)
+                    .unwrap();
+            assert!(!unmarshal(&other).unwrap().as_dictionary().unwrap().contains_key(S26U_MOVIE_PAL_SUPPORTED));
+        }
         let parsed = unmarshal(&out).unwrap();
+        assert_eq!(parsed.as_dictionary().unwrap()[S26U_MOVIE_PAL_SUPPORTED], b(false));
         let devices = parsed.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
         for device in devices {
             let device = device.as_dictionary().unwrap();

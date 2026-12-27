@@ -1,10 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 #import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <dispatch/dispatch.h>
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #include <dlfcn.h>
 #include <math.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 #include <stdint.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -52,6 +56,7 @@ static BOOL qualifiedLegacyPhoto;
 static BOOL explicitDisplayProfile;
 static BOOL legacyCalibratedProfile;
 static BOOL profileDisablesFraming;
+static BOOL profileDisablesMoviePAL;
 enum ZoomUIProfile { ZoomUIUnknown, ZoomUILegacy, ZoomUIProfiled };
 static enum ZoomUIProfile uiProfile;
 static struct OneIOSPhotoZoomPoints profilePoints;
@@ -113,6 +118,8 @@ static void readProfileZoomPoints(void)
 {
     id profile = activeCameraProfile();
     if (![profile isKindOfClass:NSDictionary.class]) return;
+    // Require a real plist boolean, not zero, a string or a missing key.
+    profileDisablesMoviePAL = profile[@"iDroidMoviePALSupported"] == (__bridge id)kCFBooleanFalse;
     id devices = profile[@"AVCaptureDevices"];
     if (![devices isKindOfClass:NSArray.class]) return;
     // The old framing workaround changes process-wide getters. Retain it only on
@@ -307,6 +314,24 @@ static BOOL ownsCameraUIMethod(Class cls, SEL selector)
     return m && (!parent || m != class_getInstanceMethod(parent, selector));
 }
 
+static const char *palImplementationImage(IMP imp)
+{
+    if (!imp) return NULL;
+    const void *address = (const void *)imp;
+#if __has_feature(ptrauth_calls)
+    address = ptrauth_strip(address, ptrauth_key_function_pointer);
+#endif
+    Dl_info info;
+    return dladdr(address, &info) ? info.dli_fname : NULL;
+}
+
+static void logMoviePALQuery(unsigned slot)
+{
+    NSLog(@"oneios-camera-pal-picker-v1: first %@ query answered false", slot ? @"enabled" : @"supported");
+}
+
+#include "pal_picker.inc"
+
 static void installFalseBoolMethod(Class cls, SEL selector)
 {
     Method method = class_getInstanceMethod(cls, selector);
@@ -500,9 +525,15 @@ static void installCameraZoomFactory(void)
               uiProfile == ZoomUIProfiled ? @"explicit" :
               uiProfile == ZoomUILegacy ? @"legacy" : @"incomplete; leaving stock points");
     });
-    if (uiProfile == ZoomUIUnknown) return;
+    if (uiProfile == ZoomUIUnknown && !profileDisablesMoviePAL) return;
     if (atomic_flag_test_and_set_explicit(&installLock, memory_order_acquire)) return;
 
+    if (installMoviePALGetters(profileDisablesMoviePAL))
+        NSLog(@"oneios-camera-ui: native-only movie picker; PAL getters installed");
+    if (uiProfile == ZoomUIUnknown) {
+        atomic_flag_clear_explicit(&installLock, memory_order_release);
+        return;
+    }
     if (uiProfile == ZoomUIProfiled) {
         observeGraphClasses();
         observeSessionEvents();

@@ -4127,7 +4127,10 @@ pub(crate) fn plan_units(
                         require_file(&dir.join("CameraZoom.m"))?,
                         require_file(&dir.join("camera_zoom_mapping.c"))?,
                     ],
-                    extra_inputs: vec![require_file(&dir.join("camera_zoom_mapping.h"))?],
+                    extra_inputs: vec![
+                        require_file(&dir.join("camera_zoom_mapping.h"))?,
+                        require_file(&dir.join("pal_picker.inc"))?,
+                    ],
                     entitlements: None,
                     plist_copy: None,
                     dest_rel: PathBuf::from("guest/usr/local/lib/liboneios-camera-zoom.dylib"),
@@ -4145,6 +4148,8 @@ pub(crate) fn plan_units(
                         "/usr/local/lib/liboneios-camera-zoom.dylib",
                         "-framework",
                         "Foundation",
+                        "-framework",
+                        "CoreFoundation",
                     ]
                     .into_iter()
                     .map(str::to_owned)
@@ -5633,6 +5638,7 @@ int main(void) {
             ("userland/camera-zoom/CameraZoom.m", ""),
             ("userland/camera-zoom/camera_zoom_mapping.c", ""),
             ("userland/camera-zoom/camera_zoom_mapping.h", ""),
+            ("userland/camera-zoom/pal_picker.inc", ""),
             ("runtime/ikernel/tests/netbench.c", ""),
             ("runtime/ikernel/tests/clockcheck.c", ""),
             ("runtime/ikernel/tests/aiocheck.c", ""),
@@ -5874,7 +5880,11 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
             camera_zoom.sources,
             [dir.join("userland/camera-zoom/CameraZoom.m"), dir.join("userland/camera-zoom/camera_zoom_mapping.c"),]
         );
-        assert_eq!(camera_zoom.extra_inputs, [dir.join("userland/camera-zoom/camera_zoom_mapping.h")]);
+        assert_eq!(
+            camera_zoom.extra_inputs,
+            [dir.join("userland/camera-zoom/camera_zoom_mapping.h"), dir.join("userland/camera-zoom/pal_picker.inc")]
+        );
+        assert!(camera_zoom.flags.windows(2).any(|f| f == ["-framework", "CoreFoundation"]));
         assert!(camera_zoom.entitlements.is_none());
 
         assert_eq!(app.expected_arch, "arm64e");
@@ -6048,6 +6058,24 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         let output = Command::new(cc)
             .current_dir(dir)
             .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "movie_rates_test.c", "-lm", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let status = Command::new(&exe).status().unwrap();
+        let _ = fs::remove_file(exe);
+        assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn camera_ui_pal_picker_preserves_unknown_contracts() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/camera-zoom");
+        let exe = std::env::temp_dir().join(format!("oneios-camera-picker-{}", std::process::id()));
+        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        let output = Command::new(cc)
+            .current_dir(dir)
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "test_pal_picker.c", "-o"])
             .arg(&exe)
             .output()
             .unwrap();
