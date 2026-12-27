@@ -19,7 +19,9 @@ use std::collections::VecDeque;
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -933,6 +935,14 @@ fn replay_controls_for_role(camera: &Camera, controls: &ControlState, rotation_c
 fn coalesce_lens_bursts(commands: &mut Vec<GuestCommand>, can_select: impl Fn(u32) -> bool) {
     let mut start = 0;
     while start < commands.len() {
+        // A later tuple can enable/disable a physical role. Never evaluate its
+        // selectors with the current tuple's capability snapshot.
+        if matches!(
+            commands[start],
+            GuestCommand::NativeStart(_) | GuestCommand::SetSize(_, _) | GuestCommand::SetFps(_)
+        ) {
+            break;
+        }
         let mut end = start;
         let mut first_role = None;
         let mut last_role = None;
@@ -1532,12 +1542,46 @@ fn serve_loop(
     logi!("ikernel: camera: stopped ({})", path);
 }
 
+#[derive(Clone, Copy, Default)]
+struct StateNotice {
+    seq: u64,
+    error: i32,
+}
+
 struct StreamNotify {
     frame_ready: AtomicBool,
     still_ready: AtomicBool,
-    stream_err: AtomicI32,
-    state_seq: AtomicU64,
+    // Readers must not observe an error before the sequence of its State.
+    state: Mutex<StateNotice>,
     wake_fd: OwnedFd,
+}
+
+impl StreamNotify {
+    fn record_state(&self, error: i32) {
+        let mut state = self.state.lock().unwrap();
+        state.seq += 1;
+        if error != 0 {
+            state.error = error;
+        }
+    }
+
+    fn state(&self) -> StateNotice {
+        *self.state.lock().unwrap()
+    }
+
+    fn take_state(&self) -> StateNotice {
+        let mut state = self.state.lock().unwrap();
+        let notice = *state;
+        state.error = 0;
+        notice
+    }
+
+    fn inject_error(&self, error: i32) {
+        let mut state = self.state.lock().unwrap();
+        if state.error == 0 {
+            state.error = error;
+        }
+    }
 }
 
 fn read_mode_byte(peer: RawFd, stop: RawFd, stopped: &AtomicBool) -> Option<u8> {
@@ -1600,7 +1644,7 @@ fn wait_stop_ack(
         if camera.is_gone() {
             return false;
         }
-        if notify.state_seq.load(Ordering::Acquire) >= target_seq && !camera.is_running() {
+        if notify.state().seq >= target_seq && !camera.is_running() {
             return true;
         }
         let rem = deadline.saturating_duration_since(Instant::now());
@@ -1626,7 +1670,7 @@ fn wait_stop_ack(
             drain_eventfd(notify.wake_fd.as_raw_fd());
         }
     }
-    !camera.is_gone() && !camera.is_running() && notify.state_seq.load(Ordering::Acquire) >= target_seq
+    !camera.is_gone() && !camera.is_running() && notify.state().seq >= target_seq
 }
 
 fn close_helper(helper: &mut Option<HelperSession>, source: &SharedCamera) {
@@ -1822,7 +1866,6 @@ fn restart_before_header(
     state.pending_still_tags.clear();
     notify.frame_ready.store(false, Ordering::Release);
     notify.still_ready.store(false, Ordering::Release);
-    notify.stream_err.store(0, Ordering::Release);
 
     let mode = restart_preview_for_options(
         camera,
@@ -1880,8 +1923,7 @@ fn listen_camera(session: &HelperSession) -> Option<Arc<StreamNotify>> {
     let notify = Arc::new(StreamNotify {
         frame_ready: AtomicBool::new(false),
         still_ready: AtomicBool::new(false),
-        stream_err: AtomicI32::new(0),
-        state_seq: AtomicU64::new(0),
+        state: Mutex::new(StateNotice::default()),
         wake_fd,
     });
     let notify_cb = notify.clone();
@@ -1889,12 +1931,7 @@ fn listen_camera(session: &HelperSession) -> Option<Arc<StreamNotify>> {
         match ev {
             Event::Frame => notify_cb.frame_ready.store(true, Ordering::Release),
             Event::StillFrame(_) => notify_cb.still_ready.store(true, Ordering::Release),
-            Event::State(code) => {
-                if code != 0 {
-                    notify_cb.stream_err.store(code, Ordering::Release);
-                }
-                notify_cb.state_seq.fetch_add(1, Ordering::AcqRel);
-            }
+            Event::State(code) => notify_cb.record_state(code),
         }
         signal_eventfd(notify_cb.wake_fd.as_raw_fd());
     })));
@@ -1999,6 +2036,9 @@ fn stream_peer(
     // lens, not the currently visible one. Re-arm only on a supported selector.
     let mut rejected_selector = false;
     let mut previous_video: Option<PreviousVideoRoute> = None;
+    // A successful Start acknowledgement is not a successful restoration.
+    // Keep the old peer and its last displayed pixels until verified new pixels arrive.
+    let mut restoring_video = false;
     let mut pending_video_zoom = None;
     let mut active_controls = ControlState::default();
     let still_req = stream_still_request(is_s26 && !raw_still, role, &session.cameras, requested_fps.video());
@@ -2069,8 +2109,19 @@ fn stream_peer(
     let mut video_snapshot: Option<OcFrame> = None;
     let mut next_still_tag = 1u32;
     let mut pending_still_tags: VecDeque<u32> = VecDeque::new();
+    let mut still_deadline: Option<Instant> = None;
+    // A pending shutter owns the current lens until its tagged pixels are queued.
+    // Match the existing conservative write-stall budget rather than spin forever.
+    const STILL_WAIT: Duration = Duration::from_millis(WRITE_STALL_TIMEOUT_MS as u64);
     let mut start_deadline = Instant::now() + Duration::from_millis(timeouts.start_ack_ms.max(1) as u64);
+    // Only one untagged helper Start may be outstanding. Buffer commands read while
+    // opening; coalesce only compatible lens/zoom bursts and preserve all barriers.
+    // Backpressure the peer once the bounded queue is full.
     let mut cmds = Vec::new();
+    let mut read_cmds = Vec::new();
+    // At most one additional parser batch (64 commands) is read while below
+    // this watermark. Keep parsing a fragmented NativeStart in its own batch.
+    const DEFERRED_COMMAND_WATERMARK: usize = 64;
 
     const MAX_PENDING_STILLS: usize = 16;
     let enqueue_still = |camera: &Camera,
@@ -2080,7 +2131,8 @@ fn stream_peer(
                          header_still: (u32, u32),
                          next_tag: &mut u32,
                          pending: &mut VecDeque<u32>,
-                         fallback: &mut u32| {
+                         fallback: &mut u32|
+     -> bool {
         if negotiated.is_some() {
             let tag = *next_tag;
             *next_tag = tag.wrapping_add(1).max(1);
@@ -2089,21 +2141,36 @@ fn stream_peer(
                     pending.pop_front();
                 }
                 pending.push_back(tag);
-                return;
+                return true;
             }
         }
         // Explicit preview fallback when no dedicated still stream was negotiated (or request_still failed and
         // still header dimensions match preview).
         if negotiated.is_none() || header_still == header_prev {
             *fallback = fallback.saturating_add(1);
+            return true;
         }
+        false
     };
 
     while !stopped.load(Ordering::Acquire) {
         let now = Instant::now();
+        // A completed frame may still be draining into the socket, but StreamTx
+        // owns its pixels independently then. Do not reset its framing on Start.
+        if pending_still_tags.is_empty() && fallback_still_pending == 0 && video_snapshot.is_none() {
+            still_deadline = None;
+        }
+        if still_deadline.is_some_and(|deadline| now >= deadline) {
+            loge!("ikernel: camera: role {} shutter timed out; closing stream instead of discarding it", role);
+            recycle_helper = true;
+            break;
+        }
         let frame_remaining = first_frame_remaining(header_deadline, now);
         let start_timeout = !stream_started && now >= start_deadline;
-        let waiting_for_frame = !header_sent || previous_video.is_some();
+        // This deadline belongs to the current Start, not to the socket header.
+        // In particular a rollback, or a post-header photo lens change, still needs pixels.
+        let waiting_for_frame = header_deadline.is_some();
+        let queued_ready = stream_started && !restoring_video && still_deadline.is_none() && !cmds.is_empty();
         let frame_timeout = stream_started
             && waiting_for_frame
             && frame_remaining == Some(Duration::ZERO)
@@ -2113,7 +2180,7 @@ fn stream_peer(
             // A live lens can ACK without ever producing pixels. Keep the old connection
             // header and take the same bounded rollback path as a refused mode.
             header_deadline = None;
-            notify.stream_err.store(libc::EPROTO, Ordering::Release);
+            notify.inject_error(libc::EPROTO);
             signal_eventfd(notify.wake_fd.as_raw_fd());
         } else if start_timeout || frame_timeout {
             if start_timeout {
@@ -2152,8 +2219,12 @@ fn stream_peer(
             expected_start_seq = 0;
             header_deadline = None;
             header_wait = None;
-            deferred_stills =
-                deferred_stills.saturating_add(pending_still_tags.len() as u32).min(MAX_PENDING_STILLS as u32);
+            deferred_stills = deferred_stills
+                .saturating_add(pending_still_tags.len() as u32)
+                .saturating_add(fallback_still_pending)
+                .min(MAX_PENDING_STILLS as u32);
+            fallback_still_pending = 0;
+            still_deadline = None;
             logi!("ikernel: camera: retrying role {} with YUV stills on the same connection", role);
             if let Err(e) = restart_before_header(
                 &session.camera,
@@ -2185,9 +2256,15 @@ fn stream_peer(
             }
             continue;
         }
-        let mut poll_timeout_ms = if !stream_started {
+        let mut poll_timeout_ms = if queued_ready {
+            0
+        } else if !stream_started {
             start_deadline.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32
         } else if !waiting_for_frame {
+            -1
+        } else if tx.is_busy() && frame_remaining == Some(Duration::ZERO) {
+            // A partially written frame must finish before the ring scratch can
+            // be reused. Wait on socket write progress, not a 1ms deadline spin.
             -1
         } else {
             frame_remaining.map_or(-1, |rem| rem.as_millis().clamp(1, i32::MAX as u128) as i32)
@@ -2204,7 +2281,13 @@ fn stream_peer(
             let tx_rem = tx.remaining_ms(timeouts.write_stall_ms).max(1);
             poll_timeout_ms = if poll_timeout_ms < 0 { tx_rem } else { poll_timeout_ms.min(tx_rem) };
         }
-        let peer_events = libc::POLLIN | libc::POLLHUP | if tx.is_busy() { libc::POLLOUT } else { 0 };
+        if let Some(deadline) = still_deadline {
+            let rem = deadline.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32;
+            poll_timeout_ms = if poll_timeout_ms < 0 { rem } else { poll_timeout_ms.min(rem) };
+        }
+        let peer_events = libc::POLLHUP
+            | if cmds.len() < DEFERRED_COMMAND_WATERMARK { libc::POLLIN } else { 0 }
+            | if tx.is_busy() { libc::POLLOUT } else { 0 };
         let mut fds = [
             libc::pollfd { fd: peer.as_raw_fd(), events: peer_events, revents: 0 },
             libc::pollfd { fd: incoming.listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -2237,7 +2320,9 @@ fn stream_peer(
             let first_frame_due = stream_started
                 && waiting_for_frame
                 && first_frame_remaining(header_deadline, Instant::now()) == Some(Duration::ZERO);
-            if !first_frame_due || (!notify.frame_ready.load(Ordering::Acquire) && candidate_frame.is_none()) {
+            if !queued_ready
+                && (!first_frame_due || (!notify.frame_ready.load(Ordering::Acquire) && candidate_frame.is_none()))
+            {
                 continue;
             }
         }
@@ -2251,26 +2336,43 @@ fn stream_peer(
         if fds[1].revents & libc::POLLIN != 0 {
             incoming.accept();
         }
-        if fds[0].revents != 0 {
+        if fds[0].revents != 0 || queued_ready {
             let mut peer_closed = (fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0;
-            cmds.clear();
-            if fds[0].revents & libc::POLLIN != 0
-                && !parser.read_complete_batch(peer.as_raw_fd(), stop.as_raw_fd(), &mut cmds)
-            {
-                break;
+            if fds[0].revents & libc::POLLIN != 0 {
+                read_cmds.clear();
+                if !parser.read_complete_batch(peer.as_raw_fd(), stop.as_raw_fd(), &mut read_cmds) {
+                    break;
+                }
+                if matches!(cmds.last(), Some(GuestCommand::Control(CameraControl::ZoomRatio(_))))
+                    && matches!(read_cmds.first(), Some(GuestCommand::Control(CameraControl::ZoomRatio(_))))
+                {
+                    cmds.pop();
+                }
+                cmds.append(&mut read_cmds);
             }
-            coalesce_lens_bursts(&mut cmds, |wanted| {
-                select_stream_camera(wanted, &session.cameras, native_zoom || requested_fps.video().is_some())
-                    .is_some_and(|(actual, w, h, orient)| {
-                        let size = if header_sent { (req_w, req_h) } else { requested_size.unwrap_or((w, h)) };
-                        can_start_video(session, wanted, actual, size, requested_fps.video())
-                            && (!header_sent
-                                || requested_fps.video().is_none()
-                                || rotated_dimensions(size.0, size.1, sensor_to_guest_rotation(orient))
-                                    == header_prev_dims)
-                    })
-            });
-            for cmd in cmds.drain(..) {
+            // Do not send a second Start until its predecessor's State has been
+            // consumed. The helper socket protocol has no per-request State ID.
+            // Also let a confirmed rollback complete before trying another lens.
+            while !peer_closed
+                && stream_started
+                && !restoring_video
+                && still_deadline.is_none()
+                && notify.state().error == 0
+                && !session.camera.is_gone()
+                && !cmds.is_empty()
+            {
+                coalesce_lens_bursts(&mut cmds, |wanted| {
+                    select_stream_camera(wanted, &session.cameras, native_zoom || requested_fps.video().is_some())
+                        .is_some_and(|(actual, w, h, orient)| {
+                            let size = if header_sent { (req_w, req_h) } else { requested_size.unwrap_or((w, h)) };
+                            can_start_video(session, wanted, actual, size, requested_fps.video())
+                                && (!header_sent
+                                    || requested_fps.video().is_none()
+                                    || rotated_dimensions(size.0, size.1, sensor_to_guest_rotation(orient))
+                                        == header_prev_dims)
+                        })
+                });
+                let cmd = cmds.remove(0);
                 match cmd {
                     GuestCommand::Feedback => tx.feedback = true,
                     GuestCommand::NativeStart(opt) => {
@@ -2360,20 +2462,22 @@ fn stream_peer(
                     GuestCommand::RawStill => tx.raw_still = raw_allowed,
                     GuestCommand::RawRendered(status) => tx.raw_rendered(status),
                     GuestCommand::Still => {
-                        if stream_started {
-                            enqueue_still(
-                                &session.camera,
-                                role,
-                                negotiated_still,
-                                header_prev_dims,
-                                header_still_dims,
-                                &mut next_still_tag,
-                                &mut pending_still_tags,
-                                &mut fallback_still_pending,
-                            );
-                        } else {
-                            deferred_stills = deferred_stills.saturating_add(1).min(MAX_PENDING_STILLS as u32);
+                        if !enqueue_still(
+                            &session.camera,
+                            role,
+                            negotiated_still,
+                            header_prev_dims,
+                            header_still_dims,
+                            &mut next_still_tag,
+                            &mut pending_still_tags,
+                            &mut fallback_still_pending,
+                        ) {
+                            loge!("ikernel: camera: role {} could not submit shutter; closing stream", role);
+                            peer_closed = true;
+                            recycle_helper = true;
+                            break;
                         }
+                        still_deadline = Some(Instant::now() + STILL_WAIT);
                     }
                     GuestCommand::Control(CameraControl::ZoomRatio(_)) if rejected_selector => continue,
                     GuestCommand::Control(CameraControl::ZoomRatio(z)) if previous_video.is_some() => {
@@ -2526,6 +2630,7 @@ fn stream_peer(
                                 && new_role != role
                                 && header_sent
                                 && stream_started
+                                && header_deadline.is_none()
                                 && previous_video.is_none()
                             {
                                 previous_video = Some(PreviousVideoRoute {
@@ -2579,18 +2684,17 @@ fn stream_peer(
                                 active_controls.zoom_ratio = None;
                                 stream_started = false;
                                 negotiated_still = None;
+                                header_deadline = None;
+                                candidate_frame = None;
+                                invalid_first_frame = false;
+                                notify.frame_ready.store(false, Ordering::Release);
+                                notify.still_ready.store(false, Ordering::Release);
                                 if !header_sent {
                                     pending_header_mode = Some((preview_w, preview_h, preview_fps));
                                     header_wait = Some(Instant::now());
-                                    candidate_frame = None;
-                                    notify.frame_ready.store(false, Ordering::Release);
-                                    notify.still_ready.store(false, Ordering::Release);
-                                    notify.stream_err.store(0, Ordering::Release);
                                 }
                                 pending_still_tags.clear();
-                                // Each queued Start owns one reply, even when multiple selectors
-                                // arrived before the first HAL open finished. An earlier reply
-                                // must not release shutters with that lens's still dimensions.
+                                // The next queued selector waits for this Start acknowledgement.
                                 expected_start_seq += 1;
                                 start_deadline =
                                     Instant::now() + Duration::from_millis(timeouts.start_ack_ms.max(1) as u64);
@@ -2639,15 +2743,31 @@ fn stream_peer(
         if fds[3].revents != 0 {
             drain_eventfd(notify.wake_fd.as_raw_fd());
         }
-        let err = notify.stream_err.load(Ordering::Acquire);
+        // Single-flight Start prevents a late ordinary reply poisoning a newer
+        // generation. EPIPE and asynchronous device errors still fail closed.
+        let StateNotice { seq: state_seq, error: err } = notify.take_state();
+        if state_seq > expected_start_seq {
+            // More States than issued Starts means a duplicate or spontaneous
+            // stream-end event. It cannot advance another capture generation.
+            loge!(
+                "ikernel: camera: unexpected State sequence {} (expected {}); recycling helper",
+                state_seq,
+                expected_start_seq
+            );
+            recycle_helper = true;
+            break;
+        }
         if err != 0 {
             loge!("ikernel: camera: role {} stream error (errno {}, helper pid {})", role, err, session.camera.pid());
             // Static metadata cannot guarantee that the HAL accepts this particular capture
             // session. Reopen the last working video route once; don't resize a different
             // lens to hide the failure or loop forever on a persistent camera error.
-            if matches!(err, libc::EINVAL | libc::ENOTSUP | libc::EPROTO | libc::EBUSY)
+            // NDK may also deliver EBUSY asynchronously. Without an ID that
+            // distinguishes it from a Start failure, recycle the helper instead.
+            if matches!(err, libc::EINVAL | libc::ENOTSUP | libc::EPROTO)
                 && !session.camera.is_gone()
-                && notify.state_seq.load(Ordering::Acquire) >= expected_start_seq
+                && state_seq == expected_start_seq
+                && still_deadline.is_none()
             {
                 if let (Some(previous), Some(fps)) = (previous_video.take(), requested_fps.video()) {
                     logi!("ikernel: camera: reverting refused video role {} to {}", role, previous.role);
@@ -2659,12 +2779,14 @@ fn stream_peer(
                     rejected_selector = true;
                     pending_video_zoom = None;
                     stream_started = false;
+                    restoring_video = true;
+                    header_deadline = None;
+                    invalid_first_frame = false;
                     pending_still_tags.clear();
                     negotiated_still = None;
                     pending_header_mode = None;
                     candidate_frame = None;
                     tx.last_feedback = None;
-                    notify.stream_err.store(0, Ordering::Release);
                     notify.frame_ready.store(false, Ordering::Release);
                     notify.still_ready.store(false, Ordering::Release);
                     expected_start_seq += 1;
@@ -2680,18 +2802,21 @@ fn stream_peer(
                     continue;
                 }
             }
-            if err == libc::EPIPE {
+            if matches!(err, libc::EPIPE | libc::EBUSY)
+                || restoring_video
+                || !stream_started
+                || still_deadline.is_some()
+            {
                 recycle_helper = true;
             }
             break;
         }
-        if !stream_started
-            && session.camera.is_running()
-            && notify.state_seq.load(Ordering::Acquire) >= expected_start_seq
-        {
+        if !stream_started && session.camera.is_running() && state_seq == expected_start_seq {
             stream_started = true;
-            header_wait = Some(Instant::now());
-            header_deadline = Some(Instant::now() + FIRST_FRAME_WAIT);
+            invalid_first_frame = false;
+            let acked = Instant::now();
+            header_wait = Some(acked);
+            header_deadline = Some(acked + FIRST_FRAME_WAIT);
             let (aw, ah, afps) = session.camera.active_mode();
             if requested_fps.video().is_some_and(|fps| (aw, ah, afps) != (req_w, req_h, fps)) {
                 loge!(
@@ -2705,7 +2830,7 @@ fn stream_peer(
                     afps
                 );
                 if previous_video.is_some() {
-                    notify.stream_err.store(libc::ENOTSUP, Ordering::Release);
+                    notify.inject_error(libc::ENOTSUP);
                     signal_eventfd(notify.wake_fd.as_raw_fd());
                     continue;
                 }
@@ -2724,18 +2849,18 @@ fn stream_peer(
                 negotiated_still,
                 session.camera.pid()
             );
-            while deferred_stills > 0 {
-                deferred_stills -= 1;
-                enqueue_still(
-                    &session.camera,
-                    role,
-                    negotiated_still,
-                    header_prev_dims,
-                    header_still_dims,
-                    &mut next_still_tag,
-                    &mut pending_still_tags,
-                    &mut fallback_still_pending,
+            if deferred_stills > 0 {
+                cmds.splice(
+                    0..0,
+                    std::iter::repeat_n(GuestCommand::Still, deferred_stills.min(MAX_PENDING_STILLS as u32) as usize),
                 );
+                deferred_stills = 0;
+            }
+            // Late options and lens ramps that arrived while opening must be
+            // processed before committing an obsolete header or showing an
+            // intermediate lens. The next loop processes them without a wait.
+            if !restoring_video && !cmds.is_empty() {
+                continue;
             }
         }
         // While a frame is still draining into `peer`, leave `notify.frame_ready` / `notify.still_ready` armed so
@@ -2776,8 +2901,7 @@ fn stream_peer(
                 continue;
             }
         }
-        let deadline_expired =
-            !header_sent && first_frame_remaining(header_deadline, Instant::now()) == Some(Duration::ZERO);
+        let deadline_expired = first_frame_remaining(header_deadline, Instant::now()) == Some(Duration::ZERO);
         if notify.frame_ready.swap(false, Ordering::AcqRel) {
             if !stream_started {
                 // Wait for Kind::State so negotiated still dimensions are known before emitting the header.
@@ -2821,7 +2945,7 @@ fn stream_peer(
                 // Ignore stale frames while waiting for the first valid frame. Never
                 // use the legacy timeout fallback for fixed video. If the HAL
                 // renegotiates an already published shape, fail closed.
-                if header_sent || deadline_expired {
+                if header_deadline.is_none() || deadline_expired {
                     loge!(
                         "ikernel: camera: wrong fixed video frame for role {}: {}x{}@{}",
                         role,
@@ -2830,19 +2954,22 @@ fn stream_peer(
                         frame.fps
                     );
                     if previous_video.is_some() {
-                        notify.stream_err.store(libc::EPROTO, Ordering::Release);
+                        notify.inject_error(libc::EPROTO);
                         signal_eventfd(notify.wake_fd.as_raw_fd());
                         continue;
                     }
+                    recycle_helper |= restoring_video;
                     break;
                 }
-                invalid_first_frame = true;
+                // Wait through old ring samples belonging to a superseded start.
+                // If a deadline is due, the final invalid read triggers the normal
+                // rollback/recycle path instead of extending the timeout.
+                invalid_first_frame = deadline_expired;
                 continue;
             }
         }
         // The replacement now supplied actual pixels satisfying the old connection header.
         if previous_video.take().is_some() {
-            header_deadline = None;
             if let Some(z) = pending_video_zoom.take() {
                 forward_control(
                     &session.camera,
@@ -2852,6 +2979,7 @@ fn stream_peer(
                 );
             }
         }
+        let first_ack_at = header_wait;
         if let Some(expected) = pending_header_mode {
             let waited = header_wait.map_or(Duration::ZERO, |t| t.elapsed());
             if !header_mode_ready(Some(expected), (frame.width, frame.height, frame.fps), waited) {
@@ -2859,8 +2987,30 @@ fn stream_peer(
                 continue;
             }
             pending_header_mode = None;
-            header_wait = None;
         }
+        // A real usable frame, matching the current role and contract, is the
+        // commit point for every Start. This includes restoring a previous lens.
+        if header_deadline.is_some() {
+            if let Some(acked) = first_ack_at {
+                let issued = start_deadline
+                    .checked_sub(Duration::from_millis(timeouts.start_ack_ms.max(1) as u64))
+                    .unwrap_or(acked);
+                logi!(
+                    "ikernel: camera: role {} first usable frame {}x{}@{} start-to-frame={}ms ack-to-frame={}ms restoring={}",
+                    role,
+                    frame.width,
+                    frame.height,
+                    frame.fps,
+                    issued.elapsed().as_millis(),
+                    acked.elapsed().as_millis(),
+                    restoring_video
+                );
+            }
+        }
+        header_wait = None;
+        header_deadline = None;
+        invalid_first_frame = false;
+        restoring_video = false;
         if !header_sent {
             active_rotation = sensor_to_guest_rotation(frame.orientation);
             let (out_w, out_h) = if is_s26 && role == OC_ROLE_TELE5 && !started_raw && requested_fps.video().is_none() {
@@ -2921,8 +3071,11 @@ fn stream_peer(
     }
 
     if requested_fps.video().is_some() {
-        logi!("ikernel: camera: final fixed start role {}: {} overwritten unread helper-ring frame(s); not sensor or encoder drops",
-            role, session.camera.fixed_video_overruns());
+        logi!(
+            "ikernel: camera: final fixed start role {}: {} overwritten unread helper-ring frame(s); not sensor or encoder drops",
+            role,
+            session.camera.fixed_video_overruns()
+        );
     }
     // Stop Android camera capture and wait for helper's stop acknowledgement before reusing or closing so
     // HAL/NDK releases the device cleanly before a Back <-> Front switch or return to One UI. If the helper
@@ -2931,7 +3084,7 @@ fn stream_peer(
         close_helper(helper, source);
         return;
     }
-    let before_stop = notify.state_seq.load(Ordering::Acquire);
+    let before_stop = notify.state().seq;
     // Account for any in-flight Kind::Start reply (initial or dynamic SelectRole switch) so a delayed Start ack
     // is never mistaken for Stop and never leaks into the next connection.
     let target_seq = before_stop.max(expected_start_seq) + 1;
@@ -3379,6 +3532,7 @@ mod tests {
     }
 
     type ControlLog = Arc<Mutex<Vec<(u32, CameraControl)>>>;
+    type StartGate = Arc<(AtomicBool, AtomicBool)>; // (first Start received, release ACK)
     type TorchLog = Arc<Mutex<Vec<(u32, u32)>>>;
 
     fn spawn_inproc_helper_with_log(
@@ -3442,6 +3596,7 @@ mod tests {
             state_override,
             raw_starts,
             None,
+            None,
         )
     }
 
@@ -3458,6 +3613,7 @@ mod tests {
         state_override: Option<(u32, u32, u32)>,
         raw_starts: Option<Arc<Mutex<Vec<bool>>>>,
         reject_fixed_role: Option<u32>,
+        first_start_gate: Option<StartGate>,
     ) -> Option<Camera> {
         use onecamera::core::Core;
         use onecamera::msg::{self, Kind, Msg};
@@ -3581,13 +3737,22 @@ mod tests {
                         let still_packed = core.still_size().map_or(0, |(w, h)| msg::pack_dims(w as u32, h as u32));
                         let (b, c, d) =
                             state_override.unwrap_or((core.width() as u32, core.height() as u32, core.fps() as u32));
+                        if let Some(gate) = first_start_gate.as_ref() {
+                            if !gate.0.swap(true, Ordering::AcqRel) {
+                                let deadline = Instant::now() + Duration::from_secs(2);
+                                while !gate.1.load(Ordering::Acquire) && Instant::now() < deadline {
+                                    std::thread::sleep(Duration::from_millis(1));
+                                }
+                            }
+                        }
+                        let stats = core.stats();
                         let st = Msg {
                             status: rc.err().unwrap_or(0) as u32,
                             a: u32::from(core.running()),
                             b,
                             c,
                             d,
-                            seq: u64::from(still_packed),
+                            seq: (stats.sequence.saturating_sub(stats.frames) << 32) | u64::from(still_packed),
                             ..Msg::new(Kind::State)
                         };
                         let _ = msg::send(theirs.as_fd(), &st, &[], None);
@@ -4235,6 +4400,7 @@ mod tests {
                     None,
                     None,
                     mode_fails_in_hal.then_some(OC_ROLE_ULTRAWIDE),
+                    None,
                 )
             }));
             let mut req = vec![MODE_BACK];
@@ -4289,6 +4455,296 @@ mod tests {
             assert_eq!(live.load(Ordering::Acquire), 0);
             assert_eq!(spawns.load(Ordering::Acquire), 1);
         }
+    }
+
+    #[test]
+    fn state_notice_keeps_error_and_ack_sequence_atomic() {
+        use std::sync::Barrier;
+        let notify = Arc::new(StreamNotify {
+            frame_ready: AtomicBool::new(false),
+            still_ready: AtomicBool::new(false),
+            state: Mutex::new(StateNotice::default()),
+            wake_fd: new_eventfd().unwrap(),
+        });
+        let gate = Arc::new(Barrier::new(2));
+        let worker_gate = gate.clone();
+        let writer = notify.clone();
+        let thread = std::thread::spawn(move || {
+            for _ in 0..300 {
+                writer.record_state(libc::ENOTSUP);
+                worker_gate.wait();
+            }
+        });
+        for seq in 1..=300 {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let state = notify.take_state();
+                if state.error != 0 {
+                    assert_eq!(state.error, libc::ENOTSUP);
+                    assert_eq!(state.seq, seq, "an error must never precede its State sequence");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "missing State notification");
+                std::thread::yield_now();
+            }
+            gate.wait();
+        }
+        thread.join().unwrap();
+        assert_eq!(notify.state().seq, 300);
+    }
+
+    #[test]
+    fn shutter_delivers_its_photo_before_a_queued_physical_lens_switch() {
+        use std::io::{Read, Write};
+        let joins = Arc::new(Mutex::new(Vec::new()));
+        let joins_f = joins.clone();
+        let (mut client, server) = paired_stream(Box::new(move || {
+            spawn_inproc_helper(false, Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), joins_f.clone())
+        }));
+        let mut req = vec![MODE_BACK];
+        push_ext(&mut req, OP_SET_SIZE, &[1280u32.to_le_bytes(), 720u32.to_le_bytes()].concat());
+        req.push(CMD_FEEDBACK);
+        client.write_all(&req).unwrap();
+        let mut header = [0; 16];
+        client.read_exact(&mut header).unwrap();
+        let dims: Vec<u32> = header.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert!(dims[2] > dims[0], "must negotiate a dedicated still");
+        let mut preview = vec![0; dims[0] as usize * dims[1] as usize * 3 / 2 + 8];
+        let mut still = vec![0; dims[2] as usize * dims[3] as usize * 3 / 2 + 8];
+        let mut feedback = [0; 6];
+        client.read_exact(&mut feedback).unwrap();
+        assert_eq!(&feedback[..2], &[2, OC_ROLE_WIDE as u8]);
+        let mut tag = [0];
+        client.read_exact(&mut tag).unwrap();
+        assert_eq!(tag, [0]);
+        client.read_exact(&mut preview).unwrap();
+
+        let mut commands = vec![CMD_STILL];
+        push_ext(&mut commands, OP_SELECT_ROLE, &[OC_ROLE_TELE5 as u8]);
+        client.write_all(&commands).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_photo = false;
+        loop {
+            assert!(Instant::now() < deadline, "missing shutter or lens transition");
+            client.read_exact(&mut tag).unwrap();
+            match tag[0] {
+                0 => client.read_exact(&mut preview).unwrap(),
+                1 => {
+                    client.read_exact(&mut still).unwrap();
+                    saw_photo = true;
+                }
+                2 => {
+                    let mut rest = [0; 5];
+                    client.read_exact(&mut rest).unwrap();
+                    if rest[0] == OC_ROLE_TELE5 as u8 {
+                        assert!(saw_photo, "a physical Start overtook the outstanding shutter");
+                        break;
+                    }
+                }
+                other => panic!("unexpected camera tag {other}"),
+            }
+        }
+        drop(client);
+        server.join().unwrap();
+        for h in joins.lock().unwrap().drain(..) {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn coalescing_never_validates_selectors_after_a_pending_layout_change() {
+        use CameraControl::ZoomRatio;
+        let barrier = GuestCommand::SetSize(3840, 2160);
+        let lens_a = GuestCommand::SelectRole(OC_ROLE_TELE3);
+        let lens_b = GuestCommand::SelectRole(OC_ROLE_WIDE);
+        let mut cmds =
+            vec![barrier, lens_a, GuestCommand::Control(ZoomRatio(1.0)), lens_b, GuestCommand::Control(ZoomRatio(1.0))];
+        let old = cmds.clone();
+        // Both advertised at the old resolution, but the requested new
+        // resolution only supports Wide. Validate after consuming SetSize.
+        coalesce_lens_bursts(&mut cmds, |_| true);
+        assert_eq!(cmds, old, "future mode's selectors must not be prematurely collapsed");
+        cmds.remove(0);
+        let new = cmds.clone();
+        coalesce_lens_bursts(&mut cmds, |role| role == OC_ROLE_WIDE);
+        assert_eq!(cmds, new, "the now-invalid selector remains a barrier");
+    }
+
+    #[test]
+    fn queued_selector_survives_refused_inflight_start_without_poisoning_the_next_role() {
+        use std::io::{Read, Write};
+        let joins = Arc::new(Mutex::new(Vec::new()));
+        let joins_f = joins.clone();
+        let live = Arc::new(AtomicU64::new(0));
+        let live_f = live.clone();
+        let (mut client, server) = paired_stream(Box::new(move || {
+            spawn_inproc_helper_routes(
+                false,
+                |_| true,
+                Arc::new(AtomicU64::new(0)),
+                live_f.clone(),
+                joins_f.clone(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(OC_ROLE_ULTRAWIDE),
+                None,
+            )
+        }));
+        let mut req = vec![MODE_BACK];
+        req.extend(profiled_start(OC_ROLE_WIDE, 1920, 1080, 30));
+        client.write_all(&req).unwrap();
+        client.read_exact(&mut [0; 16]).unwrap();
+        let mut frame = vec![0; 1920 * 1080 * 3 / 2 + 8];
+        let mut feedback = [0; 6];
+        client.read_exact(&mut feedback).unwrap();
+        assert_eq!(&feedback[..2], &[2, OC_ROLE_WIDE as u8]);
+        let mut tag = [0];
+        client.read_exact(&mut tag).unwrap();
+        assert_eq!(tag, [0]);
+        client.read_exact(&mut frame).unwrap();
+
+        // Bare selectors are not a coalescible lens+zoom burst; the first must
+        // actually be refused, without applying its error to the second Start.
+        let mut switches = Vec::new();
+        push_ext(&mut switches, OP_SELECT_ROLE, &[OC_ROLE_ULTRAWIDE as u8]);
+        push_ext(&mut switches, OP_SELECT_ROLE, &[OC_ROLE_TELE5 as u8]);
+        client.write_all(&switches).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut tele_confirmed = false;
+        loop {
+            assert!(Instant::now() < deadline, "queued healthy lens never supplied pixels");
+            client.read_exact(&mut tag).unwrap();
+            if tag == [2] {
+                let mut rest = [0; 5];
+                client.read_exact(&mut rest).unwrap();
+                assert_ne!(rest[0], OC_ROLE_ULTRAWIDE as u8, "refused lens must never be published");
+                tele_confirmed = rest[0] == OC_ROLE_TELE5 as u8;
+            } else {
+                assert_eq!(tag, [0]);
+                client.read_exact(&mut frame).unwrap();
+                if tele_confirmed {
+                    break;
+                }
+            }
+        }
+        drop(client);
+        server.join().unwrap();
+        for h in joins.lock().unwrap().drain(..) {
+            h.join().unwrap();
+        }
+        assert_eq!(live.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn late_profiled_tuple_before_ack_does_not_publish_the_old_header() {
+        use std::io::{Read, Write};
+        let joins = Arc::new(Mutex::new(Vec::new()));
+        let joins_f = joins.clone();
+        let gate = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
+        let helper_gate = gate.clone();
+        let (mut client, server) = paired_stream(Box::new(move || {
+            spawn_inproc_helper_routes(
+                false,
+                |_| true,
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicU64::new(0)),
+                joins_f.clone(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(helper_gate.clone()),
+            )
+        }));
+        let mut req = vec![MODE_BACK];
+        req.extend(profiled_start(OC_ROLE_WIDE, 1280, 720, 30));
+        client.write_all(&req).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !gate.0.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "initial Start was not received");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        client.write_all(&profiled_start(OC_ROLE_WIDE, 1920, 1080, 30)).unwrap();
+        // Leave the first Start in flight long enough for the host's real parser
+        // to queue the second tuple, with old camera frame events already waiting.
+        std::thread::sleep(Duration::from_millis(100));
+        gate.1.store(true, Ordering::Release);
+        let mut header = [0; 16];
+        client.read_exact(&mut header).unwrap();
+        assert_eq!(
+            &header[..],
+            &[1920u32.to_le_bytes(), 1080u32.to_le_bytes(), 1920u32.to_le_bytes(), 1080u32.to_le_bytes()].concat()
+        );
+        drop(client);
+        server.join().unwrap();
+        for h in joins.lock().unwrap().drain(..) {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn acknowledged_rollback_without_pixels_closes_the_peer_and_reaps_helper() {
+        use std::io::{Read, Write};
+        let joins = Arc::new(Mutex::new(Vec::new()));
+        let joins_f = joins.clone();
+        let gate = Arc::new(AtomicBool::new(true));
+        let gate_f = gate.clone();
+        let live = Arc::new(AtomicU64::new(0));
+        let live_f = live.clone();
+        let (mut client, server) = paired_stream(Box::new(move || {
+            spawn_inproc_helper_routes(
+                false,
+                |_| true,
+                Arc::new(AtomicU64::new(0)),
+                live_f.clone(),
+                joins_f.clone(),
+                None,
+                None,
+                Some(gate_f.clone()),
+                None,
+                None,
+                Some(OC_ROLE_ULTRAWIDE),
+                None,
+            )
+        }));
+        let mut req = vec![MODE_BACK];
+        req.extend(profiled_start(OC_ROLE_WIDE, 1920, 1080, 30));
+        client.write_all(&req).unwrap();
+        client.read_exact(&mut [0; 16]).unwrap();
+        let mut frame = vec![0; 1920 * 1080 * 3 / 2 + 8];
+        let mut feedback = [0; 6];
+        client.read_exact(&mut feedback).unwrap();
+        assert_eq!(&feedback[..2], &[2, OC_ROLE_WIDE as u8]);
+        let mut tag = [0];
+        client.read_exact(&mut tag).unwrap();
+        assert_eq!(tag, [0]);
+        client.read_exact(&mut frame).unwrap();
+
+        // No further frame notifications, even after the helper ACKs restoring Wide.
+        gate.store(false, Ordering::Release);
+        let mut switch = Vec::new();
+        push_ext(&mut switch, OP_SELECT_ROLE, &[OC_ROLE_ULTRAWIDE as u8]);
+        client.write_all(&switch).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "acknowledged but silent restoration wedged the peer");
+            match client.read(&mut frame) {
+                Ok(0) => break,
+                Ok(_) => {} // drain real pixels which were sent before the selector
+                Err(err) => panic!("restoration did not terminate the peer cleanly: {err}"),
+            }
+        }
+        drop(client);
+        server.join().unwrap();
+        for h in joins.lock().unwrap().drain(..) {
+            h.join().unwrap();
+        }
+        assert_eq!(live.load(Ordering::Acquire), 0);
     }
 
     #[test]
