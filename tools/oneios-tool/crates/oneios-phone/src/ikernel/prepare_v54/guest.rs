@@ -624,11 +624,18 @@ impl Payload {
             // Do not trust an exact current stamp after a System restore/manual
             // profile replacement. Legacy PAL/HFR declarations also forbid a
             // pending takeover on the second native prepare check.
-            if state == InstalledGuest::Current && !camera::s26_movie_profile_current(&bytes)
-                || state == InstalledGuest::CameraPending
-                    && camera::s26_movie_profile_has_retired_options(&bytes).unwrap_or(true)
+            if matches!(state, InstalledGuest::Current | InstalledGuest::CameraPending)
+                && !camera::s26_movie_profile_current(&bytes)
             {
                 state = InstalledGuest::CameraProfileStale;
+            }
+            // The profile-only transaction must target the installed provider,
+            // not a manually replaced or missing one. For a pending takeover,
+            // recheck this even on the second native prepare check.
+            if matches!(state, InstalledGuest::CameraPending | InstalledGuest::CameraProfileStale)
+                && !self.matching_installed_camera_provider(root)?
+            {
+                return Ok(InstalledGuest::Stale);
             }
         }
         if self.nativemetal && optional(&root.join(NATIVEMETAL_PUBLISH))?.is_none() {
@@ -646,6 +653,18 @@ impl Payload {
             return Ok(InstalledGuest::Stale);
         }
         Ok(state)
+    }
+
+    fn matching_installed_camera_provider(&self, root: &Path) -> Result<bool> {
+        let Some((source, rel, mode)) = self.files.iter().find(|(_, rel, _)| rel == CAMERA_PROVIDER) else {
+            return Ok(false);
+        };
+        let path = root.join(rel);
+        let Some(installed) = optional(&path)? else { return Ok(false) };
+        Ok(installed.is_file()
+            && installed.len() == regular(source)?
+            && installed.permissions().mode() & 0o777 == *mode
+            && oneios_common::sha256_file(&path)?.1 == oneios_common::sha256_file(source)?.1)
     }
 
     pub(super) fn install(&self, stage: &Path, root: &Path, config: &str) -> Result<()> {
@@ -669,6 +688,7 @@ impl Payload {
                 root,
                 &tmp,
                 &mut updates,
+                true,
                 prepare_camera(stage, root, &tmp, config, self.camera_standby),
             )?;
             return publish(cleanup, root, &updates, &[]);
@@ -769,14 +789,20 @@ impl Payload {
             fs::write(&marker, b"1\n")?;
             updates.push((NATIVEMETAL_PUBLISH, 0o644));
         }
-        updates.extend(companion_registration(root, &tmp, root, &tmp)?);
+        // Complete the camera transaction before companion registration or
+        // wallpaper restoration can change the installed guest/Data. On an S26
+        // Ultra kit refresh, never publish new binaries against a failed profile.
+        let mut camera_updates = Vec::new();
         self.stage_camera_result(
             root,
             &tmp,
-            &mut updates,
+            &mut camera_updates,
+            false,
             prepare_camera(stage, root, &tmp, config, self.camera_standby),
         )?;
-
+        updates.extend(companion_registration(root, &tmp, root, &tmp)?);
+        // The release marker remains the last published file.
+        updates.extend(camera_updates);
         oneios_fwprep::data::restore_wallpapers(root)?;
         // Remove obsolete members in the same rollback-capable transaction as the new stamp.
         let removals: &[&str] =
@@ -800,6 +826,7 @@ impl Payload {
         root: &Path,
         tmp: &Path,
         updates: &mut Vec<(&str, u32)>,
+        profile_only_refresh: bool,
         prepared: Result<()>,
     ) -> Result<()> {
         let mut stamp = self.stamp.clone();
@@ -822,18 +849,24 @@ impl Payload {
                         "camera profile refresh failed ({e}); refusing to replace standby-capable ISP with an incompatible provider"
                     );
                 }
-                if self.stamp.contains(S26_ZOOM_PROFILE) && optional(&current_profile)?.is_some() {
+                if self.stamp.contains(S26_ZOOM_PROFILE) {
+                    // A full kit change must not restage the ISP (or its peers)
+                    // without its new profile. Only an already verified
+                    // profile-only refresh may keep the current exact contract.
+                    ensure!(
+                        profile_only_refresh
+                            && self.matching_installed_camera_provider(root)?
+                            && optional(&current_profile)?.is_some(),
+                        "camera profile refresh failed ({e}); leaving the previous guest kit untouched"
+                    );
                     regular(&current_profile)?;
                     ensure!(
-                        !camera::s26_movie_profile_has_retired_options(&fs::read(&current_profile)?)
-                            .map_err(|err| anyhow::anyhow!("{err}"))?,
-                        "camera profile refresh failed ({e}); refusing to retain retired movie modes"
+                        camera::s26_movie_profile_current(&fs::read(&current_profile)?),
+                        "camera profile refresh failed ({e}); refusing to retain an incompatible movie profile"
                     );
-                }
-                eprintln!("iKernel: retaining current camera profile ({e})");
-                if stamp.contains(S26_ZOOM_PROFILE) {
                     stamp.push_str(CAMERA_PENDING);
                 }
+                eprintln!("iKernel: retaining current camera profile ({e})");
             }
         }
         fs::create_dir_all(tmp.join(STAMP).parent().unwrap())?;
@@ -1448,6 +1481,8 @@ mod tests {
         let shim = pack::IKERNEL_CAMERA_ZOOM;
         member(&root, shim, b"camera zoom shim");
         fs::set_permissions(root.join(shim), Permissions::from_mode(0o755)).unwrap();
+        member(&root, CAMERA_PROVIDER, b"guest");
+        fs::set_permissions(root.join(CAMERA_PROVIDER), Permissions::from_mode(0o755)).unwrap();
         // Same runtime digest, pre-zoom fwprep. Also stale after this switch's prepare gate.
         member(&root, STAMP, unaffected.stamp.as_bytes());
         assert!(!payload.installed_guest(&root).unwrap().ready(true));
@@ -1457,7 +1492,28 @@ mod tests {
         member(&tmp, CAM, b"incomplete");
         member(&tmp, CAM_ORIG, b"incomplete original");
         let mut changes = Vec::new();
-        payload.stage_camera_result(&root, &tmp, &mut changes, Err(anyhow::anyhow!("busy HAL"))).unwrap();
+        assert!(payload
+            .stage_camera_result(&root, &tmp, &mut changes, false, Err(anyhow::anyhow!("busy HAL")))
+            .is_err());
+        assert!(changes.is_empty() && !tmp.join(STAMP).exists());
+        // A profile-only migration from a compatible earlier stamp may defer a
+        // failed HAL refresh, but only if the installed profile/provider match.
+        member(&root, STAMP, payload.stamp.replace(S26_ZOOM_PROFILE, ":s26-zoom-v7=").as_bytes());
+        assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
+        member(&root, CAM, b"<plist version=\"1.0\"><dict/></plist>");
+        assert!(payload
+            .stage_camera_result(&root, &tmp, &mut changes, true, Err(anyhow::anyhow!("busy HAL")))
+            .is_err());
+        assert!(changes.is_empty() && !tmp.join(STAMP).exists());
+        member(&root, CAM, &valid_profile());
+        member(&root, CAMERA_PROVIDER, b"different provider");
+        assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::Stale);
+        assert!(payload
+            .stage_camera_result(&root, &tmp, &mut changes, true, Err(anyhow::anyhow!("busy HAL")))
+            .is_err());
+        assert!(changes.is_empty() && !tmp.join(STAMP).exists());
+        member(&root, CAMERA_PROVIDER, b"guest");
+        payload.stage_camera_result(&root, &tmp, &mut changes, true, Err(anyhow::anyhow!("busy HAL"))).unwrap();
         assert_eq!(changes, [(STAMP, 0o600)]);
         publish(work, &root, &changes, &[]).unwrap();
         assert_eq!(fs::read(root.join(CAM)).unwrap(), valid_profile());
@@ -1475,6 +1531,15 @@ mod tests {
         member(&root, STAMP, format!("other-release{CAMERA_PENDING}").as_bytes());
         assert!(!payload.installed_guest(&root).unwrap().ready(true));
         member(&root, STAMP, pending_stamp.as_bytes());
+        member(&root, CAM, STOCK_PROFILE);
+        assert!(
+            !payload.installed_guest(&root).unwrap().ready(true),
+            "pending cannot certify a restored stock profile"
+        );
+        member(&root, CAM, &valid_profile());
+        member(&root, CAMERA_PROVIDER, b"changed");
+        assert!(!payload.installed_guest(&root).unwrap().ready(true), "pending cannot certify a replaced provider");
+        member(&root, CAMERA_PROVIDER, b"guest");
         member(&root, shim, b"bad zoom payload");
         assert!(!payload.installed_guest(&root).unwrap().ready(true), "pending must not waive guest checks");
         member(&root, shim, b"camera zoom shim");
@@ -1483,7 +1548,7 @@ mod tests {
         let tmp = retry.path().join("new");
         member(&tmp, CAM, &valid_profile());
         let mut changes = Vec::new();
-        payload.stage_camera_result(&root, &tmp, &mut changes, Ok(())).unwrap();
+        payload.stage_camera_result(&root, &tmp, &mut changes, true, Ok(())).unwrap();
         assert_eq!(changes, [(CAM, 0o644), (STAMP, 0o600)]);
         publish(retry, &root, &changes, &[]).unwrap();
         assert!(payload.installed_guest(&root).unwrap().ready(false));
@@ -1555,10 +1620,12 @@ mod tests {
         let work = setup_work(&stage);
         let tmp = work.path().join("new");
         let mut changes = Vec::new();
-        assert!(payload.stage_camera_result(&root, &tmp, &mut changes, Err(anyhow::anyhow!("busy HAL"))).is_err());
+        assert!(payload
+            .stage_camera_result(&root, &tmp, &mut changes, true, Err(anyhow::anyhow!("busy HAL")))
+            .is_err());
         assert!(changes.is_empty() && !tmp.join(STAMP).exists());
         stage_camera_profile(&root, &tmp, "SM-S948B", INVENTORY, false, true).unwrap();
-        payload.stage_camera_result(&root, &tmp, &mut changes, Ok(())).unwrap();
+        payload.stage_camera_result(&root, &tmp, &mut changes, true, Ok(())).unwrap();
         assert_eq!(changes, [(CAM, 0o644), (STAMP, 0o600)]);
         publish(work, &root, &changes, &[]).unwrap();
         assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::Current);
@@ -1641,12 +1708,23 @@ mod tests {
         member(&root, CAMERA_PROVIDER, provider);
         assert!(old.installed_guest(&root).unwrap() == InstalledGuest::Current, "compatible manual override");
         let mut changes = Vec::new();
-        assert!(old.stage_camera_result(&root, &tmp, &mut changes, Err(anyhow::anyhow!("busy HAL"))).is_err());
+        assert!(old.stage_camera_result(&root, &tmp, &mut changes, true, Err(anyhow::anyhow!("busy HAL"))).is_err());
         assert!(changes.is_empty());
         assert_eq!(fs::read(root.join(CAMERA_PROVIDER)).unwrap(), provider);
         assert!(!tmp.join(STAMP).exists());
-        // A compatible provider can keep the old profile pending.
-        payload.stage_camera_result(&root, &tmp, &mut changes, Err(anyhow::anyhow!("busy HAL"))).unwrap();
+        // The earlier payload still points to the staged path, which now has
+        // the downgrade bytes. Do not certify that mixed kit either.
+        assert!(payload
+            .stage_camera_result(&root, &tmp, &mut changes, true, Err(anyhow::anyhow!("busy HAL")))
+            .is_err());
+        assert!(changes.is_empty() && !tmp.join(STAMP).exists());
+        // Restore the matching staged kit before exercising profile-only retry.
+        member(&guest, CAMERA_PROVIDER, provider);
+        fs::write(stage.join("runtime.sha256"), format!("{digest}  {rel}\n")).unwrap();
+        let payload = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
+        member(&root, STAMP, payload.stamp.as_bytes());
+        // A compatible, matching provider can keep the old exact profile pending.
+        payload.stage_camera_result(&root, &tmp, &mut changes, true, Err(anyhow::anyhow!("busy HAL"))).unwrap();
         assert_eq!(changes, [(STAMP, 0o600)]);
         assert!(fs::read_to_string(tmp.join(STAMP)).unwrap().ends_with(CAMERA_PENDING));
     }
@@ -1715,6 +1793,8 @@ mod tests {
         member(&root, shim, &binary);
         fs::set_permissions(root.join(shim), Permissions::from_mode(0o755)).unwrap();
         member(&root, CAM, &valid_profile());
+        member(&root, CAMERA_PROVIDER, b"guest");
+        fs::set_permissions(root.join(CAMERA_PROVIDER), Permissions::from_mode(0o755)).unwrap();
         assert!(selected.current(&root).unwrap());
         // Same build, same runtime, same shim bytes: a tool-only upgrade must
         // still regenerate the prior profile, including its nested capabilities.
