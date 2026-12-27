@@ -204,7 +204,11 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
     }
     NSDictionary *videoOutput = @{
       @"NativeWidth" : @(previewWidth), @"NativeHeight" : @(previewHeight),
+#ifdef ONEIOS_CAMERA_BGRA
+      @"SupportedPixelFormats" : @[ @0x34323076, @0x34323066, @(kCVPixelFormatType_32BGRA) ]
+#else
       @"SupportedPixelFormats" : @[ @0x34323076, @0x34323066 ]
+#endif
     };
     NSDictionary *rawOutput = @{
       @"NativeWidth" : @(width), @"NativeHeight" : @(height),
@@ -218,7 +222,11 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
     };
     // StillImage uses the movie frame's pixels and PTS, not the Photo reader;
     // its passive IntermediateTap reports the same negotiated ceiling.
-    NSDictionary *processedStill = separateVideo && videoMode ? videoOutput : stillOutput;
+    // The BGRA converter is preview-only; never negotiate a BGRA StillImage pool.
+    NSDictionary *processedStill = separateVideo && videoMode
+        ? @{ @"NativeWidth" : @(previewWidth), @"NativeHeight" : @(previewHeight),
+             @"SupportedPixelFormats" : stillOutput[@"SupportedPixelFormats"] }
+        : stillOutput;
     format[@"SupportedOutputs"] = @{
       @"PrimaryScaler" : videoOutput,
       @"IntermediateTap" : videoOutput,

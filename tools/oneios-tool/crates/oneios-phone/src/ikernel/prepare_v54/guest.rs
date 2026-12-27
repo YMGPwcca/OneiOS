@@ -3,8 +3,8 @@
 //! known V54 default root or a verified upgrade candidate.
 
 use super::super::{
-    airplay_clock_default, camera_lens_map, pin_bundle_in_icon_state, CameraLenses, AIRPLAY_PREFS, CAMERA_PREFS,
-    ONEIOS_APP_BUNDLE_ID,
+    airplay_clock_default, camera_lens_map, current_cellular_host, pin_bundle_in_icon_state,
+    sync_native_cellular_for_host, CameraLenses, CellularHost, AIRPLAY_PREFS, CAMERA_PREFS, ONEIOS_APP_BUNDLE_ID,
 };
 use super::{check_bundle, optional, regular, upgrade, TREE_24C69_SHA, TREE_24C69_SIZE, TREE_SHA};
 use anyhow::{ensure, Context, Result};
@@ -38,6 +38,7 @@ const CAM: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCa
 const CAM_ORIG: &str =
     "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist.idroid-original";
 const REGISTRY: &str = "System/Library/Caches/idroid/registry.bin";
+const SMS_RECORD_STORE: &str = oneios_fwprep::data::NATIVE_CELLULAR_MIGRATION_PREFS;
 const ICON_STATES: [&str; 2] = [
     "private/var/mobile/Library/SpringBoard/IconState.plist",
     "private/var/mobile/Library/SpringBoard/DesiredIconState.plist",
@@ -88,7 +89,8 @@ pub(super) struct Payload {
     camera_zoom: bool,
     camera_standby: bool,
     camera_fhd25_alias: bool,
-    native_cellular_dual_sim_patch: Option<bool>,
+    cellular_host: CellularHost,
+    pub(super) native_cellular: bool,
     jailbreak: bool,
     nativemetal: bool,
     synthesized_sums: bool,
@@ -236,6 +238,13 @@ pub fn write_runtime_sha256(runtime_dir: &Path, sha_path: &Path) -> Result<Strin
     Ok(sums)
 }
 
+fn native_cellular_stamp(mut stamp: String, enabled: bool) -> String {
+    if enabled {
+        stamp.push_str(":native-cell");
+    }
+    stamp
+}
+
 fn verify_runtime_file(sums: &str, file: &str, path: &Path) -> Result<()> {
     let hash = oneios_common::sha256_file(path)?.1;
     let mut entries = sums.lines().filter_map(|line| {
@@ -295,19 +304,24 @@ impl Payload {
     /// Package checks before the target firmware has been extracted. Do not use this
     /// payload's stamp for an installed root; bind selection to the verified target below.
     pub(super) fn preflight(stage: &Path, config: &str, model: &str, build: &str) -> Result<Self> {
-        Self::load(stage, config, model, build, None)
+        Self::load_for_host(stage, config, model, build, None, current_cellular_host())
     }
 
     pub(super) fn for_root(stage: &Path, config: &str, model: &str, build: &str, root: &Path) -> Result<Self> {
-        Self::load(stage, config, model, build, Some(root))
+        Self::load_for_host(stage, config, model, build, Some(root), current_cellular_host())
     }
 
-    fn load(stage: &Path, config: &str, model: &str, os_build: &str, root: Option<&Path>) -> Result<Self> {
+    fn load_for_host(
+        stage: &Path,
+        config: &str,
+        model: &str,
+        os_build: &str,
+        root: Option<&Path>,
+        cellular_host: CellularHost,
+    ) -> Result<Self> {
         let runtime = stage.join("runtime");
         let bundle = check_bundle(stage)?;
-        let s26_ultra_host = super::super::current_s26_ultra_host_match();
-        let native_cellular = super::super::sync_native_cellular_for_host(config, s26_ultra_host)?;
-        let native_cellular_dual_sim_patch = s26_ultra_host.then_some(native_cellular);
+        let native_cellular = sync_native_cellular_for_host(config, cellular_host)?;
         let manifest = stage.join("runtime.sha256");
         let (sums, synthesized_sums) = if optional(&manifest)?.is_some() {
             regular(&manifest)?;
@@ -404,8 +418,13 @@ impl Payload {
                 _ => ":camera-ui=off",
             });
         }
+        stamp = native_cellular_stamp(stamp, native_cellular);
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
             stamp.push_str(":stock-grid");
+        }
+        if cellular_host == CellularHost::S25Ultra {
+            // Migrate old roots once and refresh when the effective setting changes.
+            stamp.push_str(if native_cellular { ":s25-cell-on" } else { ":s25-cell-off" });
         }
         if s26 && super::super::session_flag(config, "ikernel-camera-video-probe", false)? {
             stamp.push_str(CAMERA_VIDEO_PROBE_STAMP);
@@ -425,11 +444,21 @@ impl Payload {
             camera_zoom,
             camera_standby,
             camera_fhd25_alias,
-            native_cellular_dual_sim_patch,
+            cellular_host,
+            native_cellular,
             jailbreak,
             nativemetal,
             synthesized_sums,
         })
+    }
+
+    pub(super) fn sync_cellular_overrides(&self, root: &Path) -> Result<()> {
+        if self.cellular_host == CellularHost::S25Ultra {
+            parent_dirs(root, DISABLED)?;
+            launchd::sync_cellular_overrides(root, self.native_cellular)
+                .map_err(|e| anyhow::anyhow!("native cellular overrides: {e}"))?;
+        }
+        Ok(())
     }
 
     fn runtime_sums(&self, stage: &Path) -> Result<String> {
@@ -448,6 +477,10 @@ impl Payload {
             "runtime changed during iOS preparation. Try again"
         );
         Ok(sums)
+    }
+
+    pub(super) fn native_cellular_enabled(&self) -> bool {
+        self.native_cellular
     }
 
     fn has_companion(&self) -> bool {
@@ -557,6 +590,9 @@ impl Payload {
             if Path::new(rel).starts_with(pack::IKERNEL_APP)
                 || rel == pack::IKERNEL_CAMERA_ZOOM
                 || ((self.camera_standby || self.camera_fhd25_alias) && rel == CAMERA_PROVIDER)
+                || rel == pack::IKERNEL_VPN_AUTH
+                || rel == pack::IKERNEL_BOOT_GUARD
+                || rel == pack::IKERNEL_STATUS_BAR
                 || rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
             {
                 let Some(installed) = optional(&root.join(rel))? else { return Ok(InstalledGuest::Stale) };
@@ -617,10 +653,10 @@ impl Payload {
         if optional(&root.join(LEGACY_CELL_DATA))?.is_some() {
             return Ok(InstalledGuest::Stale);
         }
-        if let Some(enabled) = self.native_cellular_dual_sim_patch {
-            if !oneios_fwprep::cache::v54_native_cellular_dual_sim_patch_is_current(root, enabled)? {
-                return Ok(InstalledGuest::Stale);
-            }
+        if self.cellular_host == CellularHost::S26Ultra
+            && !oneios_fwprep::cache::v54_native_cellular_dual_sim_patch_is_current(root, self.native_cellular)?
+        {
+            return Ok(InstalledGuest::Stale);
         }
         Ok(state)
     }
@@ -670,9 +706,30 @@ impl Payload {
             }
         }
         ensure!(tmp.join(LAUNCHD).is_file(), "missing native launchd cache");
-        let native_cellular =
-            super::super::sync_native_cellular_for_host(config, super::super::current_s26_ultra_host_match())?;
-        launchd::restore_pruned_jobs(&tmp, native_cellular).map_err(|e| anyhow::anyhow!("{e}"))?;
+        launchd::restore_pruned_jobs(&tmp, self.native_cellular).map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.sync_cellular_overrides(&tmp)?;
+        if self.native_cellular {
+            let build = oneios_fwprep::install::root_build(root).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let sms = root.join(SMS_RECORD_STORE);
+            let existing = if optional(&sms)?.is_some() {
+                regular(&sms)?;
+                Some(fs::read(&sms)?)
+            } else {
+                None
+            };
+            if let Some(bytes) = oneios_fwprep::data::preference_default(
+                existing.as_deref(),
+                oneios_fwprep::data::NATIVE_CELLULAR_MIGRATION_KEY,
+                oneios_fwprep::plistx::s(&build),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            {
+                let target = tmp.join(SMS_RECORD_STORE);
+                fs::create_dir_all(target.parent().unwrap())?;
+                fs::write(target, bytes)?;
+                updates.push((SMS_RECORD_STORE, 0o600));
+            }
+        }
         launchd::ensure_own_jobs(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
         let uicache = root.join(format!("private{UICACHE}"));
         let uicache_enabled = self.jailbreak
@@ -736,10 +793,10 @@ impl Payload {
         let removals: &[&str] =
             if self.camera_zoom { &[LEGACY_CELL_DATA] } else { &[LEGACY_CELL_DATA, pack::IKERNEL_CAMERA_ZOOM] };
         publish(cleanup, root, &updates, removals)?;
-        if let Some(enabled) = self.native_cellular_dual_sim_patch {
-            let supported = oneios_fwprep::cache::sync_v54_native_cellular_dual_sim_patch(root, enabled)
+        if self.cellular_host == CellularHost::S26Ultra {
+            let supported = oneios_fwprep::cache::sync_v54_native_cellular_dual_sim_patch(root, self.native_cellular)
                 .map_err(|e| anyhow::anyhow!("native dual-SIM capability: {e}"))?;
-            if enabled && !supported {
+            if self.native_cellular && !supported {
                 eprintln!("iKernel: native cellular dual-SIM adaptation unsupported; continuing without cache patch");
             }
         }
@@ -1117,7 +1174,8 @@ fn publish_files(
         let old = if optional(&dst)?.is_some() {
             regular(&dst)?;
             let bytes = fs::read(&src)?;
-            let preserve_mobile = matches!(rel, CAMERA_PREFS | AIRPLAY_PREFS) || ICON_STATES.contains(&rel);
+            let preserve_mobile =
+                matches!(rel, CAMERA_PREFS | AIRPLAY_PREFS | SMS_RECORD_STORE) || ICON_STATES.contains(&rel);
             if fs::read(&dst)? == bytes && (preserve_mobile || fs::metadata(&dst)?.permissions().mode() & 0o777 == mode)
             {
                 continue;
@@ -1175,6 +1233,32 @@ fn remove_files(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_cellular_stamp_refreshes_existing_root_on_both_toggles() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        let disabled = native_cellular_stamp("runtime".into(), false);
+        let enabled = native_cellular_stamp("runtime".into(), true);
+        let payload = |stamp: String, native_cellular| Payload {
+            files: Vec::new(),
+            stamp,
+            camera_zoom: false,
+            camera_standby: false,
+            camera_fhd25_alias: false,
+            cellular_host: CellularHost::Other,
+            native_cellular,
+            jailbreak: false,
+            nativemetal: false,
+            synthesized_sums: false,
+        };
+        member(&root, STAMP, disabled.as_bytes());
+        assert!(!payload(enabled.clone(), true).current(&root).unwrap());
+        fs::write(root.join(STAMP), &enabled).unwrap();
+        assert!(payload(enabled, true).current(&root).unwrap());
+        assert!(!payload(disabled, false).current(&root).unwrap());
+    }
+
     use super::*;
     use std::os::unix::fs::symlink;
 
@@ -1313,6 +1397,46 @@ mod tests {
         let extended = inventory.replacen('\n', &format!("{caps}\n"), 1);
         assert!(merge_video_probe_record(&extended, &format!("{probe}{caps}"), "wide").is_ok());
         assert!(merge_video_probe_record(&extended, probe, "wide").is_err());
+    }
+
+    fn check_restored_helper(name: &str, model: &str) {
+        for build in ["24B156", "24C69"] {
+            let (stage, _guard) = super::super::tests::fixture();
+            let guest = legacy_kit(&stage);
+            let legacy = Payload::preflight(&stage, "", model, build).unwrap();
+            member(&guest, name, b"current");
+            let payload = Payload::preflight(&stage, "", model, build).unwrap();
+            let root = stage.join("restored");
+            fs::create_dir(&root).unwrap();
+            member(&root, STAMP, payload.stamp.as_bytes());
+            member(&root, NATIVEMETAL_PUBLISH, b"1\n");
+            for (src, rel, mode) in &legacy.files {
+                member(&root, rel, &fs::read(src).unwrap());
+                fs::set_permissions(root.join(rel), Permissions::from_mode(*mode)).unwrap();
+            }
+            assert!(legacy.current(&root).unwrap());
+            assert!(!payload.current(&root).unwrap());
+            member(&root, name, b"oldcode");
+            let helper = root.join(name);
+            fs::set_permissions(&helper, Permissions::from_mode(0o755)).unwrap();
+            assert!(!payload.current(&root).unwrap());
+            fs::write(&helper, b"current").unwrap();
+            fs::set_permissions(&helper, Permissions::from_mode(0o644)).unwrap();
+            assert!(!payload.current(&root).unwrap());
+            fs::set_permissions(&helper, Permissions::from_mode(0o755)).unwrap();
+            assert!(payload.current(&root).unwrap());
+        }
+    }
+
+    #[test]
+    fn restored_root_with_current_stamp_still_needs_the_matching_vpn_helper() {
+        check_restored_helper(pack::IKERNEL_VPN_AUTH, "SM-S928B");
+    }
+
+    #[test]
+    fn restored_root_with_current_stamp_still_needs_the_matching_boot_guard() {
+        check_restored_helper(pack::IKERNEL_BOOT_GUARD, "SM-S731B");
+        check_restored_helper(pack::IKERNEL_STATUS_BAR, "SM-A550");
     }
 
     #[test]
@@ -1848,6 +1972,32 @@ mod tests {
     }
 
     #[test]
+    fn s25_cellular_refresh_migrates_disabled_data_and_tracks_effective_setting() {
+        use oneios_fwprep::plistx::{b, dict, marshal_binary, unmarshal};
+        let (stage, _guard) = super::super::tests::fixture();
+        legacy_kit(&stage);
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        let load = |conf, host| Payload::load_for_host(&stage, conf, "SM-S938B", "24C69", None, host).unwrap();
+        let other = load("", CellularHost::Other);
+        let default = load("", CellularHost::S25Ultra);
+        let off = load("native-cellular=0", CellularHost::S25Ultra);
+        assert!(default.native_cellular && !off.native_cellular && !other.native_cellular);
+        assert_eq!(default.stamp, load("native-cellular=1", CellularHost::S25Ultra).stamp);
+        assert_ne!(other.stamp, default.stamp);
+        assert_ne!(default.stamp, off.stamp);
+        let saved = dict([("com.apple.CommCenter", b(true)), ("com.example.unrelated", b(true))]);
+        member(&root, DISABLED, &marshal_binary(&saved).unwrap());
+        let flags = || unmarshal(&fs::read(root.join(DISABLED)).unwrap()).unwrap();
+        other.sync_cellular_overrides(&root).unwrap();
+        assert_eq!(flags(), saved);
+        default.sync_cellular_overrides(&root).unwrap();
+        assert_eq!(flags(), dict([("com.example.unrelated", b(true))]));
+        off.sync_cellular_overrides(&root).unwrap();
+        assert_eq!(flags().as_dictionary().unwrap()["com.apple.CommCenter"], b(true));
+    }
+
+    #[test]
     fn existing_guest_migration_removes_only_obsolete_cell_data_helper() {
         let (stage, _guard) = super::super::tests::fixture();
         let work = setup_work(&stage);
@@ -1861,7 +2011,8 @@ mod tests {
             camera_zoom: false,
             camera_standby: false,
             camera_fhd25_alias: false,
-            native_cellular_dual_sim_patch: None,
+            cellular_host: CellularHost::Other,
+            native_cellular: false,
             jailbreak: false,
             nativemetal: false,
             synthesized_sums: false,
@@ -1924,7 +2075,8 @@ mod tests {
             camera_zoom: false,
             camera_standby: false,
             camera_fhd25_alias: false,
-            native_cellular_dual_sim_patch: None,
+            cellular_host: CellularHost::Other,
+            native_cellular: false,
             jailbreak: false,
             nativemetal: false,
             synthesized_sums: false,

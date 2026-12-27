@@ -86,6 +86,12 @@ On iKernel, the event stream feeding mDNSResponder stays nonblocking so a draine
 Wi-Fi event cannot hold its resolver lock. The [guest browse command](../../docs/port-handoff/airplay-browse.md)
 checks both multicast groups and the live guest DNS-SD socket.
 
+## Native Bluetooth rings
+
+The iKernel HCI and user-pipe transmit paths advance their Skywalk cursors
+through every successful packet on a partial error. A retry begins at the
+failed slot, preserving packet order across the existing Bluetooth link.
+
 ## Native cellular
 
 On native iKernel, `baseband/backend/serving.rs` borrows a private NAS client
@@ -110,6 +116,8 @@ See [the input protocol and short recording tests](../../drivers/audio/README.md
 The Bluetooth bridge clears its connection and LE state on successful HCI Reset completion.
 The native iKernel H4 shim also clears the guest's local erroneous-data reporting setting
 on that completion. See [controller startup and readback](../../docs/hardware.md#native-bluetooth-startup-and-settings-on-sm-s918u1).
+On controllers missing both host flow commands, iKernel also handles [buffer sizing and flow
+control negotiation](../../docs/hardware.md#native-bluetooth-startup-without-host-flow-control) locally until reset.
 The hosted Wonder bridge reserves queue space for an AWDL disable command during saturation,
 while bridge shutdown takes priority over queued commands.
 Native iKernel reuses `wifi::awdl::AwdlSession` directly in xnuhost, with a session-owned
@@ -300,14 +308,11 @@ the path before). Beside One UI (system_server runs: `bridgectl audio`) it is no
 system_server runs`): there the volume is AudioService's.
 
 Native iKernel playback starts on the first complete IDAU frame. For 48 kHz interleaved stereo S16,
-`AU_START_PASSTHROUGH` in `AU_START.reserved` tells the helper to copy the volume-adjusted PCM to AAudio
-unchanged, including quiet samples and partial chunks. Without a verified handoff, native playback keeps Android's
-speaker level, including mute, across opens and route changes. Hosted virtio-snd keeps its clock correction, fades
-and 500 ms ring.
-
-[iKernel takeover](../../docs/hardware.md#ikernel-takeover-speaker-handoff): AU_NATIVE_LEVEL_PCM carries
-unscaled stereo with IDVL f32 bits in value. Only the receive loop can take or release the temporary MEDIA index;
-the detached diagnostics worker never writes. Test with `cargo test -p onebridges --lib speaker_handoff`.
+`AU_START_PASSTHROUGH` in `AU_START.reserved` preserves the volume-adjusted PCM, including quiet samples
+and partial chunks. [iKernel takeover](../../docs/hardware.md#ikernel-takeover-speaker-handoff) uses the
+same temporary live speaker index and restore rules as hosted output. `AU_NATIVE_LEVEL_PCM` carries
+unscaled stereo and the IDVL gain as f32 bits in `value`. The helper applies that gain once.
+Hosted virtio-snd keeps its clock correction, fades and 500 ms ring.
 
 Native playback targets 32 ms by default (`ONEIOS_AUDIO_TARGET_MS` overrides it). Its initial ring holds
 72,000 stereo frames (1.5 seconds) for bursts. The writer supplies silence while priming and to cover
@@ -323,10 +328,12 @@ that refuses pause continues playing. `ONEIOS_AUDIO_NATIVE_IDLE=0` keeps the old
 output. Hosted STOP linger is independent. Run `cargo test --locked -p onebridges --lib -- audio::idle:: native_idle`
 in `runtime/` to exercise the policy and both output paths.
 
-The native writer starts without waiting for Android's read-only volume report. The helper
-allows only one outstanding report across stream reopens. A new guest START keeps any
-pending reconnect or mixer fallback until the writer has been joined. See the
-[Boot 46 playback measurements and recovery tests](../../docs/port-handoff/boot46-pcm.md).
+On [MMAP fallback](../../docs/hardware.md#recovering-a-disconnected-native-speaker) the writer
+bounds unread accepted frames by the endpoint capacity, even when the read counter is stale.
+Retryable open failures keep the requested stream and use the same backoff whether they
+arrive before or after the initial wait. If the speaker socket breaks, `NativeSpeaker`
+starts a new helper on PCM demand and resends START and the rejected packet once.
+Backpressure alone never replaces a helper. Returning to One UI closes the speaker slot.
 
 From `runtime/`, run
 `cargo test --locked -p onebridges --lib native_passthrough` for fake MMAP and mixer reads,

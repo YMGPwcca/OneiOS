@@ -406,8 +406,16 @@ const GUNYAH_HOST_INPUTS: &[&str] = &[
     "tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs",
 ];
 
-pub(super) fn warm_gunyah_host_key(ctx: &super::Context) -> Option<String> {
-    let key = plugin_key(ctx, GUNYAH_HOST_INPUTS);
+fn gunyah_host_key(ctx: &super::Context, no_docker: bool) -> String {
+    let mut inputs = GUNYAH_HOST_INPUTS.to_vec();
+    if no_docker {
+        inputs.push("native-ddk");
+    }
+    plugin_key(ctx, &inputs)
+}
+
+pub(super) fn warm_gunyah_host_key(ctx: &super::Context, no_docker: bool) -> Option<String> {
+    let key = gunyah_host_key(ctx, no_docker);
     ctx.root.join("out/release-cache/gunyah-host").join(&key).is_dir().then_some(key)
 }
 
@@ -415,9 +423,10 @@ pub(super) fn prepare_gunyah(lane: &mut Lane, args: &Args) -> Result<(), String>
     let gunyah = lane.ctx.root.join("out/gunyah");
     if args.gunyah_host_dir.is_none() {
         let dir = lane.ctx.out.join("gunyah-host");
-        let key = lane.ctx.gunyah_host_cache_key.clone().unwrap_or_else(|| plugin_key(&lane.ctx, GUNYAH_HOST_INPUTS));
+        let key = lane.ctx.gunyah_host_cache_key.clone().unwrap_or_else(|| gunyah_host_key(&lane.ctx, args.no_docker));
         cached_with_key(lane, "gunyah-host", &key, &dir, |l| {
-            l.run(l.tool(&["build", "gunyah", "host"]).env("ONEIOS_GUNYAH_OUT", &gunyah))?;
+            let builder = crate::build_gunyah::ModuleBuilder::select(args.no_docker);
+            l.run(l.tool(&["build", "gunyah", "host"]).args(builder.flag()).env("ONEIOS_GUNYAH_OUT", &gunyah))?;
             copy_tree(l, &gunyah.join("host"), &dir)
         })?;
     }
@@ -435,10 +444,29 @@ fn await_gunyah(ready: std::sync::mpsc::Receiver<Result<(), String>>) -> Result<
         .map_err(|error| format!("{}: {error}", super::GUNYAH_BLOCKED))
 }
 
+pub(super) fn prepare_compat(lane: &mut Lane) -> Result<PathBuf, String> {
+    let compat = lane.ctx.out.join("compat");
+    let mut compat_inputs = vec![
+        "compat",
+        "tools/sapd/compat",
+        "tools/sapd/fairplay_serve.c",
+        "tools/oneios-tool/crates/oneios-tool/src/build_sapd.rs",
+        "userland/anisette",
+        "tools/oneios-tool/crates/oneios-tool/src/build_anisette.rs",
+    ];
+    compat_inputs.extend_from_slice(GUEST_TOOLS);
+    cached(lane, "compat", &compat_inputs, &compat, |l| {
+        l.run(l.tool(&["build", "guest", "compat", "--out"]).arg(&compat))?;
+        l.run(l.tool(&["build", "guest", "anisette", "--out"]).arg(compat.join("oneios-anisetted")))
+    })?;
+    Ok(compat)
+}
+
 pub(super) fn run(
     lane: &mut Lane,
     args: &Args,
     gunyah_ready: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    shared_compat: Option<PathBuf>,
 ) -> Result<(), String> {
     let root = lane.ctx.root.clone();
     let out = lane.ctx.out.clone();
@@ -466,7 +494,8 @@ pub(super) fn run(
             more_metal = args.metal_more_dir.iter().map(|p| absolute(&root, p)).collect::<Result<_, _>>()?;
         } else {
             let guest = out.join("guest");
-            let compat = guest.join("compat");
+            let mut compat = shared_compat.unwrap_or_else(|| guest.join("compat"));
+            let has_shared_compat = compat.join("oneios-anisetted").is_file();
             let metal_kind = default_metal_kind(args.metal_rt, args.metal_legacy);
             let dir_flavor = match metal_kind {
                 "624bab3" => "default",
@@ -512,19 +541,9 @@ pub(super) fn run(
                     cached(lane, "camera", &camera_inputs, &guest.join("camera"), |l| {
                         l.run(l.tool(&["build", "guest", "camera", "--build", target, "--out"]).arg(&guest))
                     })?;
-                    let mut compat_inputs = vec![
-                        "compat",
-                        "tools/sapd/compat",
-                        "tools/sapd/fairplay_serve.c",
-                        "tools/oneios-tool/crates/oneios-tool/src/build_sapd.rs",
-                        "userland/anisette",
-                        "tools/oneios-tool/crates/oneios-tool/src/build_anisette.rs",
-                    ];
-                    compat_inputs.extend_from_slice(GUEST_TOOLS);
-                    cached(lane, "compat", &compat_inputs, &compat, |l| {
-                        l.run(l.tool(&["build", "guest", "compat", "--out"]).arg(&compat))?;
-                        l.run(l.tool(&["build", "guest", "anisette", "--out"]).arg(compat.join("oneios-anisetted")))
-                    })?;
+                    if !has_shared_compat {
+                        compat = prepare_compat(lane)?;
+                    }
                 } else {
                     clear(&dir.join("camera"))?;
                     copy_tree(lane, &guest.join("camera"), &dir.join("camera"))?;

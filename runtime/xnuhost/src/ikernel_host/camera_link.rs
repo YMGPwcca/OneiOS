@@ -193,6 +193,13 @@ impl ControlStreamParser {
         } else if matches!(cmd, GuestCommand::SetFps(120)) {
             return Err(());
         } else {
+            // Collapse only adjacent zoom steps. Native starts, shutters and controls
+            // are barriers and must retain their relative order in this read batch.
+            if matches!(cmd, GuestCommand::Control(CameraControl::ZoomRatio(_)))
+                && matches!(out.last(), Some(GuestCommand::Control(CameraControl::ZoomRatio(_))))
+            {
+                out.pop();
+            }
             out.push(cmd);
         }
         Ok(())
@@ -839,11 +846,9 @@ fn stream_zoom_scale(native_zoom: bool, requested: u32, actual: u32, cameras: &[
 
 fn routed_control(ctrl: CameraControl, ratio: f32) -> CameraControl {
     let CameraControl::ZoomRatio(z) = ctrl else { return ctrl };
-    if ratio != 1.0 {
-        // Logical cameras may support ratios under unity. The backend applies its own limits.
-        return CameraControl::ZoomRatio((z * ratio).clamp(0.5, 100.0));
-    }
-    ctrl
+    // Match ControlState's range before deduplicating, including on the
+    // native wide lens. The backend additionally applies its own limits.
+    CameraControl::ZoomRatio((z * ratio).clamp(0.5, 100.0))
 }
 
 /// Selects the target still capture dimensions `(width, height)` for `role`, targeting the full high-resolution
@@ -1807,7 +1812,7 @@ fn restart_before_header(
     requested_size: (u32, u32),
     requested_fps: RateRequest,
     cameras: &[OcCamera],
-    active_controls: &ControlState,
+    active_controls: &mut ControlState,
     rotation: u32,
     start_ack_ms: i32,
     state: PendingStreamStart<'_>,
@@ -1832,10 +1837,13 @@ fn restart_before_header(
         start_ack_ms,
     )?;
     *state.header_mode = Some(mode);
-    replay_controls_for_role(camera, active_controls, rotation);
-    if let Some(zoom) = active_controls.zoom_ratio {
-        let _ = camera.set_control(CameraControl::ZoomRatio(zoom));
+    // Start clears the HAL crop. Restore this lens's already calibrated ratio
+    // before metering and the one-shot AF trigger use the new field of view.
+    // Only cache it again if the nonblocking control write succeeded.
+    if let Some(zoom) = active_controls.zoom_ratio.take() {
+        forward_control(camera, active_controls, CameraControl::ZoomRatio(zoom), rotation);
     }
+    replay_controls_for_role(camera, active_controls, rotation);
     Ok(())
 }
 
@@ -2156,7 +2164,7 @@ fn stream_peer(
                 (req_w, req_h),
                 requested_fps,
                 &session.cameras,
-                &active_controls,
+                &mut active_controls,
                 active_rotation,
                 timeouts.start_ack_ms,
                 PendingStreamStart {
@@ -2327,7 +2335,7 @@ fn stream_peer(
                                 size,
                                 requested_fps,
                                 &session.cameras,
-                                &active_controls,
+                                &mut active_controls,
                                 active_rotation,
                                 timeouts.start_ack_ms,
                                 PendingStreamStart {
@@ -2416,7 +2424,7 @@ fn stream_peer(
                                 (req_w, req_h),
                                 requested_fps,
                                 &session.cameras,
-                                &active_controls,
+                                &mut active_controls,
                                 active_rotation,
                                 timeouts.start_ack_ms,
                                 PendingStreamStart {
@@ -2463,7 +2471,7 @@ fn stream_peer(
                                 (req_w, req_h),
                                 requested_fps,
                                 &session.cameras,
-                                &active_controls,
+                                &mut active_controls,
                                 active_rotation,
                                 timeouts.start_ack_ms,
                                 PendingStreamStart {
@@ -4520,6 +4528,36 @@ mod tests {
     }
 
     #[test]
+    fn pending_zoom_ramps_keep_the_last_ratio_on_each_side_of_a_shutter_or_lens_change() {
+        use CameraControl::ZoomRatio;
+        let mut wire = Vec::new();
+        push_ext(&mut wire, OP_ZOOM, &1250u32.to_le_bytes());
+        push_ext(&mut wire, OP_ZOOM, &1500u32.to_le_bytes());
+        wire.push(CMD_STILL);
+        push_ext(&mut wire, OP_ZOOM, &2000u32.to_le_bytes());
+        push_ext(&mut wire, OP_SELECT_ROLE, &[OC_ROLE_TELE3 as u8]);
+        push_ext(&mut wire, OP_ZOOM, &1100u32.to_le_bytes());
+        push_ext(&mut wire, OP_ZOOM, &1200u32.to_le_bytes());
+        let mut parser = ControlStreamParser::default();
+        let mut commands = Vec::new();
+        for bytes in wire.chunks(5) {
+            parser.feed(bytes, &mut commands).unwrap();
+        }
+        assert_eq!(
+            commands,
+            [
+                GuestCommand::Control(ZoomRatio(1.5)),
+                GuestCommand::Still,
+                GuestCommand::Control(ZoomRatio(2.0)),
+                GuestCommand::SelectRole(OC_ROLE_TELE3),
+                GuestCommand::Control(ZoomRatio(1.2)),
+            ]
+        );
+        assert_eq!(routed_control(ZoomRatio(120.0), 1.0), ZoomRatio(100.0));
+        assert_eq!(routed_control(ZoomRatio(0.1), 1.0), ZoomRatio(0.5));
+    }
+
+    #[test]
     fn rapid_lens_bursts_keep_shutter_and_other_control_boundaries() {
         use CameraControl::ZoomRatio;
         let cam = |role| OcCamera { role, facing: OC_FACING_BACK as u32, ..Default::default() };
@@ -5082,6 +5120,8 @@ mod tests {
         let joins = Arc::new(std::sync::Mutex::new(Vec::new()));
         let frame_gate = Arc::new(AtomicBool::new(false));
         let (spawns_f, live_f, joins_f, gate_f) = (spawns.clone(), live.clone(), joins.clone(), frame_gate.clone());
+        let controls = ControlLog::default();
+        let controls_f = controls.clone();
 
         let mut server = CameraServer::start_with_factory(
             sock_path.clone(),
@@ -5092,7 +5132,7 @@ mod tests {
                     spawns_f.clone(),
                     live_f.clone(),
                     joins_f.clone(),
-                    None,
+                    Some(controls_f.clone()),
                     None,
                     Some(gate_f.clone()),
                 )
@@ -5104,7 +5144,11 @@ mod tests {
         assert!(!camera.list(8, Duration::from_secs(2)).is_empty());
 
         let mut client = connect_unix_client(&sock_path);
-        client.write_all(&[MODE_BACK]).unwrap();
+        let mut initial = vec![MODE_BACK];
+        push_ext(&mut initial, OP_ZOOM, &1625u32.to_le_bytes());
+        push_ext(&mut initial, OP_AF_MODE, &[1]);
+        push_ext(&mut initial, OP_AF_TRIGGER, &[1]);
+        client.write_all(&initial).unwrap();
 
         let initial_deadline = Instant::now() + Duration::from_secs(3);
         while camera.active_mode() != (1920, 1080, 30) {
@@ -5125,6 +5169,8 @@ mod tests {
 
         let mut fps_option = Vec::new();
         push_ext(&mut fps_option, OP_SET_FPS, &60u32.to_le_bytes());
+        // Camera can echo the previous value after rebuilding the graph.
+        push_ext(&mut fps_option, OP_ZOOM, &1625u32.to_le_bytes());
         client.write_all(&fps_option).unwrap();
 
         let requested_deadline = Instant::now() + Duration::from_secs(3);
@@ -5150,6 +5196,12 @@ mod tests {
             thread.join().unwrap();
         }
         assert_eq!(live.load(Ordering::Acquire), 0);
+        let per_start = [
+            (OC_ROLE_WIDE, CameraControl::ZoomRatio(1.625)),
+            (OC_ROLE_WIDE, CameraControl::AfMode(1)),
+            (OC_ROLE_WIDE, CameraControl::AfTrigger(1)),
+        ];
+        assert_eq!(*controls.lock().unwrap(), per_start.repeat(3));
     }
 
     #[test]

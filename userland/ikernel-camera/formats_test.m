@@ -394,6 +394,7 @@ static void test_movie_snapshot_geometry(void) {
     NSDictionary *ports=s.supportedFormats[(NSUInteger)i][@"SupportedOutputs"];
     NSDictionary *cfg=s.properties[@"VideoOutputConfigurations"];
     for (NSString *k in @[@"StillImage", @"StillImageIntermediateTap"]) {
+      assert(([ports[k][@"SupportedPixelFormats"] isEqual:@[@0x34323076, @0x34323066]]));
       assert([ports[k][@"NativeWidth"] intValue] == (dedicated ? s.videoWidth : s.width));
       assert([ports[k][@"NativeHeight"] intValue] == (dedicated ? s.videoHeight : s.height));
       if (dedicated || [k isEqual:@"StillImage"]) {

@@ -1,4 +1,4 @@
-# What the OneOS fork expects (session ABI 1)
+# What the OneiOS Android manager expects (session ABI 1)
 
 Owner: oneos. The fork is `akshaynexus/OneOS`, branch `oneios` (`/home/akshay/Documents/GitHub/OneOS`), and the
 submodule `app/` of this repository (`.gitmodules`: `branch = oneios`; CI builds the head of that branch, not the
@@ -13,11 +13,18 @@ Anything below that the booter, release-kernel or image-build cannot meet: chang
 
 ## 1. Runtime package (release-kernel packs it, booter's xnuhost is in it)
 
+- Starting in v0.1.121, the full manager is `com.akshaynexus.oneios` and its launcher is
+  `com.akshaynexus.oneios/com.fahadali.oneos.ui.MainActivity`. The probe has the suffix `.probe`.
+  Android guest packages are independent. Install the first full APK alongside the previous
+  `com.fahadali.oneos`. The new manager can import supported preferences from a matching signer in
+  the same Android user. Both managers use the same root-owned iOS stage. Stop iOS and close the
+  other manager before migrating or changing files.
+
 - Release asset of `akshaynexus/OneiOS`: `oneios-runtime-<version>-arm64.tar.zst`, and next to it
   `oneios-runtime-<version>-arm64.tar.zst.sha256` holding one `sha256sum` line (`<64 hex>  <file name>`).
   `<version>` is `[0-9A-Za-z][0-9A-Za-z._-]*`. The app takes the latest release, or a pinned tag.
   The app can also import the same `.tar.zst` from a file ("I have the file"), for builds before a release.
-- The same release also carries the fork's APK, `OneOS-oneios-<versionName>-debug.apk` and its `.sha256`, built from
+- The same release also carries the fork's APK, `OneiOS-<versionName>-debug.apk` and its `.sha256`, built from
   the head of `oneios` by the same run (from 2026-11-15; `docs/releases.md`). Their names match no runtime pattern,
   so the app's runtime download ignores them. A release built "apk only" has no runtime and is never marked latest:
   the latest release always has the runtime asset. The notes name the fork commit and the APK's versionName and
@@ -367,6 +374,23 @@ staged runtime changes. The existing OneOS root script installs the runtime's
 switch script and reads the same preflight progress messages. The protocol
 is unchanged. See [first switch](../docs/building.md#first-ikernel-switch-on-iphone182-24b156).
 
+The exact line `ONEIOS_IKERNEL_WITHOUT_IMAGE=1` in the staged `oneios_switch.sh`
+advertises support for starting iOS from the installed iKernel root alone. The
+app must also verify the installation before offering hosted image removal.
+Retain `ikernel-root/`, `disks/`, `config/` and `data/` including `ikernel-scratch/`.
+Preserve any settings still in the image before removing it. A remaining
+`image/`, `image.conf`, `image.ids` or `image.sha256`, including a dangling link,
+keeps the iOS switch on the hosted image checks.
+
+With all four absent, both quick and full preflight require the standard,
+root-owned iOS installation, its APFS disk, matching runtime tools and GPU host.
+The switch requires `phone ikernel update-v54 --local STAGE --check` to confirm
+`24B156` or `24C69`, then checks the loader with
+`phone ikernel prepare-v54 --local STAGE --check`. It reports `format ikernel-ios`
+with the installed version. A real switch may refresh storage or guest files
+before repeating preflight. First installation still requires a complete image.
+Host-tested with both builds. Phone takeover and return remain unverified.
+
 - **Automatic takeover mode:** `engine=ikernel` automatically drives the panel via DRM takeover at its native mode
   (`display=drm` is forced unless given; `display=shm` is refused), without SurfaceFlinger or the hosted display helper.
   The switch's session ABI (`--session-abi 1`, `--runtime`, `--image`, `--data`, `--session`, mount namespace, cgroup,
@@ -630,6 +654,13 @@ and prints `Automatic profile: iKernel with hardware Metal required` when the ta
 OneOS requires that exact line as well as successful preflight. The detached switch checks again,
 records `control/base/require-metal` and passes the requirement to the inner xnuhost.
 
+For a known unsupported device or a confirmed GPU capability failure, the switch emits
+`PREFLIGHT REFUSED: ONEIOS_GPU_UNSUPPORTED: <reason>`. Root passes the first 400 characters of
+the reason including the marker to OneOS in `@@RESULT ready 0` or the switch refusal. Keep the marker
+first so truncation cannot turn this into a generic setup failure. OneOS can show **GPU not supported**
+and keep the logs local. A timeout, a missing helper or an unexplained driver failure keeps the regular
+error and reporting path. This uses session ABI 1.
+
 The GPU host must confirm a hardware Metal device before iKernel can start. A missing helper,
 old library, software renderer or missing scanout fails setup. The normal return and battery
 guards remain active. For the log messages, see [automatic profile graphics](../docs/gpu.md#automatic-profile-graphics).
@@ -824,7 +855,7 @@ the phone": why there and not in the APK). The fork runs it for one flow at a ti
 ### Native iOS 27.3 update
 
 OneOS reads the installed iKernel build separately from the hosted image.
-The hosted manifest stays on 24B156 after a native upgrade. For a stopped,
+If retained, the hosted manifest stays on 24B156 after a native upgrade. For a stopped,
 standard V54 installation, `status` runs the verified runtime tool's
 `phone ikernel update-v54 --local STAGE --check`. The optional
 `@@RESULT native` record carries one of these values.
