@@ -27,6 +27,7 @@ const CAMERA_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v1";
 // Old v7 suffix only: never written by this runtime.
 const CAMERA_FHD25_ALIAS_STAMP: &str = ":camera-fhd25-alias=v1";
 const ZOOM_V27_MARKER: &[u8] = b"oneios-camera-ui-v27-v1";
+const UHD60_VETO_MARKER: &[u8] = b"oneios-camera-uhd60-v1";
 const MOVIE_PICKER_MARKER: &[u8] = b"oneios-camera-pal-picker-v1";
 const SYSTEM_VERSION: &str = "System/Library/CoreServices/SystemVersion.plist";
 const CAMERA_PENDING: &str = ":camera-pending";
@@ -282,6 +283,7 @@ enum StagedCameraUi {
     Legacy,
     V27,
     V27MoviePicker,
+    V27EvidencePicker,
 }
 
 fn staged_camera_ui(runtime: &Path, sums: &str) -> Result<StagedCameraUi> {
@@ -297,7 +299,11 @@ fn staged_camera_ui(runtime: &Path, sums: &str) -> Result<StagedCameraUi> {
     verify_runtime_file(sums, &rel, &path).context("staged Camera UI integrity")?;
     Ok(if binary_has_marker(fs::File::open(&path)?, ZOOM_V27_MARKER)? {
         if binary_has_marker(fs::File::open(&path)?, MOVIE_PICKER_MARKER)? {
-            StagedCameraUi::V27MoviePicker
+            if binary_has_marker(fs::File::open(&path)?, UHD60_VETO_MARKER)? {
+                StagedCameraUi::V27EvidencePicker
+            } else {
+                StagedCameraUi::V27MoviePicker
+            }
         } else {
             StagedCameraUi::V27
         }
@@ -348,7 +354,7 @@ impl Payload {
         // Only the *old binary* is build-specific. A tagged 27.x-aware library
         // validates the guest CameraUI interface and profile before changing any UI.
         let camera_zoom = qualified
-            && (matches!(staged, StagedCameraUi::V27 | StagedCameraUi::V27MoviePicker)
+            && (matches!(staged, StagedCameraUi::V27 | StagedCameraUi::V27MoviePicker | StagedCameraUi::V27EvidencePicker)
                 || (staged == StagedCameraUi::Legacy && os_build == "24B156"));
         // A tool-only refresh may otherwise publish standby rows against an old
         // ISP. Verify both the staged matching provider and, on profile-only
@@ -403,6 +409,7 @@ impl Payload {
             // Includes the tool's selection policy, not just the package digest: a
             // previous tool could certify the same manifest after removing the dylib.
             stamp.push_str(match (qualified, staged, camera_zoom) {
+                (true, StagedCameraUi::V27EvidencePicker, true) => ":camera-ui=v27.3",
                 (true, StagedCameraUi::V27MoviePicker, true) => ":camera-ui=v27.2",
                 (true, StagedCameraUi::V27, true) => ":camera-ui=v27.1",
                 (true, StagedCameraUi::Legacy, true) => ":camera-ui=legacy",
@@ -1756,6 +1763,12 @@ mod tests {
         attest_zoom(&stage, &guest);
         system_version(&root, "iPhone OS", "27.3", "24C69");
         assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().stamp.contains(":camera-ui=v27.2"));
+        // Only a matching, hash-verified new dylib may claim the UHD60 rule.
+        binary.extend_from_slice(UHD60_VETO_MARKER);
+        member(&guest, shim, &binary);
+        assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).is_err());
+        attest_zoom(&stage, &guest);
+        assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().stamp.contains(":camera-ui=v27.3"));
         assert!(!Payload::for_root(&stage, "", "SM-S942B", "24C69", &root).unwrap().camera_zoom);
         for (platform, version) in [
             ("macOS", "27.3"),
@@ -1785,9 +1798,6 @@ mod tests {
         )
         .unwrap();
         member(&root, NATIVEMETAL_PUBLISH, b"1\n");
-        let previous = selected.stamp.replace(":camera-ui=v27.2", "");
-        member(&root, STAMP, previous.as_bytes());
-        assert!(!selected.current(&root).unwrap());
         member(&root, STAMP, selected.stamp.as_bytes());
         assert!(!selected.current(&root).unwrap(), "stamp without shim is stale");
         member(&root, shim, &binary);
@@ -1796,6 +1806,12 @@ mod tests {
         member(&root, CAMERA_PROVIDER, b"guest");
         fs::set_permissions(root.join(CAMERA_PROVIDER), Permissions::from_mode(0o755)).unwrap();
         assert!(selected.current(&root).unwrap());
+        // All installed files and the current profile match. An older adapter
+        // policy stamp alone must require the full verified shim installation.
+        let previous = selected.stamp.replace(":camera-ui=v27.3", ":camera-ui=v27.2");
+        member(&root, STAMP, previous.as_bytes());
+        assert!(selected.installed_guest(&root).unwrap() == InstalledGuest::Stale);
+        member(&root, STAMP, selected.stamp.as_bytes());
         // Same build, same runtime, same shim bytes: a tool-only upgrade must
         // still regenerate the prior profile, including its nested capabilities.
         for old in [":s26-zoom-v1=", ":s26-zoom-v2="] {

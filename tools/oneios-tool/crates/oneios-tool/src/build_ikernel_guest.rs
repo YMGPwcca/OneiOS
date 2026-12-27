@@ -4162,6 +4162,8 @@ pub(crate) fn plan_units(
                     extra_inputs: vec![
                         require_file(&dir.join("camera_zoom_mapping.h"))?,
                         require_file(&dir.join("pal_picker.inc"))?,
+                        require_file(&dir.join("movie_inventory.inc"))?,
+                        require_file(&dir.join("movie_uhd60.inc"))?,
                         require_file(&dir.join("zoom_factory_install.inc"))?,
                     ],
                     entitlements: None,
@@ -5672,6 +5674,8 @@ int main(void) {
             ("userland/camera-zoom/camera_zoom_mapping.c", ""),
             ("userland/camera-zoom/camera_zoom_mapping.h", ""),
             ("userland/camera-zoom/pal_picker.inc", ""),
+            ("userland/camera-zoom/movie_inventory.inc", ""),
+            ("userland/camera-zoom/movie_uhd60.inc", ""),
             ("userland/camera-zoom/zoom_factory_install.inc", ""),
             ("runtime/ikernel/tests/netbench.c", ""),
             ("runtime/ikernel/tests/clockcheck.c", ""),
@@ -5919,6 +5923,8 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
             [
                 dir.join("userland/camera-zoom/camera_zoom_mapping.h"),
                 dir.join("userland/camera-zoom/pal_picker.inc"),
+                dir.join("userland/camera-zoom/movie_inventory.inc"),
+                dir.join("userland/camera-zoom/movie_uhd60.inc"),
                 dir.join("userland/camera-zoom/zoom_factory_install.inc")
             ]
         );
@@ -6121,6 +6127,28 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         let status = Command::new(&exe).status().unwrap();
         let _ = fs::remove_file(exe);
         assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn camera_ui_uhd60_inventory_and_getters() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/camera-zoom");
+        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        for name in ["movie_inventory", "movie_uhd60"] {
+            let exe = std::env::temp_dir().join(format!("oneios-camera-{name}-{}", std::process::id()));
+            let output = Command::new(&cc)
+                .current_dir(&dir)
+                .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+                .arg(format!("test_{name}.c"))
+                .arg("-o")
+                .arg(&exe)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let status = Command::new(&exe).status().unwrap();
+            let _ = fs::remove_file(exe);
+            assert!(status.success());
+        }
     }
 
     #[cfg(unix)]

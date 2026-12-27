@@ -10,6 +10,7 @@
 #include <ptrauth.h>
 #endif
 #include <stdint.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -114,11 +115,48 @@ static double commonGroupLimit(NSDictionary *camera)
     return isfinite(limit) ? limit : 0;
 }
 
+// Small typed, read-only plist adapter, also exercised by the host inventory fixture.
+typedef id MovieValue;
+static id mvGet(id v, const char *k) {
+    return [v isKindOfClass:NSDictionary.class] ? v[[NSString stringWithUTF8String:k]] : nil;
+}
+static int mvMapCount(id v) {
+    return [v isKindOfClass:NSDictionary.class] && [v count] <= INT_MAX ? (int)[v count] : -1;
+}
+static int mvArrayCount(id v) {
+    return [v isKindOfClass:NSArray.class] && [v count] <= INT_MAX ? (int)[v count] : -1;
+}
+static id mvAt(id v, int i) { return v[(NSUInteger)i]; }
+static bool mvString(id v, const char *s) {
+    return [v isKindOfClass:NSString.class] && [v isEqualToString:[NSString stringWithUTF8String:s]];
+}
+static bool mvBool(id v, bool yes) { return v == (__bridge id)(yes ? kCFBooleanTrue : kCFBooleanFalse); }
+static bool mvInt(id v,int n) {
+    if (![v isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)v) != CFNumberGetTypeID()) return false;
+    CFNumberRef number = (__bridge CFNumberRef)v;
+    int64_t value = 0;
+    return !CFNumberIsFloatType(number) && CFNumberGetValue(number,kCFNumberSInt64Type,&value) && value == n;
+}
+static bool mvPositiveDimension(id v) {
+    if (![v isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)v) != CFNumberGetTypeID()) return false;
+    CFNumberRef number=(__bridge CFNumberRef)v; int64_t n=0;
+    return !CFNumberIsFloatType(number) && CFNumberGetValue(number,kCFNumberSInt64Type,&n) && n>0 && n<=65535;
+}
+#include "movie_inventory.inc"
+static bool mvHasAmbiguousUHD(id fmts) {
+    if (![fmts isKindOfClass:NSDictionary.class]) return true;
+    for (id k in fmts)
+        if (![k isKindOfClass:NSString.class] || mvAmbiguousRow(k,fmts[k])) return true;
+    return false;
+}
+static struct MovieSides profileMovieUHD60;
+
 static void readProfileZoomPoints(void)
 {
     id profile = activeCameraProfile();
     if (![profile isKindOfClass:NSDictionary.class]) return;
     // Require a real plist boolean, not zero, a string or a missing key.
+    profileMovieUHD60 = readMovieInventory(profile);
     profileDisablesMoviePAL = profile[@"iDroidMoviePALSupported"] == (__bridge id)kCFBooleanFalse;
     id devices = profile[@"AVCaptureDevices"];
     if (![devices isKindOfClass:NSArray.class]) return;
@@ -334,6 +372,30 @@ static void logMoviePALQuery(unsigned slot)
 
 #include "pal_picker.inc"
 
+// Apple's named constants, never a private CAMCaptureDevice number. Do not
+// load a framework just to resolve them. Objects live for the image lifetime.
+static NSString *uhdVirtualTypes[3];
+static bool hasUHDVirtualTypeConstants(void) {
+    static const char *const names[] = {"AVCaptureDeviceTypeBuiltInTripleCamera",
+        "AVCaptureDeviceTypeBuiltInDualCamera", "AVCaptureDeviceTypeBuiltInDualWideCamera"};
+    for (unsigned i=0;i<3;++i) {
+        NSString * __unsafe_unretained const *p = (NSString * __unsafe_unretained const *)dlsym(RTLD_DEFAULT,names[i]);
+        if (!p || ![*p isKindOfClass:NSString.class]) return false;
+        uhdVirtualTypes[i]=*p;
+    }
+    return true;
+}
+static bool isRearUHDVirtualType(id type) {
+    if (![type isKindOfClass:NSString.class]) return false;
+    for (unsigned i=0;i<3;++i) if ([type isEqualToString:uhdVirtualTypes[i]]) return true;
+    return false;
+}
+static void noteMovieUHDVeto(unsigned i) {
+    NSLog(@"oneios-camera-uhd60-v1: first veto query=%s", i==0?"back":i==1?"front":"rear-virtual");
+}
+#include "movie_uhd60.inc"
+
+
 static void installFalseBoolMethod(Class cls, SEL selector)
 {
     Method method = class_getInstanceMethod(cls, selector);
@@ -530,6 +592,8 @@ static void installCameraZoomFactory(void)
     if (uiProfile == ZoomUIUnknown && !profileDisablesMoviePAL) return;
     if (atomic_flag_test_and_set_explicit(&installLock, memory_order_acquire)) return;
 
+    unsigned movieVeto=installMovieUHDGetters(profileMovieUHD60);
+    if (movieVeto) NSLog(@"oneios-camera-ui: UHD60 capability veto installed mask=%u",movieVeto);
     if (installMoviePALGetters(profileDisablesMoviePAL))
         NSLog(@"oneios-camera-ui: native-only movie picker; PAL getters installed");
     if (uiProfile == ZoomUIUnknown) {

@@ -57,6 +57,31 @@ consult them.
 Check both opening the Video picker and reopening Camera with a previously
 selected PAL mode on the target firmware; host tests are not a UI test.
 
+**UHD60 eligibility (v27.3 camera UI dylib; not an iOS build pin).**
+A stock Photo→Video request for 4K60 can arrive on a profile that only
+publishes UHD24/30. Camera then logged that it had no preset or device
+format, retained the Photo format, and rebuilt a failing movie graph.
+The full native trace does not identify the internal failing graph edge.
+
+The adapter now vetoes a stock UHD60 capability query only on a fully
+recognized S26 Ultra side with no published UHD60 and a corroborated HD30
+mode. It checks all generated physical/virtual groups and route inventories
+independently for front and back. Partial, contradictory, newer or missing
+declarations leave stock behavior intact. The specific front/back getters
+stay independent; the per-device getter can additionally veto a recognized
+built-in *rear virtual* type using CameraUI's own type conversion and AVFoundation's
+named constants. Ambiguous Wide and external device types pass through. All
+selectors and implementation owners are checked before use; there is no
+private integer configuration, fixed address or persistent preference update.
+
+The marker `camera-ui=v27.3` means the verified binary contains this hook.
+A `oneios-camera-uhd60-v1: first veto` message means that getter was actually
+queried. Neither proves that CameraUI's saved-selection sanitizer consulted
+it, nor that the picker reopened in UHD30. Check a switch back to Video
+from Photo with a retained 4K60 choice: the *actual* selected format must be
+an advertised movie tuple and frames must resume. A default rate may be
+chosen by stock CameraUI, never by relabeling a 30 FPS capture as 60.
+
 On the wire, the legacy `SET_FPS` / fixed-AE bit (`2`) is **not** a
 recording-mode promise; Photo can use it and retain its dedicated still
 surface. Only an atomic named Video request (begin options `4`, end `6`)
