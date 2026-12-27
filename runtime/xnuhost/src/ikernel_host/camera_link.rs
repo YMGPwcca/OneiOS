@@ -4554,7 +4554,7 @@ mod tests {
         client.write_all(&req).unwrap();
         let mut header = [0; 16];
         client.read_exact(&mut header).unwrap();
-        let dims: Vec<u32> = header.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let dims: Vec<u32> = header.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
         assert!(dims[2] > dims[0], "must negotiate a dedicated still");
         let mut preview = vec![0; dims[0] as usize * dims[1] as usize * 3 / 2 + 8];
         let mut still = vec![0; dims[2] as usize * dims[3] as usize * 3 / 2 + 8];
@@ -4892,7 +4892,7 @@ mod tests {
         client.write_all(&req).unwrap();
         let mut hdr = [0; 16];
         client.read_exact(&mut hdr).unwrap();
-        let dims: Vec<u32> = hdr.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let dims: Vec<u32> = hdr.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
         assert_eq!(&dims[..2], &[1440, 1080]);
         assert!(
             dims[2] > dims[0] && dims[3] > dims[1],

@@ -2665,7 +2665,7 @@ mod tests {
 
     #[test]
     fn refused_uhd60_allows_uhd30_and_uhd24_over_ocdc() {
-        struct RateAware;
+        struct RateAware(Arc<Mutex<Vec<u32>>>);
         impl Backend for RateAware {
             fn name(&self) -> &'static str {
                 "rate-aware-fixture"
@@ -2681,27 +2681,33 @@ mod tests {
                 h: u32,
                 cfg: &EncoderConfig,
             ) -> Option<Box<dyn Session>> {
+                // No actual UHD encode in the fixture; each open must reach
+                // the backend with the original geometry and controls.
+                assert_eq!((codec, input, w, h), (MEDIA_PIXFMT_H264, MEDIA_PIXFMT_NV12, 3840, 2160));
+                assert_eq!(cfg.bitrate_bps, 60_000_000);
+                self.0.lock().unwrap().push(cfg.fps);
                 if cfg.fps == 60 {
                     return None;
                 }
-                // No actual UHD encode in the fixture; the call proves the
-                // backend gets asked, and sees the exact distinct request.
                 assert!([24, 30].contains(&cfg.fps));
-                assert_eq!((w, h), (3840, 2160));
                 StubBackend.open_with_config(codec, input, 64, 64, cfg)
             }
         }
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        // Serialise refusal logging with the end-to-end give-up fixture.
+        // It captures all link threads by design.
+        let _log = xh_core::log::Capture::start();
         let pool = Arc::new(Pool::create("oneios-codec-test-hfr", 1 << 20).unwrap());
         let server = CodecServer::start_with_backends(
             CodecConfig { socket: path("refused-uhd60"), codecs: 1, ..CodecConfig::default() },
             pool,
             Arc::new(ChangingFormat),
-            Some(Arc::new(RateAware)),
+            Some(Arc::new(RateAware(asked.clone()))),
             None,
         )
         .unwrap();
         let mut p = Peer::connect(&server.path);
-        p.hello_with_backend("rate-fixture");
+        p.hello_with_backend("changing-format-test");
         let req =
             EncOpenMsg { codec: 0, width: 3840, height: 2160, fps: 60, bitrate_bps: 60_000_000, ..Default::default() };
         assert_eq!(p.open_encode(req).1, ERR_ENCODER_FAILED);
@@ -2712,6 +2718,7 @@ mod tests {
             assert_eq!(err, 0);
             p.send(MSG_ENC_CLOSE, sid, &[]);
         }
+        assert_eq!(*asked.lock().unwrap(), [60, 30, 24], "only the repeated 4K60 refusal is cached");
     }
 
     /// Issue #551 end to end over the wire: the backend hangs in an HEVC 96x96 P010 open, then says it is off (the
@@ -2769,14 +2776,24 @@ mod tests {
         server.stop();
         let refused: Vec<String> = log.texts().into_iter().filter(|l| l.contains("encoder refused")).collect();
         assert_eq!(refused.len(), 2, "one line per refusal, not per open: {refused:?}");
-        assert!(refused[0].contains(
-            "the gives-up-test encoder refused HEVC 96x96 (P010) (hung in the open); not registered when the helper \
-             started: media.resource_manager: the same open is answered at once now"
-        ));
-        assert!(refused[1].contains("H.264 64x64 (NV12) (off for this session)"), "{refused:?}");
+        assert_eq!(
+            refused[0],
+            "codec: the gives-up-test encoder refused HEVC 96x96 (P010) fps=0 bps=0 gop=None mode=0 headers=None \
+             (hung in the open); not registered when the helper started: media.resource_manager: the same open is \
+             answered at once now, the repeats counted"
+        );
+        assert_eq!(
+            refused[1],
+            "codec: the gives-up-test encoder refused H.264 64x64 (NV12) fps=0 bps=0 gop=None mode=0 headers=None \
+             (off for this session); not registered when the helper started: media.resource_manager: every encoder \
+             open is answered at once now, the repeats counted"
+        );
         let counted: Vec<String> = log.texts().into_iter().filter(|l| l.contains("answered at once from")).collect();
         assert_eq!(counted.len(), 1, "{counted:?}");
-        assert!(counted[0].contains("codec: 39 encoder opens answered at once from this session's refusals (39 in all"));
+        assert_eq!(
+            counted[0],
+            "codec: 39 encoder opens answered at once from this session's refusals (39 in all; the encoder is off for this session)"
+        );
     }
 
     #[test]

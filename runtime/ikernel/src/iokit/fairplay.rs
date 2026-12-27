@@ -808,6 +808,9 @@ mod tests {
 
     #[test]
     fn selectors_cover_identity_provisioning_hwinfo_and_honest_drm_refusal() {
+        // Share the registry fixture lock with the MIG round-trip test: both
+        // initialize the same process-global service state.
+        let _registry = crate::iokit::tests::REGISTRY_TEST_LOCK.lock().unwrap();
         let id = PlatformIdentity {
             serial: b"ONEIOSFP24B1".to_vec(),
             uuid: b"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_vec(),

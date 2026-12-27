@@ -6777,11 +6777,14 @@ mod tests {
         assert_eq!(sample_flag(sample, "DependsOnOthers"), Some(true));
         assert_eq!(sample_flag(sample, "EarlierDisplayTimesAllowed"), Some(false));
         answer(&picture, b"Eemt", 0);
-        for expected in [24, 25] {
+        // The guest rejected frame 502's description; retrying with 503
+        // does not recover that sample. The first completion reports the
+        // failed epoch and clears its latch; the next empty epoch succeeds.
+        for (expected, err) in [(24, VT_ENCODER_MALFUNCTION), (25, 0)] {
             let reply = dequeue_guest(queue_addr);
             let h = parse_vt_header(&reply).unwrap();
             assert_eq!((h.msg_type, h.request), (cc(b"ecfr"), expected));
-            assert_eq!(param_s32(&reply, cc(b",err")), Some(0));
+            assert_eq!(param_s32(&reply, cc(b",err")), Some(err));
         }
         // A genuinely buffered picture still gets a bounded fallback drain, and the
         // helper error reaches both the missing frame and this completion.
