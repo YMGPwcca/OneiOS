@@ -8,8 +8,9 @@ static _Atomic(UHDDeviceFn) originalDeviceUHD;
 static CameraTypeFn convertUHDDevice;
 static Class converterUHDClass;
 static SEL converterUHDSelector;
-static atomic_bool loggedUHD[3];
+static atomic_bool loggedUHD[4];
 static atomic_bool vetoRearVirtual;
+static atomic_bool vetoFrontUHD60;
 // A per-device getter may delegate to the back/front getters. Preserve its
 // native answer for unclassified and external devices on this thread.
 static _Thread_local bool stockOnlyUHD;
@@ -24,9 +25,28 @@ static BOOL answerSideUHD(unsigned i, id r, SEL s) {
 static BOOL noBackUHD(id r,SEL s) { return answerSideUHD(0,r,s); }
 static BOOL noFrontUHD(id r,SEL s) { return answerSideUHD(1,r,s); }
 
+// Classify the device using Apple's converter and AVFoundation's published
+// type objects. BuiltInWideAngle in particular can be either front or back.
+// Never reject that physical path for evidence about only one of those sides.
+enum UHDRoute { UHDStock, UHDVirtual, UHDPhysical };
+static enum UHDRoute uhdVetoForDevice(int64_t device, bool rear, bool front) {
+    if (!rear || !convertUHDDevice) return UHDStock;
+    id type = (id)0;
+    bool saved = stockOnlyUHD;
+    stockOnlyUHD = true;
+#ifdef __OBJC__
+    @try { type=convertUHDDevice((id)converterUHDClass,converterUHDSelector,device); }
+    @catch (NSException *exception) { (void)exception; return UHDStock; }
+    @finally { stockOnlyUHD=saved; }
+#else
+    type=convertUHDDevice((id)converterUHDClass,converterUHDSelector,device); stockOnlyUHD=saved;
+#endif
+    if (isRearUHDVirtualType(type)) return UHDVirtual;
+    return front && isKnownUHDPhysicalType(type) ? UHDPhysical : UHDStock;
+}
+
 static BOOL guardedDeviceUHD(id r, SEL s, int64_t device) {
     UHDDeviceFn orig = atomic_load_explicit(&originalDeviceUHD,memory_order_acquire);
-    // Preserve NO, and avoid unnecessary conversions in the normal case.
     if (stockOnlyUHD) return orig(r,s,device);
     BOOL stock = NO;
     stockOnlyUHD = true;
@@ -35,22 +55,13 @@ static BOOL guardedDeviceUHD(id r, SEL s, int64_t device) {
 #else
     stock=orig(r,s,device); stockOnlyUHD=false;
 #endif
-    if (!stock || !atomic_load_explicit(&vetoRearVirtual,memory_order_acquire)) return stock;
-    id type = (id)0;
-    stockOnlyUHD=true;
-#ifdef __OBJC__
-    @try { type=convertUHDDevice((id)converterUHDClass,converterUHDSelector,device); }
-    @catch (NSException *exception) { (void)exception; return stock; }
-    @finally { stockOnlyUHD=false; }
-#else
-    type=convertUHDDevice((id)converterUHDClass,converterUHDSelector,device); stockOnlyUHD=false;
-#endif
-    // Only the three verified built-in rear virtual device types on THIS S26U
-    // profile. "Wide" can be front or back; unknown/external devices stay stock.
-    if (!isRearUHDVirtualType(type)) return stock;
-    observedUHD(2); return NO;
+    if (!stock) return stock;
+    enum UHDRoute route=uhdVetoForDevice(device,
+            atomic_load_explicit(&vetoRearVirtual,memory_order_acquire),
+            atomic_load_explicit(&vetoFrontUHD60,memory_order_acquire));
+    if (route==UHDStock) return stock;
+    observedUHD(route==UHDPhysical?3:2); return NO;
 }
-
 static Method uhdOneIntegerMethod(Class cls, SEL selector, bool classMethod, const char *resultType) {
     if (!cls || !palCameraUIImage(class_getImageName(cls))) return NULL;
     Class parent = class_getSuperclass(cls);
@@ -65,6 +76,19 @@ static Method uhdOneIntegerMethod(Class cls, SEL selector, bool classMethod, con
     method_getArgumentType(m,1,cmd,sizeof(cmd));
     method_getArgumentType(m,2,arg,sizeof(arg));
     return !strcmp(ret,resultType) && !strcmp(receiver,"@") && !strcmp(cmd,":") && !strcmp(arg,"q") ? m : NULL;
+}
+
+// Called under the single installer lock. Publish the immutable converter once;
+// an older or newer selector family may become available on a later callback.
+static bool prepareUHDDeviceConversion(void) {
+    if (convertUHDDevice) return true;
+    Class conv=objc_lookUpClass("CAMCaptureConversions");
+    SEL sel=sel_registerName("AVCaptureDeviceTypeForCAMCaptureDevice:");
+    Method m=uhdOneIntegerMethod(conv,sel,true,"@");
+    if (!m || !hasUHDVirtualTypeConstants()) return false;
+    converterUHDClass=conv; converterUHDSelector=sel;
+    convertUHDDevice=(CameraTypeFn)method_getImplementation(m);
+    return convertUHDDevice != NULL;
 }
 
 // Only called under the adapter's install lock. Each hook has its own
@@ -85,14 +109,10 @@ static unsigned installMovieUHDGetters(struct MovieSides sides) {
     // A stock generic query may internally consult either aggregate. If we
     // cannot protect that delegation, do not install even a single side hook.
     if (!atomic_load_explicit(&originalDeviceUHD,memory_order_acquire)) {
-        Class cls=objc_lookUpClass("CAMCaptureCapabilities"), conv=objc_lookUpClass("CAMCaptureConversions");
-        SEL convSel=sel_registerName("AVCaptureDeviceTypeForCAMCaptureDevice:");
-        Method convert=uhdOneIntegerMethod(conv,convSel,true,"@");
+        Class cls=objc_lookUpClass("CAMCaptureCapabilities");
         Method m=uhdOneIntegerMethod(cls,sel_registerName("is4k60VideoSupportedForDevice:"),false,"B");
-        if (!convert || !m || !method_getImplementation(m) || method_getImplementation(m)==(IMP)guardedDeviceUHD ||
-            !hasUHDVirtualTypeConstants()) return 0;
-        convertUHDDevice=(CameraTypeFn)method_getImplementation(convert);
-        converterUHDClass=conv; converterUHDSelector=convSel;
+        if (!m || !method_getImplementation(m) || method_getImplementation(m)==(IMP)guardedDeviceUHD ||
+            !prepareUHDDeviceConversion()) return 0;
         atomic_store_explicit(&originalDeviceUHD,(UHDDeviceFn)method_getImplementation(m),memory_order_release);
         method_setImplementation(m,(IMP)guardedDeviceUHD);
         installed |= 4u;
@@ -102,6 +122,7 @@ static unsigned installMovieUHDGetters(struct MovieSides sides) {
         atomic_store_explicit(&originalSideUHD[i],(MoviePALGetter)method_getImplementation(pending[i]),memory_order_release);
         method_setImplementation(pending[i],(IMP)hooks[i]); installed |= 1u<<i;
     }
+    if (pending[1]) atomic_store_explicit(&vetoFrontUHD60,true,memory_order_release);
     if (pending[0]) atomic_store_explicit(&vetoRearVirtual,true,memory_order_release);
     return installed;
 }

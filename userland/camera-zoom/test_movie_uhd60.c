@@ -16,7 +16,7 @@ enum MovieEvidence { MovieUnknown,MovieAbsent,MoviePresent };
 struct MovieSides{ enum MovieEvidence back,front; };
 typedef struct Meth{SEL sel;const char *ret,*arg;unsigned n;IMP imp;} *Method;
 typedef struct Cl{const char *name;const char *image;struct Cl *parent;struct Meth methods[4];} *Class;
-static unsigned calls,converted,writes,receipt[3];
+static unsigned calls,converted,writes,receipt[4];
 static BOOL stock(id r,SEL s){(void)r;(void)s;calls++;return 1;}
 static BOOL stockDevice(id r,SEL s,int64_t i);
 static id stockConvert(id r,SEL s,int64_t i){(void)r;(void)s;converted++;return i==1?"triple":i==2?"wide":"external";}
@@ -52,6 +52,7 @@ static Method moviePALGetter(const char*name,const char*sel){Class c=objc_lookUp
 static bool constants=true;
 static bool hasUHDVirtualTypeConstants(void){return constants;}
 static bool isRearUHDVirtualType(id type){return type&&!strcmp(type,"triple");}
+static bool isKnownUHDPhysicalType(id type){return type&&!strcmp(type,"wide");}
 static void noteMovieUHDVeto(unsigned i){receipt[i]++;}
 #include "movie_uhd60.inc"
 int main(void){
@@ -71,7 +72,7 @@ int main(void){
  assert(installMovieUHDGetters(no)==1&&writes==3);
  assert(!((MoviePALGetter)caps.methods[0].imp)(NULL,NULL)&&receipt[0]==1);
  assert(!f(NULL,NULL,1)&&receipt[2]==1);assert(!f(NULL,NULL,1)&&receipt[2]==1);
- assert(f(NULL,NULL,2)&&f(NULL,NULL,99));unsigned n=converted;
+ assert(!f(NULL,NULL,2)&&receipt[3]==1&&f(NULL,NULL,99));unsigned n=converted;
  assert(!f(NULL,NULL,3)&&converted==n); // stock NO: never manufacture availability
  assert(!installMovieUHDGetters(no)&&writes==3&&calls>0);
  return 0;

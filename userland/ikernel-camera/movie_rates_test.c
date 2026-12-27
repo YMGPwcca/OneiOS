@@ -1,10 +1,52 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Host fixture for the exact decision code compiled into the guest provider.
 #include <assert.h>
+#include <stdint.h>
 #include "movie_rates.inc"
 #include "movie_outputs.inc"
 
+// Include the same legacy sender used by the generated provider. Recreate the
+// order on a real Start: the new tuple is already on the wire when the pinned
+// guest replays a previously stored Photo AE hint.
+struct StreamState {
+  int control, requestedMaxFps, videoFPS, maxFrameRate, wireFPS;
+  bool hasModeTable, separateVideoTransport, namedVideo;
+};
+static bool oneios_profiled_movie_locked(const struct StreamState *s) {
+  return oneios_has_movie_contract(s->hasModeTable, s->separateVideoTransport, s->namedVideo);
+}
+#define MIN(a,b) ((a) < (b) ? (a) : (b))
+#define ONEIOS_OP_SET_FPS 0x25u
+static unsigned sent, last;
+static void oneios_send_u32_ctrl(int fd, unsigned opcode, uint32_t fps) {
+  assert(fd == 3 && opcode == ONEIOS_OP_SET_FPS); ++sent; last = fps;
+}
+#include "legacy_rate_replay.inc"
+
+static void stale_photo_ae_must_not_override_movie_start(void) {
+  struct StreamState s = {.control=4, .requestedMaxFps=30, .maxFrameRate=60,
+                          .hasModeTable=true, .separateVideoTransport=true};
+  send_target_fps_locked(&s);
+  assert(sent == 1 && last == 30 && s.wireFPS == 30); // ordinary Photo
+  s.namedVideo = true;
+  const int rates[] = {60,24,30};
+  for (unsigned i=0; i<sizeof(rates)/sizeof(*rates); ++i) {
+    s.videoFPS = s.wireFPS = rates[i]; // accepted atomic Start
+    send_target_fps_locked(&s);
+    assert(sent == 1 && s.wireFPS == rates[i]);
+  }
+  s.namedVideo = false; s.videoFPS = s.wireFPS = 0; // next Photo Start
+  send_target_fps_locked(&s);
+  assert(sent == 2 && last == 30 && s.wireFPS == 30);
+  send_target_fps_locked(&s);
+  assert(sent == 2); // unchanged wire rate stays coalesced
+  s.namedVideo = true; s.separateVideoTransport = false; s.wireFPS = 0;
+  send_target_fps_locked(&s);
+  assert(sent == 3 && last == 30); // shared legacy Photo/Video still accepts AE
+}
+
 int main(void) {
+  stale_photo_ae_must_not_override_movie_start();
   assert(oneios_has_movie_contract(true,true,true)); // separates Photo and named Video
   assert(!oneios_has_movie_contract(true,false,true)); // legacy can call shared Photo format "1080p30"
   assert(!oneios_has_movie_contract(true,true,false)); // dedicated still session

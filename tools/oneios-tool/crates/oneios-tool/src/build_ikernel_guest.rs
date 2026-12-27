@@ -1255,16 +1255,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         out = replace_once(
             &out,
             section(&out, "// Under the stream lock. A point carries", "static int set(CFTypeRef o,")?,
-            r#"static void send_target_fps_locked(struct StreamState *state) {
-  if (!state->control || !state->requestedMaxFps) return;
-  int cap = state->videoFPS > 0 ? state->videoFPS : (state->maxFrameRate >= 60 ? 60 : 30);
-  int fps = MIN(state->requestedMaxFps, cap);
-  if (fps <= 0 || fps == state->wireFPS) return;
-  oneios_send_u32_ctrl(state->control - 1, ONEIOS_OP_SET_FPS, (uint32_t)fps);
-  state->wireFPS = fps;
-}
-
-"#,
+            concat!(include_str!("../../../../../userland/ikernel-camera/legacy_rate_replay.inc"), "\n"),
             "camera frame rate control",
         )?;
         out = replace_once(
@@ -4164,6 +4155,7 @@ pub(crate) fn plan_units(
                         require_file(&dir.join("pal_picker.inc"))?,
                         require_file(&dir.join("movie_inventory.inc"))?,
                         require_file(&dir.join("movie_uhd60.inc"))?,
+                        require_file(&dir.join("movie_modes.inc"))?,
                         require_file(&dir.join("zoom_factory_install.inc"))?,
                     ],
                     entitlements: None,
@@ -5676,6 +5668,7 @@ int main(void) {
             ("userland/camera-zoom/pal_picker.inc", ""),
             ("userland/camera-zoom/movie_inventory.inc", ""),
             ("userland/camera-zoom/movie_uhd60.inc", ""),
+            ("userland/camera-zoom/movie_modes.inc", ""),
             ("userland/camera-zoom/zoom_factory_install.inc", ""),
             ("runtime/ikernel/tests/netbench.c", ""),
             ("runtime/ikernel/tests/clockcheck.c", ""),
@@ -5925,6 +5918,7 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
                 dir.join("userland/camera-zoom/pal_picker.inc"),
                 dir.join("userland/camera-zoom/movie_inventory.inc"),
                 dir.join("userland/camera-zoom/movie_uhd60.inc"),
+                dir.join("userland/camera-zoom/movie_modes.inc"),
                 dir.join("userland/camera-zoom/zoom_factory_install.inc")
             ]
         );
@@ -5997,6 +5991,9 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert!(reference[0].extra_inputs.is_empty());
         let stamp = |unit| unit_stamp(unit, Path::new("/sdk"), Path::new("/tbd"), "956.6").unwrap();
         assert_ne!(stamp(dns), stamp(&reference[0]));
+        let before = stamp(camera_zoom);
+        fs::write(dir.join("userland/camera-zoom/movie_modes.inc"), "// new policy").unwrap();
+        assert_ne!(stamp(camera_zoom), before, "mode-policy-only edits must invalidate the guest dylib cache");
 
         let gpsd = by_key("gpsd");
         assert_eq!(gpsd.expected_arch, "arm64e");
@@ -6131,10 +6128,10 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
 
     #[cfg(unix)]
     #[test]
-    fn camera_ui_uhd60_inventory_and_getters() {
+    fn camera_ui_movie_inventory_and_capability_hooks() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/camera-zoom");
         let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-        for name in ["movie_inventory", "movie_uhd60"] {
+        for name in ["movie_inventory", "movie_uhd60", "movie_modes"] {
             let exe = std::env::temp_dir().join(format!("oneios-camera-{name}-{}", std::process::id()));
             let output = Command::new(&cc)
                 .current_dir(&dir)

@@ -82,6 +82,30 @@ int main(void)
     assert(oneios_camera_zoom_profiled_detents(video24_factors, 6, video24_displays, 6, &s26, factors, displays));
     assert(fabs(displays[5] - 12.0) < 1e-6 && fabs(factors[5] - s26.groupLimit) < 1e-6);
 
+    // On the S26 Ultra, Camera can switch from a logical BackTriple stream to
+    // a physical BackWide stream and back. On both, the displayed stock points
+    // are identical, but a tap on the physical 0.5 selects another camera.
+    // Reject that input without modifying either array; the following logical
+    // call must still produce the calibrated detents. Do not fix a rejected
+    // video mode by applying a virtual camera's coordinates to a physical one.
+    for (unsigned step = 0; step < 3; ++step) {
+        const bool physical = step == 1;
+        const double *in = physical ? video24_displays : video24_factors;
+        for (unsigned i = 0; i < 6; ++i) factors[i] = displays[i] = -99;
+        bool mapped = oneios_camera_zoom_profiled_detents(in, 6, video24_displays, 6,
+                                                          &s26, factors, displays);
+        assert(mapped == !physical);
+        for (unsigned i = 0; i < 6; ++i) {
+            if (physical) {
+                assert(factors[i] == -99 && displays[i] == -99);
+            } else {
+                double detent = i == 5 ? 12.0 : expected_displays[i];
+                assert(fabs(displays[i] - detent) < 1e-6);
+                assert(fabs(factors[i] - detent * s26.groupWide) < 1e-6);
+            }
+        }
+    }
+
     // Partial/malformed profiles, unsupported shapes and coordinate mismatch pass
     // through unmodified. A fixed/short front or high-speed array stays untouched.
     for (unsigned i = 0; i < 6; ++i) factors[i] = displays[i] = -99;

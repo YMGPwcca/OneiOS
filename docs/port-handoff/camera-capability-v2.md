@@ -82,6 +82,26 @@ from Photo with a retained 4K60 choice: the *actual* selected format must be
 an advertised movie tuple and frames must resume. A default rate may be
 chosen by stock CameraUI, never by relabeling a 30 FPS capture as 60.
 
+The follow-up S26 Ultra handset trace on `2d1704c9` showed that the rear
+virtual veto was consulted, but Camera then attempted UHD60 on physical
+Wide/Ultra Wide and also offered UHD120. Its physical zoom factory used
+identity-origin stock points, unlike the grouped virtual zoom factory;
+this is why the two layouts can alternate. The physical zoom mapper must
+not be changed to disguise that mode selection. A fixed-rate guest format
+request is not proof of the corresponding host frame cadence.
+
+The `camera-ui=v27.4` adapter extends the same typed eligibility checks to
+known physical built-in types only when both front and rear lack the tuple;
+unknown/external types continue to use the original per-device answer. It
+checks UHD120 separately, requiring a coherent ordinary-movie inventory, and
+only reduces known high-rate UHD maximum getters to a positively corroborated
+24/30 rate. It preserves 1080p60 and never raises a native maximum. Incomplete
+or inconsistent capabilities remain stock. No persistent settings, private
+configuration numbers, or zoom-routing thresholds are changed. The `v27.4`
+marker describes the shim revision, not the iOS version. Typed method ABI
+checks cover several iOS 27.x caches; execution on a new build still needs
+handset verification.
+
 On the wire, the legacy `SET_FPS` / fixed-AE bit (`2`) is **not** a
 recording-mode promise; Photo can use it and retain its dedicated still
 surface. Only an atomic named Video request (begin options `4`, end `6`)
@@ -89,6 +109,17 @@ negotiates the per-route `FVM1` fixed-video map and sets both fixed AE and
 exact-video (`4`) on the helper start. If the map is absent or the tuple
 is not listed, the exact mode is refused; legacy preview and Photo remain
 available. The two `4`s belong to different protocols.
+
+The fixed-movie transaction also owns its FPS after options are complete.
+The older provider could replay a cached legacy Photo rate immediately
+after publishing the new start; an initial coalesced read then demoted
+Video to the legacy path, while late delivery could close the stream.
+Do not replay that rate for a profiled named movie; the host ignores a
+standalone obsolete legacy rate while the complete fixed tuple owns the
+socket, regardless of packet boundaries. A fresh atomic Start changes
+that ownership, and Photo/legacy streams still accept their ordinary
+rate controls. This fixes the transport state error; it does not establish
+that the recorded clip or moving preview achieves its selected FPS.
 
 Fig may change a movie’s frame-rate limits after selecting its format. The
 provider treats those numbers as bounds, not a promise to capture at the

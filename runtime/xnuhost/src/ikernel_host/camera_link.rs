@@ -130,6 +130,9 @@ pub struct ControlStreamParser {
     expected_len: Option<usize>,
     buf: Vec<u8>,
     native_start: Option<NativeStart>,
+    /// A trailing standalone FPS packet can be a stale Photo AE hint. The exact
+    /// tuple owns the rate until another atomic Start on this socket.
+    fixed_movie: bool,
 }
 
 impl ControlStreamParser {
@@ -194,6 +197,10 @@ impl ControlStreamParser {
             }
         } else if matches!(cmd, GuestCommand::SetFps(120)) {
             return Err(());
+        } else if self.fixed_movie && matches!(cmd, GuestCommand::SetFps(_)) {
+            // Older providers may replay this just after OPTIONS_READY. Do not
+            // demote Video to Legacy if coalesced, or terminate it if split.
+            return Ok(());
         } else {
             // Collapse only adjacent zoom steps. Native starts, shutters and controls
             // are barriers and must retain their relative order in this read batch.
@@ -250,6 +257,7 @@ impl ControlStreamParser {
                             if start.fps.is_some() && start.size.is_none() {
                                 return Err(());
                             }
+                            self.fixed_movie = start.fps.is_some();
                             out.push(GuestCommand::NativeStart(start));
                         }
                     } else if b >= 0x10 {
@@ -4298,6 +4306,45 @@ mod tests {
     }
 
     #[test]
+    fn fixed_start_ignores_stale_photo_rate_regardless_of_packet_boundaries() {
+        let mut wire = Vec::new();
+        push_ext(&mut wire, OP_SET_FPS, &24u32.to_le_bytes()); // ordinary guest before native Start
+        wire.extend(profiled_start(OC_ROLE_WIDE, 1920, 1080, 60));
+        push_ext(&mut wire, OP_SET_FPS, &30u32.to_le_bytes());
+        push_ext(&mut wire, OP_SET_SIZE, &[1280u32.to_le_bytes(), 720u32.to_le_bytes()].concat());
+        wire.push(CMD_STILL);
+        wire.extend(profiled_start(OC_ROLE_WIDE, 1920, 1080, 24)); // a complete new tuple wins
+        wire.extend([CMD_NATIVE_LENS_ZOOM, CMD_OPTIONS_READY]); // native lens, no fixed Video tuple: Photo
+        push_ext(&mut wire, OP_SET_FPS, &30u32.to_le_bytes());
+        for split in 0..=wire.len() {
+            let mut parser = ControlStreamParser::default();
+            let mut a = Vec::new();
+            let mut b = Vec::new(); // separate read/dispatch batches
+            parser.feed(&wire[..split], &mut a).unwrap();
+            parser.feed(&wire[split..], &mut b).unwrap();
+            a.extend(b);
+            // Legacy size and shutter still reach the normal dispatch path.
+            let mut actual = a.into_iter();
+            assert_eq!(actual.next(), Some(GuestCommand::SetFps(24)), "split {split}");
+            let Some(GuestCommand::NativeStart(first)) = actual.next() else { panic!("missing first Start") };
+            assert_eq!((first.size, first.fps), (Some((1920, 1080)), Some(60)));
+            assert_eq!(actual.next(), Some(GuestCommand::SetSize(1280, 720)));
+            assert_eq!(actual.next(), Some(GuestCommand::Still));
+            let Some(GuestCommand::NativeStart(next)) = actual.next() else { panic!("missing replacement Start") };
+            assert_eq!(next.fps, Some(24));
+            let Some(GuestCommand::NativeStart(photo)) = actual.next() else { panic!("missing Photo Start") };
+            assert_eq!(photo.fps, None);
+            assert_eq!(actual.next(), Some(GuestCommand::SetFps(30)));
+            assert_eq!(actual.next(), None);
+        }
+
+        // Standalone 120 was never a legal legacy AE hint; do not silently admit it.
+        let mut invalid = profiled_start(OC_ROLE_WIDE, 1920, 1080, 60);
+        push_ext(&mut invalid, OP_SET_FPS, &120u32.to_le_bytes());
+        assert!(ControlStreamParser::default().feed(&invalid, &mut Vec::new()).is_err());
+    }
+
+    #[test]
     fn fixed_frames_must_be_native_pixels_not_upscaled_photo_or_stale_lens_frames() {
         let role = OC_ROLE_TELE5;
         let f = OcFrame {
@@ -4758,10 +4805,16 @@ mod tests {
         let (w, h) = (1920u32, 1080u32);
         let mut start = vec![MODE_BACK];
         start.extend(profiled_start(OC_ROLE_WIDE, w, h, 30));
+        // An older guest may append its previous Photo hint to the atomic movie Start.
+        push_ext(&mut start, OP_SET_FPS, &24u32.to_le_bytes());
         client.write_all(&start).unwrap();
         let mut header = [0; 16];
         client.read_exact(&mut header).unwrap();
         assert_eq!(&header[..], &[w.to_le_bytes(), h.to_le_bytes(), w.to_le_bytes(), h.to_le_bytes()].concat());
+        // A later hint packet cannot tear down the same already-streaming movie either.
+        let mut stale = Vec::new();
+        push_ext(&mut stale, OP_SET_FPS, &24u32.to_le_bytes());
+        client.write_all(&stale).unwrap();
         let mut pixels = vec![0; w as usize * h as usize * 3 / 2];
         for (step, role) in
             [OC_ROLE_WIDE, OC_ROLE_ULTRAWIDE, OC_ROLE_TELE3, OC_ROLE_TELE5, OC_ROLE_FRONT].into_iter().enumerate()

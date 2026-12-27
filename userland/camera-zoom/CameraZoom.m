@@ -142,6 +142,20 @@ static bool mvPositiveDimension(id v) {
     CFNumberRef number=(__bridge CFNumberRef)v; int64_t n=0;
     return !CFNumberIsFloatType(number) && CFNumberGetValue(number,kCFNumberSInt64Type,&n) && n>0 && n<=65535;
 }
+// Enumerate dictionary entries once without depending on Objective-C's key order.
+static const char *mvText(id v) {
+    if (![v isKindOfClass:NSString.class]) return NULL;
+    const char *name=[v UTF8String];
+    return name && strlen(name)==[v lengthOfBytesUsingEncoding:NSUTF8StringEncoding] ? name : NULL;
+}
+static bool mvEveryRow(id map, bool (*check)(const char *, MovieValue, MovieValue), id context) {
+    if (mvMapCount(map) <= 0) return false;
+    for (id key in map) {
+        const char *name=mvText(key);
+        if (!name || !check(name,map[key],context)) return false;
+    }
+    return true;
+}
 #include "movie_inventory.inc"
 static bool mvHasAmbiguousUHD(id fmts) {
     if (![fmts isKindOfClass:NSDictionary.class]) return true;
@@ -149,7 +163,8 @@ static bool mvHasAmbiguousUHD(id fmts) {
         if (![k isKindOfClass:NSString.class] || mvAmbiguousRow(k,fmts[k])) return true;
     return false;
 }
-static struct MovieSides profileMovieUHD60;
+static struct MovieSides profileMovieUHD60, profileMovieUHD120;
+static int profileMovieMaxFPS[2];
 
 static void readProfileZoomPoints(void)
 {
@@ -157,6 +172,9 @@ static void readProfileZoomPoints(void)
     if (![profile isKindOfClass:NSDictionary.class]) return;
     // Require a real plist boolean, not zero, a string or a missing key.
     profileMovieUHD60 = readMovieInventory(profile);
+    profileMovieUHD120 = readMovie120Inventory(profile);
+    profileMovieMaxFPS[0] = readMovieSDRUHDMaxFPS(profile,0);
+    profileMovieMaxFPS[1] = readMovieSDRUHDMaxFPS(profile,6);
     profileDisablesMoviePAL = profile[@"iDroidMoviePALSupported"] == (__bridge id)kCFBooleanFalse;
     id devices = profile[@"AVCaptureDevices"];
     if (![devices isKindOfClass:NSArray.class]) return;
@@ -390,10 +408,28 @@ static bool isRearUHDVirtualType(id type) {
     for (unsigned i=0;i<3;++i) if ([type isEqualToString:uhdVirtualTypes[i]]) return true;
     return false;
 }
+// Resolve Apple's public constant values, not raw string values or a private
+// camera enum. Physical Wide may be on either side of the handset.
+static bool isKnownUHDPhysicalType(id type) {
+    if (![type isKindOfClass:NSString.class]) return false;
+    static const char *const names[] = {"AVCaptureDeviceTypeBuiltInWideAngleCamera",
+        "AVCaptureDeviceTypeBuiltInUltraWideCamera","AVCaptureDeviceTypeBuiltInTelephotoCamera"};
+    for (unsigned i=0;i<3;++i) {
+        NSString * __unsafe_unretained const *p = (NSString * __unsafe_unretained const *)dlsym(RTLD_DEFAULT,names[i]);
+        if (p && [*p isKindOfClass:NSString.class] && [type isEqualToString:*p]) return true;
+    }
+    return false;
+}
 static void noteMovieUHDVeto(unsigned i) {
-    NSLog(@"oneios-camera-uhd60-v1: first veto query=%s", i==0?"back":i==1?"front":"rear-virtual");
+    NSLog(@"oneios-camera-uhd60-v1: first veto query=%s", i==0?"back":i==1?"front":i==2?"rear-virtual":"built-in-physical");
 }
 #include "movie_uhd60.inc"
+
+static void noteMovieModeVeto(unsigned slot) {
+    static const char *const labels[] = {"virtual-4k120","back-4k120","back-4k-max","front-4k-max","physical-4k120"};
+    NSLog(@"oneios-camera-movie-modes-v1: first adjusted query=%s",labels[slot]);
+}
+#include "movie_modes.inc"
 
 
 static void installFalseBoolMethod(Class cls, SEL selector)
@@ -594,6 +630,8 @@ static void installCameraZoomFactory(void)
 
     unsigned movieVeto=installMovieUHDGetters(profileMovieUHD60);
     if (movieVeto) NSLog(@"oneios-camera-ui: UHD60 capability veto installed mask=%u",movieVeto);
+    unsigned modes=installMovieModes(profileMovieUHD120,profileMovieMaxFPS);
+    if (modes) NSLog(@"oneios-camera-movie-modes-v1: installed mask=%u",modes);
     if (installMoviePALGetters(profileDisablesMoviePAL))
         NSLog(@"oneios-camera-ui: native-only movie picker; PAL getters installed");
     if (uiProfile == ZoomUIUnknown) {

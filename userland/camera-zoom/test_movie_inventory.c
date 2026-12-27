@@ -27,6 +27,13 @@ static bool mvString(MovieValue v,const char*s){return v&&v->t==STR&&!strcmp(s,v
 static bool mvBool(MovieValue v,bool b){return v&&v->t==BOOL&&v->n==b;}
 static bool mvInt(MovieValue v,int n){return v&&v->t==INT&&v->n==n;}
 static bool mvPositiveDimension(MovieValue v){return v&&v->t==INT&&v->n>0&&v->n<=65535;}
+static const char *mvText(MovieValue v){return v&&v->t==STR?v->text:NULL;}
+static bool mvEveryRow(MovieValue map,bool (*check)(const char *,MovieValue,MovieValue),MovieValue context){
+    if(mvMapCount(map)<=0)return false;
+    for(int i=0;i<map->n;++i)
+        if(!map->keys[i] || !check(map->keys[i],map->values[i],context))return false;
+    return true;
+}
 #include "movie_inventory.inc"
 static bool mvHasAmbiguousUHD(MovieValue formats) {
     if(mvMapCount(formats)<0)return true;
@@ -79,6 +86,16 @@ static MovieValue uhd30(MovieValue d){
     put(s,"SensorWidth",num(3840));put(s,"SensorHeight",num(2160));put(s,"MaxFrameRate",num(30));
     put(p,"DeviceFormat",str("2160p30"));put(p,"MinFrameRate",num(30));put(p,"MaxFrameRate",num(30));return s;
 }
+static void uhd24(MovieValue d){
+    MovieValue m=mvGet(d,"MultiStream");
+    MovieValue f24=val(MAP),s24=val(MAP),p24=val(MAP);
+    put(mvGet(m,"AVCaptureDeviceFormats"),"2160p24",f24);put(mvGet(m,"FigCaptureStreamFormats"),"2160p24",s24);
+    put(mvGet(m,"AVCaptureSessionPresets"),"AVCaptureSessionPreset2160p24",p24);
+    put(f24,"Width",num(3840));put(f24,"Height",num(2160));put(f24,"CaptureStreamFormat",str("2160p24"));
+    put(f24,"MinFrameRate",num(24));put(f24,"MaxFrameRate",num(24));put(f24,"MaxFrameRateOverride",num(24));
+    put(s24,"SensorWidth",num(3840));put(s24,"SensorHeight",num(2160));put(s24,"MaxFrameRate",num(24));
+    put(p24,"DeviceFormat",str("2160p24"));put(p24,"MinFrameRate",num(24));put(p24,"MaxFrameRate",num(24));
+}
 int main(void){
     MovieValue p=prof();struct MovieSides s=readMovieInventory(p);assert(s.front==MovieAbsent&&s.back==MovieAbsent);
     MovieValue thirty=uhd30(dev(p,0));assert(readMovieInventory(p).back==MovieAbsent);
@@ -107,5 +124,63 @@ int main(void){
     p=prof();put(dev(p,5),"uniqueName",str("Microphone"));assert(readMovieInventory(p).back==MovieUnknown);
     p=prof();add(mvGet(p,"AVCaptureDevices"),dev(p,5));assert(readMovieInventory(p).back==MovieUnknown);
     p=prof();add(mvGet(row(p,3,4),"formats"),str("1080p30"));assert(readMovieInventory(p).back==MovieUnknown);
+    // UHD120 normal Movie is independently excluded on a real UHD60 capable front side.
+    p=prof();supportFront(p);s=readMovie120Inventory(p);assert(s.front==MovieAbsent&&s.back==MovieAbsent);
+    assert(readMovieInventory(p).front==MoviePresent);
+    p=prof();add(mvGet(row(p,0,1),"formats"),str("2160p120"));
+    s=readMovie120Inventory(p);assert(s.back==MovieUnknown&&s.front==MovieAbsent);
+    p=prof();put(row(p,1,3),"inventoryState",str("partial"));assert(readMovie120Inventory(p).back==MovieUnknown);
+    p=prof();MovieValue m=mvGet(dev(p,0),"MultiStream"),ps=mvGet(m,"AVCaptureSessionPresets");
+    put(ps,"AVCaptureSessionPreset4K120fps",mvGet(ps,"AVCaptureSessionPreset1080p30"));
+    s=readMovie120Inventory(p);assert(s.back==MovieUnknown&&s.front==MovieAbsent);
+    p=prof();m=mvGet(dev(p,0),"MultiStream");ps=mvGet(m,"AVCaptureSessionPresets");
+    put(ps,"AVCaptureSessionPresetNewAlias",mvGet(ps,"AVCaptureSessionPreset1080p30"));
+    assert(readMovie120Inventory(p).back==MovieUnknown);
+    p=prof();m=mvGet(dev(p,5),"MultiStream");MovieValue streams=mvGet(m,"FigCaptureStreamFormats");
+    put(streams,"FutureHFR",mvGet(streams,"1080p30"));assert(readMovie120Inventory(p).back==MovieUnknown);
+    p=prof();m=mvGet(dev(p,5),"MultiStream");MovieValue f=mvGet(m,"AVCaptureDeviceFormats");
+    put(f,"FutureHFR",mvGet(f,"1080p30"));assert(readMovie120Inventory(p).back==MovieUnknown);
+    p=prof();m=mvGet(dev(p,5),"MultiStream");ps=mvGet(m,"AVCaptureSessionPresets");
+    MovieValue dangling=val(MAP);put(dangling,"DeviceFormat",str("2160p120"));put(ps,"AVCaptureSessionPresetHigh",dangling);
+    assert(readMovie120Inventory(p).back==MovieUnknown);
+    p=prof();assert(readMovieSDRUHDMaxFPS(p,0)==0);uhd30(dev(p,0));
+    assert(readMovieSDRUHDMaxFPS(p,0)==0);add(mvGet(row(p,0,1),"formats"),str("2160p30"));
+    assert(readMovieSDRUHDMaxFPS(p,0)==30&&readMovieSDRUHDMaxFPS(p,6)==0);
+    assert(readMovieSDRUHDMaxFPS(p,1)==0&&readMovieSDRUHDMaxFPS(p,7)==0);
+    uhd30(dev(p,5));add(mvGet(row(p,5,5),"formats"),str("2160p30")); // only tele supports
+    assert(readMovieSDRUHDMaxFPS(p,5)==0);add(mvGet(row(p,5,1),"formats"),str("2160p30"));
+    assert(readMovieSDRUHDMaxFPS(p,5)==30);
+    // Do not infer 24 from a working 30. Corroborate the native 24 row separately.
+    p=prof();uhd24(dev(p,6));
+    add(mvGet(row(p,6,2),"formats"),str("2160p24"));assert(readMovieSDRUHDMaxFPS(p,6)==24);
+    add(mvGet(row(p,6,2),"formats"),str("2160p30"));assert(readMovieSDRUHDMaxFPS(p,6)==0);
+    p=prof();uhd30(dev(p,5));add(mvGet(row(p,5,1),"formats"),str("2160p30")); // group-only cannot synthesize Wide
+    assert(readMovieSDRUHDMaxFPS(p,5)==0);
+    p=prof();uhd24(dev(p,0));add(mvGet(row(p,0,1),"formats"),str("2160p24"));
+    assert(readMovieSDRUHDMaxFPS(p,0)==24);
+    // A second lens that can shoot 30 is not capped to the wide lens's 24.
+    add(mvGet(row(p,2,5),"formats"),str("2160p30"));assert(readMovieSDRUHDMaxFPS(p,0)==0);
+    p=prof();uhd24(dev(p,0));add(mvGet(row(p,0,1),"formats"),str("2160p24"));
+    uhd30(dev(p,3)); // orphan/standby/contradictory evidence in another device also stays native
+    assert(readMovieSDRUHDMaxFPS(p,0)==0);
+    // Historical device-profile Common is not an empty synthetic dictionary.
+    // Its observed defaults do not claim HFR; an unrecognized new default must win.
+    p=prof();m=mvGet(dev(p,6),"MultiStream");ps=mvGet(m,"AVCaptureSessionPresets");
+    MovieValue common=val(MAP),compression=val(MAP);
+    put(ps,"Common",common);put(common,"MinFrameRate",num(24));put(common,"MaxFrameRate",num(30));
+    put(common,"VideoCodec",str("avc1"));put(common,"VideoCompressionProperties",compression);
+    put(compression,"MaxKeyFrameIntervalDuration",num(1));
+    assert(readMovie120Inventory(p).front==MovieAbsent);
+    put(common,"MaxFrameRate",num(120));assert(readMovie120Inventory(p).front==MovieUnknown);
+    put(common,"MaxFrameRate",num(30));put(compression,"ExpectedFrameRate",num(120));
+    assert(readMovie120Inventory(p).front==MovieUnknown);
+    p=prof();supportFront(p);m=mvGet(dev(p,6),"MultiStream");ps=mvGet(m,"AVCaptureSessionPresets");
+    put(ps,"AVCaptureSessionPresetHigh60",mvGet(ps,"AVCaptureSessionPreset2160p60"));
+    assert(readMovie120Inventory(p).front==MovieAbsent); // 60 stays usable; not a 120 claim
+    put(ps,"AVCaptureSessionPresetHigh60",mvGet(ps,"AVCaptureSessionPreset1080p30"));
+    assert(readMovie120Inventory(p).front==MovieUnknown);
+    p=prof();m=mvGet(dev(p,6),"MultiStream");ps=mvGet(m,"AVCaptureSessionPresets");
+    put(ps,"AVCaptureSessionPresetiFrame1280x720",mvGet(ps,"AVCaptureSessionPreset1080p30"));
+    assert(readMovie120Inventory(p).front==MovieUnknown); // unexpected target: stock
     return 0;
 }
