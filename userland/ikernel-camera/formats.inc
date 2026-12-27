@@ -30,34 +30,28 @@ static uint16_t oneios_valid_standby_row(id name, id row) {
   return oneios_video_tuple(3840, 2160, (int)rate);
 }
 
-static bool oneios_exact_number(id value, int expected) {
-  return [value isKindOfClass:[NSNumber class]] && [value doubleValue] == expected;
+// Dedicated Video is an exact wire tuple; do not resurrect obsolete PAL
+// aliases, unsupported rates, or malformed rows as Photo fallback entries.
+static bool oneios_named_movie_name(id name) {
+  return [name isKindOfClass:[NSString class]] &&
+      ([name hasPrefix:@"720p"] || [name hasPrefix:@"1080p"] || [name hasPrefix:@"2160p"]);
 }
 
-// The marker alone cannot create a mode. Verify both native24 and nominal25
-// Device/StreamFormat rows before exposing the PAL alias to Fig, and require
-// the current physical role's native24 capability (checked by the caller).
-static bool oneios_valid_fhd25_alias(id marker, id formats, id deviceFormats, bool dedicated) {
-  if (!dedicated || marker != (id)kCFBooleanTrue || ![formats isKindOfClass:[NSDictionary class]] ||
-      ![deviceFormats isKindOfClass:[NSDictionary class]]) return false;
-  for (int fps = 24; fps <= 25; ++fps) {
-    NSString *name = [NSString stringWithFormat:@"1080p%d", fps];
-    id fig = formats[name], device = deviceFormats[name];
-    if (![fig isKindOfClass:[NSDictionary class]] || ![device isKindOfClass:[NSDictionary class]] ||
-        !oneios_exact_number(fig[@"SensorWidth"], 1920) || !oneios_exact_number(fig[@"SensorHeight"], 1080) ||
-        !oneios_exact_number(fig[@"MaxFrameRate"], fps) ||
-        !oneios_exact_number(device[@"Width"], 1920) || !oneios_exact_number(device[@"Height"], 1080) ||
-        ![device[@"CaptureStreamFormat"] isEqual:name] || !oneios_exact_number(device[@"MinFrameRate"], fps) ||
-        !oneios_exact_number(device[@"MaxFrameRate"], fps) || !oneios_exact_number(device[@"MaxFrameRateOverride"], fps))
-      return false;
-  }
-  return true;
+static bool oneios_valid_dedicated_video_row(id name, id row) {
+  if (!oneios_named_movie_name(name) || !oneios_stream_geometry_ok(row)) return false;
+  id value = row[@"MaxFrameRate"];
+  if (![value isKindOfClass:[NSNumber class]]) return false;
+  double rate = [value doubleValue];
+  if (rate != 24 && rate != 30 && rate != 60 && rate != 120) return false;
+  int w = [row[@"SensorWidth"] intValue], h = [row[@"SensorHeight"] intValue];
+  return oneios_valid_movie_tuple(oneios_video_tuple(w, h, (int)rate)) &&
+      [name isEqual:[NSString stringWithFormat:@"%dp%d", h, (int)rate]];
 }
 
 static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *deviceFormats, NSDictionary *presets,
                                          int stillWidth, int stillHeight, bool separateVideo, NSSet **outVideoNames,
                                          int *outFallbackWidth, int *outFallbackHeight, int *outFallbackFps,
-                                         id standbyDeclarations, uint16_t *outStandbyModes, bool fhd25Alias) {
+                                         id standbyDeclarations, uint16_t *outStandbyModes) {
   if (outVideoNames) *outVideoNames = nil;
   if (outStandbyModes) *outStandbyModes = 0;
   __block int fallbackWidth = stillWidth > 1920 ? 1920 : stillWidth;
@@ -101,7 +95,7 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
       id name = value[@"CaptureStreamFormat"];
       if ([name isKindOfClass:[NSString class]] && [formats[name] isKindOfClass:[NSDictionary class]] &&
           ![photoNames containsObject:name]) {
-        if (separateVideo && [name isEqual:@"1080p25"] && !fhd25Alias) continue;
+        if (separateVideo && !oneios_valid_dedicated_video_row(name, formats[name])) continue;
         [videoNames addObject:name];
       }
     }
@@ -165,13 +159,9 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
   for (id name in names) {
     id value = formats[name];
     if (![name isKindOfClass:[NSString class]] || ![value isKindOfClass:[NSDictionary class]]) continue;
-    // An undeclared PAL row is not a fallback Photo sensor, even if an older
-    // profile has left it behind. Only the validated FHD alias is allowed.
-    if (separateVideo && [name isEqual:@"1080p25"] && (!fhd25Alias || ![videoNames containsObject:name])) continue;
-    // An unrecognized/unreferenced graph-only UHD row cannot masquerade as
-    // Photo, including on an old profile with stale/malformed marker metadata.
-    if (separateVideo && oneios_uhd_format_name(name) && ![videoNames containsObject:name] &&
-        ![photoNames containsObject:name]) continue;
+    // Named video rows cannot be used as Photo sensor fallback, including
+    // leftover/malformed PAL or unsupported graph-only rows.
+    if (separateVideo && oneios_named_movie_name(name) && ![videoNames containsObject:name]) continue;
     NSDictionary *entry = value;
     if (!oneios_stream_geometry_ok(entry)) continue;
     int width = [entry[@"SensorWidth"] intValue], height = [entry[@"SensorHeight"] intValue];
@@ -337,7 +327,7 @@ static BOOL oneios_can_keep_transport_locked(const struct StreamState *state, in
   NSDictionary *format = state->supportedFormats[(NSUInteger)index];
   NSDictionary *primary = format[@"SupportedOutputs"][@"PrimaryScaler"];
   int fps = [state->videoFormatNames containsObject:format[@"FormatName"]]
-      ? oneios_format_capture_rate(format, state->fhd25Alias) : state->fallbackVideoFPS;
+      ? [format[@"VideoMaxFrameRate"] intValue] : state->fallbackVideoFPS;
   return oneios_reuse_transport(state->pumping, state->control, state->separateVideoTransport,
                                 state->wireWidth, state->wireHeight,
                                 state->wireFPS, [primary[@"NativeWidth"] intValue],

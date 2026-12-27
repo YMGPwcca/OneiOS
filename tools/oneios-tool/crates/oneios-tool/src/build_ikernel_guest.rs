@@ -373,7 +373,6 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  NSSet *videoFormatNames;\n",
             "  int fallbackVideoWidth, fallbackVideoHeight, fallbackVideoFPS;\n",
             "  int formatIndex, videoWidth, videoHeight, videoFPS;\n",
-            "  bool fhd25Alias; // nominal PAL25, physical FHD24 only.\n",
             "  int wireWidth, wireHeight, wireFPS; // Snapshot at Start, before later graph writes.\n",
             "  unsigned outputWrites; // Maps supplied since the last Stop.\n",
             "  bool separateVideoTransport;\n",
@@ -478,7 +477,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  NSDictionary *primary = [primaryValue isKindOfClass:[NSDictionary class]] ? primaryValue : nil;\n",
             "  if ((strict || state->separateVideoTransport) && state->zoomVideoMode) {\n",
             "    wire[0] = state->videoWidth; wire[1] = state->videoHeight;\n",
-            "    wire[2] = oneios_movie_capture_rate(state->videoWidth, state->videoHeight, state->videoFPS, state->fhd25Alias);\n",
+            "    wire[2] = state->videoFPS;\n",
             "    return;\n",
             "  }\n",
             "  uint32_t width, height;\n",
@@ -1146,7 +1145,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    if (__atomic_fetch_add(&formatLogCount, 1u, __ATOMIC_RELAXED) < 100u)\n",
             "      os_log(OS_LOG_DEFAULT, \"oneios-mode: role=%{public}u wanted=%{public}d count=%{public}lu current=%{public}d control=%{public}d pumping=%{public}d pending=%{public}d\", state->role, wanted, (unsigned long)state->supportedFormats.count, state->formatIndex, state->control, state->pumping, state->formatRestartPending);\n",
             "    int retired;\n",
-            "    uint16_t mode = oneios_named_tuple(state->supportedFormats, state->videoFormatNames, wanted, state->fhd25Alias);\n",
+            "    uint16_t mode = oneios_named_tuple(state->supportedFormats, state->videoFormatNames, wanted);\n",
             "    // A virtual view of a physical port can expose more formats than the current optic.\n",
             "    // Reject before stopping a live session; never silently switch lens to accept the tuple.\n",
             "    if (!oneios_can_configure_movie_tuple(&state->zoomInventory, state->role, state->physicalRole,\n",
@@ -1871,8 +1870,6 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  // A legacy graph sharing one sensor entry for Photo/Video cannot label a fixed Video tuple.\n",
             "  bool strict = oneios_use_profiled_start(state->zoomInventory.hasModeTable, state->separateVideoTransport, state->videoFormatNames.count != 0);\n",
             "  oneios_requested_modes_locked(state, wire, strict);\n",
-            "  if (state->fhd25Alias && state->videoFPS == 25)\n",
-            "    os_log(OS_LOG_DEFAULT, \"oneios-camera: PAL alias nominal=25 actual=%{public}d size=%{public}dx%{public}d role=%{public}u\", wire[2], wire[0], wire[1], state->role);\n",
             "  uint8_t opts[32];\n",
             "  size_t n = oneios_initial_options(opts, strict, state->role, wire);\n",
             "  ssize_t written;\n",
@@ -2791,14 +2788,14 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "static NSDictionary *oneios_pick_stream_format(NSDictionary *formats, bool dedicated) {\n",
             "  if (![formats isKindOfClass:[NSDictionary class]] || formats.count == 0) return nil;\n",
             "  if (formats.count == 1) {\n",
-            "    if (dedicated && formats[@\"1080p25\"]) return nil; // PAL alias is never Photo fallback.\n",
+            "    if (dedicated && oneios_named_movie_name([formats allKeys].firstObject)) return nil; // Named Video is never Photo fallback.\n",
             "    id only = [formats allValues].firstObject;\n",
             "    return oneios_stream_geometry_ok(only) ? (NSDictionary *)only : nil;\n",
             "  }\n",
             "  NSDictionary *best = nil;\n",
             "  long long bestArea = -1;\n",
             "  for (id key in [[formats allKeys] sortedArrayUsingSelector:@selector(compare:)]) {\n",
-            "    if (dedicated && [key isEqual:@\"1080p25\"]) continue;\n",
+            "    if (dedicated && oneios_named_movie_name(key)) continue;\n",
             "    id cand = formats[key];\n",
             "    if (!oneios_stream_geometry_ok(cand)) continue;\n",
             "    NSDictionary *d = (NSDictionary *)cand;\n",
@@ -2872,7 +2869,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    NSDictionary *format = [stillName isKindOfClass:[NSString class]] ? formats[stillName] : nil;\n",
             "    // A 3840x2160 video can have more pixels than a physical lens' 4:3 still.\n",
             "    bool dedicated = [device[@\"iDroidSeparateVideoTransport\"] boolValue];\n",
-            "    if (!oneios_stream_geometry_ok(format) || (dedicated && [stillName isEqual:@\"1080p25\"]))\n",
+            "    if (!oneios_stream_geometry_ok(format) || (dedicated && oneios_named_movie_name(stillName)))\n",
             "      format = oneios_pick_stream_format(formats, dedicated);\n",
             "    if (![format isKindOfClass:[NSDictionary class]]) continue;\n",
             "    CFTypeRef stream = NULL;\n",
@@ -2910,15 +2907,10 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    state->properties = [device[@\"iDroidLensProperties\"] isKindOfClass:[NSDictionary class]]\n",
             "        ? [device[@\"iDroidLensProperties\"] mutableCopy] : [[NSMutableDictionary alloc] init];\n",
             "    id standbyDeclarations = oneios_is_standby_constituent(role) ? device[@\"iDroidStandbyVideoModes\"] : nil;\n",
-            "    // Marker and named rows must agree with this physical role's real 24fps inventory.\n",
-            "    state->fhd25Alias = zoomInventory.hasModeTable &&\n",
-            "        oneios_role_supports_movie(&zoomInventory, role, oneios_video_tuple(1920, 1080, 24)) &&\n",
-            "        oneios_valid_fhd25_alias(device[@\"iDroidFHD25Alias\"], formats, df, state->separateVideoTransport);\n",
-            "    if (state->fhd25Alias) os_log(OS_LOG_DEFAULT, \"oneios-camera-fhd25-alias-v1 role=%{public}u nominal=25 actual=24\", role);\n",
             "    state->supportedFormats = [oneios_supported_formats(formats, ms[@\"AVCaptureDeviceFormats\"],\n",
             "        ms[@\"AVCaptureSessionPresets\"], state->width, state->height, state->separateVideoTransport, &state->videoFormatNames,\n",
             "        &state->fallbackVideoWidth, &state->fallbackVideoHeight, &state->fallbackVideoFPS,\n",
-            "        standbyDeclarations, &state->standbyVideoModes, state->fhd25Alias) retain];\n",
+            "        standbyDeclarations, &state->standbyVideoModes) retain];\n",
             "    if (state->standbyVideoModes) os_log(OS_LOG_DEFAULT, \"oneios-camera-standby-video-v1 role=%{public}u graph-mask=%{public}x\", role, state->standbyVideoModes);\n",
             "    BOOL initialized = NO;\n",
             "    if (state->supportedFormats.count > 0) {\n",
@@ -2929,7 +2921,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    }\n",
             "    // A malformed graph-only profile with no valid initial format cannot\n",
             "    // fall through to the legacy geometry as though it were Photo.\n",
-            "    if ((standbyDeclarations || device[@\"iDroidFHD25Alias\"]) && !initialized) { CFRelease(stream); return -12784; }\n",
+            "    if ((state->separateVideoTransport || standbyDeclarations) && !initialized) { CFRelease(stream); return -12784; }\n",
             "    [streams addObject:(id)stream];\n",
             "    CFRelease(stream);\n",
             "  }"
@@ -2954,7 +2946,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "      if (ss) {\n",
             "        ss->lensByRole = [lensByRole copy];\n",
             "        ss->zoomInventory = zoomInventory;\n",
-            "        ss->zoomVideoMode = oneios_named_tuple(ss->supportedFormats, ss->videoFormatNames, ss->formatIndex, ss->fhd25Alias);\n",
+            "        ss->zoomVideoMode = oneios_named_tuple(ss->supportedFormats, ss->videoFormatNames, ss->formatIndex);\n",
             "      }\n",
             "      if (ss && !ss->front && ss->portType) byPort[ss->portType] = s;\n",
             "    }\n",
@@ -6323,15 +6315,15 @@ int main(void) {
   const uint8_t expected[] = {4,0x22,8,0,15,0,0,112,8,0,0,0x25,4,120,0,0,0,3,2,0x10,1,5,6};
   assert(oneios_initial_options(buf, true, ONEIOS_ROLE_TELE5, (int[]){3840,2160,120}) == sizeof(expected));
   assert(!memcmp(buf,expected,sizeof(expected)));
-  // A valid PAL25 selection keeps the FHD shape and writes physical24 in
-  // the real v2 camera option packet. 25 never becomes a route-mask bit.
-  int actualPal = oneios_movie_capture_rate(1920,1080,25,true);
-  const uint8_t palExpected[] = {4,0x22,8,128,7,0,0,56,4,0,0,0x25,4,24,0,0,0,3,2,0x10,1,1,6};
-  assert(oneios_initial_options(buf,true,ONEIOS_ROLE_WIDE,(int[]){1920,1080,actualPal})==sizeof(palExpected));
-  assert(!memcmp(buf,palExpected,sizeof(palExpected)));
-  assert(oneios_video_tuple(1920,1080,actualPal)==oneios_video_tuple(1920,1080,24));
+  // FHD24 and UHD24 remain distinct wire tuples, with no PAL rate conversion.
+  const uint8_t fhd24Expected[] = {4,0x22,8,128,7,0,0,56,4,0,0,0x25,4,24,0,0,0,3,2,0x10,1,1,6};
+  assert(oneios_initial_options(buf,true,ONEIOS_ROLE_WIDE,(int[]){1920,1080,24})==sizeof(fhd24Expected));
+  assert(!memcmp(buf,fhd24Expected,sizeof(fhd24Expected)));
+  assert(oneios_video_tuple(1920,1080,24)!=oneios_video_tuple(3840,2160,24));
   assert(!oneios_valid_movie_tuple(oneios_video_tuple(1920,1080,25)));
-  assert(oneios_reuse_transport(true,4,true,1920,1080,24,1920,1080,actualPal));
+  assert(!oneios_valid_movie_tuple(oneios_video_tuple(3840,2160,100)));
+  assert(oneios_reuse_transport(true,4,true,1920,1080,24,1920,1080,24));
+  assert(!oneios_reuse_transport(true,4,true,1920,1080,24,3840,2160,24));
   // Still capture requests preview dimensions, not a fixed video-only session.
   assert(oneios_initial_options(buf, true, ONEIOS_ROLE_WIDE, (int[]){1920,1080,0}) == 17);
   assert(buf[11] == 3 && buf[12] == 2 && buf[15] == ONEIOS_ROLE_WIDE && buf[16] == 6);
@@ -6946,10 +6938,8 @@ int main(void) {
             "oneios_has_movie_contract(state->zoomInventory.hasModeTable, state->separateVideoTransport,",
             "oneios_set_movie_rate_locked(state, v, side, &retired)",
             "oneios_scope_movie_bounds(&state->movieRateBounds, state->role, previousIndex != wanted);",
-            "oneios_named_tuple(state->supportedFormats, state->videoFormatNames, (int)i, state->fhd25Alias) == tuple",
-            "oneios-camera-fhd25-alias-v1",
-            "iDroidFHD25Alias",
-            "wire[2] = oneios_movie_capture_rate(state->videoWidth, state->videoHeight, state->videoFPS, state->fhd25Alias)",
+            "oneios_named_tuple(state->supportedFormats, state->videoFormatNames, (int)i) == tuple",
+            "wire[2] = state->videoFPS",
             "state->movieRateBounds = (struct OneIOSRateBounds){0};",
             "shutdown(retired, SHUT_RDWR)",
             "oneios_start_session(stream, session)",

@@ -22,7 +22,7 @@ struct StreamState {
   int wireWidth, wireHeight, wireFPS;
   int control;
   BOOL pumping;
-  bool separateVideoTransport, hasStillOutput, formatRestartPending, opening, fhd25Alias;
+  bool separateVideoTransport, hasStillOutput, formatRestartPending, opening;
   uint64_t session;
   uint8_t role, physicalRole;
   uint16_t zoomVideoMode, standbyVideoModes;
@@ -52,7 +52,7 @@ static void test_all_named_modes_and_lower_rate(void) {
   NSSet *videoNames = nil;
   int fallbackWidth, fallbackHeight, fallbackFps;
   NSArray *supported = oneios_supported_formats(formats, deviceFormats, presets, 4000, 3000, false, &videoNames,
-                                                  &fallbackWidth, &fallbackHeight, &fallbackFps, nil, NULL, false);
+                                                  &fallbackWidth, &fallbackHeight, &fallbackFps, nil, NULL);
   assert(supported.count == 13);
   assert(videoNames.count == 12);
 
@@ -158,10 +158,10 @@ static void test_movie_rate_writes_preserve_viewfinder_and_active_role(void) {
                           .properties=[NSMutableDictionary dictionary]};
   s.supportedFormats = oneios_supported_formats(formats, deviceFormats,
       @{@"AVCaptureSessionPresetPhoto":@{@"DeviceFormat":@"Photo"}}, 4000,3000, true,
-      &s.videoFormatNames, &s.fallbackVideoWidth, &s.fallbackVideoHeight, &s.fallbackVideoFPS, nil, NULL, false);
+      &s.videoFormatNames, &s.fallbackVideoWidth, &s.fallbackVideoHeight, &s.fallbackVideoFPS, nil, NULL);
   int idx = oneios_default_format_index(s.supportedFormats,s.videoFormatNames, 0);
   assert(oneios_select_format_locked(&s,idx,NULL));
-  s.zoomVideoMode = oneios_named_tuple(s.supportedFormats,s.videoFormatNames,s.formatIndex,s.fhd25Alias);
+  s.zoomVideoMode = oneios_named_tuple(s.supportedFormats,s.videoFormatNames,s.formatIndex);
   s.zoomInventory.hasModeTable = true;
   s.zoomInventory.modes[1] = oneios_video_tuple(1920,1080,24) | oneios_video_tuple(1920,1080,30) |
       oneios_video_tuple(1920,1080,60) | oneios_video_tuple(1280,720,120);
@@ -190,74 +190,52 @@ static void test_movie_rate_writes_preserve_viewfinder_and_active_role(void) {
   [s.videoFormatNames release];
 }
 
-static NSDictionary *fhd_device(int fps) {
-  return @{@"Width":@1920,@"Height":@1080,@"CaptureStreamFormat":[NSString stringWithFormat:@"1080p%d",fps],
-    @"MinFrameRate":@(fps),@"MaxFrameRate":@(fps),@"MaxFrameRateOverride":@(fps)};
-}
-
-static void test_fhd_pal_alias_is_nominal_only(void) {
-  NSDictionary *formats = @{@"Photo":mode(4000,3000,30),@"1080p24":mode(1920,1080,24),
-    @"1080p25":mode(1920,1080,25),@"1080p30":mode(1920,1080,30)};
-  NSDictionary *devices = @{@"Photo":@{@"CaptureStreamFormat":@"Photo"},@"1080p24":fhd_device(24),
-    @"1080p25":fhd_device(25),@"1080p30":fhd_device(30)};
+static void test_only_real_movie_rates_are_routable(void) {
+  NSDictionary *formats = @{
+    @"Photo":mode(4000,3000,30), @"1080p24":mode(1920,1080,24), @"1080p30":mode(1920,1080,30),
+    @"1080p60":mode(1920,1080,60), @"2160p24":mode(3840,2160,24), @"2160p30":mode(3840,2160,30),
+    @"2160p60":mode(3840,2160,60), @"1080p25":mode(1920,1080,25), @"2160p100":mode(3840,2160,100),
+    @"1080p120":mode(3840,2160,120), // named dimensions disagree
+  };
+  NSMutableDictionary *devices = [NSMutableDictionary dictionary];
+  for (NSString *name in formats) devices[name] = @{@"CaptureStreamFormat": name};
   NSDictionary *presets = @{@"AVCaptureSessionPresetPhoto":@{@"DeviceFormat":@"Photo"}};
-  assert(oneios_valid_fhd25_alias(@YES,formats,devices,true));
-  assert(!oneios_valid_fhd25_alias(@NO,formats,devices,true));
-  assert(!oneios_valid_fhd25_alias(@1,formats,devices,true));
-  assert(!oneios_valid_fhd25_alias(@YES,formats,devices,false));
-  NSMutableDictionary *bad = [[formats mutableCopy] autorelease];
-  bad[@"1080p25"] = mode(3840,2160,25);
-  assert(!oneios_valid_fhd25_alias(@YES,bad,devices,true));
-  [bad removeObjectForKey:@"1080p24"];
-  assert(!oneios_valid_fhd25_alias(@YES,bad,devices,true));
-
   NSSet *legacyNames = nil;
-  NSArray *legacy = oneios_supported_formats(formats, devices, presets, 4000,3000,true,&legacyNames,
-      NULL,NULL,NULL,nil,NULL,false);
-  assert(legacy.count==3 && ![legacyNames containsObject:@"1080p25"]);
+  // Legacy shared profiles do not reinterpret a nominal PAL row as physical24.
+  oneios_supported_formats(formats,devices,presets,4000,3000,false,&legacyNames,NULL,NULL,NULL,nil,NULL);
+  assert([legacyNames containsObject:@"1080p25"]);
   [legacyNames release];
-  // Genuine legacy nominal25 does not become a new dedicated physical tuple,
-  // and does not lose its ordinary shared stream/preview configuration.
-  legacy = oneios_supported_formats(formats,devices,presets,4000,3000,false,&legacyNames,
-      NULL,NULL,NULL,nil,NULL,false);
-  assert(legacy.count==4 && [legacyNames containsObject:@"1080p25"]);
-  [legacyNames release];
+
   struct StreamState s = {.role=1,.physicalRole=1,.width=4000,.height=3000,.separateVideoTransport=true,
-      .properties=[NSMutableDictionary dictionary],.fhd25Alias=true};
+      .properties=[NSMutableDictionary dictionary]};
   s.zoomInventory.hasModeTable = true;
-  s.zoomInventory.modes[1] = oneios_video_tuple(1920,1080,24) | oneios_video_tuple(1920,1080,30);
-  s.zoomInventory.modes[3] = oneios_video_tuple(1920,1080,30);
+  s.zoomInventory.modes[1] = oneios_video_tuple(1920,1080,24) | oneios_video_tuple(1920,1080,30) |
+      oneios_video_tuple(1920,1080,60) | ONEIOS_STANDBY_UHD_MASK;
   s.supportedFormats = oneios_supported_formats(formats,devices,presets,4000,3000,true,&s.videoFormatNames,
-      &s.fallbackVideoWidth,&s.fallbackVideoHeight,&s.fallbackVideoFPS,nil,NULL,s.fhd25Alias);
-  int native=-1, alias=-1;
-  for (NSUInteger i=0; i<s.supportedFormats.count; ++i) {
-    id name = s.supportedFormats[i][@"FormatName"];
-    if ([name isEqual:@"1080p24"]) native=(int)i;
-    if ([name isEqual:@"1080p25"]) alias=(int)i;
-  }
-  assert(native>=0 && alias>=0);
-  assert([s.supportedFormats[(NSUInteger)alias][@"VideoMinFrameRate"] intValue]==25);
-  assert([s.supportedFormats[(NSUInteger)alias][@"VideoMaxFrameRate"] intValue]==25);
-  uint16_t actual = oneios_video_tuple(1920,1080,24);
-  assert(oneios_named_tuple(s.supportedFormats,s.videoFormatNames,alias,true)==actual);
-  assert(!oneios_valid_movie_tuple(oneios_named_tuple(s.supportedFormats,s.videoFormatNames,alias,false)));
-  assert(oneios_named_tuple(s.supportedFormats,s.videoFormatNames,native,true)==actual);
-  assert(oneios_can_open_movie_tuple(&s.zoomInventory,1,actual,0));
-  assert(!oneios_can_open_movie_tuple(&s.zoomInventory,3,actual,0));
+      &s.fallbackVideoWidth,&s.fallbackVideoHeight,&s.fallbackVideoFPS,nil,NULL);
+  NSArray *names = [s.supportedFormats valueForKey:@"FormatName"];
+  assert(names.count==7 && s.videoFormatNames.count==6);
+  assert(![names containsObject:@"1080p25"] && ![names containsObject:@"2160p100"] && ![names containsObject:@"1080p120"]);
+  int native=(int)[names indexOfObject:@"1080p24"], uhd=(int)[names indexOfObject:@"2160p24"];
+  uint16_t fhd24=oneios_video_tuple(1920,1080,24), uhd24=oneios_video_tuple(3840,2160,24);
+  assert(oneios_named_tuple(s.supportedFormats,s.videoFormatNames,native)==fhd24);
+  assert(oneios_named_tuple(s.supportedFormats,s.videoFormatNames,uhd)==uhd24 && fhd24!=uhd24);
   assert(oneios_select_format_locked(&s,native,NULL));
-  s.zoomVideoMode=actual;
+  s.zoomVideoMode=fhd24;
   s.control=9; s.pumping=true; s.wireWidth=1920; s.wireHeight=1080; s.wireFPS=24;
-  s.movieRateBounds=(struct OneIOSRateBounds){.min=24,.max=24,.role=1};
-  assert(oneios_can_keep_transport_locked(&s,alias));
   int retired=-1;
+  s.movieRateBounds=(struct OneIOSRateBounds){.min=24,.max=24,.role=1};
   assert(oneios_set_movie_rate_locked(&s,(CFTypeRef)@25,OneIOSMinimum,&retired)==0);
-  assert(oneios_set_movie_rate_locked(&s,(CFTypeRef)@25,OneIOSMaximum,&retired)==0);
-  assert(s.formatIndex==alias && s.videoFPS==25 && s.zoomVideoMode==actual && s.wireFPS==24);
-  assert(s.control==9 && retired==-1 && !s.formatRestartPending);
-  assert([s.properties[@"MinimumFrameRate"] intValue]==25 && [s.properties[@"MaximumFrameRate"] intValue]==25);
-  assert(oneios_set_movie_rate_locked(&s,(CFTypeRef)@24,OneIOSMaximum,&retired)==0);
-  assert(oneios_set_movie_rate_locked(&s,(CFTypeRef)@24,OneIOSMinimum,&retired)==0);
-  assert(s.formatIndex==native && s.videoFPS==24 && s.control==9 && retired==-1 && !s.formatRestartPending);
+  assert(oneios_set_movie_rate_locked(&s,(CFTypeRef)@25,OneIOSMaximum,&retired)==-12784);
+  assert(s.formatIndex==native && s.videoFPS==24 && s.zoomVideoMode==fhd24 && s.control==9 && retired==-1);
+  assert(oneios_set_movie_rate_locked(&s,(CFTypeRef)@100,OneIOSMaximum,&retired)==0);
+  assert(oneios_set_movie_rate_locked(&s,(CFTypeRef)@100,OneIOSMinimum,&retired)==-12784);
+  assert(s.formatIndex==native && s.videoFPS==24 && s.zoomVideoMode==fhd24 && s.control==9 && retired==-1);
+  assert(oneios_set_movie_rate_locked(&s,(CFTypeRef)@120,OneIOSMaximum,&retired)==0);
+  assert(oneios_set_movie_rate_locked(&s,(CFTypeRef)@120,OneIOSMinimum,&retired)==-12784);
+  assert(s.formatIndex==native && s.videoFPS==24 && s.zoomVideoMode==fhd24 && s.control==9 && retired==-1);
+  assert(oneios_set_movie_rate_locked(&s,(CFTypeRef)@30,OneIOSMinimum,&retired)==0);
+  assert(s.videoWidth==1920 && s.videoHeight==1080 && s.videoFPS==30 && s.zoomVideoMode==oneios_video_tuple(1920,1080,30));
   [s.videoFormatNames release];
 }
 
@@ -275,7 +253,7 @@ static void test_fold5_graph(int width, int height) {
   };
   struct StreamState state = {.width = width, .height = height, .properties = [NSMutableDictionary dictionary]};
   state.supportedFormats = oneios_supported_formats(formats, devices, presets, width, height, false, &state.videoFormatNames,
-      &state.fallbackVideoWidth, &state.fallbackVideoHeight, &state.fallbackVideoFPS, nil, NULL, false);
+      &state.fallbackVideoWidth, &state.fallbackVideoHeight, &state.fallbackVideoFPS, nil, NULL);
   assert(state.supportedFormats.count == 2);
   int video = oneios_default_format_index(state.supportedFormats, state.videoFormatNames, 0);
   assert(video == 0);
@@ -336,7 +314,7 @@ static void test_legacy_photo_key_uses_video_preset_fallback(void) {
   NSSet *videoNames = nil;
   int fallbackWidth, fallbackHeight, fallbackFps;
   NSArray *supported = oneios_supported_formats(formats, deviceFormats, presets, 4000, 3000, false, &videoNames,
-                                                  &fallbackWidth, &fallbackHeight, &fallbackFps, nil, NULL, false);
+                                                  &fallbackWidth, &fallbackHeight, &fallbackFps, nil, NULL);
   assert(supported.count == 1 && videoNames.count == 0);
   assert(fallbackWidth == 1920 && fallbackHeight == 1080 && fallbackFps == 30);
   NSDictionary *output = supported[0][@"SupportedOutputs"][@"PrimaryScaler"];
@@ -382,7 +360,7 @@ static void test_movie_snapshot_geometry(void) {
                            .formatIndex=-1,.properties=[NSMutableDictionary dictionary]};
   s.supportedFormats = oneios_supported_formats(formats, devices,
       @{@"AVCaptureSessionPresetPhoto":@{@"DeviceFormat":@"Photo"}}, s.width,s.height,true,
-      &s.videoFormatNames,&s.fallbackVideoWidth,&s.fallbackVideoHeight,&s.fallbackVideoFPS, nil, NULL, false);
+      &s.videoFormatNames,&s.fallbackVideoWidth,&s.fallbackVideoHeight,&s.fallbackVideoFPS, nil, NULL);
   NSArray *names = [s.supportedFormats valueForKey:@"FormatName"];
   int photo=(int)[names indexOfObject:@"Photo"], hd=(int)[names indexOfObject:@"720p30"];
   int full=(int)[names indexOfObject:@"1080p30"], fast=(int)[names indexOfObject:@"1080p60"];
@@ -477,7 +455,7 @@ static void test_multiple_photo_presets_do_not_become_video(void) {
   NSDictionary *presets = @{@"AVCaptureSessionPresetPhoto": @{@"DeviceFormat": @"photo"},
                             @"AVCaptureSessionPresetPhoto2592x1936": @{@"DeviceFormat": @"photo-small"}};
   NSSet *video = nil;
-  NSArray *supported = oneios_supported_formats(formats, device, presets, 3264,2448, true, &video, NULL,NULL,NULL, nil, NULL, false);
+  NSArray *supported = oneios_supported_formats(formats, device, presets, 3264,2448, true, &video, NULL,NULL,NULL, nil, NULL);
   assert(video.count == 1 && [video containsObject:@"2160p120"]);
   int primary = oneios_initial_mode_index(supported, video, @"primary-still", true, 0);
   assert([supported[(NSUInteger)primary][@"FormatName"] isEqual:@"primary-still"]);
@@ -501,7 +479,7 @@ static void test_standby_uhd_graph_config_is_not_physical_capability(void) {
   s.zoomInventory.modes[ONEIOS_ROLE_WIDE] = fhd | ONEIOS_STANDBY_UHD_MASK;
   s.supportedFormats = oneios_supported_formats(formats, devices, presets, s.width,s.height,true,
       &s.videoFormatNames,&s.fallbackVideoWidth,&s.fallbackVideoHeight,&s.fallbackVideoFPS,
-      declarations,&s.standbyVideoModes,false);
+      declarations,&s.standbyVideoModes);
   assert(s.supportedFormats.count == 5 && s.videoFormatNames.count == 4);
   assert(s.standbyVideoModes == ONEIOS_STANDBY_UHD_MASK);
   NSArray *names = [s.supportedFormats valueForKey:@"FormatName"];
@@ -540,7 +518,7 @@ static void test_standby_uhd_graph_config_is_not_physical_capability(void) {
   uint16_t invalid=0xffff;
   NSSet *videoNames=nil;
   NSArray *bad=oneios_supported_formats(formats,devices,presets,4000,3000,true,&videoNames,NULL,NULL,NULL,
-      @[@"2160p30",@"2160p120"], &invalid, false);
+      @[@"2160p30",@"2160p120"], &invalid);
   assert(invalid==0 && bad.count==2 && videoNames.count==1 && [videoNames containsObject:@"1080p30"]);
   [videoNames release];
   [s.videoFormatNames release];
@@ -554,7 +532,7 @@ int main(void) {
     test_all_named_modes_and_lower_rate();
     test_standby_uhd_graph_config_is_not_physical_capability();
     test_movie_rate_writes_preserve_viewfinder_and_active_role();
-    test_fhd_pal_alias_is_nominal_only();
+    test_only_real_movie_rates_are_routable();
     test_multiple_photo_presets_do_not_become_video();
     test_first_output_write_after_stop();
     test_movie_snapshot_geometry();
