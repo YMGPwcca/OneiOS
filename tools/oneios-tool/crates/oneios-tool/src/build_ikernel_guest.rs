@@ -278,6 +278,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         concat!(
             "#import <Foundation/Foundation.h>\n",
             "#import <CoreMedia/CoreMedia.h>\n",
+            "#import <IOSurface/IOSurfaceRef.h>\n",
             "#import <objc/runtime.h>\n",
             "#import <os/log.h>\n",
             "#include <Block.h>\n",
@@ -300,6 +301,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "#define ONEIOS_FRONT_UI_BASE_ZOOM 1.585f\n",
             include_str!("../../../../../userland/camera-zoom/route_inventory.inc"),
             include_str!("../../../../../userland/ikernel-camera/movie_rates.inc"),
+            "\n",
+            include_str!("../../../../../userland/ikernel-camera/recording_pool_startup.inc"),
             "\n",
             "#define ONEIOS_OP_SELECT_ROLE 0x10u\n",
             "#define ONEIOS_OP_AF_MODE 0x14u\n",
@@ -371,6 +374,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  int wireWidth, wireHeight, wireFPS; // Snapshot at Start, before later graph writes.\n",
             "  unsigned outputWrites; // Maps supplied since the last Stop.\n",
             "  uint64_t outputRevision; // Monotonic admission token, not consumed by pump.\n",
+            "  struct OneIOSPoolStartup recordPoolStartup;\n",
             "  bool separateVideoTransport;\n",
             "  bool formatRestartPending;\n",
             "  bool opening;\n",
@@ -410,6 +414,43 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             include_str!("../../../../../userland/ikernel-camera/formats.inc"),
             include_str!("../../../../../userland/ikernel-camera/movie_rate_set.inc"),
             "\n",
+            r#"// Public monotonic clock and typed Fig property; never infer recording from preview or FPS alone.
+static uint64_t oneios_record_pool_now(void) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec < 0 ||
+      (uint64_t)now.tv_sec > (UINT64_MAX - UINT64_C(999999999)) / UINT64_C(1000000000))
+    return 0;
+  return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+}
+static bool oneios_record_pool_contract(const struct StreamState *state) {
+  return oneios_pool_startup_contract(state->separateVideoTransport, state->zoomInventory.hasModeTable,
+      state->physicalRole == ONEIOS_ROLE_WIDE, state->front,
+      oneios_role_supports_movie(&state->zoomInventory, ONEIOS_ROLE_WIDE, oneios_video_tuple(1920, 1080, 60)));
+}
+static bool oneios_record_pool_eligible_locked(const struct StreamState *state) {
+  // Start with the exact handset path that has measured pressure: rear wide,
+  // a live fixed-rate 1920x1080 movie transport, and confirmed physical feedback.
+  return oneios_record_pool_contract(state) &&
+         state->control && state->pumping && !state->opening && !state->standbyPort &&
+         !state->formatRestartPending && !state->front &&
+         state->role == ONEIOS_ROLE_WIDE && state->feedbackRole == ONEIOS_ROLE_WIDE &&
+         oneios_profiled_movie_locked(state) &&
+         state->videoWidth == 1920 && state->videoHeight == 1080 && state->videoFPS == 60 &&
+         state->wireWidth == 1920 && state->wireHeight == 1080 && state->wireFPS == 60;
+}
+static size_t oneios_record_pool_sample_bytes(CVPixelBufferRef pixel) {
+  if (!pixel || CVPixelBufferGetWidth(pixel) != 1920 || CVPixelBufferGetHeight(pixel) != 1080 ||
+      CVPixelBufferGetPlaneCount(pixel) != 2) return 0;
+  OSType type = CVPixelBufferGetPixelFormatType(pixel);
+  if (type != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+      type != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) return 0;
+  IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixel);
+  if (!surface) return 0; // Cannot bound an unknown backing allocation.
+  size_t bytes = IOSurfaceGetAllocSize(surface);
+  if (!bytes || bytes > OneIOSPoolSampleBytes) return 0;
+  return bytes;
+}
+"#,
             "static int stop_stream(CFTypeRef stream);\n",
             "static int oneios_start_session(CFTypeRef stream, uint64_t restart);\n",
             "static void oneios_unpublish_locked(struct StreamState *state) {\n",
@@ -930,6 +971,12 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    pthread_mutex_unlock(&state->lock);\n",
             "    return 0;\n",
             "  }\n",
+            "  if (CFEqual(k, CFSTR(\"VideoRecordingInProgress\")) && oneios_record_pool_contract(state)) {\n",
+            "    pthread_mutex_lock(&state->lock);\n",
+            "    *out = CFRetain(state->recordPoolStartup.recording ? kCFBooleanTrue : kCFBooleanFalse);\n",
+            "    pthread_mutex_unlock(&state->lock);\n",
+            "    return 0;\n",
+            "  }\n",
             "  if (oneios_focus_position_key(k)) {\n",
             "    pthread_mutex_lock(&state->lock);\n",
             "    bool hasPosition = state->hasFocusPosition;\n",
@@ -1101,6 +1148,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "             @\"VideoZoomFactor\"]) {\n",
             "      props[ctrlName] = empty;\n",
             "    }\n",
+            "    if (oneios_record_pool_contract(state))\n",
+            "      props[@\"VideoRecordingInProgress\"] = @{@\"PropertyType\": @\"Boolean\", @\"ReadWriteStatus\": @\"ReadWrite\"};\n",
             "    props[@\"SupportedFormatsArray\"] = [NSDictionary dictionary];"
         ),
         "SupportedPropertiesDictionary controls",
@@ -1152,6 +1201,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    int previousIndex = state->formatIndex;\n",
             "    BOOL selected = oneios_select_format_locked(state, wanted, &retired);\n",
             "    if (selected) {\n",
+            "      if (previousIndex != wanted) oneios_pool_startup_cancel(&state->recordPoolStartup);\n",
             "      state->zoomVideoMode = mode;\n",
             "      oneios_allocator_trace_arm_locked(state, mode);\n",
             "      oneios_scope_movie_bounds(&state->movieRateBounds, state->role, previousIndex != wanted);\n",
@@ -1166,12 +1216,25 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "      CFEqual(k, CFSTR(\"VideoOutputsEnabled\")) ||\n",
             "      CFEqual(k, CFSTR(\"MinimumFrameRate\")) || CFEqual(k, CFSTR(\"MaximumFrameRate\")))\n",
             "    os_log(OS_LOG_DEFAULT, \"oneios-mode: %{public}@=%{public}@\", (NSString *)k, (id)v);\n",
-            r#"  if (CFEqual(k, CFSTR("MinimumFrameRate")) || CFEqual(k, CFSTR("MaximumFrameRate"))) {
+            r#"  if (CFEqual(k, CFSTR("VideoRecordingInProgress")) && oneios_record_pool_contract(state)) {
+    if (!v || CFGetTypeID(v) != CFBooleanGetTypeID()) return -12780;
+    bool recording = CFBooleanGetValue((CFBooleanRef)v);
+    pthread_mutex_lock(&state->lock);
+    bool armed = oneios_pool_startup_recording(&state->recordPoolStartup, true, recording,
+        oneios_record_pool_eligible_locked(state), state->session, state->outputRevision, oneios_record_pool_now());
+    pthread_mutex_unlock(&state->lock);
+    if (armed) os_log(OS_LOG_DEFAULT, "oneios-record-pool: armed HD60 startup");
+    return 0;
+  }
+  if (CFEqual(k, CFSTR("MinimumFrameRate")) || CFEqual(k, CFSTR("MaximumFrameRate"))) {
     pthread_mutex_lock(&state->lock);
     if (oneios_profiled_movie_locked(state)) {
       int retired = -1;
       enum OneIOSRateSide side = CFEqual(k, CFSTR("MinimumFrameRate")) ? OneIOSMinimum : OneIOSMaximum;
+      int previousIndex = state->formatIndex;
       int err = oneios_set_movie_rate_locked(state, v, side, &retired);
+      if (retired >= 0 || previousIndex != state->formatIndex)
+        oneios_pool_startup_cancel(&state->recordPoolStartup);
       if (retired >= 0) oneios_unpublish_locked(state);
       os_log(OS_LOG_DEFAULT, "oneios-mode: movie-bound=%{public}@ requested=%{public}@ role=%{public}u size=%{public}dx%{public}d selected=%{public}d deferred=%{public}d retired=%{public}d err=%{public}d",
              (NSString *)k, (id)v, state->role, state->videoWidth, state->videoHeight, state->videoFPS,
@@ -1226,6 +1289,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
     if (previous != next && ![previous isEqual:next]) {
       ++state->outputRevision;
       state->outputsChanged = true;
+      oneios_pool_startup_cancel(&state->recordPoolStartup);
     }
     pthread_mutex_unlock(&state->lock);
     [previous release];
@@ -1575,9 +1639,13 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    NSDictionary *crop[2] = {nil, nil};\n",
             "    float cropZoom[2] = {0, 0};\n",
             "    uint32_t captureID = 0;\n",
-            "    // The standalone provider cannot observe the VT encoder startup;\n",
-            "    // keep the existing cap and measure pressure before increasing it.\n",
-            "    NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @6};\n",
+            "    // Only a recording edge may permit a second, bounded allocation after a threshold failure.\n",
+            "    NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @(OneIOSPoolBase)};\n",
+            "    CVPixelBufferPoolRef measuredPool = NULL;\n",
+            "    uint64_t measuredRevision = 0;\n",
+            "    size_t measuredBacking = 0;\n",
+            "    NSUInteger realtimeBound = 0;\n",
+            "    uint64_t startupRetries = 0, startupRecovered = 0, startupRejectedBacking = 0, startupRejectedEpoch = 0;\n",
             "    uint64_t pumpStarted = torch_now_ns();\n",
             "    uint64_t received[2] = {0}, unbound[2] = {0};\n",
             "    struct { uint64_t attempted, admitted, pool, threshold, conversion, stale, firstPressureMs; } frameStats[3] = {0};\n",
@@ -1624,8 +1692,14 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "          outputs = [stream_outputs(state->properties, &state->hasStillOutput, false) retain];\n",
             "        }\n",
             "        state->outputsChanged = false;\n",
+            "        measuredPool = NULL; measuredBacking = 0; realtimeBound = 0;\n",
+            "        for (NSDictionary *output in outputs) if (![output[@\"StillImage\"] boolValue]) ++realtimeBound;\n",
             "      }\n",
             "      const uint64_t frameOutputRevision = state->outputRevision;\n",
+            "      bool startupPoolCandidate = active && tag == 0 && oneios_record_pool_eligible_locked(state);\n",
+            "      if (active && tag == 0 && state->recordPoolStartup.armed)\n",
+            "        oneios_pool_startup_frame(&state->recordPoolStartup, startupPoolCandidate && realtimeBound == 1,\n",
+            "                                  session, frameOutputRevision, oneios_record_pool_now());\n",
             "      uint32_t feedback = state->previewFeedback;\n",
             "      int frameFocusPosition = (feedback & 0x100) ? (int)(feedback & 255) :\n",
             "          (state->hasFocusPosition ? (int)lroundf(state->focusPosition * 255.0f) : -1);\n",
@@ -1680,6 +1754,66 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "          CVPixelBufferRef pixel = NULL;\n",
             "          CVReturn allocation = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(\n",
             "                  NULL, pool, still ? NULL : (CFDictionaryRef)captureLimits, &pixel);\n",
+            r#"          // Observe the actual allocated surface, including its aligned stride and plane size.
+          // A revision change discards this pool observation. No extension for auxiliary or still outputs.
+          bool pressureCandidate = startupPoolCandidate && tag == 0 && stats == 0 && realtimeBound == 1 &&
+                                   frameWidth == 1920 && frameHeight == 1080;
+          if (pressureCandidate && !allocation && pixel) {
+            size_t actual = oneios_record_pool_sample_bytes(pixel);
+            if (measuredPool != pool || measuredRevision != frameOutputRevision) {
+              measuredPool = pool; measuredRevision = frameOutputRevision; measuredBacking = actual;
+            } else if (!actual || actual != measuredBacking) {
+              // No new allowance for this pool revision if its backing is not stable.
+              measuredBacking = 0;
+              pthread_mutex_lock(&state->lock);
+              if (state->session == session && state->outputRevision == frameOutputRevision)
+                oneios_pool_startup_cancel(&state->recordPoolStartup);
+              pthread_mutex_unlock(&state->lock);
+            }
+          }
+          uint64_t retryEpoch = 0;
+          if (pressureCandidate && allocation == kCVReturnWouldExceedAllocationThreshold && !pixel &&
+              measuredPool == pool && measuredRevision == frameOutputRevision && measuredBacking) {
+            pthread_mutex_lock(&state->lock);
+            unsigned retryLimit = oneios_pool_startup_retry(&state->recordPoolStartup,
+                oneios_record_pool_eligible_locked(state) && state->session == session &&
+                state->outputRevision == frameOutputRevision, true, session, frameOutputRevision,
+                oneios_record_pool_now(), (uintptr_t)pool, measuredBacking);
+            if (retryLimit) retryEpoch = state->recordPoolStartup.epoch;
+            pthread_mutex_unlock(&state->lock);
+            if (retryLimit) {
+              if (++startupRetries == 1)
+                os_log(OS_LOG_DEFAULT, "oneios-record-pool: first threshold retry limit=%{public}u aligned_bytes=%{public}zu",
+                       retryLimit, oneios_pool_startup_reserve(measuredBacking));
+              NSDictionary *retryAttributes = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @(retryLimit)};
+              allocation = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+                  NULL, pool, (CFDictionaryRef)retryAttributes, &pixel);
+              if (!allocation && pixel) {
+                size_t actual = oneios_record_pool_sample_bytes(pixel);
+                bool backingMatch = actual && actual == measuredBacking;
+                pthread_mutex_lock(&state->lock);
+                // An allocation may race Stop or a fresh recording. Recheck the
+                // edge token as well as stream/output generations before accepting.
+                bool sameGraph = state->session == session && state->outputRevision == frameOutputRevision;
+                bool recovered = backingMatch && oneios_pool_startup_accept(&state->recordPoolStartup, retryEpoch,
+                    sameGraph && oneios_record_pool_eligible_locked(state), session, frameOutputRevision,
+                    oneios_record_pool_now(), (uintptr_t)pool, actual);
+                if (!backingMatch) {
+                  measuredBacking = 0;
+                  if (sameGraph && state->recordPoolStartup.epoch == retryEpoch)
+                    oneios_pool_startup_cancel(&state->recordPoolStartup);
+                }
+                pthread_mutex_unlock(&state->lock);
+                if (!recovered) {
+                  CVPixelBufferRelease(pixel); pixel = NULL;
+                  allocation = kCVReturnWouldExceedAllocationThreshold;
+                  if (!backingMatch) ++startupRejectedBacking;
+                  else ++startupRejectedEpoch;
+                } else ++startupRecovered; // Allocation only, not eventual MovieFileSink admission.
+              }
+            }
+          }
+"#,
             "          if (allocation || !pixel) {\n",
             "            if (pixel) CVPixelBufferRelease(pixel);\n",
             "            ++frameStats[stats].pool;\n",
@@ -1766,8 +1900,11 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "          // Stop or reconfiguration can race conversion or an outstanding still callback.\n",
             "          pthread_mutex_lock(&state->lock);\n",
             "          bool current = oneios_can_emit_revision(state->session, session, state->control, state->outputRevision, frameOutputRevision);\n",
+            "          if (current && retryEpoch) current = oneios_pool_startup_accept(&state->recordPoolStartup, retryEpoch,\n",
+            "              oneios_record_pool_eligible_locked(state), session, frameOutputRevision,\n",
+            "              oneios_record_pool_now(), (uintptr_t)pool, measuredBacking);\n",
             "          pthread_mutex_unlock(&state->lock);\n",
-            "          if (!current) { ++frameStats[stats].stale; CVPixelBufferRelease(pixel); break; }\n",
+            "          if (!current) { if (retryEpoch) ++startupRejectedEpoch; ++frameStats[stats].stale; CVPixelBufferRelease(pixel); break; }\n",
             "          ++frameStats[stats].admitted;\n",
             "          if (still && stillQueue) {\n",
             "            CFRetain(stream);\n",
@@ -1817,6 +1954,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "      os_log(OS_LOG_DEFAULT, \"oneios-frame: final output=%{public}u attempted=%{public}llu admitted=%{public}llu pool_error=%{public}llu threshold=%{public}llu conversion=%{public}llu stale=%{public}llu first_pressure_ms=%{public}llu\", i, (unsigned long long)frameStats[i].attempted, (unsigned long long)frameStats[i].admitted, (unsigned long long)frameStats[i].pool, (unsigned long long)frameStats[i].threshold, (unsigned long long)frameStats[i].conversion, (unsigned long long)frameStats[i].stale, (unsigned long long)frameStats[i].firstPressureMs);\n",
             "    }\n",
             "    os_log(OS_LOG_DEFAULT, \"oneios-frame: final received_video=%{public}llu received_still=%{public}llu unbound_video=%{public}llu unbound_still=%{public}llu\", (unsigned long long)received[0], (unsigned long long)received[1], (unsigned long long)unbound[0], (unsigned long long)unbound[1]);\n",
+            "    if (startupRetries) os_log(OS_LOG_DEFAULT, \"oneios-record-pool: final retries=%{public}llu recovered_allocations=%{public}llu rejected_backing=%{public}llu rejected_epoch=%{public}llu\", (unsigned long long)startupRetries, (unsigned long long)startupRecovered, (unsigned long long)startupRejectedBacking, (unsigned long long)startupRejectedEpoch);\n",
             "    [crop[0] release]; [crop[1] release];"
         ).replace("$PORT", meta_port),
         "pump monotonic PTS, still queue, and MetadataDictionary",
@@ -1916,6 +2054,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  state->feedbackRole = 0;\n",
             "  state->previewFeedback = 0;\n",
             "  state->control = control + 1;\n",
+            "  oneios_pool_startup_cancel(&state->recordPoolStartup);\n",
             "  pthread_mutex_lock(&g_oneios_active_lock);\n",
             "  g_oneios_active_stream = state;\n",
             "  __atomic_store_n(&g_oneios_mux_client_base_q10000, 0, __ATOMIC_RELAXED);\n",
@@ -1931,6 +2070,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         concat!(
             "  int fd = state->control ? state->control - 1 : -1;\n",
             "  state->control = 0;\n",
+            "  oneios_pool_startup_cancel(&state->recordPoolStartup);\n",
             "  state->opening = false;\n",
             "  state->formatRestartPending = false;\n",
             "  state->outputWrites = 0;\n",
@@ -3882,6 +4022,8 @@ pub(crate) fn plan_units(
                         "CoreMedia",
                         "-framework",
                         "CoreVideo",
+                        "-framework",
+                        "IOSurface",
                         "-framework",
                         "Accelerate",
                         "-framework",
@@ -5960,6 +6102,18 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert!(patched_provider.contains("oneios_disable_ane_smartstyle"));
         assert!(patched_provider.contains("ModuleInfo"));
         assert!(patched_provider.contains("WhiteBalanceGain"));
+        assert!(patched_provider.contains("oneios-record-pool: armed HD60 startup"));
+        assert!(patched_provider.contains("CFGetTypeID(v) != CFBooleanGetTypeID()"));
+        assert!(patched_provider.contains("oneios_record_pool_sample_bytes(pixel)"));
+        assert!(patched_provider.contains("state->outputRevision == frameOutputRevision"));
+        assert!(patched_provider.contains("oneios_pool_startup_cancel(&state->recordPoolStartup)"));
+        assert!(patched_provider.contains("oneios_pool_startup_retry(&state->recordPoolStartup"));
+        assert!(patched_provider.contains("tag == 0 && stats == 0 && realtimeBound == 1"));
+        assert!(patched_provider.contains("state->physicalRole == ONEIOS_ROLE_WIDE, state->front"));
+        assert!(patched_provider.matches("oneios_record_pool_contract(state)").count() >= 4);
+        assert!(patched_provider.contains("oneios_pool_startup_accept(&state->recordPoolStartup, retryEpoch"));
+        assert!(patched_provider.contains("else if (!actual || actual != measuredBacking)"));
+        assert!(camera.flags.windows(2).any(|f| f[0] == "-framework" && f[1] == "IOSurface"));
         assert!(!patched_provider.contains("CMCapture.framework/D27/AVCaptureSession.plist"));
 
         let clip = by_key("clipboard");
@@ -6146,6 +6300,24 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
             let _ = fs::remove_file(exe);
             assert!(status.success());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn camera_provider_bounds_recording_pool_startup() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
+        let exe = std::env::temp_dir().join(format!("oneios-record-pool-{}", std::process::id()));
+        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        let output = Command::new(cc)
+            .current_dir(dir)
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "recording_pool_startup_test.c", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let status = std::process::Command::new(&exe).status().unwrap();
+        let _ = fs::remove_file(exe);
+        assert!(status.success());
     }
 
     #[cfg(unix)]
