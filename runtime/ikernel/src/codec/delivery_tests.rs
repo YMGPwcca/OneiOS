@@ -411,6 +411,7 @@ fn stability_mem_io() -> Arc<LinkIo> {
         stop: AtomicBool::new(false),
         dead: AtomicBool::new(false),
         tx: Mutex::new(VecDeque::new()),
+        tx_waiters: Mutex::new(HashMap::new()),
         next_tag: AtomicU32::new(1),
         pending_opens: Mutex::new(HashMap::new()),
         session_routes: Mutex::new(HashMap::new()),
@@ -453,12 +454,15 @@ fn acknowledged_frame_error_still_fails_its_completion_only() {
         }));
         for request in [4, 5] {
             g.events.push_back(SessionEvent::EncodeFinish {
-                msg_type: cc(b"ecfr"), request, deadline: Instant::now() + HOST_WAIT_TIMEOUT,
+                msg_type: cc(b"ecfr"),
+                request,
+                deadline: Instant::now() + HOST_WAIT_TIMEOUT,
             });
         }
     }
     let worker = std::thread::spawn(move || {
         let arg = Box::new(EncodeWorkerArg {
+            camera_raw_tx_grace: false,
             mirror_rate: None,
             controls,
             uuid,
@@ -482,9 +486,13 @@ fn acknowledged_frame_error_still_fails_its_completion_only() {
     assert_eq!(msg.msg_type, cc(b"Eemt"));
     assert_eq!(param_s32(&frame, cc(b",err")), Some(VT_ENCODER_MALFUNCTION));
     f.queue.lock().unwrap().ack_output(&uuid, msg.request);
-    assert!(f.session.shared.0.lock().unwrap().accept_reply(msg.request, GuestReply {
-        error: 0, uuid: [0; 16], surface_id: None,
-    }));
+    assert!(f
+        .session
+        .shared
+        .0
+        .lock()
+        .unwrap()
+        .accept_reply(msg.request, GuestReply { error: 0, uuid: [0; 16], surface_id: None }));
     f.session.shared.1.notify_all();
     for (req, err) in [(4, VT_ENCODER_MALFUNCTION), (5, 0)] {
         let fin = dequeue_guest(f.addr);
@@ -565,7 +573,11 @@ fn format_reopen_busy_preserves_epoch_and_succeeds_after_old_ack() {
                 payload.extend_from_slice(&tag.to_le_bytes());
                 payload.extend_from_slice(&0i32.to_le_bytes());
                 payload.extend_from_slice(&1u32.to_le_bytes());
-                dispatch_host_message(&responder, OcdcHeader { kind: MSG_ENC_OPENED, flags: 0, session: 78, len: 12 }, &payload);
+                dispatch_host_message(
+                    &responder,
+                    OcdcHeader { kind: MSG_ENC_OPENED, flags: 0, session: 78, len: 12 },
+                    &payload,
+                );
                 break;
             }
             assert!(Instant::now() < deadline, "new encoder was never opened");
@@ -616,6 +628,166 @@ fn raw_encoder_tx_budget_counts_partial_packet_and_preserves_stop_order() {
     assert_eq!((stats.raw_tx_resident_peak_bytes, stats.raw_tx_rejected_peak_bytes), (20, 40));
 }
 
+fn wait_raw_retry(io: &LinkIo, session: u32) {
+    let until = Instant::now() + Duration::from_secs(1);
+    while !io.tx_waiters.lock().unwrap().contains_key(&session) {
+        assert!(Instant::now() < until, "worker never registered its wait");
+        std::thread::yield_now();
+    }
+}
+
+fn pressure_fixture() -> (Arc<LinkIo>, Arc<(Mutex<SessionShared>, Condvar)>, Arc<Vec<u8>>, TxError) {
+    let io = stability_mem_io();
+    let shared = Session::new(cc(b"avc1"), true, Arc::new(AtomicU64::new(1))).shared;
+    let packet = Arc::new(vec![2; 20]);
+    assert_eq!(io.enqueue_tx(Arc::new(vec![1; 20]), Some(32)), Ok(20));
+    let refused = io.enqueue_tx(packet.clone(), Some(32)).unwrap_err();
+    (io, shared, packet, refused)
+}
+
+fn pressure_retry(
+    io: &Arc<LinkIo>,
+    shared: &Arc<(Mutex<SessionShared>, Condvar)>,
+    packet: &Arc<Vec<u8>>,
+    refused: TxError,
+    wait: Duration,
+) -> std::thread::JoinHandle<Result<usize, TxError>> {
+    let io = io.clone();
+    let shared = shared.clone();
+    let packet = packet.clone();
+    std::thread::spawn(move || io.retry_encode_frame(77, &shared, &packet, 32, Instant::now() + wait, refused))
+}
+
+#[test]
+fn raw_camera_retry_grace_does_not_repeat_in_continuously_full_burst() {
+    let mut burst = RawTxBurst::default();
+    let pressure = Err(TxError::Budget { resident_bytes: 20, attempted_bytes: 40 });
+    assert!(burst.should_retry(&pressure));
+    // A successful retry only consumes the current grace; the worker does
+    // not feed that retry output into the immediate-admission state machine.
+    let recovered = Ok(20);
+    let mut stats = EncodeFrameStats::default();
+    stats.note_pressure_wait(20, &recovered);
+    assert!(stats.note_feed(recovered));
+    for _ in 0..64 {
+        assert!(!burst.should_retry(&pressure));
+    }
+    assert!(!burst.should_retry(&Ok(20)));
+    assert!(burst.should_retry(&pressure));
+    assert!(!burst.should_retry(&Err(TxError::DeadLink)));
+    assert!(!burst.should_retry(&pressure));
+}
+
+#[test]
+fn raw_camera_retry_recovers_one_original_packet_before_finish() {
+    let (io, shared, packet, refused) = pressure_fixture();
+    let worker = pressure_retry(&io, &shared, &packet, refused, Duration::from_secs(2));
+    wait_raw_retry(&io, 77);
+    // The session's Finish becomes visible while the worker is blocked.
+    // Its event cannot overtake the active frame.
+    {
+        let mut g = shared.0.lock().unwrap();
+        g.events.push_back(SessionEvent::EncodeFinish {
+            msg_type: cc(b"ecfr"),
+            request: 123,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        shared.1.notify_all();
+    }
+    // Only complete writes release the underlying allocation.
+    {
+        let mut tx = io.tx.lock().unwrap();
+        tx.front_mut().unwrap().1 = 19;
+    }
+    io.wake_tx_waiters();
+    assert_eq!(io.tx.lock().unwrap().len(), 1);
+    {
+        let mut tx = io.tx.lock().unwrap();
+        tx.pop_front();
+    }
+    io.wake_tx_waiters();
+    let sent = worker.join().unwrap();
+    assert_eq!(sent, Ok(20));
+    let mut stats = EncodeFrameStats::default();
+    stats.note_pressure_wait(20, &sent);
+    assert!(stats.note_feed(sent));
+    assert_eq!((stats.queued_to_host_link, stats.raw_tx_budget, stats.raw_tx_wait_recovered), (1, 0, 1));
+    assert!(io.tx_waiters.lock().unwrap().is_empty());
+    assert!(matches!(
+        shared.0.lock().unwrap().next_encode_event(),
+        Some(SessionEvent::EncodeFinish { request: 123, .. })
+    ));
+    assert!(io.send(ocdc_message(MSG_ENC_DRAIN, 77, &[])));
+    let tx = io.tx.lock().unwrap();
+    assert_eq!(tx.len(), 2);
+    assert!(Arc::ptr_eq(&tx[0].0, &packet));
+    assert_eq!(OcdcHeader::decode(&tx[1].0).unwrap().kind, MSG_ENC_DRAIN);
+}
+
+#[test]
+fn raw_camera_retry_times_out_if_only_partial_write_progress() {
+    let (io, shared, packet, refused) = pressure_fixture();
+    let worker = pressure_retry(&io, &shared, &packet, refused, Duration::from_millis(200));
+    wait_raw_retry(&io, 77);
+    io.tx.lock().unwrap().front_mut().unwrap().1 = 19;
+    // Even spurious wakes must not extend the absolute deadline.
+    io.wake_tx_waiters();
+    io.wake_tx_waiters();
+    let sent = worker.join().unwrap();
+    assert_eq!(sent, Err(TxError::Budget { resident_bytes: 20, attempted_bytes: 40 }));
+    let mut stats = EncodeFrameStats::default();
+    stats.note_pressure_wait(20, &sent);
+    assert!(!stats.note_feed(sent));
+    assert_eq!((stats.queued_to_host_link, stats.raw_tx_budget, stats.raw_tx_wait_timed_out), (0, 1, 1));
+    assert_eq!(io.tx.lock().unwrap().len(), 1);
+    assert!(io.tx_waiters.lock().unwrap().is_empty());
+}
+
+#[test]
+fn raw_camera_retry_cancels_on_stop_fault_and_dead_link() {
+    for cancellation in 0..3 {
+        let (io, shared, packet, refused) = pressure_fixture();
+        let worker = pressure_retry(&io, &shared, &packet, refused, Duration::from_secs(2));
+        wait_raw_retry(&io, 77);
+        if cancellation == 2 {
+            io.wake_all_waiters();
+        } else {
+            let mut g = shared.0.lock().unwrap();
+            if cancellation == 0 {
+                g.stopping = true;
+            } else {
+                assert!(g.fail_encoder(VT_ENCODER_MALFUNCTION));
+            }
+            shared.1.notify_all();
+        }
+        let sent = worker.join().unwrap();
+        assert_eq!(sent, Err(if cancellation == 2 { TxError::DeadLink } else { TxError::Cancelled }));
+        assert_eq!(io.tx.lock().unwrap().len(), 1);
+        assert!(io.tx_waiters.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn raw_camera_retry_never_admits_past_existing_finish_deadline() {
+    let (io, shared, packet, refused) = pressure_fixture();
+    // Already expired Finish must reject the pending frame even if the
+    // writer freed space before the retry's first check.
+    shared.0.lock().unwrap().events.push_back(SessionEvent::EncodeFinish {
+        msg_type: cc(b"ecfr"),
+        request: 456,
+        deadline: Instant::now(),
+    });
+    io.tx.lock().unwrap().pop_front();
+    let sent = io.retry_encode_frame(77, &shared, &packet, 32, Instant::now() + Duration::from_secs(2), refused);
+    assert_eq!(sent, Err(TxError::Budget { resident_bytes: 20, attempted_bytes: 40 }));
+    assert!(io.tx.lock().unwrap().is_empty());
+    assert!(io.tx_waiters.lock().unwrap().is_empty());
+    // Verify the lower-level admission guard too: acquiring the TX lock
+    // only after a deadline expires cannot admit a packet.
+    assert!(matches!(io.enqueue_tx_before(packet, Some(32), Some(Instant::now())), Err(TxError::Budget { .. })));
+    assert!(io.tx.lock().unwrap().is_empty());
+}
+
 #[test]
 fn encoder_diagnostics_distinguish_surface_access_pack_and_finish_outcome() {
     let mut stats = EncodeFrameStats::default();
@@ -647,6 +819,9 @@ fn encoder_diagnostic_lines_fit_fixed_bridge_log_buffer() {
         surface_pack_failed: u64::MAX,
         raw_tx_budget: u64::MAX,
         raw_tx_dead: u64::MAX,
+        raw_tx_wait_recovered: u64::MAX,
+        raw_tx_wait_timed_out: u64::MAX,
+        raw_tx_wait_cancelled: u64::MAX,
         control_tx_dead: u64::MAX,
         raw_tx_resident_peak_bytes: usize::MAX,
         raw_tx_rejected_peak_bytes: usize::MAX,

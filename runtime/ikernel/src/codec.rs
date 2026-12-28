@@ -104,6 +104,10 @@ pub const OCDC_HEADER_LEN: usize = 16;
 pub const OCDC_MAX_PAYLOAD: usize = 32 << 20;
 // Bound allocations retained by the socket writer under 4K encoder pressure.
 const ENCODE_TX_BUDGET: usize = 64 << 20;
+// Only large native Camera recording packets get a short, non-renewable
+// grace on a saturated queue; never extend it to a second frame interval.
+const CAMERA_RAW_TX_MIN: usize = 3840 * 2160 * 3 / 2;
+const CAMERA_RAW_TX_GRACE: Duration = Duration::from_millis(16);
 
 pub const MSG_HELLO: u16 = 0x0001;
 pub const MSG_OPEN: u16 = 0x0002;
@@ -2658,6 +2662,9 @@ struct LinkIo {
     // Owned packets and their partial-write offsets. Keep raw frames in the
     // strip workers' original allocation all the way to send(2).
     tx: Mutex<VecDeque<(Arc<Vec<u8>>, usize)>>,
+    // Only workers currently retrying admission are registered. The writer
+    // never holds tx or this map while taking a session lock to notify it.
+    tx_waiters: Mutex<HashMap<u32, Arc<(Mutex<SessionShared>, Condvar)>>>,
     next_tag: AtomicU32,
     pending_opens: Mutex<HashMap<u32, Arc<(Mutex<PendingOpen>, Condvar)>>>,
     session_routes: Mutex<HashMap<u32, (bool, Arc<(Mutex<SessionShared>, Condvar)>)>>,
@@ -2666,6 +2673,7 @@ struct LinkIo {
 #[derive(Debug, PartialEq, Eq)]
 enum TxError {
     DeadLink,
+    Cancelled,
     Budget { resident_bytes: usize, attempted_bytes: usize },
 }
 
@@ -2678,21 +2686,101 @@ impl LinkIo {
         self.enqueue_tx(packet, Some(ENCODE_TX_BUDGET))
     }
 
+    // A retry is already a failed nonblocking admission. Try the same
+    // packet, not another allocation, only while the original deadline is
+    // live. Follow SessionShared -> tx lock order (also used by Drain).
+    fn retry_encode_frame(
+        &self,
+        session: u32,
+        shared: &Arc<(Mutex<SessionShared>, Condvar)>,
+        packet: &Arc<Vec<u8>>,
+        budget: usize,
+        deadline: Instant,
+        mut rejected: TxError,
+    ) -> Result<usize, TxError> {
+        if packet.capacity() > budget {
+            return Err(rejected);
+        }
+        self.tx_waiters.lock().unwrap_or_else(PoisonError::into_inner).insert(session, shared.clone());
+        let (lock, cv) = &**shared;
+        let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = loop {
+            if self.dead.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+                break Err(TxError::DeadLink);
+            }
+            if g.stopping || g.encoder_fault.is_some() {
+                break Err(TxError::Cancelled);
+            }
+            // A Finish may have arrived while packing or waiting for TX.
+            // Its existing absolute deadline can only shorten this wait.
+            let deadline = g.output_deadline(deadline);
+            let now = Instant::now();
+            if now >= deadline {
+                break Err(rejected);
+            }
+            match self.enqueue_tx_before(packet.clone(), Some(budget), Some(deadline)) {
+                Err(err @ TxError::Budget { .. }) => {
+                    if Instant::now() >= deadline {
+                        // Keep the original saturation evidence if the
+                        // capacity became available only after the deadline.
+                        break Err(rejected);
+                    }
+                    rejected = err;
+                }
+                other => break other,
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break Err(rejected);
+            }
+            g = cv.wait_timeout(g, left).unwrap_or_else(PoisonError::into_inner).0;
+        };
+        drop(g);
+        self.tx_waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(&session);
+        result
+    }
+
+    fn wake_tx_waiters(&self) {
+        let waiting: Vec<_> =
+            self.tx_waiters.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect();
+        for shared in waiting {
+            let (lock, cv) = &*shared;
+            // The recheck and wait are both under this lock, so a capacity
+            // change between them cannot strand a worker until its timeout.
+            let _g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            cv.notify_all();
+        }
+    }
+
     // Report charged queue size on budgeted admission; control sends don't
     // need to sum the queue or compete with the raw-frame budget.
     fn enqueue_tx(&self, bytes: Arc<Vec<u8>>, budget: Option<usize>) -> Result<usize, TxError> {
+        self.enqueue_tx_before(bytes, budget, None)
+    }
+
+    fn enqueue_tx_before(
+        &self,
+        bytes: Arc<Vec<u8>>,
+        budget: Option<usize>,
+        deadline: Option<Instant>,
+    ) -> Result<usize, TxError> {
         if self.dead.load(Ordering::Acquire) {
             return Err(TxError::DeadLink);
         }
         let charged = {
             let mut tx = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.dead.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+                return Err(TxError::DeadLink);
+            }
             // Partial writes still own the whole allocation. Charge capacity,
             // not remaining length. Stop/Close/control keep their FIFO position.
             let charged = if let Some(limit) = budget {
                 let resident_bytes =
                     tx.iter().fold(0usize, |total, (packet, _)| total.saturating_add(packet.capacity()));
                 let attempted_bytes = resident_bytes.saturating_add(bytes.capacity());
-                if attempted_bytes > limit {
+                // A retry cannot admit after its deadline, even if it
+                // waited to acquire tx while the writer was sending.
+                if attempted_bytes > limit || deadline.is_some_and(|d| Instant::now() >= d) {
                     return Err(TxError::Budget { resident_bytes, attempted_bytes });
                 }
                 attempted_bytes
@@ -2767,7 +2855,13 @@ impl LinkIo {
     }
 
     fn wake_all_waiters(&self) {
-        self.dead.store(true, Ordering::Release);
+        {
+            // Serialize death with queue admission; never hold tx while
+            // waking a worker which may take tx under its session lock.
+            let _tx = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            self.dead.store(true, Ordering::Release);
+        }
+        self.wake_tx_waiters();
         let opens: Vec<_> =
             self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect();
         for w in opens {
@@ -2824,6 +2918,7 @@ extern "C" fn io_thread_entry(arg: *mut c_void) -> *mut c_void {
         }
         if fds[1].revents & libc::POLLOUT != 0 {
             let mut tx = io.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut released = false;
             while let Some((packet, offset)) = tx.front_mut() {
                 let slice = &packet[*offset..];
                 // SAFETY: nonblocking send on valid socket.
@@ -2843,7 +2938,12 @@ extern "C" fn io_thread_entry(arg: *mut c_void) -> *mut c_void {
                 *offset += n as usize;
                 if *offset == packet.len() {
                     tx.pop_front();
+                    released = true;
                 }
+            }
+            drop(tx);
+            if released {
+                io.wake_tx_waiters();
             }
         }
         if fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
@@ -3187,6 +3287,7 @@ extern "C" fn decode_worker_entry(raw: *mut c_void) -> *mut c_void {
 }
 
 struct EncodeWorkerArg {
+    camera_raw_tx_grace: bool,
     mirror_rate: Option<MirrorRate>,
     controls: EncoderControls,
     uuid: [u8; 16],
@@ -3374,6 +3475,9 @@ struct EncodeFrameStats {
     surface_pack_failed: u64,
     raw_tx_budget: u64,
     raw_tx_dead: u64,
+    raw_tx_wait_recovered: u64,
+    raw_tx_wait_timed_out: u64,
+    raw_tx_wait_cancelled: u64,
     control_tx_dead: u64,
     raw_tx_resident_peak_bytes: usize,
     raw_tx_rejected_peak_bytes: usize,
@@ -3385,6 +3489,30 @@ struct EncodeFrameStats {
     finish_ok: u64,
     finish_error: u64,
     last_finish_error: Option<i32>,
+}
+
+// A successful retry consumed the grace, too: a stream holding the queue
+// continuously full cannot wait once per frame indefinitely. Only a later
+// *immediate* admission demonstrates progress without spending more grace.
+#[derive(Default)]
+struct RawTxBurst {
+    waited: bool,
+}
+
+impl RawTxBurst {
+    fn should_retry(&mut self, immediate: &Result<usize, TxError>) -> bool {
+        match immediate {
+            Ok(_) => {
+                self.waited = false;
+                false
+            }
+            Err(TxError::Budget { .. }) if !self.waited => {
+                self.waited = true;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl EncodeFrameStats {
@@ -3419,6 +3547,16 @@ impl EncodeFrameStats {
                 self.raw_tx_dead += 1;
                 false
             }
+            Err(TxError::Cancelled) => false,
+        }
+    }
+
+    fn note_pressure_wait(&mut self, resident_bytes: usize, result: &Result<usize, TxError>) {
+        self.raw_tx_resident_peak_bytes = self.raw_tx_resident_peak_bytes.max(resident_bytes);
+        match result {
+            Ok(_) => self.raw_tx_wait_recovered += 1,
+            Err(TxError::Budget { .. }) => self.raw_tx_wait_timed_out += 1,
+            Err(TxError::Cancelled | TxError::DeadLink) => self.raw_tx_wait_cancelled += 1,
         }
     }
 
@@ -3433,7 +3571,7 @@ impl EncodeFrameStats {
 
     // log_line has a fixed 320-byte buffer. Use separate compact records so
     // the high-water and finish counters are not lost to silent truncation.
-    fn summary(&self, session: u32, pending: usize) -> [String; 3] {
+    fn summary(&self, session: u32, pending: usize) -> [String; 4] {
         [
             format!(
                 "encode session {session} closed: input queued_to_host_link={} pts_invalid={} surface_access_failed={} surface_pack_failed={} raw_tx_budget={} raw_tx_dead={} control_tx_dead={}",
@@ -3449,6 +3587,10 @@ impl EncodeFrameStats {
                 "encode session {session} closed: raw_tx_resident_peak_bytes={} raw_tx_rejected_peak_bytes={} finish_ok={} finish_error={} last_finish_error={:?} pending_on_close={pending}",
                 self.raw_tx_resident_peak_bytes, self.raw_tx_rejected_peak_bytes, self.finish_ok, self.finish_error,
                 self.last_finish_error,
+            ),
+            format!(
+                "encode session {session} closed: raw_tx_wait_recovered={} raw_tx_wait_timed_out={} raw_tx_wait_cancelled={}",
+                self.raw_tx_wait_recovered, self.raw_tx_wait_timed_out, self.raw_tx_wait_cancelled,
             ),
         ]
     }
@@ -3483,6 +3625,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
     let (mut delivered, mut idrs, mut parsed_idrs, mut failed) = (0u64, 0u64, 0u64, 0u64);
     let mut delivery_stats = DeliveryStats::default();
     let mut frame_stats = EncodeFrameStats::default();
+    let mut raw_tx_burst = RawTxBurst::default();
 
     loop {
         let ev = {
@@ -3666,7 +3809,30 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     delivery::queue_frame_error(&arg, &item, err);
                     continue;
                 }
-                if frame_stats.note_feed(arg.io.send_encode_frame(packet.clone())) {
+                let mut sent = arg.io.send_encode_frame(packet.clone());
+                let mut pressure_cancelled = false;
+                if arg.camera_raw_tx_grace
+                    && raw_size >= CAMERA_RAW_TX_MIN
+                    && arg.controls.fps > 0
+                    && raw_tx_burst.should_retry(&sent)
+                {
+                    if let Err(TxError::Budget { resident_bytes, attempted_bytes }) = sent {
+                        let grace =
+                            CAMERA_RAW_TX_GRACE.min(Duration::from_nanos(1_000_000_000 / u64::from(arg.controls.fps)));
+                        let rejected = TxError::Budget { resident_bytes, attempted_bytes };
+                        sent = arg.io.retry_encode_frame(
+                            arg.host_session,
+                            &arg.shared,
+                            &packet,
+                            ENCODE_TX_BUDGET,
+                            Instant::now() + grace,
+                            rejected,
+                        );
+                        frame_stats.note_pressure_wait(resident_bytes, &sent);
+                        pressure_cancelled = matches!(sent, Err(TxError::Cancelled | TxError::DeadLink));
+                    }
+                }
+                if frame_stats.note_feed(sent) {
                     since_sync = if flags != 0 { 1 } else { since_sync.saturating_add(1) };
                     if restore {
                         pending_restore = Some(item.host_pts_us);
@@ -3684,7 +3850,25 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     // rather than silently losing a sample under backpressure.
                     failed += 1;
                     request_sync = true;
-                    emit_encoded_frame(&arg, &item, Err(VT_ENCODER_MALFUNCTION), &mut delivery_stats);
+                    if pressure_cancelled {
+                        // This retry ended because the epoch or link stopped.
+                        // Never block on an ACK during teardown or a terminal
+                        // fault. Emit one negative callback only if the epoch
+                        // has not yet entered stopping, just like other faults.
+                        delivery_stats.mark_failed();
+                        let g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        let stopped = g.stopping;
+                        let fault = g.encoder_fault;
+                        drop(g);
+                        if fault.is_some() {
+                            frame_stats.host_fault_frames += 1;
+                        }
+                        if !stopped {
+                            delivery::queue_frame_error(&arg, &item, fault.unwrap_or(VT_ENCODER_MALFUNCTION));
+                        }
+                    } else {
+                        emit_encoded_frame(&arg, &item, Err(VT_ENCODER_MALFUNCTION), &mut delivery_stats);
+                    }
                 }
             }
             SessionEvent::EncodedPacket { pts, flags, data } => {
@@ -3947,6 +4131,7 @@ impl Client {
             stop: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             tx: Mutex::new(VecDeque::new()),
+            tx_waiters: Mutex::new(HashMap::new()),
             next_tag: AtomicU32::new(1),
             pending_opens: Mutex::new(HashMap::new()),
             session_routes: Mutex::new(HashMap::new()),
@@ -4763,6 +4948,16 @@ impl Client {
         // SAFETY: the process executable name is fixed after guest startup.
         let exe = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
         let mirror_rate = MirrorRate::open(&mut controls, codec, exe);
+        // This grace addresses large recording inputs sent by cameracaptured.
+        // Do not alter tile/photo encoders or display/AirPlay paces.
+        let camera_raw_tx_grace =
+            exe.to_bytes().rsplit(|&b| b == b'/').next().is_some_and(|name| name == b"cameracaptured")
+                && !tiles
+                && codec != FTVC
+                && mirror_rate.is_none()
+                && s.properties.airplay_flags.is_none()
+                && controls.gop != 1
+                && controls.gop != AIRPLAY_SCREEN_GOP;
         let (host_session, err, _) = self.io.open_encode_sync(enc_idx, fourcc, coded_w, coded_h, controls);
         if err != 0 || host_session == 0 {
             return if err != 0 { err } else { VT_ENCODER_MALFUNCTION };
@@ -4782,6 +4977,7 @@ impl Client {
 
         let next_req = s.next_host_req.clone();
         let arg = Box::into_raw(Box::new(EncodeWorkerArg {
+            camera_raw_tx_grace,
             mirror_rate,
             controls,
             uuid: *uuid,
