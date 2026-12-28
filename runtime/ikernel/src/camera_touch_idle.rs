@@ -16,12 +16,21 @@ static SESSION: OnceLock<(Supervisor, PathBuf)> = OnceLock::new();
 const PROBE_LIMIT: Duration = Duration::from_millis(12);
 
 /// The runtime directly launches iKernel. Capture the supervisor's boot identity *before* guest forks.
-pub fn init() {
+pub fn init(configured_root: &std::ffi::CStr) {
     let Some(owner) = Supervisor::identify(unsafe { libc::getppid() }) else { return };
-    let root = Path::new(std::ffi::OsStr::from_bytes(crate::path::root().to_bytes()));
-    if let Some(dir) = root.parent() {
-        let _ = SESSION.set((owner, owner.endpoint(dir)));
+    let configured = Path::new(std::ffi::OsStr::from_bytes(configured_root.to_bytes()));
+    if let Some(dir) = configured_parent(configured) {
+        let _ = SESSION.set((owner, owner.endpoint(&dir)));
     }
+}
+
+fn configured_parent(configured: &Path) -> Option<PathBuf> {
+    // xnuhost binds beside the configured root, not beside the target of a final root symlink.
+    let dir = configured.parent()?;
+    if dir.as_os_str().is_empty() {
+        return None;
+    } // xnuhost disables the endpoint for an empty root_parent
+    dir.canonicalize().ok()
 }
 
 pub(super) fn read_for(exe: &[u8]) -> Option<bool> {
@@ -70,6 +79,25 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn configured_parent_matches_host_across_final_and_parent_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("oneios-guest-ci-alias-{}", std::process::id()));
+        let base = dir.join("stage");
+        let volume = dir.join("volumes/guest");
+        let parent_alias = dir.join("stage-alias");
+        let configured = parent_alias.join("root");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&volume).unwrap();
+        symlink(&base, &parent_alias).unwrap();
+        symlink(&volume, base.join("root")).unwrap();
+        let host_dir = configured.parent().unwrap().canonicalize().unwrap();
+        assert_eq!(configured_parent(&configured).as_ref(), Some(&host_dir));
+        assert_ne!(configured.canonicalize().unwrap().parent(), Some(host_dir.as_path()));
+        assert_eq!(configured_parent(Path::new("root")), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn exact_camera_only_no_success_on_missing_input() {
