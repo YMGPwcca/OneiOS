@@ -31,8 +31,7 @@ import time
 import unittest
 
 WIDTH, HEIGHT = 3840, 2160
-Y_BYTES = WIDTH * HEIGHT
-FRAME_BYTES = Y_BYTES * 3 // 2
+FRAME_BYTES = WIDTH * HEIGHT * 3 // 2
 SLOTS = 4
 ORIGIN_NS = 1_000_000_000
 OFFER, SHARED_FRAME = 4, 5
@@ -50,11 +49,19 @@ SEALS = (
     | getattr(fcntl, "F_SEAL_SEAL", 0x01)
 )
 TIMEOUT = 8.0
-MARKERS = (0, Y_BYTES // 2, Y_BYTES - 8, Y_BYTES, FRAME_BYTES - 8)
 
 
-def pts(sequence):
-    return ORIGIN_NS + sequence * 1_000_000_000 // 60
+def slot_bytes(width, height):
+    # The V2 offer carries byte size, not dimensions; derive the expected
+    # size independently from the existing per-connection preview header.
+    short, long = sorted((width, height))
+    if short < 2 or short > 3072 or long > 4096 or (width | height) & 1:
+        raise WireError("outside bounded packed-NV12 geometry")
+    return width * height * 3 // 2
+
+
+def pts(sequence, fps=60):
+    return ORIGIN_NS + sequence * 1_000_000_000 // fps
 
 
 def receive_into(sock, dest):
@@ -81,18 +88,23 @@ def release(epoch, seq, slot):
     return bytes((RELEASE, RELEASE_BODY.size)) + RELEASE_BODY.pack(epoch, seq, slot)
 
 
-def make_source():
+def make_source(frame_bytes=FRAME_BYTES):
     pattern = bytes(range(256))
-    return bytearray((pattern * ((FRAME_BYTES + len(pattern) - 1) // len(pattern)))[:FRAME_BYTES])
+    return bytearray((pattern * ((frame_bytes + len(pattern) - 1) // len(pattern)))[:frame_bytes])
+
+
+def markers(size):
+    y_bytes = size * 2 // 3
+    return (0, y_bytes // 2, y_bytes - 8, y_bytes, size - 8)
 
 
 def mark(source, seq):
-    for offset in MARKERS:
+    for offset in markers(len(source)):
         struct.pack_into("<Q", source, offset, seq)
 
 
 def check_mark(view, seq):
-    for offset in MARKERS:
+    for offset in markers(len(view)):
         if struct.unpack_from("<Q", view, offset)[0] != seq:
             raise AssertionError(f"corrupt or overwritten frame {seq} at {offset}")
 
@@ -136,19 +148,22 @@ class ControlParser:
 
 class Sender:
     """Reference slot owner. All writes and control handling are single-threaded."""
-    def __init__(self, peer, epoch):
-        self.peer, self.epoch = peer, epoch
+    def __init__(self, peer, epoch, width=WIDTH, height=HEIGHT, fps=60):
+        self.peer, self.epoch, self.fps = peer, epoch, fps
+        self.width, self.height = width, height
+        self.slot_bytes = slot_bytes(width, height)
         self.parser = ControlParser()
         self.owned = {}
         self.is_ready = False
+        self.declined = False
         self.retired = False
         self.max_owned = 0
         self.last_sequence = 0
         with contextlib.ExitStack() as resources:
             fd = os.memfd_create("camera-v2-test", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
             resources.callback(os.close, fd)
-            os.ftruncate(fd, SLOTS * FRAME_BYTES)
-            self.mapping = mmap.mmap(fd, SLOTS * FRAME_BYTES, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+            os.ftruncate(fd, SLOTS * self.slot_bytes)
+            self.mapping = mmap.mmap(fd, SLOTS * self.slot_bytes, prot=mmap.PROT_READ | mmap.PROT_WRITE)
             resources.callback(self.mapping.close)
             fcntl.fcntl(fd, F_ADD_SEALS, SEALS)
             self.ro = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_CLOEXEC)
@@ -162,14 +177,15 @@ class Sender:
         self.resources.close()
 
     def offer(self):
-        self.peer.sendall(struct.pack("<4I", WIDTH, HEIGHT, WIDTH, HEIGHT))
+        self.peer.sendall(struct.pack("<4I", self.width, self.height, self.width, self.height))
         rights = array.array("i", [self.ro])
         if self.peer.sendmsg([bytes((OFFER,))], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)]) != 1:
             raise WireError("offer tag not transmitted atomically")
-        self.peer.sendall(OFFER_BODY.pack(self.epoch, FRAME_BYTES, SLOTS))
+        self.peer.sendall(OFFER_BODY.pack(self.epoch, self.slot_bytes, SLOTS))
         self.control()
-        if not self.is_ready:
+        if not self.is_ready and not self.declined:
             raise WireError("expected READY")
+        return self.is_ready
 
     def control(self):
         while True:
@@ -180,6 +196,10 @@ class Sender:
             if messages:
                 break
         for command, body in messages:
+            if command == READY and body == (0,) and not self.is_ready and not self.declined:
+                self.declined = True
+                self.retired = True
+                continue
             if body[0] != self.epoch:
                 raise WireError("stale arena epoch")
             if command == READY:
@@ -195,8 +215,8 @@ class Sender:
     def publish(self, payload, seq, timings=None):
         if not self.is_ready or self.retired or seq <= self.last_sequence:
             raise WireError("invalid frame after retirement or sequence regression")
-        if len(payload) != FRAME_BYTES:
-            raise WireError("not an exact NV12 UHD frame")
+        if len(payload) != self.slot_bytes:
+            raise WireError("not an exact NV12 frame")
         start = time.perf_counter_ns()
         while len(self.owned) == SLOTS:
             self.control()
@@ -204,10 +224,10 @@ class Sender:
         self.owned[slot] = self.last_sequence = seq
         self.max_owned = max(self.max_owned, len(self.owned))
         before = time.perf_counter_ns()
-        offset = slot * FRAME_BYTES
-        self.mapping[offset:offset + FRAME_BYTES] = payload
+        offset = slot * self.slot_bytes
+        self.mapping[offset:offset + self.slot_bytes] = payload
         filled = time.perf_counter_ns()
-        self.peer.sendall(bytes((SHARED_FRAME,)) + FRAME_BODY.pack(self.epoch, seq, slot, pts(seq)))
+        self.peer.sendall(bytes((SHARED_FRAME,)) + FRAME_BODY.pack(self.epoch, seq, slot, pts(seq, self.fps)))
         sent = time.perf_counter_ns()
         if timings is not None:
             timings.append((before - start, filled - before, sent - filled))
@@ -220,13 +240,12 @@ class Sender:
 
 class Receiver:
     """Independent read-only arena mapping, validating dimensions and descriptors."""
-    def __init__(self, peer):
-        self.peer = peer
+    def __init__(self, peer, fps=60):
+        self.peer, self.fps = peer, fps
         self.last_sequence = 0
         self.held = {}
-        sizes = struct.unpack("<4I", receive(peer, 16))
-        if sizes != (WIDTH, HEIGHT, WIDTH, HEIGHT):
-            raise WireError("unexpected dimensions")
+        self.width, self.height, _, _ = struct.unpack("<4I", receive(peer, 16))
+        self.slot_bytes = slot_bytes(self.width, self.height)
         itemsize = array.array("i").itemsize
         fds = array.array("i")
         msg, ancillary, flags, _ = peer.recvmsg(1, socket.CMSG_SPACE(itemsize))
@@ -237,22 +256,22 @@ class Receiver:
             if flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC) or msg != bytes((OFFER,)) or len(fds) != 1:
                 raise WireError("bad ancillary offer")
             self.epoch, frame_bytes, slots = OFFER_BODY.unpack(receive(peer, OFFER_BODY.size))
-            if not self.epoch or (frame_bytes, slots) != (FRAME_BYTES, SLOTS):
+            if not self.epoch or (frame_bytes, slots) != (self.slot_bytes, SLOTS):
                 raise WireError("invalid arena contract")
             fd = fds[0]
             if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY:
                 raise WireError("descriptor is not read-only")
-            if os.fstat(fd).st_size != FRAME_BYTES * SLOTS or fcntl.fcntl(fd, F_GET_SEALS) & SEALS != SEALS:
+            if os.fstat(fd).st_size != self.slot_bytes * SLOTS or fcntl.fcntl(fd, F_GET_SEALS) & SEALS != SEALS:
                 raise WireError("arena is mutable-sized or unsealed")
             # The guest must not be able to write into the host's slot.
             try:
-                with mmap.mmap(fd, FRAME_BYTES * SLOTS, prot=mmap.PROT_WRITE):
+                with mmap.mmap(fd, self.slot_bytes * SLOTS, prot=mmap.PROT_WRITE):
                     pass
             except PermissionError:
                 pass
             else:
                 raise WireError("arena permits guest write mapping")
-            self.mapping = mmap.mmap(fd, FRAME_BYTES * SLOTS, prot=mmap.PROT_READ)
+            self.mapping = mmap.mmap(fd, self.slot_bytes * SLOTS, prot=mmap.PROT_READ)
         finally:
             for fd in fds:
                 os.close(fd)
@@ -274,7 +293,7 @@ class Receiver:
         epoch, seq, slot, timestamp = FRAME_BODY.unpack(receive(self.peer, FRAME_BODY.size))
         if epoch != self.epoch or not 0 <= slot < SLOTS or slot in self.held or seq <= self.last_sequence:
             raise WireError("stale, duplicate, or out-of-range frame descriptor")
-        if timestamp != pts(seq):
+        if timestamp != pts(seq, self.fps):
             raise WireError("sensor PTS not preserved")
         self.last_sequence = seq
         self.held[slot] = seq
@@ -283,7 +302,7 @@ class Receiver:
     def view(self, slot):
         if slot not in self.held:
             raise WireError("reading an unowned slot")
-        return memoryview(self.mapping)[slot * FRAME_BYTES:(slot + 1) * FRAME_BYTES]
+        return memoryview(self.mapping)[slot * self.slot_bytes:(slot + 1) * self.slot_bytes]
 
     def release_bytes(self, slot):
         # Consumer acknowledges only after its last access, and may not read
@@ -323,7 +342,7 @@ def worker(peer, action):
 
 
 def exact(view, seq):
-    expected = make_source()
+    expected = make_source(len(view))
     mark(expected, seq)
     # Use bytes equality for full-frame validation, including both planes.
     if bytes(view) != expected:
@@ -397,7 +416,7 @@ class WireTests(unittest.TestCase):
             self.assertTrue(errors.empty(), f"producer failed: {list(errors.queue)}")
             self.assertEqual(owned, [SLOTS])
 
-    def test_retire_shared_on_role_change_and_drain_old_lease(self):
+    def test_retire_legacy_arena_and_drain_old_lease(self):
         """After retiring shared delivery, no old slot gets reused; raw
         frames can resume at the unchanged dimensions on the same connection."""
         with pair() as (host, client):
@@ -425,6 +444,89 @@ class WireTests(unittest.TestCase):
                     exact(view, 1)
                 consumer.ack(slot)
             self.assertTrue(errors.empty(), f"producer failed: {list(errors.queue)}")
+
+    def test_dynamic_offer_uses_negotiated_frame_and_keeps_sensor_timing(self):
+        # Roles select a camera on the host; roles do NOT appear in the V2
+        # frame descriptor. Test the observable contract, not fake HAL roles.
+        # Includes front/portrait-oriented and 4:3 Photo-preview geometries.
+        modes = ((640, 480, 30), (1280, 720, 120), (1920, 1080, 24),
+                 (1920, 1080, 25), (1920, 1080, 60), (1080, 1920, 30),
+                 (3840, 2160, 24), (3840, 2160, 30), (3840, 2160, 60),
+                 (4000, 3000, 30), (3072, 4096, 30))
+        for epoch, (w, h, fps) in enumerate(modes, 1000):
+            with self.subTest(width=w, height=h, fps=fps), pair() as (host, client):
+                def produce():
+                    source = make_source(slot_bytes(w, h))
+                    with Sender(host, epoch, w, h, fps) as sender:
+                        self.assertTrue(sender.offer())
+                        for seq in (1, 2):
+                            mark(source, seq)
+                            sender.publish(source, seq)
+                        sender.drain()
+
+                with worker(host, produce) as errors, Receiver(client, fps) as consumer:
+                    self.assertEqual((consumer.width, consumer.height), (w, h))
+                    self.assertEqual(len(consumer.mapping), 4 * (w * h * 3 // 2))
+                    held = [consumer.frame() for _ in range(2)]
+                    for seq, slot in reversed(held):
+                        with consumer.view(slot) as view:
+                            self.assertEqual(len(view), w * h * 3 // 2)
+                            exact(view, seq)
+                        consumer.ack(slot)
+                if not errors.empty():
+                    raise errors.get_nowait()
+
+    def test_header_rejects_unaligned_or_excessive_geometry(self):
+        for width, height in ((0, 1080), (1920, 0), (1279, 720), (1280, 719),
+                              (4098, 2), (3200, 3200), (2**32 - 2, 2**32 - 2)):
+            with self.subTest(width=width, height=height), pair() as (host, client):
+                host.sendall(struct.pack("<4I", width, height, 1920, 1080))
+                with self.assertRaisesRegex(WireError, "bounded packed-NV12"):
+                    Receiver(client)
+
+    def test_offer_size_must_match_negotiated_preview_not_still(self):
+        with pair() as (host, client), Sender(host, 920, 1920, 1080) as sender:
+            # The FD and its size are valid for 1080p, but only the still
+            # channel is 1080p. The realtime stream header says 720p.
+            host.sendall(struct.pack("<4I", 1280, 720, 1920, 1080))
+            host.sendmsg([bytes((OFFER,))], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [sender.ro]))])
+            host.sendall(OFFER_BODY.pack(sender.epoch, sender.slot_bytes, SLOTS))
+            with self.assertRaisesRegex(WireError, "invalid arena contract"):
+                Receiver(client)
+
+    def test_valid_offer_decline_keeps_raw_frame_boundaries(self):
+        with pair() as (host, client):
+            w, h = 640, 480
+            source = make_source(slot_bytes(w, h))
+            mark(source, 1)
+
+            def produce():
+                with Sender(host, 921, w, h) as sender:
+                    self.assertFalse(sender.offer())
+                    with self.assertRaises(WireError):
+                        sender.publish(source, 1)
+                    host.sendall(bytes((0,)) + struct.pack("<Q", pts(1)) + source)
+
+            with worker(host, produce) as errors:
+                self.assertEqual(receive(client, 16), struct.pack("<4I", w, h, w, h))
+                msg, metadata, flags, _ = client.recvmsg(1, socket.CMSG_SPACE(array.array("i").itemsize))
+                self.assertFalse(flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC))
+                self.assertEqual(msg, bytes((OFFER,)))
+                [(level, kind, payload)] = metadata
+                self.assertEqual((level, kind), (socket.SOL_SOCKET, socket.SCM_RIGHTS))
+                fds = array.array("i", payload)
+                try:
+                    self.assertEqual(len(fds), 1)
+                    self.assertEqual(os.fstat(fds[0]).st_size, SLOTS * len(source))
+                    self.assertEqual(OFFER_BODY.unpack(receive(client, OFFER_BODY.size)), (921, len(source), SLOTS))
+                finally:
+                    for fd in fds:
+                        os.close(fd)
+                client.sendall(ready(0))
+                self.assertEqual(receive(client, 9), bytes((0,)) + struct.pack("<Q", pts(1)))
+                self.assertEqual(receive(client, len(source)), source)
+            if not errors.empty():
+                raise errors.get_nowait()
 
     def test_eof_retires_arena_even_with_held_slots(self):
         with pair() as (host, client):

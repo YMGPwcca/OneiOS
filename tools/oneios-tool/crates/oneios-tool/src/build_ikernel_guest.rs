@@ -1685,10 +1685,12 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    struct { uint64_t attempted, admitted, pool, threshold, conversion, stale, firstPressureMs; } frameStats[3] = {0};\n",
             r#"    struct OneIOSSharedArena arena = {0};
     pthread_mutex_lock(&state->lock);
-    bool sharedEnabled = state->session == session && state->sharedOfferRequested &&
-                         oneios_shared_geometry(sizes[0].width, sizes[0].height);
+    size_t sharedSlotBytes = oneios_shared_slot_bytes(sizes[0].width, sizes[0].height);
+    bool sharedRequested = state->session == session && state->sharedOfferRequested;
+    bool sharedEnabled = sharedRequested && sharedSlotBytes != 0;
+    unsigned startRole = state->role;
     pthread_mutex_unlock(&state->lock);
-    uint64_t sharedReceived = 0, sharedReleased = 0;
+    uint64_t sharedReceived = 0, sharedReleased = 0, legacyPreviewReceived = 0;
     while (buf && active) {
       uint8_t tag = 0;
       int arenaFd = -1;
@@ -1697,7 +1699,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         uint8_t offer[OneIOSSharedOfferBytes];
         if (!sharedEnabled || arenaFd < 0) break;
         if (!read_all(fd, offer, sizeof(offer))) { close(arenaFd); break; }
-        enum OneIOSSharedMapResult mapped = oneios_shared_map(&arena, arenaFd, offer);
+        enum OneIOSSharedMapResult mapped = oneios_shared_map(&arena, arenaFd, offer, sharedSlotBytes);
         if (mapped == OneIOSSharedInvalid) break; // malformed/untrusted offer is fatal
         // READY(0) is a negotiated decline, only after validating the
         // entire offer/descriptor. Host can safely continue sending V1.
@@ -1711,8 +1713,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
           sharedEnabled = false; // one offer per socket, no shared descriptors after a decline
           os_log(OS_LOG_DEFAULT, "oneios-camera-shared: mmap unavailable; continuing V1");
         } else {
-          os_log(OS_LOG_DEFAULT, "oneios-camera-shared: arena accepted slots=%{public}u bytes=%{public}u",
-                 OneIOSSharedSlots, OneIOSSharedSlotBytes);
+          os_log(OS_LOG_DEFAULT, "oneios-camera-shared: arena accepted %{public}ux%{public}u slots=%{public}u bytes=%{public}zu",
+                 (unsigned)sizes[0].width, (unsigned)sizes[0].height, (unsigned)OneIOSSharedSlots, arena.slotBytes);
         }
         continue;
       }
@@ -1759,6 +1761,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "      if (tag > 1) break;\n",
             "      int frameWidth = sizes[tag].width, frameHeight = sizes[tag].height;\n",
             "      if (!sensor && !shared && !read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;\n",
+            "      if (sharedRequested && !tag && !shared) ++legacyPreviewReceived;\n",
             "      NSArray *previous = nil;\n",
             "      pthread_mutex_lock(&state->lock);\n",
             "      active = (state->session == session && state->control != 0);\n",
@@ -2045,7 +2048,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    }\n",
             "    os_log(OS_LOG_DEFAULT, \"oneios-frame: final received_video=%{public}llu received_still=%{public}llu unbound_video=%{public}llu unbound_still=%{public}llu\", (unsigned long long)received[0], (unsigned long long)received[1], (unsigned long long)unbound[0], (unsigned long long)unbound[1]);\n",
             "    if (startupRetries) os_log(OS_LOG_DEFAULT, \"oneios-record-pool: final retries=%{public}llu recovered_allocations=%{public}llu rejected_backing=%{public}llu rejected_epoch=%{public}llu\", (unsigned long long)startupRetries, (unsigned long long)startupRecovered, (unsigned long long)startupRejectedBacking, (unsigned long long)startupRejectedEpoch);\n",
-            "    if (arena.epoch) os_log(OS_LOG_DEFAULT, \"oneios-camera-shared: final received=%{public}llu released=%{public}llu\", (unsigned long long)sharedReceived, (unsigned long long)sharedReleased);\n",
+            "    if (sharedRequested) os_log(OS_LOG_DEFAULT, \"oneios-camera-shared: final start_role=%{public}u wire=%{public}ux%{public}u v1_preview=%{public}llu v2_preview=%{public}llu released=%{public}llu\", startRole, (unsigned)sizes[0].width, (unsigned)sizes[0].height, (unsigned long long)legacyPreviewReceived, (unsigned long long)sharedReceived, (unsigned long long)sharedReleased);\n",
             "    if (arena.epoch) shutdown(fd, SHUT_RDWR); // revoke unreleased leases on every exit\n",
             "    oneios_shared_unmap(&arena);\n",
             "    [crop[0] release]; [crop[1] release];"
@@ -2133,9 +2136,13 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  uint8_t opts[32];\n",
             "  size_t n = oneios_initial_options(opts, strict, state->role, wire);\n",
             "  size_t legacySize = n;\n",
-            "  n = oneios_request_shared(opts, n, sizeof(opts), strict && state->separateVideoTransport &&\n",
-            "      !state->front && state->role == ONEIOS_ROLE_WIDE && state->physicalRole == ONEIOS_ROLE_WIDE &&\n",
-            "      wire[0] > 0 && wire[1] > 0 && oneios_shared_geometry(wire[0], wire[1]) && wire[2] == 60);\n",
+            "  // The option changes only frame transport, never the requested lens, tuple or still lane.\n",
+            "  if (state->zoomInventory.hasModeTable || state->separateVideoTransport) {\n",
+            "    bool legacyUHD = strict && state->separateVideoTransport && !state->front &&\n",
+            "      state->role == ONEIOS_ROLE_WIDE && state->physicalRole == ONEIOS_ROLE_WIDE &&\n",
+            "      wire[0] == 3840 && wire[1] == 2160 && wire[2] == 60;\n",
+            "    n = oneios_request_shared(opts, n, sizeof(opts), strict, legacyUHD);\n",
+            "  }\n",
             "  ssize_t written;\n",
             "  do { written = send(fd, opts, n, MSG_DONTWAIT); } while (written < 0 && errno == EINTR);\n",
             "  if (written < 0 || (size_t)written != n) {\n",
@@ -6320,7 +6327,10 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert!(patched_provider.contains("oneios-record-pool: armed HD60 startup"));
         assert!(patched_provider.contains("CFGetTypeID(v) == CFBooleanGetTypeID()"));
         assert!(patched_provider.contains("oneios_record_pool_sample_bytes(pixel)"));
-        assert!(patched_provider.contains("oneios_request_shared(opts, n, sizeof(opts)"));
+        assert!(patched_provider.contains("if (state->zoomInventory.hasModeTable || state->separateVideoTransport)"));
+        assert!(patched_provider.contains("oneios_request_shared(opts, n, sizeof(opts), strict, legacyUHD)"));
+        assert!(patched_provider.contains("oneios_shared_slot_bytes(sizes[0].width, sizes[0].height)"));
+        assert!(patched_provider.contains("oneios_shared_map(&arena, arenaFd, offer, sharedSlotBytes)"));
         assert!(patched_provider.contains("oneios_shared_read_tag(fd, &tag, &arenaFd)"));
         assert!(patched_provider.contains("!sensor && !shared && !read_all"));
         assert!(patched_provider.contains("oneios_shared_frame(&arena, descriptor"));

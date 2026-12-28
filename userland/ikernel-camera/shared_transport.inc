@@ -13,16 +13,18 @@
 #include <unistd.h>
 
 enum {
-  OneIOSSharedOptIn = 5,
+  OneIOSSharedUHDOptIn = 5, // original fixed Wide UHD60 implementation
+  OneIOSSharedOptIn = 7,    // exact preview header size, not a capability claim
   OneIOSSharedOffer = 4,
   OneIOSSharedFrame = 5,
   OneIOSSharedReady = 0x26,
   OneIOSSharedRelease = 0x27,
-  OneIOSSharedWidth = 3840,
-  OneIOSSharedHeight = 2160,
+  // The largest packed wire surface is bounded by the helper camera ABI.
+  // Swapping axes is legal; e.g. the front camera may publish portrait frames.
+  OneIOSSharedLongEdge = 4096,
+  OneIOSSharedShortEdge = 3072,
   OneIOSSharedSlots = 4,
-  OneIOSSharedSlotBytes = OneIOSSharedWidth * OneIOSSharedHeight * 3 / 2,
-  OneIOSSharedArenaBytes = OneIOSSharedSlots * OneIOSSharedSlotBytes,
+  OneIOSSharedMaxSlotBytes = OneIOSSharedLongEdge * OneIOSSharedShortEdge * 3 / 2,
   OneIOSSharedOfferBytes = 16,
   OneIOSSharedLeaseBytes = 20,
   OneIOSSharedFrameBytes = 28,
@@ -32,6 +34,7 @@ struct OneIOSSharedArena {
   uint8_t *data;
   uint64_t epoch;
   uint64_t lastSeq;
+  size_t slotBytes;
 };
 
 static uint32_t oneios_shared_u32(const uint8_t *p) {
@@ -42,17 +45,26 @@ static uint64_t oneios_shared_u64(const uint8_t *p) {
   return oneios_shared_u32(p) | (uint64_t)oneios_shared_u32(p + 4) << 32;
 }
 
-static size_t oneios_request_shared(uint8_t *opts, size_t n, size_t capacity, bool enabled) {
-  // Native options have a final commit marker (6). Opt in before it, so
-  // legacy hosts can ignore the new byte without changing their Start.
-  if (!enabled || !n || n >= capacity || opts[n - 1] != 6) return n;
-  opts[n - 1] = OneIOSSharedOptIn;
-  opts[n] = 6;
-  return n + 1;
+static size_t oneios_request_shared(uint8_t *opts, size_t n, size_t capacity,
+                                    bool nativeStart, bool legacyUHD) {
+  // Byte 7 is a capability, not a mode change. Native requests must still
+  // commit atomically with byte 6 last; do not invent a commit for legacy
+  // requests (a SelectRole payload may itself end in a small integer).
+  size_t extra = legacyUHD ? 2 : 1;
+  if (!n || n > capacity || extra > capacity - n ||
+      (nativeStart && opts[n - 1] != 6) || (legacyUHD && !nativeStart)) return n;
+  size_t end = nativeStart ? n - 1 : n;
+  if (legacyUHD) opts[end++] = OneIOSSharedUHDOptIn;
+  opts[end++] = OneIOSSharedOptIn;
+  if (nativeStart) opts[end++] = 6;
+  return end;
 }
 
-static bool oneios_shared_geometry(uint32_t w, uint32_t h) {
-  return w == OneIOSSharedWidth && h == OneIOSSharedHeight;
+static size_t oneios_shared_slot_bytes(uint32_t w, uint32_t h) {
+  if (w < 2 || h < 2 || ((w | h) & 1) ||
+      w > OneIOSSharedLongEdge || h > OneIOSSharedLongEdge ||
+      (w > OneIOSSharedShortEdge && h > OneIOSSharedShortEdge)) return 0;
+  return (size_t)w * h * 3 / 2;
 }
 
 // Receive tag bytes via recvmsg, never read(), because the offer's sole file
@@ -114,7 +126,7 @@ static bool oneios_shared_read_tag(int socketFd, uint8_t *tag, int *arenaFd) {
 }
 
 static void oneios_shared_unmap(struct OneIOSSharedArena *arena) {
-  if (arena->epoch) munmap(arena->data, OneIOSSharedArenaBytes);
+  if (arena->epoch) munmap(arena->data, arena->slotBytes * OneIOSSharedSlots);
   memset(arena, 0, sizeof(*arena));
 }
 
@@ -130,24 +142,28 @@ typedef void *(*OneIOSSharedMapFn)(void *, size_t, int, int, int, off_t);
 
 static enum OneIOSSharedMapResult oneios_shared_map_with(
     struct OneIOSSharedArena *arena, int fd, const uint8_t offer[OneIOSSharedOfferBytes],
-    OneIOSSharedMapFn map) {
+    size_t expectedSlotBytes, OneIOSSharedMapFn map) {
   enum OneIOSSharedMapResult result = OneIOSSharedInvalid;
   uint64_t epoch = oneios_shared_u64(offer);
   struct stat st;
   int flags = fcntl(fd, F_GETFL);
-  if (!arena->epoch && epoch && flags >= 0 && (flags & O_ACCMODE) == O_RDONLY &&
-      oneios_shared_u32(offer + 8) == OneIOSSharedSlotBytes &&
-      oneios_shared_u32(offer + 12) == OneIOSSharedSlots &&
-      fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && fstat(fd, &st) == 0 &&
-      S_ISREG(st.st_mode) && st.st_size == OneIOSSharedArenaBytes) {
-    void *mapped = map(NULL, OneIOSSharedArenaBytes, PROT_READ, MAP_SHARED, fd, 0);
+  // expectedSlotBytes is derived locally from the negotiated preview
+  // dimensions; never size a map or compute a stride from the peer alone.
+  if (!arena->epoch && epoch && expectedSlotBytes >= 6 && expectedSlotBytes <= OneIOSSharedMaxSlotBytes &&
+      expectedSlotBytes % 6 == 0 && flags >= 0 && (flags & O_ACCMODE) == O_RDONLY &&
+      oneios_shared_u32(offer + 8) == expectedSlotBytes && oneios_shared_u32(offer + 12) == OneIOSSharedSlots &&
+      fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+      st.st_size == (off_t)(expectedSlotBytes * OneIOSSharedSlots)) {
+    size_t arenaBytes = expectedSlotBytes * OneIOSSharedSlots;
+    void *mapped = map(NULL, arenaBytes, PROT_READ, MAP_SHARED, fd, 0);
     if (mapped == MAP_FAILED) {
       result = OneIOSSharedUnavailable;
     } else if (!mapped) {
-      munmap(mapped, OneIOSSharedArenaBytes);
+      munmap(mapped, arenaBytes);
       result = OneIOSSharedUnavailable;
     } else {
       arena->data = mapped;
+      arena->slotBytes = expectedSlotBytes;
       arena->epoch = epoch;
       result = OneIOSSharedMapped;
     }
@@ -157,8 +173,9 @@ static enum OneIOSSharedMapResult oneios_shared_map_with(
 }
 
 static enum OneIOSSharedMapResult oneios_shared_map(
-    struct OneIOSSharedArena *arena, int fd, const uint8_t offer[OneIOSSharedOfferBytes]) {
-  return oneios_shared_map_with(arena, fd, offer, mmap);
+    struct OneIOSSharedArena *arena, int fd, const uint8_t offer[OneIOSSharedOfferBytes],
+    size_t expectedSlotBytes) {
+  return oneios_shared_map_with(arena, fd, offer, expectedSlotBytes, mmap);
 }
 
 static uint8_t *oneios_shared_frame(struct OneIOSSharedArena *arena,
@@ -175,5 +192,5 @@ static uint8_t *oneios_shared_frame(struct OneIOSSharedArena *arena,
   *timestamp = (int64_t)ts;
   // The historical fill API accepts uint8_t * but the source is read-only.
   // No pointer/reference to this region is attached to any Fig output.
-  return arena->data + (size_t)slot * OneIOSSharedSlotBytes;
+  return arena->data + (size_t)slot * arena->slotBytes;
 }
