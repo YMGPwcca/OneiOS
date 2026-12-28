@@ -36,9 +36,15 @@ pub const CAM_TAG_FOCAL_LENGTHS: u32 = 0x90002;
 pub const CAM_TAG_LENS_MINIMUM_FOCUS_DISTANCE: u32 = 0x90005;
 pub const CAM_TAG_CAPABILITIES: u32 = 0xc000c;
 pub const CAM_TAG_AVAILABLE_REQUEST_KEYS: u32 = 0xc000d;
+/// ANDROID_REQUEST_AVAILABLE_SESSION_KEYS, int32[] (AOSP HIDL v3.3).
+pub const CAM_TAG_AVAILABLE_SESSION_KEYS: u32 = 0xc0010;
 pub const CAM_TAG_STREAM_CONFIGURATIONS: u32 = 0xd000a;
 pub const CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS: u32 = 0xd000b;
 pub const CAM_TAG_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION: u32 = 0xd0014;
+/// ANDROID_SCALER_AVAILABLE_STREAM_USE_CASES, int64[] (camera metadata v3.8).
+pub const CAM_TAG_AVAILABLE_STREAM_USE_CASES: u32 = 0xd001a;
+pub const STREAM_USE_CASE_DEFAULT: i64 = 0;
+pub const STREAM_USE_CASE_VIDEO_RECORD: i64 = 3;
 pub const CAM_TAG_SENSOR_PIXEL_MODE: u32 = 0xe0020;
 pub const CAM_TAG_SENSOR_ORIENTATION: u32 = 0xe000e;
 pub const CAM_TAG_ACTIVE_ARRAY_SIZE: u32 = 0xf0000;
@@ -69,6 +75,8 @@ pub const CAPABILITY_MANUAL_SENSOR: u8 = 1;
 pub const BUFFER_MANAGEMENT_HIDL_3_5: u8 = 0;
 /// HAL_PIXEL_FORMAT_YCbCr_420_888 (AIMAGE_FORMAT_YUV_420_888)
 pub const FORMAT_YUV_420_888: i32 = 0x23;
+/// Standard opaque IMPLEMENTATION_DEFINED output, diagnostic only.
+pub const FORMAT_IMPLEMENTATION_DEFINED: i32 = 0x22;
 
 pub const CAM_MAX_SIZES: usize = 96;
 pub const CAM_MAX_LIST: usize = 32;
@@ -237,6 +245,10 @@ pub struct CameraModes {
     pub maximum_outputs: Vec<(i32, i32, i32)>,
     /// YUV output modes with a known positive Android minimum frame duration in nanoseconds.
     pub video_modes: Vec<(i32, i32, i64)>,
+    pub session_keys: Vec<i32>,
+    pub stream_use_cases: Vec<i64>,
+    /// Normal IMPLEMENTATION_DEFINED 3840x2160 positive duration, only for diagnostics.
+    pub private_uhd_min_ns: Option<i64>,
 }
 
 impl CameraModes {
@@ -261,6 +273,16 @@ impl CameraModes {
         };
         Self {
             capabilities: bytes(CAM_TAG_CAPABILITIES),
+            session_keys: meta
+                .entry(CAM_TAG_AVAILABLE_SESSION_KEYS)
+                .and_then(|e| e.of(CAM_META_INT32, 1))
+                .map(|e| (0..e.count as usize).map(|i| e.i32_at(i)).collect())
+                .unwrap_or_default(),
+            stream_use_cases: meta
+                .entry(CAM_TAG_AVAILABLE_STREAM_USE_CASES)
+                .and_then(|e| e.of(CAM_META_INT64, 1))
+                .map(|e| (0..e.count as usize).map(|i| e.i64_at(i)).collect())
+                .unwrap_or_default(),
             request_keys: meta
                 .entry(CAM_TAG_AVAILABLE_REQUEST_KEYS)
                 .and_then(|e| e.of(CAM_META_INT32, 1))
@@ -284,6 +306,22 @@ impl CameraModes {
                 .and_then(|e| e.of(CAM_META_INT32, 2))
                 .map(|e| (e.i32_at(0), e.i32_at(1)))
                 .filter(|&(w, h)| w > 0 && h > 0),
+            private_uhd_min_ns: meta
+                .entry(CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS)
+                .and_then(|e| e.of(CAM_META_INT64, 4))
+                .and_then(|e| {
+                    (0..e.count as usize / 4)
+                        .filter_map(|row| {
+                            let i = row * 4;
+                            let ns = e.i64_at(i + 3);
+                            (e.i64_at(i) == i64::from(FORMAT_IMPLEMENTATION_DEFINED)
+                                && e.i64_at(i + 1) == 3840
+                                && e.i64_at(i + 2) == 2160
+                                && ns > 0)
+                                .then_some(ns)
+                        })
+                        .min()
+                }),
             outputs: outputs(CAM_TAG_STREAM_CONFIGURATIONS),
             maximum_outputs: outputs(CAM_TAG_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION),
             video_modes: meta
@@ -834,6 +872,23 @@ impl CamInfo {
         self.fps.iter().copied().reduce(|best, range| if cost(&range) < cost(&best) { range } else { best })
     }
 
+    /// Diagnostics only. A PRIVATE row is not a CPU-readable YUV mode and
+    /// cannot authorize either an inventory mode or a fixed capture request.
+    pub(crate) fn uhd60_config_diagnostic(&self) -> String {
+        let m = &self.modes;
+        let yuv_min_ns = m.video_modes.iter().filter(|&&(w, h, _)| (w, h) == (3840, 2160)).map(|&(_, _, ns)| ns).min();
+        format!("oneios-camera-uhd60-diagnostic role={} id={:?} parent={:?} normal_private_uhd={} private_min_ns={:?} normal_yuv_uhd={} yuv_min_ns={:?} fixed_60={} fps_session_key={} video_record_usecase={} advertised_usecases={:?}",
+            self.role.name(), self.id, self.parent,
+            m.outputs.contains(&(FORMAT_IMPLEMENTATION_DEFINED,3840,2160)),
+            m.private_uhd_min_ns,
+            m.outputs.contains(&(FORMAT_YUV_420_888,3840,2160)),
+            yuv_min_ns,
+            self.pick_fixed_fps(60).is_some(),
+            m.session_keys.contains(&(CAM_TAG_AE_TARGET_FPS_RANGE as i32)),
+            m.stream_use_cases.contains(&STREAM_USE_CASE_VIDEO_RECORD),
+            m.stream_use_cases)
+    }
+
     /// A fixed rate explicitly advertised by the HAL; variable ranges do not promise exact cadence.
     pub(crate) fn pick_fixed_fps(&self, fps: i32) -> Option<(i32, i32)> {
         self.fps.iter().copied().find(|&(lo, hi)| lo == fps && hi == fps)
@@ -1341,6 +1396,59 @@ pub(crate) mod tests {
         assert_eq!(map & bit(OC_ROLE_TELE3, 1280, 720, 120).unwrap(), 0);
         assert_eq!(map & bit(OC_ROLE_TELE5, 3840, 2160, 120).unwrap(), 0);
         assert_eq!(bit(OC_ROLE_TELE5, 640, 480, 30), None);
+    }
+
+    #[test]
+    fn reads_standard_recording_configuration_hints_only_when_typed() {
+        let meta = Builder::new()
+            .i32s(CAM_TAG_AVAILABLE_SESSION_KEYS, &[CAM_TAG_AE_TARGET_FPS_RANGE as i32])
+            .i64s(CAM_TAG_AVAILABLE_STREAM_USE_CASES, &[STREAM_USE_CASE_DEFAULT, STREAM_USE_CASE_VIDEO_RECORD])
+            .finish();
+        let mut c = CamInfo::default();
+        c.read(&meta[..]);
+        assert_eq!(c.modes.session_keys, [CAM_TAG_AE_TARGET_FPS_RANGE as i32]);
+        assert_eq!(c.modes.stream_use_cases, [STREAM_USE_CASE_DEFAULT, STREAM_USE_CASE_VIDEO_RECORD]);
+        c.read(
+            Builder::new()
+                .i64s(CAM_TAG_AVAILABLE_SESSION_KEYS, &[CAM_TAG_AE_TARGET_FPS_RANGE as i64])
+                .i32s(CAM_TAG_AVAILABLE_STREAM_USE_CASES, &[STREAM_USE_CASE_VIDEO_RECORD as i32])
+                .finish()
+                .as_slice(),
+        );
+        assert!(c.modes.session_keys.is_empty() && c.modes.stream_use_cases.is_empty());
+    }
+
+    #[test]
+    fn private_uhd_diagnostics_do_not_promote_opaque_stream() {
+        let meta = Builder::new()
+            .i32s(CAM_TAG_STREAM_CONFIGURATIONS, &[FORMAT_IMPLEMENTATION_DEFINED, 3840, 2160, 0])
+            .i64s(
+                CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS,
+                &[
+                    i64::from(FORMAT_IMPLEMENTATION_DEFINED),
+                    3840,
+                    2160,
+                    16_666_667,
+                    i64::from(FORMAT_IMPLEMENTATION_DEFINED),
+                    1920,
+                    1080,
+                    8_333_334,
+                    i64::from(FORMAT_IMPLEMENTATION_DEFINED),
+                    3840,
+                    2160,
+                    0,
+                ],
+            )
+            .finish();
+        let mut c = CamInfo::default();
+        c.read(&meta[..]);
+        c.fps = vec![(60, 60)];
+        assert_eq!(c.modes.private_uhd_min_ns, Some(16_666_667));
+        assert!(c.modes.video_modes.is_empty());
+        assert!(!c.normal_fixed_request(3840, 2160, 60));
+        let diag = c.uhd60_config_diagnostic();
+        assert!(diag.contains("normal_private_uhd=true private_min_ns=Some(16666667) normal_yuv_uhd=false"));
+        assert!(diag.contains("fps_session_key=false video_record_usecase=false"));
     }
 
     #[test]

@@ -466,16 +466,14 @@ fn collect_probe(
     reader: &RingReader,
     picture: &mut [u8],
     role: Role,
-    width: i32,
-    height: i32,
+    (width, height): (i32, i32),
     fps: i32,
+    deadline: std::time::Instant,
 ) -> Result<Vec<u64>, String> {
     use std::time::Instant;
 
     const SAMPLE_COUNT: usize = 60;
-    const DEADLINE: Duration = Duration::from_secs(15);
     const MAX_SENSOR_SPAN_NS: u64 = 5_000_000_000;
-    let deadline = Instant::now() + DEADLINE;
     let mut samples = Vec::with_capacity(SAMPLE_COUNT);
     let mut last_sequence = 0;
     let mut seen = 0;
@@ -620,8 +618,25 @@ fn helper_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
 fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
     let notes = Arc::new(Notes::default());
     let (n, e) = (Arc::clone(&notes), Arc::clone(&notes));
+    // A measurement must never implicitly switch backends or take over Android services.
+    let backend = if o.command == "probe-video" {
+        match o.backend.as_str() {
+            #[cfg(target_os = "android")]
+            "hal" => {
+                Some(Box::new(crate::backend_hal::HalBackend::default().for_probe()) as Box<dyn crate::core::Backend>)
+            }
+            "ndk" | "auto" => crate::core::backend_by_name(Some("ndk")),
+            _ => None,
+        }
+    } else {
+        crate::core::backend_by_name(Some(&o.backend))
+    };
+    let Some(backend) = backend else {
+        eprintln!("{}: unsupported backend for {}", o.backend, o.command);
+        return 1;
+    };
     let mut core =
-        match Core::new(Some(&o.backend), Some(Box::new(move |_| n.note())), Some(Box::new(move |err| e.end(err)))) {
+        match Core::with_backend(backend, Some(Box::new(move |_| n.note())), Some(Box::new(move |err| e.end(err)))) {
             Ok(core) => core,
             Err(err) => {
                 println!("{}: no camera list: {}", o.backend, strerror(err));
@@ -633,10 +648,7 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
         return 1;
     }
     if o.command == "probe-video" {
-        if core.backend_name() != "ndk" {
-            eprintln!("probe-video requires the NDK backend to verify sensor-origin timestamps");
-            return 1;
-        }
+        let source = core.backend_name();
         let Some(index) = core.find(&o.which) else {
             eprintln!("probe-video: no camera '{}'", o.which);
             return 1;
@@ -660,7 +672,7 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
             println!("{}: camera {} did not start: {}", core.backend_name(), camera.id, strerror(err));
             return 1;
         }
-        if core.backend_name() != "ndk"
+        if core.backend_name() != source
             || !core.camera().is_some_and(|active| {
                 active.role == camera.role && active.id == camera.id && active.parent == camera.parent
             })
@@ -670,15 +682,33 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
             eprintln!("probe-video: selected route or negotiated mode changed; no evidence emitted");
             return 1;
         }
-        let result = collect_probe(&notes, &reader, picture, camera.role, o.width, o.height, o.fps);
+        let capture_deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let result = collect_probe(&notes, &reader, picture, camera.role, (o.width, o.height), o.fps, capture_deadline);
+        #[cfg(target_os = "android")]
+        let result = result.and_then(|stamps| {
+            if source == "hal" {
+                crate::backend_hal::HalBackend::verify_probe(&stamps, capture_deadline)?;
+            }
+            Ok(stamps)
+        });
         core.stop();
         match result {
             Ok(timestamps) => {
+                // Only these sensor intervals were measured; size/rate requests and file
+                // metadata are not observations. Emit the measured shortfall even on failure.
+                if !valid_probe_samples(&timestamps, o.fps) {
+                    let spans = timestamps.windows(2).map(|p| p[1] - p[0]);
+                    let hz =
+                        (timestamps.len() - 1) as f64 * 1e9 / (timestamps[timestamps.len() - 1] - timestamps[0]) as f64;
+                    let max_gap = spans.max().unwrap_or(0) as f64 / 1e6;
+                    eprintln!("probe-video: rejected {}x{}@{} on {}: {} sensor samples, {:.2} fps, maximum interval {:.2} ms; not recording evidence",o.width,o.height,o.fps,camera.role.name(),timestamps.len(),hz,max_gap);
+                    return 1;
+                }
                 match measured_inventory_line(&camera, o.width, o.height, o.fps, &timestamps, o.control_caps) {
                     Some(line) => {
                         let count = timestamps.len();
                         let observed_fps = (count - 1) as f64 * 1e9 / (timestamps[count - 1] - timestamps[0]) as f64;
-                        eprintln!("probe-video: normal NDK YUV role={} id={} {}x{} request=[{},{}] contiguous helper seq=1..{} captured={:.2} fps by sensor timestamps; not an encoded-file measurement",camera.role.name(),camera.id,o.width,o.height,o.fps,o.fps,count,observed_fps);
+                        eprintln!("probe-video: normal {source} YUV role={} id={} {}x{} request=[{},{}] contiguous helper seq=1..{} captured={:.2} fps by sensor timestamps; not an encoded-file measurement",camera.role.name(),camera.id,o.width,o.height,o.fps,o.fps,count,observed_fps);
                         println!("{line}");
                         return 0;
                     }
@@ -760,7 +790,7 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--features" {
-        println!("oneios-camera-control-caps-v1");
+        println!("oneios-camera-control-caps-v1\noneios-camera-hal-video-probe-v1");
         return 0; // query does not enumerate a camera, initialize binder, or open streams
     }
     let Some(o) = options(&args) else {
@@ -775,6 +805,11 @@ pub fn main() -> i32 {
                 return 1;
             }
         };
+        // Keep diagnostic-only PRIVATE capability out of stdout inventory;
+        // a readable YUV probe, not an opaque duration row, authorizes modes.
+        for camera in &cameras {
+            eprintln!("{}", camera.uhd60_config_diagnostic());
+        }
         if o.command == "modes" {
             for camera in &cameras {
                 println!("{}", mode_records(camera));

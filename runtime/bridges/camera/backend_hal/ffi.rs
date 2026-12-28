@@ -12,7 +12,7 @@ use crate::convert::Yuv;
 use crate::core::{Backend, FrameSink};
 use crate::meta::{
     find as meta_find, set_i32, torch_strength_level, CamInfo, CAM_MAX_LIST, CAM_META_BYTE,
-    CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_BUFFER_MANAGEMENT,
+    CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_BUFFER_MANAGEMENT, STREAM_USE_CASE_VIDEO_RECORD,
 };
 use crate::msg::{CameraControl, ControlState};
 use crate::util::verbose;
@@ -371,6 +371,7 @@ struct Stream {
     result_queue: Option<fmq::ResultQueue>,
     physical_id: String,
     physical_trace: ActivePhysicalTrace,
+    probe: Option<Box<probe::Audit>>,
     /// Continuously tracked control metadata from CaptureResults.
     ae: ResultAe,
     /// one-shot bitmask for inline/FMQ result metadata logging (bit 0 = FMQ, bit 1 = inline)
@@ -486,6 +487,7 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     result_queue: None,
     physical_id: String::new(),
     physical_trace: ActivePhysicalTrace::new(),
+    probe: None,
     ae: ResultAe::new(),
     results_said: 0,
     flushed: 0,
@@ -840,6 +842,12 @@ fn result_meta(frame: u32, physical: Option<&str>, fmq: i64, inline: &[u8]) {
             cam_log!("hal: result metadata inline from frame {frame} ({} bytes)", meta.len());
         }
     }
+    if st.running {
+        if let Some(probe) = st.probe.as_mut() {
+            probe.active(frame, physical, meta);
+            WAKE.notify_all();
+        }
+    }
     // Never confuse the configured physical output with the HAL's independently
     // reported primary for its logical output. Only a top-level result is eligible.
     let observed = if verbose() != 0 && st.running {
@@ -920,7 +928,13 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
         CALLBACK_NOTIFY => {
             for m in read_notify(&mut p) {
                 match m {
-                    Notify::Shutter { frame, time } => stream().stamps[(frame % 64) as usize] = (frame, time),
+                    Notify::Shutter { frame, time } => {
+                        let mut st = stream();
+                        st.stamps[(frame % 64) as usize] = (frame, time);
+                        if let Some(probe) = st.probe.as_mut() {
+                            probe.shutter(frame, time);
+                        }
+                    }
                     Notify::Error { frame, code } => {
                         let mut st = stream();
                         if code != 1 && !st.running {
@@ -1805,6 +1819,9 @@ impl OpenErr {
 pub struct HalBackend {
     ready: bool,
     inventory_only: bool,
+    /// Standalone opt-in camctl audit must never take over platform services.
+    probe_only: bool,
+    probe_members: probe::Members,
     fixed_video: bool,
     device_class: usize,
     session_class: usize,
@@ -1814,6 +1831,9 @@ pub struct HalBackend {
     devices: Vec<(String, usize)>,
     /// Cameras advertising `ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION_SESSION_CONFIGURABLE` (AIDL v2/v3).
     session_configurable: Vec<String>,
+    /// Standard configureStreams hints advertised by each actually opened
+    /// camera device, not inferred from a selected physical member.
+    record_config_caps: Vec<(String, bool, bool)>,
     /// Control capabilities of logical parent cameras (used if a physical stream falls back to its logical parent).
     parent_caps: Vec<(String, ControlCaps, u32)>,
     /// Retained FMQ reply parcels so the HAL's request/result metadata queue FDs stay alive until `SESSION_CLOSE`.
@@ -1838,6 +1858,42 @@ impl HalBackend {
     pub(crate) fn for_inventory(mut self) -> Self {
         self.inventory_only = true;
         self
+    }
+
+    pub(crate) fn for_probe(mut self) -> Self {
+        self.probe_only = true;
+        self
+    }
+
+    /// Results may follow their buffers. Do not wait for missing evidence indefinitely.
+    pub(crate) fn verify_probe(timestamps: &[u64], capture_deadline: std::time::Instant) -> Result<(), String> {
+        let deadline = capture_deadline.min(std::time::Instant::now() + Duration::from_millis(100));
+        let mut st = stream();
+        if !st.running || !st.submitting || st.probe.is_none() {
+            return Err("HAL probe session ended before physical confirmation".into());
+        }
+        // Camera buffers have already supplied the full sample. Do not submit additional
+        // captures to obtain metadata; only wait for already submitted results. Keep running
+        // set so callback metadata can still arrive, and stop() will perform its normal close.
+        st.submitting = false;
+        WAKE.notify_all();
+        loop {
+            match st.probe.as_ref().filter(|_| st.running).map(|audit| audit.verdict(timestamps)) {
+                None => return Err("HAL probe session closed during physical confirmation".into()),
+                Some(probe::Verdict::Verified) => return Ok(()),
+                Some(probe::Verdict::Rejected(reason)) => return Err(reason.into()),
+                Some(probe::Verdict::AwaitingPhysical(count)) => {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(format!(
+                            "active physical ID missing on {count}/{} sampled HAL frames",
+                            timestamps.len()
+                        ));
+                    }
+                    st = WAKE.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
+                }
+            }
+        }
     }
 
     fn init(&mut self) -> Result<(), i32> {
@@ -1914,13 +1970,14 @@ impl HalBackend {
             vintf(callback); // a vendor process may call it only with this
                              // A captured session needs the sensor service before the provider opens a stream.
                              // A metadata-only command must leave service and callback ownership alone.
-            if !self.inventory_only {
+            if !self.inventory_only && !self.probe_only {
                 stand_in_sensor_manager(check, vintf);
             }
             let mut provider_callback: *mut AIBinder = null_mut();
             // In takeover mode cameraserver is stopped (so its old provider callback is dead); register a live
             // no-op ICameraProviderCallback so vendor HAL status/torch callbacks never hit DEAD_OBJECT.
             if !self.inventory_only
+                && !self.probe_only
                 && (!crate::core::cameraserver_running() || CAMERASERVER_STOPPED.load(Ordering::Relaxed))
             {
                 let pcb = AIBinder_new(provider_cb_class, null_mut());
@@ -2002,6 +2059,7 @@ impl HalBackend {
         self.res_queue = None;
         let mut st = stream();
         st.result_queue = None;
+        st.probe = None;
         st.physical_id.clear();
         while st.copying > 0 {
             st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
@@ -2151,7 +2209,9 @@ impl HalBackend {
                 (SESSION_CONFIGURE_STREAMS, step)
             };
             let format = still.map_or(FORMAT_YCBCR_420_888, |(_, _, fmt)| fmt);
-            match call_with_status(session, method, name, |p| write_configuration_with_still_format(p, &spec, format)) {
+            match call_with_status(session, method, name, |p| {
+                write_configuration_with_use_case(p, &spec, format, attempt.use_case)
+            }) {
                 Ok(reply) => {
                     let parsed = if attempt.use_v2 {
                         read_configure_streams_ret_for(&mut AParcelRef(reply.0 .0), binding.expected_member())
@@ -2205,7 +2265,8 @@ impl HalBackend {
             (st.width as i32, st.height as i32)
         };
         let physical_id = if !camera.parent.is_empty() { camera.id.as_str() } else { "" };
-        let binding = StreamBinding::new(&property(c"ro.product.model"), physical_id, camera.role);
+        let model = property(c"ro.product.model");
+        let binding = StreamBinding::new(&model, physical_id, camera.role);
         cam_log!(
             "hal: opening cam {} (parent='{}', phys='{}') {width}x{height}@{}-{}",
             camera.id,
@@ -2266,7 +2327,34 @@ impl HalBackend {
                 cam_log!("hal: the preview template has no frame rate range: the camera's own rate is used");
             }
         }
-        let session_params = settings.clone();
+        // Only S26 Ultra exact UHD60 recording uses a dedicated configuration
+        // policy. Probe and normal NativeStart share this same open path.
+        let target_uhd60 = model.starts_with("SM-S948")
+            && self.fixed_video
+            && self.still_wanted.is_none()
+            && (width, height) == (3840, 2160)
+            && fps == [60, 60];
+        let opened_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
+        let (has_fixed_fps_session_key, has_video_use_case) = if target_uhd60 {
+            self.record_config_caps
+                .iter()
+                .find(|(id, ..)| id == opened_id)
+                .map(|(_, fps_key, use_case)| (*fps_key, *use_case))
+                .unwrap_or((false, false))
+        } else {
+            (false, false)
+        };
+        let session_params = if target_uhd60 {
+            // Never send the full vendor RECORD template as session parameters
+            // on this path, only the verified standard key if advertised.
+            if has_fixed_fps_session_key {
+                uhd60_session_params(&settings).ok_or_else(|| OpenErr::step("UHD60 session FPS"))?
+            } else {
+                Vec::new()
+            }
+        } else {
+            settings.clone()
+        };
         {
             let mut st = stream();
             st.physical_id = physical_id.to_owned();
@@ -2297,7 +2385,18 @@ impl HalBackend {
 
         let step = "configureStreams";
         let config_begin = begin.map(|_| std::time::Instant::now());
-        let plan = configure_stream_plan(session_version, session_configurable, !session_params.is_empty());
+        let plan = if target_uhd60 {
+            cam_log!("hal: UHD60 config policy cam={} open_device={} fixed_fps_session_key={} video_record_use_case={} (normal CPU YUV; cadence still requires measurement)",
+                camera.id, opened_id, has_fixed_fps_session_key, has_video_use_case);
+            configure_uhd60_stream_plan(
+                session_version,
+                session_configurable,
+                has_fixed_fps_session_key,
+                has_video_use_case,
+            )
+        } else {
+            configure_stream_plan(session_version, session_configurable, !session_params.is_empty())
+        };
         let still_req = self.still_wanted;
         let try_with_still_ladder = |this: &mut Self, route: StreamBinding| {
             if let Some((sw, sh)) = still_req {
@@ -2456,11 +2555,22 @@ impl HalBackend {
         };
         let config_end = begin.map(|_| std::time::Instant::now());
         self.streams_configured = true;
+        if self.probe_only && !physical_id.is_empty() && !hal.member_confirmed {
+            cam_log!("hal: probe refused: configureStreams did not confirm physical output binding");
+            return Err(OpenErr::step("unverified physical output binding"));
+        }
+        // A successful configure reply is not evidence that an opaque
+        // vendor override can be CPU-mapped as YUV. Do not let the legacy
+        // allocation fallback reinterpret a private-format UHD60 stream.
+        if target_uhd60 && !matches!(hal.format, 0 | FORMAT_YCBCR_420_888) {
+            cam_log!("hal: UHD60 CPU YUV configuration refused opaque override format {:#x}", hal.format);
+            return Err(OpenErr::step("unsupported UHD60 YUV override format"));
+        }
         let hal_buffers = resolve_hal_buffers(hal.hal_buffers, camera.hal_buffers);
         let max_inflight = (hal.max_buffers.max(1) as usize).min(MAX_BUFFERS - 1);
         let count = max_inflight + 1;
         cam_log!(
-            "hal: configured cam {} {width}x{height} fmt={:#x} usage={:#x}/{:#x} max_buf={} hal_buf={} still={} (v2={}, ds={:#x}, params={}B)",
+            "hal: configured cam {} {width}x{height} fmt={:#x} usage={:#x}/{:#x} max_buf={} hal_buf={} still={} (v2={}, ds={:#x}, params={}B use_case={})",
             camera.id,
             hal.format,
             hal.producer as u64,
@@ -2470,7 +2580,8 @@ impl HalBackend {
             still_cfg.map_or_else(|| "none".to_owned(), |(_, sw, sh)| format!("{sw}x{sh}")),
             i32::from(used_attempt.use_v2),
             used_attempt.dataspace as u32,
-            if used_attempt.use_session_params { session_params.len() } else { 0 }
+            if used_attempt.use_session_params { session_params.len() } else { 0 },
+            used_attempt.use_case
         );
         flush_stderr();
         // Allocate AHardwareBuffers outside the STREAM mutex so gralloc binder calls never block HAL callbacks.
@@ -2611,7 +2722,9 @@ impl Backend for HalBackend {
             // SAFETY: our references to the devices of the last list.
             unsafe { AIBinder_decStrong(d as *mut AIBinder) };
         }
+        self.probe_members.clear();
         self.session_configurable.clear();
+        self.record_config_caps.clear();
         self.raw_profiles.clear();
         self.parent_caps.clear();
         let is_session_configurable = |meta: &[u8]| {
@@ -2653,6 +2766,11 @@ impl Backend for HalBackend {
             };
             let mut c = CamInfo::named(&id, "");
             c.read(&meta[..]);
+            self.record_config_caps.push((
+                c.id.clone(),
+                c.modes.session_keys.contains(&(CAM_TAG_AE_TARGET_FPS_RANGE as i32)),
+                c.modes.stream_use_cases.contains(&STREAM_USE_CASE_VIDEO_RECORD),
+            ));
             if let Some(calibration) = raw::Calibration::parse(&meta) {
                 self.raw_profiles.push((c.clone(), calibration));
             }
@@ -2671,6 +2789,11 @@ impl Backend for HalBackend {
         }
         // Discover physical sub-cameras hidden behind logical multi-cameras (e.g. telephotos or wide/ultrawide
         // lenses exposed only via their logical parent's getPhysicalCameraCharacteristics).
+        if self.probe_only {
+            for (parent, _, ids) in &logical_parents {
+                self.probe_members.extend(ids.iter().map(|id| (parent.clone(), id.clone(), None)));
+            }
+        }
         for (parent, device, phys_ids) in logical_parents {
             if verbose() != 0 {
                 cam_log!("hal: logical camera {parent} has {} physical cameras", phys_ids.len());
@@ -2679,7 +2802,11 @@ impl Backend for HalBackend {
                 if out.len() >= limit {
                     break;
                 }
-                if out.iter().any(|c| c.id == phys_id) {
+                let known = out.iter().find(|c| c.id == phys_id);
+                // Some providers expose the parent ID as one of its own members. Only
+                // getPhysicalCameraCharacteristics may independently identify that sensor.
+                let duplicate_logical = self.probe_only && known.is_some_and(|c| c.logical);
+                if known.is_some() && !duplicate_logical {
                     continue;
                 }
                 let meta = call(device, DEVICE_GET_PHYSICAL_CHARACTERISTICS, "getPhysicalCameraCharacteristics", |p| {
@@ -2689,6 +2816,14 @@ impl Backend for HalBackend {
                 let Some(meta) = meta else { continue };
                 let mut c = CamInfo::named(&phys_id, &parent);
                 c.read(&meta[..]);
+                if duplicate_logical {
+                    if let Some((_, _, optics)) =
+                        self.probe_members.iter_mut().find(|(p, id, _)| p == &parent && id == &phys_id)
+                    {
+                        *optics = probe::Optics::of(&c);
+                    }
+                    continue;
+                }
                 if let Some(calibration) = raw::Calibration::parse(&meta) {
                     self.raw_profiles.push((c.clone(), calibration));
                 }
@@ -2696,6 +2831,17 @@ impl Backend for HalBackend {
                     self.session_configurable.push(c.id.clone());
                 }
                 out.push(c);
+            }
+        }
+        if self.probe_only {
+            for (parent, member, optics) in &mut self.probe_members {
+                if optics.is_some() {
+                    continue;
+                }
+                *optics = out
+                    .iter()
+                    .find(|c| c.id == *member && (c.parent.is_empty() || c.parent == *parent))
+                    .and_then(probe::Optics::of);
             }
         }
         Ok(out)
@@ -2738,6 +2884,17 @@ impl Backend for HalBackend {
                     let mut st = stream();
                     (st.width, st.height, st.next_frame) = (width as usize, height as usize, 0);
                     st.active_id = open_id.to_owned();
+                    st.probe = if this.probe_only {
+                        let binding = !camera.parent.is_empty()
+                            && StreamBinding::new(&property(c"ro.product.model"), &camera.id, camera.role)
+                                .expected_member()
+                                .is_some();
+                        let route = probe::route(camera, binding, &this.probe_members)
+                            .ok_or_else(|| StartOpenErr::Open(OpenErr::step("unverified physical probe route")))?;
+                        Some(Box::new(probe::Audit::new(route)))
+                    } else {
+                        None
+                    };
                     st.physical_trace = ActivePhysicalTrace::new();
                     st.lock_err_logged = false;
                     st.flushed = 0;

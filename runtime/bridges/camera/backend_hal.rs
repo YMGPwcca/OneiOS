@@ -467,6 +467,7 @@ pub struct ConfigureAttempt {
     pub use_v2: bool,
     pub dataspace: i32,
     pub use_session_params: bool,
+    pub use_case: i64,
 }
 
 /// Ordered `configureStreams*` attempts:
@@ -493,32 +494,104 @@ pub fn configure_stream_plan(
             use_v2: true,
             dataspace: DATASPACE_UNKNOWN,
             use_session_params: has_session_params,
+            use_case: crate::meta::STREAM_USE_CASE_DEFAULT,
         });
         push_unique(ConfigureAttempt {
             use_v2: true,
             dataspace: DATASPACE_JFIF,
             use_session_params: has_session_params,
+            use_case: crate::meta::STREAM_USE_CASE_DEFAULT,
         });
-        push_unique(ConfigureAttempt { use_v2: true, dataspace: DATASPACE_UNKNOWN, use_session_params: false });
+        push_unique(ConfigureAttempt {
+            use_v2: true,
+            dataspace: DATASPACE_UNKNOWN,
+            use_session_params: false,
+            use_case: crate::meta::STREAM_USE_CASE_DEFAULT,
+        });
     }
-    push_unique(ConfigureAttempt { use_v2: false, dataspace: DATASPACE_JFIF, use_session_params: false });
+    push_unique(ConfigureAttempt {
+        use_v2: false,
+        dataspace: DATASPACE_JFIF,
+        use_session_params: false,
+        use_case: crate::meta::STREAM_USE_CASE_DEFAULT,
+    });
     push_unique(ConfigureAttempt {
         use_v2: false,
         dataspace: DATASPACE_UNKNOWN,
         use_session_params: has_session_params,
+        use_case: crate::meta::STREAM_USE_CASE_DEFAULT,
     });
-    push_unique(ConfigureAttempt { use_v2: false, dataspace: DATASPACE_JFIF, use_session_params: has_session_params });
+    push_unique(ConfigureAttempt {
+        use_v2: false,
+        dataspace: DATASPACE_JFIF,
+        use_session_params: has_session_params,
+        use_case: crate::meta::STREAM_USE_CASE_DEFAULT,
+    });
     plan
+}
+
+/// Targeted S26 Ultra UHD60 plan. AIDL already serializes stream useCase; only
+/// select VIDEO_RECORD when the *opened camera's* characteristics advertise it.
+/// If the fixed FPS range is a valid session key, never discard that session
+/// parameter on a fallback. All attempts remain normal YUV at the same geometry.
+pub fn configure_uhd60_stream_plan(
+    session_version: i32,
+    session_configurable: bool,
+    fixed_fps_session_key: bool,
+    video_record_use_case: bool,
+) -> Vec<ConfigureAttempt> {
+    use crate::meta::{STREAM_USE_CASE_DEFAULT, STREAM_USE_CASE_VIDEO_RECORD};
+    let mut attempts = Vec::new();
+    for use_case in [STREAM_USE_CASE_VIDEO_RECORD, STREAM_USE_CASE_DEFAULT] {
+        if use_case == STREAM_USE_CASE_VIDEO_RECORD && !video_record_use_case {
+            continue;
+        }
+        if session_version >= 3 && session_configurable {
+            for dataspace in [DATASPACE_UNKNOWN, DATASPACE_JFIF] {
+                attempts.push(ConfigureAttempt {
+                    use_v2: true,
+                    dataspace,
+                    use_session_params: fixed_fps_session_key,
+                    use_case,
+                });
+            }
+        }
+        for dataspace in [DATASPACE_JFIF, DATASPACE_UNKNOWN] {
+            attempts.push(ConfigureAttempt {
+                use_v2: false,
+                dataspace,
+                use_session_params: fixed_fps_session_key,
+                use_case,
+            });
+        }
+    }
+    attempts
+}
+
+/// Retain only the verified [60,60] request entry for configureStreams.
+/// Full RECORD templates may contain unrelated, unsupported session keys.
+/// Preserve metadata version and vendor ID. No unadvertised vendor overrides.
+pub fn uhd60_session_params(record: &[u8]) -> Option<Vec<u8>> {
+    use crate::meta::{find, CAM_META_INT32, CAM_TAG_AE_TARGET_FPS_RANGE};
+    let fps = find(record, CAM_TAG_AE_TARGET_FPS_RANGE).ok()?;
+    if fps.ty != CAM_META_INT32 || fps.count != 2 || fps.i32_at(0) != 60 || fps.i32_at(1) != 60 {
+        return None;
+    }
+    let mut empty = record.get(..48)?.to_vec();
+    for (off, value) in [(0, 48u32), (8, 0), (12, 0), (16, 0), (20, 48), (24, 0), (28, 0), (32, 48), (36, 0)] {
+        empty[off..off + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    patch_camera_metadata(&empty, &[MetaOverride::i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &[60, 60])])
 }
 
 fn put_output_stream(
     p: &mut impl Parcel,
     id: i32,
-    width: i32,
-    height: i32,
+    (width, height): (i32, i32),
     physical_camera_id: &str,
     dataspace: i32,
     format: i32,
+    use_case: i64,
 ) {
     let stream = put_begin(p); //   Stream
     p.write_i32(id); //     id
@@ -534,7 +607,7 @@ fn put_output_stream(
     p.write_i32(-1); //     groupId: none
     p.write_i32_array(&[0]); //     sensorPixelModesUsed: DEFAULT
     p.write_i64(1); //     dynamicRangeProfile STANDARD
-    p.write_i64(0); //     useCase DEFAULT
+    p.write_i64(use_case); //     requested standard useCase
     p.write_i32(-1); //     colorSpace: unspecified
     put_end(p, stream);
 }
@@ -546,13 +619,33 @@ pub fn write_stream_configuration(p: &mut impl Parcel, spec: &StreamConfigSpec<'
 }
 
 fn write_configuration_with_still_format(p: &mut impl Parcel, spec: &StreamConfigSpec<'_>, format: i32) {
+    write_configuration_with_use_case(p, spec, format, crate::meta::STREAM_USE_CASE_DEFAULT);
+}
+
+fn write_configuration_with_use_case(p: &mut impl Parcel, spec: &StreamConfigSpec<'_>, format: i32, use_case: i64) {
     let config = put_begin(p); // StreamConfiguration
     p.write_i32(if spec.still.is_some() { 2 } else { 1 }); //   streams
-    put_output_stream(p, 0, spec.width, spec.height, spec.physical_camera_id, spec.dataspace, FORMAT_YCBCR_420_888);
+    put_output_stream(
+        p,
+        0,
+        (spec.width, spec.height),
+        spec.physical_camera_id,
+        spec.dataspace,
+        FORMAT_YCBCR_420_888,
+        use_case,
+    );
     if let Some((sw, sh)) = spec.still {
         // Camera3 requires HAL_DATASPACE_ARBITRARY for raw sensor data.
         let dataspace = if format == FORMAT_YCBCR_420_888 { spec.dataspace } else { 1 };
-        put_output_stream(p, STILL_STREAM, sw, sh, spec.physical_camera_id, dataspace, format);
+        put_output_stream(
+            p,
+            STILL_STREAM,
+            (sw, sh),
+            spec.physical_camera_id,
+            dataspace,
+            format,
+            crate::meta::STREAM_USE_CASE_DEFAULT,
+        );
     }
     p.write_i32(0); //   operationMode NORMAL_MODE
     put_metadata(p, spec.session_params); //   sessionParams
@@ -916,6 +1009,8 @@ pub fn write_buffer_replies<'a>(
 /// What configureStreams answered of the stream (HalStream).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HalStream {
+    /// Positive physical ID echo from this stream. Empty/missing is allowed for ordinary capture, not proof for a probe.
+    pub member_confirmed: bool,
     pub format: i32,
     pub producer: i64,
     pub consumer: i64,
@@ -938,6 +1033,7 @@ fn read_one_hal_stream(p: &mut impl Parcel, expected_member: Option<&str>) -> Op
         (p.position() <= end).then_some(())?;
         // No echo is not contrary evidence. Never accept an affirmative *different*
         // member for a physical selection, including on the separate still output.
+        s.member_confirmed = expected_member.is_some_and(|expected| !member.is_empty() && member == expected);
         conflicting_member = expected_member.is_some_and(|expected| !member.is_empty() && member != expected);
         (p.position() < end).then_some(())?;
         p.read_bool()?; // supportOffline
@@ -2154,6 +2250,9 @@ pub(crate) mod hidl_sensor;
 #[cfg(target_os = "android")]
 pub use ffi::{restore_cameraserver, sensor_stand_in_main, HalBackend};
 
+#[cfg(any(target_os = "android", test))]
+mod probe;
+
 #[cfg(not(target_os = "android"))]
 pub fn restore_cameraserver() {}
 
@@ -2240,7 +2339,12 @@ pub(crate) mod tests {
                         read_hal_streams_for(p.rewind(), expected)
                     }
                 };
-                assert_eq!(parse(&mut p, Some("52")).is_some(), ok);
+                let checked = parse(&mut p, Some("52"));
+                assert_eq!(checked.is_some(), ok);
+                if let Some(rows) = checked {
+                    assert_eq!(rows[0].1.member_confirmed, ids[0] == "52");
+                    assert_eq!(rows[1].1.member_confirmed, ids[1] == "52");
+                }
                 assert!(parse(&mut p, None).is_some());
             }
         }
@@ -2566,7 +2670,14 @@ pub(crate) mod tests {
         };
         assert_eq!(
             hal_stream(false),
-            HalStream { format: 0x23, producer: 0x100, consumer: 3, max_buffers: 6, hal_buffers: false }
+            HalStream {
+                member_confirmed: false,
+                format: 0x23,
+                producer: 0x100,
+                consumer: 3,
+                max_buffers: 6,
+                hal_buffers: false
+            }
         );
         assert!(hal_stream(true).hal_buffers);
         assert_eq!(resolve_alloc_format(0), FORMAT_YCBCR_420_888 as u32);
@@ -2670,6 +2781,71 @@ pub(crate) mod tests {
         assert_eq!(get_metadata(&mut p), Some(Vec::new()));
         assert_eq!((p.read_i32(), p.read_bool(), p.read_i64()), (Some(0), Some(false), Some(0)));
         assert_eq!(p.position(), config_end);
+    }
+
+    #[test]
+    fn uhd60_serializes_only_verified_standard_fps_and_video_usecase_on_bound_yuv_stream() {
+        use crate::meta::tests::Builder;
+        use crate::meta::{find, CAM_TAG_AE_TARGET_FPS_RANGE, STREAM_USE_CASE_VIDEO_RECORD};
+        let template = Builder::new()
+            .bytes(TAG_CONTROL_CAPTURE_INTENT, &[3])
+            .i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &[60, 60])
+            .finish();
+        let session = uhd60_session_params(&template).unwrap();
+        assert!(find(&session, TAG_CONTROL_CAPTURE_INTENT).is_err());
+        assert_eq!(&session[40..48], &template[40..48]);
+        let fps = find(&session, CAM_TAG_AE_TARGET_FPS_RANGE).unwrap();
+        assert_eq!((fps.i32_at(0), fps.i32_at(1)), (60, 60));
+        assert!(uhd60_session_params(&Builder::new().i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &[30, 60]).finish()).is_none());
+        assert!(uhd60_session_params(&Builder::new().bytes(TAG_CONTROL_CAPTURE_INTENT, &[3]).finish()).is_none());
+        let mut p = Fake::default();
+        let spec = StreamConfigSpec {
+            width: 3840,
+            height: 2160,
+            physical_camera_id: "6",
+            dataspace: DATASPACE_JFIF,
+            session_params: &session,
+            stream_config_counter: 1,
+            still: None,
+        };
+        write_configuration_with_use_case(&mut p, &spec, FORMAT_YCBCR_420_888, STREAM_USE_CASE_VIDEO_RECORD);
+        p.rewind();
+        let end = get_begin(&mut p).unwrap();
+        assert_eq!(p.read_i32(), Some(1));
+        let stream_end = get_begin(&mut p).unwrap();
+        assert_eq!((0..5).map(|_| p.read_i32().unwrap()).collect::<Vec<_>>(), [0, 0, 3840, 2160, FORMAT_YCBCR_420_888]);
+        assert_eq!(p.read_i64(), Some(USAGE_CPU_READ_OFTEN));
+        assert_eq!((p.read_i32(), p.read_i32()), (Some(DATASPACE_JFIF), Some(0)));
+        assert_eq!(p.read_string().as_deref(), Some("6"));
+        assert_eq!((p.read_i32(), p.read_i32()), (Some(0), Some(-1)));
+        assert_eq!(p.read_i32(), Some(1)); // one sensorPixelMode
+        assert_eq!(p.read_i32(), Some(0)); // DEFAULT
+        assert_eq!((p.read_i64(), p.read_i64()), (Some(1), Some(STREAM_USE_CASE_VIDEO_RECORD)));
+        assert!(p.set_position(stream_end));
+        assert_eq!(p.read_i32(), Some(0)); // NORMAL session, not constrained high speed
+        assert_eq!(get_metadata(&mut p).unwrap(), session);
+        assert_eq!((p.read_i32(), p.read_bool(), p.read_i64()), (Some(1), Some(false), Some(0)));
+        assert_eq!(p.position(), end);
+    }
+
+    #[test]
+    fn uhd60_config_plan_never_guesses_usecase_or_removes_advertised_fps_key() {
+        use crate::meta::{STREAM_USE_CASE_DEFAULT, STREAM_USE_CASE_VIDEO_RECORD};
+        let v3 = configure_uhd60_stream_plan(3, true, true, true);
+        assert_eq!(v3[0].use_case, STREAM_USE_CASE_VIDEO_RECORD);
+        assert!(v3[0].use_v2);
+        assert_eq!(v3.len(), 8);
+        assert!(v3.iter().all(|a| a.use_session_params));
+        assert!(v3[4..].iter().all(|a| a.use_case == STREAM_USE_CASE_DEFAULT));
+        let v3_nonconfig = configure_uhd60_stream_plan(3, false, true, false);
+        assert_eq!(v3_nonconfig.len(), 2);
+        assert!(v3_nonconfig
+            .iter()
+            .all(|a| !a.use_v2 && a.use_session_params && a.use_case == STREAM_USE_CASE_DEFAULT));
+        let no_hints = configure_uhd60_stream_plan(1, false, false, false);
+        assert_eq!(no_hints.len(), 2);
+        assert!(no_hints.iter().all(|a| !a.use_session_params && a.use_case == STREAM_USE_CASE_DEFAULT));
+        assert!(configure_stream_plan(3, true, true).iter().all(|a| a.use_case == STREAM_USE_CASE_DEFAULT));
     }
 
     #[test]
@@ -2825,6 +3001,7 @@ pub(crate) mod tests {
         assert_eq!(
             parsed,
             HalStream {
+                member_confirmed: false,
                 format: FORMAT_YCBCR_420_888,
                 producer: USAGE_CAMERA_OUTPUT as i64,
                 consumer: USAGE_CPU_READ_OFTEN,
@@ -2837,20 +3014,41 @@ pub(crate) mod tests {
     #[test]
     fn configure_stream_plan_prefers_v2_on_aidl_v3_session_configurable() {
         let v3 = configure_stream_plan(3, true, true);
-        assert_eq!(v3[0], ConfigureAttempt { use_v2: true, dataspace: DATASPACE_UNKNOWN, use_session_params: true });
+        assert_eq!(
+            v3[0],
+            ConfigureAttempt {
+                use_v2: true,
+                dataspace: DATASPACE_UNKNOWN,
+                use_session_params: true,
+                use_case: crate::meta::STREAM_USE_CASE_DEFAULT
+            }
+        );
         assert!(v3.iter().any(|a| !a.use_v2 && a.dataspace == DATASPACE_JFIF && !a.use_session_params));
 
         // AIDL v2 (S24 Ultra: session v2, session_cfg=0) MUST try proven (DATASPACE_JFIF, empty sessionParams) first.
         let v2 = configure_stream_plan(2, false, true);
         assert!(v2.iter().all(|a| !a.use_v2));
-        assert_eq!(v2[0], ConfigureAttempt { use_v2: false, dataspace: DATASPACE_JFIF, use_session_params: false });
+        assert_eq!(
+            v2[0],
+            ConfigureAttempt {
+                use_v2: false,
+                dataspace: DATASPACE_JFIF,
+                use_session_params: false,
+                use_case: crate::meta::STREAM_USE_CASE_DEFAULT
+            }
+        );
         assert!(v2.iter().any(|a| !a.use_v2 && a.dataspace == DATASPACE_UNKNOWN && a.use_session_params));
 
         let no_params = configure_stream_plan(3, false, false);
         assert!(no_params.iter().all(|a| !a.use_v2 && !a.use_session_params));
         assert_eq!(
             no_params[0],
-            ConfigureAttempt { use_v2: false, dataspace: DATASPACE_JFIF, use_session_params: false }
+            ConfigureAttempt {
+                use_v2: false,
+                dataspace: DATASPACE_JFIF,
+                use_session_params: false,
+                use_case: crate::meta::STREAM_USE_CASE_DEFAULT
+            }
         );
 
         assert!(configure_attempt_retryable(CallFailure::Transaction(-libc::EBADMSG), true));
