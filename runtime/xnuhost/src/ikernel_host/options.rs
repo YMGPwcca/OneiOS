@@ -340,6 +340,7 @@ const KEYS: &[&str] = &[
     "ikernel-features",
     "ikernel-swap-pacing",
     "ikernel-home-grid",
+    "ikernel-camera-video-probe",
     "ikernel-camera-fhd25-alias",
     "ikernel-dynamic-island",
     "ikernel-turnip-uncompressed",
@@ -485,8 +486,8 @@ impl Settings {
             }
             "ikernel-swap-pacing" => self.swap_pacing = parse_bool(value)?,
             "ikernel-home-grid" => self.home_grid = parse_bool(value)?,
-            // Obsolete compatibility knob: accept old configs but never enable PAL.
-            "ikernel-camera-fhd25-alias" => {
+            // The opt-in probe runs in prepare, never in xnuhost. The retired alias never enables PAL.
+            "ikernel-camera-video-probe" | "ikernel-camera-fhd25-alias" => {
                 parse_bool(value)?;
             }
             "ikernel-dynamic-island" => self.dynamic_island = parse_bool(value)?,
@@ -562,7 +563,7 @@ impl Settings {
                 "ikernel-features" => self.features.clone_from(&lower.features),
                 "ikernel-swap-pacing" => self.swap_pacing = lower.swap_pacing,
                 "ikernel-home-grid" => self.home_grid = lower.home_grid,
-                "ikernel-camera-fhd25-alias" => {} // migration-only no-op
+                "ikernel-camera-video-probe" | "ikernel-camera-fhd25-alias" => {} // prepare-only or retired
                 "ikernel-dynamic-island" => self.dynamic_island = lower.dynamic_island,
                 "ikernel-turnip-uncompressed" => self.turnip_uncompressed = lower.turnip_uncompressed,
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
@@ -1016,6 +1017,25 @@ mod tests {
         assert_eq!(s.root, "/x/root", "the lower layer fills what the higher did not give");
         assert!(!s.realtime);
         assert_eq!(s.gpu_driver, "off", "the higher layer's gpu-driver override wins");
+    }
+
+    #[test]
+    fn camera_video_probe_config_is_typed_but_has_no_runtime_effect() {
+        let key = "ikernel-camera-video-probe";
+        let rule = oneios_switches::key_named(key).unwrap().rule();
+        for value in ["0", "no", "false", "1", "yes", "true"] {
+            assert!(oneios_switches::check(&rule, value).is_ok());
+            let mut lower = Settings::default();
+            lower.set(key, value).unwrap();
+            let mut merged = Settings::default();
+            merged.merge_under(&lower);
+            assert!(merged.given.remove(key));
+            assert_eq!(merged, Settings::default(), "the switch does not change the running guest");
+        }
+        let mut rejected = Settings::default();
+        assert!(oneios_switches::check(&rule, "auto").is_err());
+        assert_eq!(rejected.set(key, "auto"), Err(KeyError::Bad));
+        assert_eq!(rejected, Settings::default());
     }
 
     #[test]

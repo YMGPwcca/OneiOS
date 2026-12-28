@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use crate::camera::{CameraLens, FpsRange, MeasuredVideoMode, TelephotoRoute, VideoMode};
+use crate::camera::{CameraLens, FpsRange, MeasuredCadencePolicy, MeasuredVideoMode, TelephotoRoute, VideoMode};
 use crate::util::{errorf, Result};
 use serde_json::Value as JsonValue;
 
@@ -240,6 +240,11 @@ fn parse_measured_video_modes(raw: &str) -> Result<Vec<MeasuredVideoMode>> {
                 None => false, // Existing auto probes remain readable; not fixed-session evidence.
                 Some(v) => v.as_bool().ok_or_else(|| errorf!("invalid measured fixed-request flag"))?,
             },
+            cadence_policy: match object.get("cadencePolicy") {
+                None => MeasuredCadencePolicy::Strict,
+                Some(v) if v.as_str() == Some("hal-uhd60-v2") => MeasuredCadencePolicy::HalUhd60V2,
+                _ => return Err(errorf!("unknown measured video cadence policy")),
+            },
             frame_timestamps_ns,
             missed_frames: object
                 .get("missedFrames")
@@ -395,6 +400,7 @@ mod tests {
                 height: 2160,
                 fps: 60,
                 fixed_request: true,
+                cadence_policy: MeasuredCadencePolicy::Strict,
                 frame_timestamps_ns: (1..=60).map(|frame| frame * 16_940_000).collect(),
                 missed_frames: 0,
             }]
@@ -407,6 +413,62 @@ mod tests {
         );
         let invalid = wide.replace(r#""fixedRequest":true"#, r#""fixedRequest":1"#);
         assert!(parse_inventory(&format!("{invalid}\n{FRONT}")).is_err());
+    }
+
+    #[test]
+    fn versioned_hal_uhd60_requires_fixed_exact_output_and_bounded_isolated_gaps() {
+        let make = |overrides: &[(usize, u64)], normal: u64| {
+            let mut timestamps = vec![1_000_000_000];
+            for i in 0..119 {
+                let interval = overrides.iter().find(|p| p.0 == i).map_or(normal, |p| p.1);
+                timestamps.push(timestamps[i] + interval);
+            }
+            timestamps
+        };
+        let record = |timestamps: &[u64]| {
+            let timestamps = timestamps.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+            format!(
+                r#"[{{"fixedRequest":true,"requestedWidth":3840,"requestedHeight":2160,"width":3840,"height":2160,"fps":60,"frameTimestampsNs":[{timestamps}],"missedFrames":0,"cadencePolicy":"hal-uhd60-v2"}}]"#
+            )
+        };
+        let good = make(&[(0, 33_320_000), (20, 33_300_000), (40, 33_320_000), (80, 33_320_000)], 16_666_667);
+        let valid = record(&good);
+        let parsed = parse_measured_video_modes(&valid).unwrap();
+        assert_eq!(parsed[0].cadence_policy, MeasuredCadencePolicy::HalUhd60V2);
+        assert!(parsed[0].is_credible());
+        for invalid in [
+            valid.replace(r#","cadencePolicy":"hal-uhd60-v2""#, ""),
+            valid.replace("hal-uhd60-v2", "hal-uhd60-v3"),
+            valid.replace(r#""fixedRequest":true"#, r#""fixedRequest":false"#),
+            valid.replace(r#""fixedRequest":true,"#, ""),
+            valid.replace(r#""fps":60"#, r#""fps":30"#),
+            valid.replace("3840", "1920"),
+            valid.replace(r#""missedFrames":0"#, r#""missedFrames":1"#),
+            record(&good[..119]),
+            record(&make(&[(5, 33_333_333), (6, 33_333_333)], 16_666_667)),
+            record(&make(&[(5, 50_000_000)], 16_666_667)),
+            record(&make(&[(5, 8_000_000), (6, 25_333_334)], 16_666_667)),
+            record(&make(&[], 33_333_333)),
+            record(&make(&[], 18_000_000)),
+            record(&make(
+                &[
+                    (0, 33_333_333),
+                    (2, 33_333_333),
+                    (4, 33_333_333),
+                    (6, 33_333_333),
+                    (8, 33_333_333),
+                    (10, 33_333_333),
+                ],
+                16_666_667,
+            )),
+        ] {
+            assert!(parse_measured_video_modes(&invalid).is_err(), "should reject: {invalid}");
+        }
+        assert!(parse_measured_video_modes(&record(&make(
+            &[(0, 33_333_333), (2, 33_333_333), (4, 33_333_333), (6, 33_333_333), (8, 33_333_333)],
+            16_666_667
+        )))
+        .is_ok());
     }
 
     #[test]

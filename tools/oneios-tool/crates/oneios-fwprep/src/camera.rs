@@ -40,6 +40,14 @@ pub struct FpsRange {
     pub max: u32,
 }
 
+/// Versioned cadence contract. Legacy/unversioned records retain their strict validator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MeasuredCadencePolicy {
+    #[default]
+    Strict,
+    HalUhd60V2,
+}
+
 /// An exact-output native camera probe. `fps` is the requested frames/sec;
 /// cadence is validated from contiguous monotonic sensor timestamps in nanoseconds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -50,6 +58,7 @@ pub struct MeasuredVideoMode {
     /// True only for a probe opened with the strict normal size and [fps,fps].
     /// Old automatic requests can be parsed but do not override the static table.
     pub fixed_request: bool,
+    pub cadence_policy: MeasuredCadencePolicy,
     pub frame_timestamps_ns: Vec<u64>,
     pub missed_frames: u32,
 }
@@ -268,6 +277,11 @@ impl MeasuredVideoMode {
         {
             return false;
         }
+        if self.cadence_policy == MeasuredCadencePolicy::HalUhd60V2 {
+            return self.fixed_request
+                && (self.width, self.height, self.fps) == (3840, 2160, 60)
+                && valid_hal_uhd60_samples(&self.frame_timestamps_ns);
+        }
         let mut previous = self.frame_timestamps_ns[0];
         let interval_limit = 1_000_000_000u64.div_ceil(u64::from(self.fps)) * 3 / 2;
         for &timestamp in &self.frame_timestamps_ns[1..] {
@@ -285,6 +299,35 @@ impl MeasuredVideoMode {
         let expected = elapsed * u64::from(self.fps);
         (expected * 950..=expected * 1050).contains(&(intervals * 1_000_000_000_000))
     }
+}
+
+// Match the versioned HAL-only producer in runtime/bridges/camera/camctl.rs.
+// Validate the original sensor intervals again instead of trusting a reported mean/gap count.
+fn valid_hal_uhd60_samples(timestamps: &[u64]) -> bool {
+    const T: u64 = 1_000_000_000u64.div_ceil(60);
+    if timestamps.len() != 120 || timestamps[0] == 0 {
+        return false;
+    }
+    let mut long = 0;
+    let mut previous_long = false;
+    for pair in timestamps.windows(2) {
+        let Some(gap) = pair[1].checked_sub(pair[0]) else { return false };
+        let near = (T * 9 / 10..=T * 11 / 10).contains(&gap);
+        let extended = (T * 3 / 2 + 1..=T * 21 / 10).contains(&gap);
+        if !near && (!extended || previous_long) {
+            return false;
+        }
+        long += usize::from(extended);
+        previous_long = extended;
+    }
+    let intervals = timestamps.len() - 1;
+    if long * 100 > intervals * 5 {
+        return false;
+    }
+    let elapsed = timestamps[timestamps.len() - 1] - timestamps[0];
+    let observed = intervals as u128 * 1_000_000_000u128 * 100;
+    let target = u128::from(elapsed) * 60;
+    (95 * target..=105 * target).contains(&observed)
 }
 
 type VideoConfiguration = (i64, i64, u32);
@@ -341,14 +384,15 @@ fn supported_video_modes(lens: &CameraLens, s26_ultra: bool) -> Vec<VideoConfigu
         lens.measured_video_modes
             .iter()
             .filter(|probe| {
-                // A bounded, strict camctl probe may override an understated duration on
+                // A bounded, verified HAL probe may override an understated duration on
                 // this exact route/resolution, never add an absent stream or AE range.
+                // Retain the old acceptance behavior outside S26U only for legacy evidence.
                 // S26U publishes only the supported normal movie rates 24/30/60;
                 // evidence for HFR remains separate from this profile.
-                if !s26_ultra {
+                if !s26_ultra && probe.cadence_policy == MeasuredCadencePolicy::Strict {
                     return probe.is_credible();
                 }
-                S26_VIDEO_RATES.contains(&probe.fps)
+                (!s26_ultra || S26_VIDEO_RATES.contains(&probe.fps))
                     && probe.fixed_request
                     && probe.is_credible()
                     && lens.video_modes.iter().any(|mode| (mode.width, mode.height) == (probe.width, probe.height))
@@ -2562,6 +2606,40 @@ mod tests {
     }
 
     #[test]
+    fn hal_uhd60_v2_can_override_duration_without_inventing_native_size_or_ae_range() {
+        let mut timestamps = vec![1_000_000_000];
+        for i in 0..119 {
+            let gap = if [0, 20, 40, 80].contains(&i) { 33_320_000 } else { 16_666_667 };
+            timestamps.push(timestamps[i] + gap);
+        }
+        let mut lens = CameraLens {
+            video_modes: vec![VideoMode { width: 3840, height: 2160, min_frame_duration_ns: 33_333_333 }],
+            fps_ranges: vec![FpsRange { min: 60, max: 60 }],
+            measured_video_modes: vec![MeasuredVideoMode {
+                width: 3840,
+                height: 2160,
+                fps: 60,
+                fixed_request: true,
+                cadence_policy: MeasuredCadencePolicy::HalUhd60V2,
+                frame_timestamps_ns: timestamps,
+                missed_frames: 0,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(supported_video_modes(&lens, true), [(3840, 2160, 60)]);
+        lens.fps_ranges[0].min = 30;
+        assert!(supported_video_modes(&lens, true).is_empty());
+        lens.fps_ranges[0].min = 60;
+        lens.video_modes[0].width = 3648;
+        assert!(supported_video_modes(&lens, true).is_empty());
+        // The versioned policy is model-agnostic but always exact HAL evidence.
+        assert!(supported_video_modes(&lens, false).is_empty());
+        lens.video_modes[0].width = 3840;
+        lens.measured_video_modes[0].cadence_policy = MeasuredCadencePolicy::Strict;
+        assert!(supported_video_modes(&lens, true).is_empty());
+    }
+
+    #[test]
     fn measured_cadence_cannot_create_an_exact_ae_range_or_a_normal_120_session() {
         let mut lens = CameraLens {
             video_modes: vec![VideoMode { width: 1920, height: 1080, min_frame_duration_ns: 33_333_334 }],
@@ -2573,6 +2651,7 @@ mod tests {
                     height: 1080,
                     fps,
                     fixed_request: true,
+                    cadence_policy: MeasuredCadencePolicy::Strict,
                     frame_timestamps_ns: (1..=60).map(|i| i * 1_000_000_000u64.div_ceil(u64::from(fps))).collect(),
                     missed_frames: 0,
                 })
@@ -3038,6 +3117,7 @@ mod tests {
             height: 2160,
             fps: 60,
             fixed_request: true,
+            cadence_policy: MeasuredCadencePolicy::Strict,
             frame_timestamps_ns: (1..=60).map(|f| f * 16_666_666).collect(),
             missed_frames: 0,
         });
@@ -3491,6 +3571,7 @@ mod tests {
                 height: 2160,
                 fps: 60,
                 fixed_request: true,
+                cadence_policy: MeasuredCadencePolicy::Strict,
                 frame_timestamps_ns: (1..=60).map(|f| offset + f * 16_666_666).collect(),
                 missed_frames: 0,
             }],
@@ -3620,6 +3701,7 @@ mod tests {
                 height: 2160,
                 fps: 60,
                 fixed_request: true,
+                cadence_policy: MeasuredCadencePolicy::Strict,
                 frame_timestamps_ns: (1..=60).map(|frame| frame * 16_940_000).collect(),
                 missed_frames: 0,
             }],

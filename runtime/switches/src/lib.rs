@@ -1205,6 +1205,7 @@ pub const KEYS: &[Key] = &[
     flag("ikernel-swap-release"),
     flag("ikernel-swap-pacing"),
     flag("ikernel-home-grid"),
+    flag("ikernel-camera-video-probe"), // opt-in; consumed during guest preparation only
     flag("ikernel-camera-fhd25-alias"), // retired; compatibility with old configs only
     flag("ikernel-dynamic-island"),
     flag("ikernel-turnip-uncompressed"),

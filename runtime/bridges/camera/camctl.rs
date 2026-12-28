@@ -460,28 +460,66 @@ fn collect(
     (s, kept, first)
 }
 
-/// Collect 60 contiguous frames within a hard wall-clock bound and retain their sensor timestamps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeCadence {
+    Strict,
+    // Only for the exact fixed native HAL UHD60 stream with SHUTTER/route audit.
+    HalUhd60V2,
+}
+impl ProbeCadence {
+    fn for_request(source: &str, width: i32, height: i32, fps: i32) -> Self {
+        if source == "hal" && (width, height, fps) == (3840, 2160, 60) {
+            Self::HalUhd60V2
+        } else {
+            Self::Strict
+        }
+    }
+    fn window(self) -> (usize, usize) {
+        match self {
+            Self::Strict => (0, 60),
+            Self::HalUhd60V2 => (15, 120),
+        }
+    }
+    fn valid(self, timestamps: &[u64], fps: i32) -> bool {
+        match self {
+            Self::Strict => valid_probe_samples(timestamps, fps),
+            Self::HalUhd60V2 => fps == 60 && valid_hal_uhd60_samples(timestamps),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProbeRequest {
+    role: Role,
+    width: i32,
+    height: i32,
+    fps: i32,
+    cadence: ProbeCadence,
+}
+
+/// Retain one fixed contiguous sensor window, without searching for a good sub-window.
+/// Warm-up frames still require intact ring sequence, strictly increasing PTS and exact geometry.
 fn collect_probe(
     notes: &Notes,
     reader: &RingReader,
     picture: &mut [u8],
-    role: Role,
-    (width, height): (i32, i32),
-    fps: i32,
+    request: ProbeRequest,
     deadline: std::time::Instant,
 ) -> Result<Vec<u64>, String> {
     use std::time::Instant;
 
-    const SAMPLE_COUNT: usize = 60;
     const MAX_SENSOR_SPAN_NS: u64 = 5_000_000_000;
-    let mut samples = Vec::with_capacity(SAMPLE_COUNT);
+    let ProbeRequest { role, width, height, fps, cadence } = request;
+    let (warmup, sample_count) = cadence.window();
+    let mut samples = Vec::with_capacity(sample_count);
     let mut last_sequence = 0;
+    let mut previous_pts = 0;
     let mut seen = 0;
 
-    while samples.len() < SAMPLE_COUNT {
+    while samples.len() < sample_count {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("probe timed out before 60 frames".into());
+            return Err(format!("probe timed out before {} measured frames (warm-up {warmup})", sample_count));
         }
         let wait_ms = remaining.as_millis().clamp(1, 2000) as u64;
         if reader.newest() == last_sequence && !notes.wait(&mut seen, wait_ms) {
@@ -489,7 +527,7 @@ fn collect_probe(
                 return Err(format!("stream ended: {}", strerror(notes.ended())));
             }
             if Instant::now() >= deadline {
-                return Err("probe timed out before 60 frames".into());
+                return Err(format!("probe timed out before {} measured frames (warm-up {warmup})", sample_count));
             }
             continue;
         }
@@ -512,12 +550,16 @@ fn collect_probe(
         if frame.width != width as u32 || frame.height != height as u32 {
             return Err(format!("returned {}x{}, requested {width}x{height}", frame.width, frame.height));
         }
-        if samples.last().is_some_and(|&previous| frame.timestamp_ns <= previous) {
+        if frame.timestamp_ns <= previous_pts {
             return Err("sensor timestamps are not strictly increasing".into());
+        }
+        previous_pts = frame.timestamp_ns;
+        if frame.sequence <= warmup as u64 {
+            continue;
         }
         if let Some(&first) = samples.first() {
             if frame.timestamp_ns.saturating_sub(first) > MAX_SENSOR_SPAN_NS {
-                return Err("60 sensor timestamps span more than 5 seconds".into());
+                return Err(format!("{sample_count} sensor timestamps span more than 5 seconds"));
             }
         }
         samples.push(frame.timestamp_ns);
@@ -540,6 +582,57 @@ fn valid_probe_samples(timestamps: &[u64], fps: i32) -> bool {
     (95 * target..=105 * target).contains(&observed)
 }
 
+// This policy must match the versioned consumer in oneios-fwprep camera.rs.
+// A fixed UHD60 HAL may occasionally return a real frame one period late.
+// Permit a few isolated ~2T intervals, not clustered gaps or irregular pacing.
+fn valid_hal_uhd60_samples(timestamps: &[u64]) -> bool {
+    const T: u64 = 1_000_000_000u64.div_ceil(60);
+    if timestamps.len() != 120 || timestamps[0] == 0 {
+        return false;
+    }
+    let mut long = 0;
+    let mut previous_long = false;
+    for pair in timestamps.windows(2) {
+        let Some(gap) = pair[1].checked_sub(pair[0]) else { return false };
+        let near = (T * 9 / 10..=T * 11 / 10).contains(&gap);
+        let extended = (T * 3 / 2 + 1..=T * 21 / 10).contains(&gap);
+        if !near && (!extended || previous_long) {
+            return false;
+        }
+        long += usize::from(extended);
+        previous_long = extended;
+    }
+    let intervals = timestamps.len() - 1;
+    if long * 100 > intervals * 5 {
+        return false;
+    }
+    let elapsed = timestamps[timestamps.len() - 1] - timestamps[0];
+    let observed = intervals as u128 * 1_000_000_000u128 * 100;
+    let target = u128::from(elapsed) * 60;
+    (95 * target..=105 * target).contains(&observed)
+}
+
+struct ProbeStats {
+    fps: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    max_ms: f64,
+    long_count: usize,
+}
+fn probe_stats(timestamps: &[u64], fps: i32) -> ProbeStats {
+    let mut gaps: Vec<_> = timestamps.windows(2).map(|p| p[1] - p[0]).collect();
+    gaps.sort_unstable();
+    let n = gaps.len();
+    let long_limit = 1_000_000_000u64.div_ceil(fps as u64) * 3 / 2;
+    ProbeStats {
+        fps: n as f64 * 1e9 / (timestamps[timestamps.len() - 1] - timestamps[0]) as f64,
+        p50_ms: gaps[(n * 50).div_ceil(100) - 1] as f64 / 1e6,
+        p95_ms: gaps[(n * 95).div_ceil(100) - 1] as f64 / 1e6,
+        max_ms: gaps[n - 1] as f64 / 1e6,
+        long_count: gaps.iter().filter(|gap| **gap > long_limit).count(),
+    }
+}
+
 fn measured_inventory_line(
     camera: &CamInfo,
     width: i32,
@@ -547,10 +640,13 @@ fn measured_inventory_line(
     fps: i32,
     timestamps: &[u64],
     control_caps: bool,
+    cadence: ProbeCadence,
 ) -> Option<String> {
     use std::fmt::Write;
 
-    if !valid_probe_samples(timestamps, fps) {
+    if (cadence == ProbeCadence::HalUhd60V2 && (width, height, fps) != (3840, 2160, 60))
+        || !cadence.valid(timestamps, fps)
+    {
         return None;
     }
     let mut line = camera.inventory_with_control_caps(control_caps)?;
@@ -564,7 +660,11 @@ fn measured_inventory_line(
         }
         let _ = write!(line, "{timestamp}");
     }
-    line.push_str(r#"],"fixedRequest":true,"missedFrames":0}]"#);
+    line.push_str(r#"],"fixedRequest":true,"missedFrames":0"#);
+    if cadence == ProbeCadence::HalUhd60V2 {
+        line.push_str(r#","cadencePolicy":"hal-uhd60-v2""#);
+    }
+    line.push_str("}]");
     Some(line)
 }
 
@@ -682,8 +782,10 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
             eprintln!("probe-video: selected route or negotiated mode changed; no evidence emitted");
             return 1;
         }
+        let cadence = ProbeCadence::for_request(source, o.width, o.height, o.fps);
+        let request = ProbeRequest { role: camera.role, width: o.width, height: o.height, fps: o.fps, cadence };
         let capture_deadline = std::time::Instant::now() + Duration::from_secs(15);
-        let result = collect_probe(&notes, &reader, picture, camera.role, (o.width, o.height), o.fps, capture_deadline);
+        let result = collect_probe(&notes, &reader, picture, request, capture_deadline);
         #[cfg(target_os = "android")]
         let result = result.and_then(|stamps| {
             if source == "hal" {
@@ -696,19 +798,17 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
             Ok(timestamps) => {
                 // Only these sensor intervals were measured; size/rate requests and file
                 // metadata are not observations. Emit the measured shortfall even on failure.
-                if !valid_probe_samples(&timestamps, o.fps) {
-                    let spans = timestamps.windows(2).map(|p| p[1] - p[0]);
-                    let hz =
-                        (timestamps.len() - 1) as f64 * 1e9 / (timestamps[timestamps.len() - 1] - timestamps[0]) as f64;
-                    let max_gap = spans.max().unwrap_or(0) as f64 / 1e6;
-                    eprintln!("probe-video: rejected {}x{}@{} on {}: {} sensor samples, {:.2} fps, maximum interval {:.2} ms; not recording evidence",o.width,o.height,o.fps,camera.role.name(),timestamps.len(),hz,max_gap);
+                let stats = probe_stats(&timestamps, o.fps);
+                let (warmup, _) = cadence.window();
+                let count = timestamps.len();
+                let valid = cadence.valid(&timestamps, o.fps);
+                let status = if valid { "accepted" } else { "rejected" };
+                eprintln!("probe-video: {status} normal {source} YUV role={} id={} {}x{} request=[{},{}] warmup={warmup} contiguous helper seq={}..{} sensor samples={count} captured={:.2} fps p50={:.2}ms p95={:.2}ms max={:.2}ms long_intervals={}/{}; not an encoded-file measurement",camera.role.name(),camera.id,o.width,o.height,o.fps,o.fps,warmup+1,warmup+count,stats.fps,stats.p50_ms,stats.p95_ms,stats.max_ms,stats.long_count,count-1);
+                if !valid {
                     return 1;
                 }
-                match measured_inventory_line(&camera, o.width, o.height, o.fps, &timestamps, o.control_caps) {
+                match measured_inventory_line(&camera, o.width, o.height, o.fps, &timestamps, o.control_caps, cadence) {
                     Some(line) => {
-                        let count = timestamps.len();
-                        let observed_fps = (count - 1) as f64 * 1e9 / (timestamps[count - 1] - timestamps[0]) as f64;
-                        eprintln!("probe-video: normal {source} YUV role={} id={} {}x{} request=[{},{}] contiguous helper seq=1..{} captured={:.2} fps by sensor timestamps; not an encoded-file measurement",camera.role.name(),camera.id,o.width,o.height,o.fps,o.fps,count,observed_fps);
                         println!("{line}");
                         return 0;
                     }
@@ -790,7 +890,7 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--features" {
-        println!("oneios-camera-control-caps-v1\noneios-camera-hal-video-probe-v1");
+        println!("oneios-camera-control-caps-v1\noneios-camera-hal-video-probe-v2");
         return 0; // query does not enumerate a camera, initialize binder, or open streams
     }
     let Some(o) = options(&args) else {
@@ -906,15 +1006,69 @@ mod tests {
             60,
             &(1..=60).map(|n| n * 16_666_667).collect::<Vec<_>>(),
             true,
+            ProbeCadence::Strict,
         )
         .unwrap();
         assert!(line.starts_with("oneios-camera-v1 role=wide "));
         assert!(line.contains(r#"measuredVideoModes=[{"requestedWidth":3840,"requestedHeight":2160,"width":3840,"height":2160,"fps":60,"frameTimestampsNs":["#));
         assert!(line.ends_with(r#""fixedRequest":true,"missedFrames":0}]"#));
         assert_eq!(line.matches("frameTimestampsNs").count(), 1);
-        assert!(measured_inventory_line(&camera, 3840, 2160, 60, &[1, 1], false).is_none());
+        assert!(measured_inventory_line(&camera, 3840, 2160, 60, &[1, 1], false, ProbeCadence::Strict).is_none());
         assert!(!valid_probe_samples(&(1..=60).map(|n| n * 33_333_333).collect::<Vec<_>>(), 60));
         assert!(valid_probe_samples(&(1..=60).map(|n| n * 16_666_667).collect::<Vec<_>>(), 60));
+    }
+
+    #[test]
+    fn hal_uhd60_uses_a_fixed_later_window_without_loosening_legacy_proofs() {
+        let mut camera = CamInfo::named("0", "0");
+        camera.role = Role::Wide;
+        camera.facing = OC_FACING_BACK;
+        camera.modes.video_modes = vec![(3840, 2160, 33_333_333)];
+        let policy = ProbeCadence::for_request("hal", 3840, 2160, 60);
+        assert!(policy == ProbeCadence::HalUhd60V2);
+        assert_eq!(policy.window(), (15, 120));
+        for (source, w, h, fps) in [("ndk", 3840, 2160, 60), ("hal", 1920, 1080, 60), ("hal", 3840, 2160, 30)] {
+            assert!(ProbeCadence::for_request(source, w, h, fps) == ProbeCadence::Strict);
+            assert_eq!(ProbeCadence::for_request(source, w, h, fps).window(), (0, 60));
+        }
+
+        let make = |overrides: &[(usize, u64)], normal: u64| {
+            let mut timestamps = vec![1_000_000_000];
+            for i in 0..119 {
+                let interval = overrides.iter().find(|p| p.0 == i).map_or(normal, |p| p.1);
+                timestamps.push(timestamps[i] + interval);
+            }
+            timestamps
+        };
+        let good = make(&[(0, 33_320_000), (20, 33_300_000), (40, 33_320_000), (80, 33_320_000)], 16_666_667);
+        assert!(policy.valid(&good, 60));
+        assert!(!ProbeCadence::Strict.valid(&good, 60));
+        let stats = probe_stats(&good, 60);
+        assert!((58.0..59.0).contains(&stats.fps));
+        assert_eq!(stats.long_count, 4);
+        assert!((stats.p95_ms - 16.666667).abs() < 0.000001);
+        let line = measured_inventory_line(&camera, 3840, 2160, 60, &good, true, policy).unwrap();
+        assert!(line.ends_with(r#""fixedRequest":true,"missedFrames":0,"cadencePolicy":"hal-uhd60-v2"}]"#));
+        assert!(measured_inventory_line(&camera, 1920, 1080, 60, &good, true, policy).is_none());
+        assert!(measured_inventory_line(&camera, 3840, 2160, 30, &good, true, policy).is_none());
+
+        let five =
+            make(&[(0, 33_333_333), (2, 33_333_333), (4, 33_333_333), (6, 33_333_333), (8, 33_333_333)], 16_666_667);
+        assert!(policy.valid(&five, 60));
+        let six = make(
+            &[(0, 33_333_333), (2, 33_333_333), (4, 33_333_333), (6, 33_333_333), (8, 33_333_333), (10, 33_333_333)],
+            16_666_667,
+        );
+        assert!(!policy.valid(&six, 60));
+        assert!(!policy.valid(&make(&[(5, 33_333_333), (6, 33_333_333)], 16_666_667), 60));
+        assert!(!policy.valid(&make(&[(5, 50_000_000)], 16_666_667), 60));
+        assert!(!policy.valid(&make(&[(5, 8_000_000), (6, 25_333_334)], 16_666_667), 60));
+        assert!(!policy.valid(&make(&[], 33_333_333), 60));
+        assert!(!policy.valid(&make(&[], 18_000_000), 60));
+        assert!(!policy.valid(&good[..119], 60));
+        let mut nonmonotonic = good;
+        nonmonotonic[3] = nonmonotonic[2];
+        assert!(!policy.valid(&nonmonotonic, 60));
     }
 
     #[test]

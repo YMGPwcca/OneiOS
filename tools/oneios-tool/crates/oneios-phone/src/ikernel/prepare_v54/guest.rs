@@ -23,9 +23,9 @@ const PREVIOUS_S26_ZOOM_PROFILES: [&str; 6] =
     [":s26-zoom-v3=", ":s26-zoom-v4=", ":s26-zoom-v5=", ":s26-zoom-v6=", ":s26-zoom-v7=", ":s26-zoom-v8="];
 const CAMERA_PROVIDER: &str = "System/Library/MediaCapture/ISP.mediacapture";
 const CAMERA_STANDBY_PROFILE_KEY: &[u8] = b"iDroidStandbyVideoModes";
-const CAMERA_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v2";
-const LEGACY_CAMERA_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v1";
-const CAMERA_HAL_VIDEO_PROBE_MARKER: &[u8] = b"oneios-camera-hal-video-probe-v1";
+const CAMERA_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v3";
+const LEGACY_CAMERA_VIDEO_PROBE_STAMPS: [&str; 2] = [":camera-uhd-probe=v1", ":camera-uhd-probe=v2"];
+const CAMERA_HAL_VIDEO_PROBE_MARKER: &[u8] = b"oneios-camera-hal-video-probe-v2";
 const CAMERA_UHD60_ROLES: [&str; 5] = ["wide", "ultrawide", "tele3", "tele5", "front"];
 // Old v7 suffix only: never written by this runtime.
 const CAMERA_FHD25_ALIAS_STAMP: &str = ":camera-fhd25-alias=v1";
@@ -1038,7 +1038,7 @@ fn same_camera_release(actual: &str, expected: &str) -> bool {
         let stamp = stamp.strip_suffix(CAMERA_FHD25_ALIAS_STAMP).unwrap_or(stamp);
         stamp
             .strip_suffix(CAMERA_VIDEO_PROBE_STAMP)
-            .or_else(|| stamp.strip_suffix(LEGACY_CAMERA_VIDEO_PROBE_STAMP))
+            .or_else(|| LEGACY_CAMERA_VIDEO_PROBE_STAMPS.into_iter().find_map(|old| stamp.strip_suffix(old)))
             .unwrap_or(stamp)
     }
     let actual = strip_profile_options(actual);
@@ -1079,17 +1079,7 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str, camera_st
             // Serial, inactive guest only: at most five attempts, 17s each
             // and a one-second kill grace. No probe is needed on ordinary boot.
             records = measure_uhd60_roles(records, |role| {
-                let probe = Command::new("/system/bin/toybox")
-                    .args([
-                        "sh",
-                        "-c",
-                        "if pidof xnuhost ikernel >/dev/null 2>&1; then exit 2; fi; exec timeout -k 1 17 \"$@\"",
-                        "oneios-camera-probe",
-                    ])
-                    .arg(&camctl)
-                    .args(control_caps_arg)
-                    .args(["--backend", "hal", "--camera", role, "--size", "3840x2160", "--fps", "60", "probe-video"])
-                    .output()?;
+                let probe = run_uhd60_probe(stage, Path::new("/system/bin/toybox"), &camctl, control_caps_arg, role)?;
                 // Preserve the measured reason for a rejected mode without
                 // forwarding complete HAL metadata or changing the inventory.
                 for line in
@@ -1115,6 +1105,24 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str, camera_st
     let microphone = std::env::var("ONEIOS_IKERNEL_MIC").as_deref() != Ok("0")
         && fs::read(driver).is_ok_and(|bytes| super::super::driver_has_microphone(&bytes));
     stage_camera_profile(root, tmp, model, &records, microphone, camera_standby)
+}
+
+fn run_uhd60_probe(
+    stage: &Path,
+    toybox: &Path,
+    camctl: &Path,
+    control_caps_arg: Option<&str>,
+    role: &str,
+) -> Result<std::process::Output> {
+    // Recheck before every device open. Android's toybox provides timeout, not an sh applet.
+    upgrade::stopped(stage).context("cannot confirm native iOS is stopped before probing camera")?;
+    Command::new(toybox)
+        .args(["timeout", "-k", "1", "17"])
+        .arg(camctl)
+        .args(control_caps_arg)
+        .args(["--backend", "hal", "--camera", role, "--size", "3840x2160", "--fps", "60", "probe-video"])
+        .output()
+        .context("launching the timed camera HAL probe")
 }
 
 fn stage_camera_profile(
@@ -1192,6 +1200,10 @@ fn merge_video_probe_record(inventory: &str, probe: &str, role: &str) -> Result<
     let rows = parsed.as_array().context("HAL measured modes must be an array")?;
     ensure!(rows.len() == 1, "HAL probe must return exactly one requested mode");
     let row = &rows[0];
+    ensure!(
+        row.get("cadencePolicy").and_then(serde_json::Value::as_str) == Some("hal-uhd60-v2"),
+        "HAL probe is missing the versioned UHD60 cadence evidence"
+    );
     ensure!(
         row.get("fixedRequest").and_then(serde_json::Value::as_bool) == Some(true)
             && row.get("requestedWidth").and_then(serde_json::Value::as_i64) == Some(3840)
@@ -1514,12 +1526,44 @@ mod tests {
         assert!(super::super::super::CAMERA_INVENTORY.contains("set -- --control-caps"));
     }
 
+    #[test]
+    fn camera_probe_launcher_uses_timeout_directly_and_never_opens_an_unverified_stage() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let toybox = stage.join("toybox");
+        fs::write(
+            &toybox,
+            br#"#!/bin/sh
+[ "$1" = timeout ] && [ "$2" = -k ] && [ "$3" = 1 ] && [ "$4" = 17 ] || exit 64
+shift 4
+exec "$@"
+"#,
+        )
+        .unwrap();
+        let camctl = stage.join("camctl with spaces");
+        fs::write(&camctl, b"#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        for file in [&toybox, &camctl] {
+            fs::set_permissions(file, Permissions::from_mode(0o700)).unwrap();
+        }
+        for caps in [None, Some("--control-caps")] {
+            let output = run_uhd60_probe(&stage, &toybox, &camctl, caps, "tele5").unwrap();
+            assert!(output.status.success());
+            let expected = caps
+                .into_iter()
+                .chain(["--backend", "hal", "--camera", "tele5", "--size", "3840x2160", "--fps", "60", "probe-video"])
+                .collect::<Vec<_>>();
+            assert_eq!(std::str::from_utf8(&output.stdout).unwrap().lines().collect::<Vec<_>>(), expected);
+        }
+        // Malformed PID-file state must fail closed, before trying to start toybox or the camera.
+        fs::create_dir_all(stage.join("session/xnuhost.pid")).unwrap();
+        assert!(run_uhd60_probe(&stage, &toybox, &camctl, None, "wide").unwrap_err().to_string().contains("stopped"));
+    }
+
     const UHD_RECORD_FIELDS: &str = r#"videoModes=[{"width":3840,"height":2160,"minFrameDurationNs":33333333}] fpsRanges=[{"min":30,"max":30},{"min":60,"max":60}]"#;
 
     fn uhd_probe_record(line: &str) -> String {
-        let timestamps = (1u64..=60).map(|frame| (frame * 16_666_666).to_string()).collect::<Vec<_>>().join(",");
+        let timestamps = (1u64..=120).map(|frame| (frame * 16_666_666).to_string()).collect::<Vec<_>>().join(",");
         format!(
-            r#"{line} measuredVideoModes=[{{"fixedRequest":true,"requestedWidth":3840,"requestedHeight":2160,"width":3840,"height":2160,"fps":60,"frameTimestampsNs":[{timestamps}],"missedFrames":0}}]"#
+            r#"{line} measuredVideoModes=[{{"cadencePolicy":"hal-uhd60-v2","fixedRequest":true,"requestedWidth":3840,"requestedHeight":2160,"width":3840,"height":2160,"fps":60,"frameTimestampsNs":[{timestamps}],"missedFrames":0}}]"#
         )
     }
 
@@ -1538,6 +1582,10 @@ mod tests {
         assert_eq!(merged.lines().nth(1), inventory.lines().nth(1));
         assert!(merge_video_probe_record(&inventory, &probe.replace("id_hex=30", "id_hex=32"), "wide").is_err());
         assert!(merge_video_probe_record(&inventory, &probe, "tele3").is_err());
+        let old_policy = probe.replace("hal-uhd60-v2", "hal-uhd60-v1");
+        assert!(merge_video_probe_record(&inventory, &old_policy, "wide").is_err());
+        let unversioned = probe.replace(r#""cadencePolicy":"hal-uhd60-v2","#, "");
+        assert!(merge_video_probe_record(&inventory, &unversioned, "wide").is_err());
         assert!(merge_video_probe_record(
             &inventory,
             &probe.replace("\"fixedRequest\":true", "\"fixedRequest\":false"),
@@ -1897,13 +1945,31 @@ mod tests {
         member(&root, STAMP, payload.stamp.as_bytes());
         member(&root, CAM, &valid_profile());
         assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::Current);
-        let probe = Payload::for_root(&stage, "ikernel-camera-video-probe=1\n", "SM-S948B", "24C69", &root).unwrap();
+        // Exercise the command users actually use, not a hand-edited fixture string.
+        let config_path = stage.join("xnuhost.conf");
+        #[derive(clap::Parser)]
+        struct Conf {
+            #[command(subcommand)]
+            command: oneios_conf::Command,
+        }
+        let set_probe = |value: &str| {
+            use clap::Parser;
+            let pair = format!("ikernel-camera-video-probe={value}");
+            let cli = Conf::try_parse_from(["conf", "set", config_path.to_str().unwrap(), &pair]).unwrap();
+            oneios_conf::main(cli.command)
+        };
+        assert_eq!(set_probe("1"), 0);
+        assert_eq!(set_probe("2"), 1);
+        let config = fs::read_to_string(&config_path).unwrap();
+        let probe = Payload::for_root(&stage, &config, "SM-S948B", "24C69", &root).unwrap();
         assert!(probe.stamp.ends_with(CAMERA_VIDEO_PROBE_STAMP));
         assert!(probe.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
-        let old_probe_stamp = probe.stamp.replace(CAMERA_VIDEO_PROBE_STAMP, LEGACY_CAMERA_VIDEO_PROBE_STAMP);
-        member(&root, STAMP, old_probe_stamp.as_bytes());
-        assert!(probe.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
-        assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
+        for old in LEGACY_CAMERA_VIDEO_PROBE_STAMPS {
+            let old_probe_stamp = probe.stamp.replace(CAMERA_VIDEO_PROBE_STAMP, old);
+            member(&root, STAMP, old_probe_stamp.as_bytes());
+            assert!(probe.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
+            assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
+        }
         member(&root, STAMP, probe.stamp.as_bytes());
         assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
         member(&guest, CAMERA_PROVIDER, &[provider, b"corrupt"].concat());
