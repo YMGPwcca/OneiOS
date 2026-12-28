@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: MIT
+//! Camera socket V2: read-only, connection-local arena for tightly packed UHD NV12.
+//! Pixels are never written while a descriptor referring to their slot is in flight.
+//! The socket carries descriptors and exact releases, not pixel bytes.
+use std::ffi::CString;
+use std::io::{self, IoSlice};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::time::{Duration, Instant};
+
+pub(super) const REQUEST: u8 = 5; // optional legacy-ignored startup byte
+pub(super) const OFFER: u8 = 4; // SCM_RIGHTS on tag byte only
+pub(super) const FRAME: u8 = 5;
+pub(super) const READY: u8 = 0x26;
+pub(super) const RELEASE: u8 = 0x27;
+pub(super) const SLOT_BYTES: usize = 3840 * 2160 * 3 / 2;
+pub(super) const SLOTS: usize = 4;
+const SEALS: libc::c_int = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | 0x0010; // F_SEAL_FUTURE_WRITE
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Token {
+    pub epoch: u64,
+    pub sequence: u64,
+    pub slot: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Lease {
+    token: Token,
+    since: Instant,
+    announced: bool,
+}
+
+pub(super) struct Arena {
+    base: NonNull<u8>,
+    readonly: OwnedFd,
+    epoch: u64,
+    next_sequence: u64,
+    offered_at: Instant,
+    ready: bool,
+    retired: bool,
+    leases: [Option<Lease>; SLOTS],
+    pub sent: u64,
+    pub released: u64,
+}
+
+impl Arena {
+    pub fn create() -> io::Result<Self> {
+        const BYTES: usize = SLOT_BYTES * SLOTS;
+        let writer = xh_core::fd::memfd(c"oneios-camera-v2", libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)?;
+        let fd = writer.as_raw_fd();
+        // Verify the read-only reopening refers to the same inode before it can be passed.
+        let proc_path = CString::new(format!("/proc/self/fd/{fd}")).unwrap();
+        let readonly = unsafe {
+            if libc::ftruncate(fd, BYTES as libc::off_t) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let ro = libc::open(proc_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if ro < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            OwnedFd::from_raw_fd(ro)
+        };
+        let valid = unsafe {
+            let mut a: libc::stat = std::mem::zeroed();
+            let mut b: libc::stat = std::mem::zeroed();
+            libc::fstat(fd, &mut a) == 0
+                && libc::fstat(readonly.as_raw_fd(), &mut b) == 0
+                && a.st_dev == b.st_dev
+                && a.st_ino == b.st_ino
+                && a.st_size == BYTES as libc::off_t
+                && b.st_size == a.st_size
+                && (libc::fcntl(readonly.as_raw_fd(), libc::F_GETFL) & libc::O_ACCMODE) == libc::O_RDONLY
+        };
+        if !valid {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "camera v2 arena identity"));
+        }
+        // SAFETY: map exclusively owned writable descriptor of verified size. A failed seal never publishes the fd.
+        let at = unsafe {
+            libc::mmap(std::ptr::null_mut(), BYTES, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
+        };
+        if at == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let Some(base) = NonNull::new(at.cast::<u8>()) else {
+            unsafe { libc::munmap(at, BYTES) };
+            return Err(io::Error::new(io::ErrorKind::Other, "camera v2 mmap returned NULL"));
+        };
+        let sealed = unsafe {
+            libc::fcntl(fd, libc::F_ADD_SEALS, SEALS) == 0
+                && libc::fcntl(readonly.as_raw_fd(), libc::F_GET_SEALS) == SEALS
+        };
+        if !sealed {
+            unsafe { libc::munmap(at, BYTES) };
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "camera v2 fixed read-only arena unavailable"));
+        }
+        static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+        let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        if epoch == 0 {
+            unsafe { libc::munmap(at, BYTES) };
+            return Err(io::Error::new(io::ErrorKind::Other, "camera v2 epoch exhausted"));
+        }
+        Ok(Self {
+            base,
+            readonly,
+            epoch,
+            next_sequence: 1,
+            offered_at: Instant::now(),
+            ready: false,
+            retired: false,
+            leases: [None; SLOTS],
+            sent: 0,
+            released: 0,
+        })
+    }
+
+    /// Only the first byte of the offer carries SCM_RIGHTS; do not attach a descriptor twice if payload is partial.
+    pub fn send_tag(&self, fd: RawFd) -> io::Result<usize> {
+        // SAFETY: caller's live socket; ownership is not transferred.
+        let sock = unsafe { BorrowedFd::borrow_raw(fd) };
+        xh_core::fd::send_with_fds(
+            sock,
+            &[IoSlice::new(&[OFFER])],
+            &[self.readonly.as_fd()],
+            libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+        )
+    }
+
+    pub fn append_offer(&self, prefix: &mut Vec<u8>) {
+        prefix.push(OFFER);
+        prefix.extend_from_slice(&self.epoch.to_le_bytes());
+        prefix.extend_from_slice(&(SLOT_BYTES as u32).to_le_bytes());
+        prefix.extend_from_slice(&(SLOTS as u32).to_le_bytes());
+    }
+
+    pub fn confirm(&mut self, epoch: u64) -> Result<(), ()> {
+        if epoch != self.epoch || self.ready {
+            return Err(());
+        }
+        self.ready = true;
+        Ok(())
+    }
+
+    pub fn awaiting_ready(&self) -> bool {
+        !self.ready
+    }
+    pub fn needs_peer_control(&self) -> bool {
+        !self.ready || self.leases.iter().any(Option::is_some)
+    }
+    pub fn active(&self) -> bool {
+        self.ready && !self.retired
+    }
+    pub fn retire(&mut self) {
+        self.retired = true;
+    }
+
+    /// Neither a timeout nor a lens change reclaims outstanding slots; timeout terminates the stream.
+    pub fn timeout(&self, limit: Duration, now: Instant) -> Option<Duration> {
+        let started = if !self.ready {
+            Some(self.offered_at)
+        } else {
+            self.leases.iter().flatten().map(|lease| lease.since).min()
+        };
+        started.map(|since| limit.saturating_sub(now.saturating_duration_since(since)))
+    }
+
+    pub fn free(&self) -> Option<usize> {
+        if !self.active() {
+            return None;
+        }
+        self.leases.iter().position(Option::is_none)
+    }
+
+    /// Slot must remain unpublished while helper ring read writes into it.
+    pub fn writable(&mut self, slot: usize) -> Option<&mut [u8]> {
+        if !self.active() || slot >= SLOTS || self.leases[slot].is_some() {
+            return None;
+        }
+        // SAFETY: valid mapped range, unleased slot, exclusive &mut self. No guest can read a live descriptor for it.
+        Some(unsafe { std::slice::from_raw_parts_mut(self.base.as_ptr().add(slot * SLOT_BYTES), SLOT_BYTES) })
+    }
+
+    pub fn publish(&mut self, slot: usize, ts: u64, prefix: &mut Vec<u8>) -> Result<Token, ()> {
+        if !self.active() || slot >= SLOTS || self.leases[slot].is_some() || ts == 0 || ts > i64::MAX as u64 {
+            return Err(());
+        }
+        let token = Token { epoch: self.epoch, sequence: self.next_sequence, slot: slot as u32 };
+        self.next_sequence = self.next_sequence.checked_add(1).ok_or(())?;
+        // Publish completed pixel writes before the socket can tell guest to read.
+        fence(Ordering::Release);
+        self.leases[slot] = Some(Lease { token, since: Instant::now(), announced: false });
+        prefix.push(FRAME);
+        prefix.extend_from_slice(&token.epoch.to_le_bytes());
+        prefix.extend_from_slice(&token.sequence.to_le_bytes());
+        prefix.extend_from_slice(&token.slot.to_le_bytes());
+        prefix.extend_from_slice(&ts.to_le_bytes());
+        Ok(token)
+    }
+
+    // Publication enters the lease map before sendmsg; it is not releasable until the complete descriptor drained.
+    pub fn announced(&mut self, token: Token) -> Result<(), ()> {
+        let lease = self.leases.get_mut(token.slot as usize).and_then(Option::as_mut).ok_or(())?;
+        if lease.token != token || lease.announced {
+            return Err(());
+        }
+        lease.announced = true;
+        self.sent += 1;
+        Ok(())
+    }
+
+    pub fn release(&mut self, token: Token) -> Result<(), ()> {
+        let slot = self.leases.get_mut(token.slot as usize).ok_or(())?;
+        if !slot.is_some_and(|lease| lease.token == token && lease.announced) {
+            return Err(());
+        }
+        fence(Ordering::Acquire);
+        *slot = None;
+        self.released += 1;
+        Ok(())
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        // SAFETY: only our mapping. A peer which still holds its read-only map sees a retired inode, never reused.
+        unsafe { libc::munmap(self.base.as_ptr().cast(), SLOT_BYTES * SLOTS) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn no_overwrite_until_exact_release_and_never_after_retire() {
+        let mut a = Arena::create().unwrap();
+        assert!(a.free().is_none());
+        assert!(a.confirm(a.epoch + 1).is_err());
+        a.confirm(a.epoch).unwrap();
+        assert!(a.confirm(a.epoch).is_err());
+        let mut tokens = Vec::new();
+        for i in 0..SLOTS {
+            assert_eq!(a.free(), Some(i));
+            a.writable(i).unwrap()[0] = i as u8;
+            tokens.push(a.publish(i, 42 + i as u64, &mut Vec::new()).unwrap());
+            assert!(a.writable(i).is_none());
+            assert!(a.release(tokens[i]).is_err(), "cannot release a partial descriptor");
+            a.announced(tokens[i]).unwrap();
+        }
+        assert!(a.free().is_none());
+        assert!(a.release(Token { sequence: 99, ..tokens[0] }).is_err());
+        assert!(a.release(Token { slot: 99, ..tokens[0] }).is_err());
+        assert!(a.release(Token { epoch: a.epoch + 1, ..tokens[0] }).is_err());
+        assert!(a.timeout(Duration::ZERO, Instant::now()).unwrap().is_zero());
+        a.release(tokens[0]).unwrap();
+        assert_eq!(a.free(), Some(0));
+        let new = a.publish(0, 100, &mut Vec::new()).unwrap();
+        assert!(new.sequence > tokens[3].sequence);
+        assert!(a.release(tokens[0]).is_err());
+        a.announced(new).unwrap();
+        a.retire();
+        a.release(new).unwrap();
+        assert!(a.free().is_none());
+    }
+
+    #[test]
+    fn descriptor_is_read_only_and_shared_with_live_writer() {
+        let (host, guest) = UnixStream::pair().unwrap();
+        let mut a = Arena::create().unwrap();
+        let mut packet = Vec::new();
+        a.append_offer(&mut packet);
+        assert_eq!(packet.len(), 17);
+        assert_eq!(a.send_tag(host.as_raw_fd()).unwrap(), 1);
+        let mut tag = [0];
+        let rx = xh_core::fd::recv_with_fds(guest.as_fd(), &mut tag, 1, 0).unwrap();
+        assert_eq!(tag[0], OFFER);
+        assert_eq!(rx.length, 1);
+        assert!(!rx.truncated);
+        assert_eq!(rx.fds.len(), 1);
+        let fd = rx.fds[0].as_raw_fd();
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE, libc::O_RDONLY);
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GET_SEALS) }, SEALS);
+        let bytes = SLOT_BYTES * SLOTS;
+        let write = unsafe { libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_WRITE, libc::MAP_SHARED, fd, 0) };
+        assert_eq!(write, libc::MAP_FAILED);
+        let read = unsafe { libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
+        assert_ne!(read, libc::MAP_FAILED);
+        a.confirm(a.epoch).unwrap();
+        a.writable(2).unwrap()[0] = 99;
+        let token = a.publish(2, 100, &mut Vec::new()).unwrap();
+        assert_eq!(unsafe { *read.cast::<u8>().add(SLOT_BYTES * 2) }, 99);
+        let mut next = Arena::create().unwrap();
+        next.confirm(next.epoch).unwrap();
+        assert!(next.release(token).is_err());
+        drop(a);
+        assert_eq!(unsafe { *read.cast::<u8>().add(SLOT_BYTES * 2) }, 99);
+        unsafe { libc::munmap(read, bytes) };
+    }
+}

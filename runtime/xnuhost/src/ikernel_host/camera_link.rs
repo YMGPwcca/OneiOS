@@ -40,6 +40,8 @@ use onecamera::proto::{OC_MAX_HEIGHT, OC_MAX_WIDTH};
 use onecamera::ring::ReadError;
 use xh_core::{loge, logi};
 
+mod shared_nv12;
+
 pub const MODE_BACK: u8 = 5;
 pub const MODE_FRONT: u8 = 7;
 pub const MODE_ULTRAWIDE: u8 = 0x11;
@@ -110,6 +112,8 @@ pub enum GuestCommand {
     RawStill,
     NativeStart(NativeStart),
     RawRendered(u8),
+    SharedReady(u64),
+    SharedRelease(u64, u64, u32),
     /// Multi-lens role selection (`OC_ROLE_*`).
     SelectRole(u32),
     /// Live capture control (AF, AE, exposure bias, ISO, duration, zoom, flash, reset).
@@ -130,6 +134,7 @@ pub struct ControlStreamParser {
     expected_len: Option<usize>,
     buf: Vec<u8>,
     native_start: Option<NativeStart>,
+    shared_opt_in: bool,
     /// A trailing standalone FPS packet can be a stale Photo AE hint. The exact
     /// tuple owns the rate until another atomic Start on this socket.
     fixed_movie: bool,
@@ -252,6 +257,8 @@ impl ControlStreamParser {
                         if self.native_start.replace(NativeStart::default()).is_some() {
                             return Err(());
                         }
+                    } else if b == shared_nv12::REQUEST {
+                        self.shared_opt_in = true;
                     } else if b == CMD_OPTIONS_READY {
                         if let Some(start) = self.native_start.take() {
                             if start.fps.is_some() && start.size.is_none() {
@@ -323,6 +330,12 @@ fn decode_region(p: &[u8]) -> Option<MeteringRegion> {
 
 fn decode_extended_command(opcode: u8, payload: &[u8]) -> Option<GuestCommand> {
     match opcode {
+        shared_nv12::READY if payload.len() == 8 => Some(GuestCommand::SharedReady(read_i64_le(payload, 0) as u64)),
+        shared_nv12::RELEASE if payload.len() == 20 => Some(GuestCommand::SharedRelease(
+            read_i64_le(payload, 0) as u64,
+            read_i64_le(payload, 8) as u64,
+            read_u32_le(payload, 16),
+        )),
         OP_SELECT_ROLE if payload.len() == 1 => {
             let role = u32::from(payload[0]);
             matches!(role, OC_ROLE_WIDE | OC_ROLE_FRONT | OC_ROLE_ULTRAWIDE | OC_ROLE_TELE3 | OC_ROLE_TELE5)
@@ -488,6 +501,10 @@ struct StreamTx {
     bytes: usize,
     off: usize,
     last_progress: Instant,
+    shared: Option<shared_nv12::Arena>,
+    shared_candidate: bool,
+    offer_tag_pending: bool,
+    pending_shared_descriptor: Option<shared_nv12::Token>,
 }
 
 impl StreamTx {
@@ -505,6 +522,10 @@ impl StreamTx {
             bytes: 0,
             off: 0,
             last_progress: Instant::now(),
+            shared: None,
+            shared_candidate: false,
+            offer_tag_pending: false,
+            pending_shared_descriptor: None,
         }
     }
 
@@ -565,6 +586,65 @@ impl StreamTx {
         }
     }
 
+    // Start offering only after validating the first real fixed-mode frame.
+    fn offer_shared(&mut self, fd: RawFd) -> Result<(), ()> {
+        self.shared_candidate = false;
+        match shared_nv12::Arena::create() {
+            Ok(arena) => {
+                arena.append_offer(&mut self.prefix);
+                self.shared = Some(arena);
+                self.offer_tag_pending = true;
+                self.last_progress = Instant::now();
+                self.flush(fd)
+            }
+            Err(e) => {
+                logi!("ikernel: camera: shared NV12 unavailable; keeping v1 ({})", e);
+                Ok(())
+            }
+        }
+    }
+
+    fn confirm_shared(&mut self, epoch: u64) -> Result<(), ()> {
+        if self.is_busy() { return Err(()); }
+        if epoch == 0 {
+            // A structurally valid offer may fail to map in the guest due to OS resource availability.
+            // Only accept a decline before any shared frame can have been published. Never offer again.
+            if !self.shared.as_ref().is_some_and(|arena| arena.awaiting_ready()) { return Err(()); }
+            self.shared = None;
+            logi!("ikernel: camera: guest declined shared NV12; keeping v1");
+            return Ok(());
+        }
+        self.shared.as_mut().ok_or(())?.confirm(epoch)?;
+        logi!("ikernel: camera: shared NV12 V2 ready");
+        Ok(())
+    }
+
+    fn retire_shared(&mut self) {
+        self.shared_candidate = false;
+        if let Some(arena) = &mut self.shared {
+            arena.retire();
+        }
+    }
+
+    fn send_feedback(&mut self, frame: &OcFrame) {
+        if self.feedback {
+            let current = (frame.role, frame.reserved[1]);
+            if self.last_feedback != Some(current) {
+                self.prefix.extend_from_slice(&[2, frame.role as u8]);
+                self.prefix.extend_from_slice(&current.1.to_le_bytes());
+                self.last_feedback = Some(current);
+            }
+        }
+    }
+
+    fn send_shared(&mut self, fd: RawFd, frame: &OcFrame, slot: usize, ts_ns: u64) -> Result<(), ()> {
+        self.send_feedback(frame);
+        let token = self.shared.as_mut().ok_or(())?.publish(slot, ts_ns, &mut self.prefix)?;
+        self.pending_shared_descriptor = Some(token);
+        self.last_progress = Instant::now();
+        self.flush(fd)
+    }
+
     fn send_frame(&mut self, fd: RawFd, frame: &OcFrame, tag: u8, ts_ns: u64, target: (u32, u32)) -> Result<(), ()> {
         // Unknown packed/10-bit formats are not NV12. Reject before touching the socket
         // prefix (including its optics feedback) or publishing mislabeled image data.
@@ -599,13 +679,8 @@ impl StreamTx {
         let dims = rotated_dimensions(frame.width, frame.height, rotation);
         let used = (frame.bytes as usize).min(self.raw.len());
         let tight = frame.width as usize * frame.height as usize * 3 / 2;
-        if tag == 0 && self.feedback {
-            let current = (frame.role, frame.reserved[1]);
-            if self.last_feedback != Some(current) {
-                self.prefix.extend_from_slice(&[2, frame.role as u8]);
-                self.prefix.extend_from_slice(&current.1.to_le_bytes());
-                self.last_feedback = Some(current);
-            }
+        if tag == 0 {
+            self.send_feedback(frame);
         }
         if dims == target && rotation == 0 && frame.stride == frame.width && used >= tight && tight > 0 {
             self.prefix.push(tag);
@@ -634,6 +709,19 @@ impl StreamTx {
     }
 
     fn flush(&mut self, fd: RawFd) -> Result<(), ()> {
+        while self.offer_tag_pending {
+            match self.shared.as_ref().ok_or(())?.send_tag(fd) {
+                Ok(1) => {
+                    self.off = 1;
+                    self.offer_tag_pending = false;
+                    self.last_progress = Instant::now();
+                }
+                Ok(_) => return Err(()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(_) => return Err(()),
+            }
+        }
         let data = if self.packed { &self.packet } else { &self.raw };
         while self.is_busy() {
             let first = &self.prefix[self.off.min(self.prefix.len())..];
@@ -660,6 +748,9 @@ impl StreamTx {
             }
             self.off += n as usize;
             self.last_progress = Instant::now();
+        }
+        if let Some(token) = self.pending_shared_descriptor.take() {
+            self.shared.as_mut().ok_or(())?.announced(token)?;
         }
         if std::mem::take(&mut self.sending_raw) {
             self.pending_renders = self.pending_renders.saturating_add(1);
@@ -813,6 +904,18 @@ fn fixed_frame_matches(frame: &OcFrame, role: u32, size: (u32, u32), fps: u32, w
         && wire_dims.is_none_or(|wire| {
             rotated_dimensions(frame.width, frame.height, sensor_to_guest_rotation(frame.orientation)) == wire
         })
+}
+
+fn shared_frame_eligible(frame: &OcFrame) -> bool {
+    frame.role == OC_ROLE_WIDE
+        && frame.format == onecamera::proto::OC_FMT_NV12
+        && frame.status == 0
+        && frame.width == 3840
+        && frame.height == 2160
+        && frame.stride == 3840
+        && frame.fps == 60
+        && frame.bytes as usize == shared_nv12::SLOT_BYTES
+        && frame.orientation == 90
 }
 
 // The V54 provider sends a lens-relative ratio after OP_SELECT_ROLE. On phones with
@@ -1526,7 +1629,17 @@ fn serve_loop(
     let mut incoming = Incoming { listener, pending: None, raw_hung: false };
     while !stopped.load(Ordering::Acquire) {
         if let Some(peer) = incoming.pending.take() {
-            stream_peer(peer, &mut incoming, &stop, &stopped, &source, timeouts, &mut helper);
+            stream_peer(
+                peer,
+                &mut incoming,
+                &stop,
+                &stopped,
+                &source,
+                timeouts,
+                &mut helper,
+                #[cfg(test)]
+                None,
+            );
             continue;
         }
         let mut fds = [
@@ -1954,6 +2067,7 @@ fn stream_peer(
     source: &SharedCamera,
     timeouts: ServerTimeouts,
     helper: &mut Option<HelperSession>,
+    #[cfg(test)] model_for_test: Option<&str>,
 ) {
     set_send_buffer_size(peer.as_raw_fd(), PEER_SNDBUF_BYTES);
     // Read the 1-byte stream selector (5 = back, 7 = front).
@@ -1967,6 +2081,8 @@ fn stream_peer(
         LazyLock::new(|| onebridges::hw::host_read("", "").ok().map(|facts| facts.model));
     let raw_override = camera_raw_override(std::env::var_os("ONEIOS_CAMERA_RAW").as_deref());
     let model = HOST_MODEL.as_deref();
+    #[cfg(test)]
+    let model = model_for_test.or(model);
     let yuv_default = model.is_some_and(yuv_still_model);
     let mut raw_allowed = raw_override.unwrap_or(!(yuv_default || incoming.raw_hung));
     let is_s26 = model.is_some_and(|model| model.starts_with("SM-S948"));
@@ -2012,6 +2128,7 @@ fn stream_peer(
             }
             GuestCommand::RawStill => raw_still = raw_allowed,
             GuestCommand::RawRendered(_) => {} // No still delivered on this connection yet.
+            GuestCommand::SharedReady(_) | GuestCommand::SharedRelease(_, _, _) => return,
         }
     }
     let Some((mut role, mut req_w, mut req_h, default_orientation)) =
@@ -2163,6 +2280,14 @@ fn stream_peer(
 
     while !stopped.load(Ordering::Acquire) {
         let now = Instant::now();
+        let shared_remaining = tx
+            .shared
+            .as_ref()
+            .and_then(|arena| arena.timeout(Duration::from_millis(timeouts.write_stall_ms.max(1) as u64), now));
+        if shared_remaining == Some(Duration::ZERO) {
+            loge!("ikernel: camera: shared NV12 peer stalled; retiring connection without reusing leased slots");
+            break;
+        }
         // A completed frame may still be draining into the socket, but StreamTx
         // owns its pixels independently then. Do not reset its framing on Start.
         if pending_still_tags.is_empty() && fallback_still_pending == 0 && video_snapshot.is_none() {
@@ -2289,12 +2414,20 @@ fn stream_peer(
             let tx_rem = tx.remaining_ms(timeouts.write_stall_ms).max(1);
             poll_timeout_ms = if poll_timeout_ms < 0 { tx_rem } else { poll_timeout_ms.min(tx_rem) };
         }
+        if let Some(rem) = shared_remaining {
+            let rem = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
+            poll_timeout_ms = if poll_timeout_ms < 0 { rem } else { poll_timeout_ms.min(rem) };
+        }
         if let Some(deadline) = still_deadline {
             let rem = deadline.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32;
             poll_timeout_ms = if poll_timeout_ms < 0 { rem } else { poll_timeout_ms.min(rem) };
         }
+        // Lease releases must remain readable even if deferred control work is at its watermark.
+        // A separate hard bound below closes an abusive peer instead of growing controls indefinitely.
+        let read_peer = cmds.len() < DEFERRED_COMMAND_WATERMARK
+            || tx.shared.as_ref().is_some_and(|arena| arena.needs_peer_control());
         let peer_events = libc::POLLHUP
-            | if cmds.len() < DEFERRED_COMMAND_WATERMARK { libc::POLLIN } else { 0 }
+            | if read_peer { libc::POLLIN } else { 0 }
             | if tx.is_busy() { libc::POLLOUT } else { 0 };
         let mut fds = [
             libc::pollfd { fd: peer.as_raw_fd(), events: peer_events, revents: 0 },
@@ -2356,7 +2489,31 @@ fn stream_peer(
                 {
                     cmds.pop();
                 }
-                cmds.append(&mut read_cmds);
+                // Release shared slots before applying control barriers (including an in-flight Start).
+                for cmd in read_cmds.drain(..) {
+                    let ack = match cmd {
+                        GuestCommand::SharedReady(epoch) => Some(tx.confirm_shared(epoch)),
+                        GuestCommand::SharedRelease(epoch, sequence, slot) => Some(
+                            tx.shared
+                                .as_mut()
+                                .ok_or(())
+                                .and_then(|arena| arena.release(shared_nv12::Token { epoch, sequence, slot })),
+                        ),
+                        _ => None,
+                    };
+                    match ack {
+                        None if cmds.len() < DEFERRED_COMMAND_WATERMARK * 2 => cmds.push(cmd),
+                        None => {
+                            peer_closed = true;
+                            break;
+                        }
+                        Some(Ok(())) => {}
+                        Some(Err(())) => {
+                            peer_closed = true;
+                            break;
+                        }
+                    }
+                }
             }
             // Do not send a second Start until its predecessor's State has been
             // consumed. The helper socket protocol has no per-request State ID.
@@ -2383,7 +2540,14 @@ fn stream_peer(
                 let cmd = cmds.remove(0);
                 match cmd {
                     GuestCommand::Feedback => tx.feedback = true,
+                    GuestCommand::SharedReady(_) | GuestCommand::SharedRelease(_, _, _) => {
+                        peer_closed = true;
+                        break;
+                    }
                     GuestCommand::NativeStart(opt) => {
+                        if header_sent {
+                            tx.retire_shared();
+                        }
                         // The options arrived after the legacy initial wait. Apply the entire
                         // tuple in one start, never test the new fps against the previous lens.
                         let wanted = opt.role.unwrap_or(mode_role(mode).unwrap());
@@ -2634,6 +2798,9 @@ fn stream_peer(
                                 continue;
                             }
                             rejected_selector = false;
+                            if header_sent {
+                                tx.retire_shared();
+                            }
                             if requested_fps.video().is_some()
                                 && new_role != role
                                 && header_sent
@@ -2766,6 +2933,7 @@ fn stream_peer(
             break;
         }
         if err != 0 {
+            tx.retire_shared();
             loge!("ikernel: camera: role {} stream error (errno {}, helper pid {})", role, err, session.camera.pid());
             // Static metadata cannot guarantee that the HAL accepts this particular capture
             // session. Reopen the last working video route once; don't resize a different
@@ -2876,6 +3044,13 @@ fn stream_peer(
         if tx.is_busy() {
             continue;
         }
+        if header_sent && tx.shared_candidate && tx.offer_shared(peer.as_raw_fd()).is_err() {
+            break;
+        }
+        // No new image descriptors until peer maps and confirms the arena.
+        if tx.is_busy() || tx.shared.as_ref().is_some_and(|arena| arena.awaiting_ready()) {
+            continue;
+        }
         if let Some(still) = video_snapshot.take() {
             let ts = monotonic_frame_ts(still.timestamp_ns, &mut last_still_ts_ns);
             if tx.send_frame(peer.as_raw_fd(), &still, 1, ts, header_still_dims).is_err() {
@@ -2910,6 +3085,84 @@ fn stream_peer(
             }
         }
         let deadline_expired = first_frame_remaining(header_deadline, Instant::now()) == Some(Duration::ZERO);
+        // Read directly from the existing helper ring into an unleased slot.
+        // Still fallback, geometry changes, and in-flight starts remain on v1.
+        if header_sent
+            && stream_started
+            && header_deadline.is_none()
+            && pending_header_mode.is_none()
+            && candidate_frame.is_none()
+            && previous_video.is_none()
+            && !restoring_video
+            && fallback_still_pending == 0
+            && requested_role == OC_ROLE_WIDE
+            && role == OC_ROLE_WIDE
+            && requested_fps.video() == Some(60)
+            && (req_w, req_h) == (3840, 2160)
+            && tx.shared.as_ref().is_some_and(|arena| arena.active())
+        {
+            let Some(slot) = tx.shared.as_ref().and_then(|arena| arena.free()) else {
+                // Leave frame_ready armed until an exact lease release wakes the poll.
+                continue;
+            };
+            if !notify.frame_ready.swap(false, Ordering::AcqRel) {
+                continue;
+            }
+            let result = session.camera.frame_for_role(
+                role,
+                &mut frame,
+                tx.shared.as_mut().and_then(|arena| arena.writable(slot)).expect("unleased camera slot"),
+            );
+            if session.camera.has_pending_video() {
+                notify.frame_ready.store(true, Ordering::Release);
+                signal_eventfd(notify.wake_fd.as_raw_fd());
+            }
+            match result {
+                Err(ReadError::Again) => continue,
+                Err(ReadError::TooBig) => {
+                    // Verified header without consuming the slot. Retry with legacy scratch.
+                    tx.retire_shared();
+                    logi!("ikernel: camera: shared NV12 shape changed; falling back to v1");
+                    notify.frame_ready.store(true, Ordering::Release);
+                    signal_eventfd(notify.wake_fd.as_raw_fd());
+                    continue;
+                }
+                Err(ReadError::Corrupt) => break,
+                Ok(()) if frame.status != 0 || frame.bytes == 0 || frame.format != onecamera::proto::OC_FMT_NV12 => {
+                    continue;
+                }
+                Ok(()) => {}
+            }
+            if !fixed_frame_matches(&frame, role, (req_w, req_h), 60, Some(header_prev_dims)) {
+                loge!("ikernel: camera: invalid fixed video frame in shared NV12 V2");
+                break;
+            }
+            let ts = monotonic_frame_ts(frame.timestamp_ns, &mut last_preview_ts_ns);
+            if shared_frame_eligible(&frame) {
+                if tx.send_shared(peer.as_raw_fd(), &frame, slot, ts).is_err() {
+                    break;
+                }
+            } else {
+                // Valid geometry but a different layout uses v1, with correct rotation/stride.
+                let bytes = frame.bytes as usize;
+                if let Some(src) = tx.shared.as_mut().and_then(|arena| arena.writable(slot)) {
+                    if bytes > src.len() {
+                        break;
+                    }
+                    if tx.raw.len() < bytes {
+                        tx.raw.resize(bytes, 0);
+                    }
+                    tx.raw[..bytes].copy_from_slice(&src[..bytes]);
+                } else {
+                    break;
+                }
+                tx.retire_shared();
+                if tx.send_frame(peer.as_raw_fd(), &frame, 0, ts, header_prev_dims).is_err() {
+                    break;
+                }
+            }
+            continue;
+        }
         if notify.frame_ready.swap(false, Ordering::AcqRel) {
             if !stream_started {
                 // Wait for Kind::State so negotiated still dimensions are known before emitting the header.
@@ -3043,6 +3296,14 @@ fn stream_peer(
             header_sent = true;
             header_deadline = None;
             candidate_frame = None;
+            tx.shared_candidate = parser.shared_opt_in
+                && is_s26
+                && native_zoom
+                && requested_role == OC_ROLE_WIDE
+                && role == OC_ROLE_WIDE
+                && requested_fps.video() == Some(60)
+                && (req_w, req_h) == (3840, 2160)
+                && shared_frame_eligible(&frame);
             logi!(
                 "ikernel: camera: role {} streaming {}x{} NV12 (sensor {}°, rotate {}° -> preview {}x{}, still {}x{})",
                 role,
@@ -3078,6 +3339,9 @@ fn stream_peer(
         }
     }
 
+    if let Some(arena) = &tx.shared {
+        logi!("ikernel: camera: final shared NV12 sent={} released={}", arena.sent, arena.released);
+    }
     if requested_fps.video().is_some() {
         logi!(
             "ikernel: camera: final fixed start role {}: {} overwritten unread helper-ring frame(s); not sensor or encoder drops",
@@ -4377,6 +4641,13 @@ mod tests {
     // Exercise the real protocol, parser, stream loop, ring and HAL fixture over connected
     // Unix sockets. No pathname listener, ambient Android device or global test socket needed.
     fn paired_stream(factory: HelperFactory) -> (std::os::unix::net::UnixStream, JoinHandle<()>) {
+        paired_stream_for_model(factory, None)
+    }
+
+    fn paired_stream_for_model(
+        factory: HelperFactory,
+        model: Option<&'static str>,
+    ) -> (std::os::unix::net::UnixStream, JoinHandle<()>) {
         let (peer, client) = std::os::unix::net::UnixStream::pair().unwrap();
         client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         client.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -4393,10 +4664,128 @@ mod tests {
                 &source,
                 ServerTimeouts::default(),
                 &mut helper,
+                model,
             );
             close_helper(&mut helper, &source);
         });
         (client, worker)
+    }
+
+    #[test]
+    fn shared_request_is_optional_and_never_changes_native_start_tuple() {
+        let legacy = profiled_start(OC_ROLE_WIDE, 3840, 2160, 60);
+        let mut opt = legacy.clone();
+        opt.insert(opt.len() - 1, shared_nv12::REQUEST);
+        let mut a = ControlStreamParser::default();
+        let mut b = ControlStreamParser::default();
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        a.feed(&legacy, &mut x).unwrap();
+        assert!(!a.shared_opt_in);
+        for byte in &opt {
+            b.feed(&[*byte], &mut y).unwrap();
+        }
+        assert!(b.shared_opt_in);
+        assert_eq!(x, y);
+        assert_eq!(y.len(), 1);
+    }
+
+    #[test]
+    fn shared_transport_real_host_peer_negotiates_and_rejects_stale_release() {
+        use std::io::{Read, Write};
+        for (opt_in, decline) in [(false, false), (true, true), (true, false)] {
+            let joins = Arc::new(Mutex::new(Vec::new()));
+            let joins_f = joins.clone();
+            let (mut client, server) = paired_stream_for_model(
+                Box::new(move || {
+                    spawn_inproc_helper(
+                        false,
+                        Arc::new(AtomicU64::new(0)),
+                        Arc::new(AtomicU64::new(0)),
+                        joins_f.clone(),
+                    )
+                }),
+                Some("SM-S948B"),
+            );
+            let mut start = vec![MODE_BACK];
+            start.extend(profiled_start(OC_ROLE_WIDE, 3840, 2160, 60));
+            if opt_in {
+                start.insert(start.len() - 1, shared_nv12::REQUEST);
+            }
+            client.write_all(&start).unwrap();
+            let mut header = [0; 16];
+            client.read_exact(&mut header).unwrap();
+            assert_eq!(&header[..8], &[3840u32.to_le_bytes(), 2160u32.to_le_bytes()].concat());
+            let mut feedback = [0; 6];
+            client.read_exact(&mut feedback).unwrap();
+            assert_eq!(&feedback[..2], &[2, OC_ROLE_WIDE as u8]);
+            let mut tag = [0];
+            client.read_exact(&mut tag).unwrap();
+            assert_eq!(tag, [0], "first exact frame remains v1");
+            let mut raw = vec![0; 8 + shared_nv12::SLOT_BYTES];
+            client.read_exact(&mut raw).unwrap();
+
+            let r = recv_with_fds(client.as_fd(), &mut tag, 1, 0).unwrap();
+            assert!(!r.truncated);
+            if !opt_in {
+                assert_eq!(tag, [0]);
+                assert!(r.fds.is_empty());
+                client.read_exact(&mut raw).unwrap();
+            } else {
+                assert_eq!(tag, [shared_nv12::OFFER]);
+                assert_eq!(r.fds.len(), 1);
+                let mut offer = [0; 16];
+                client.read_exact(&mut offer).unwrap();
+                let epoch = u64::from_le_bytes(offer[..8].try_into().unwrap());
+                assert_ne!(epoch, 0);
+                assert_eq!(u32::from_le_bytes(offer[8..12].try_into().unwrap()) as usize, shared_nv12::SLOT_BYTES);
+                assert_eq!(u32::from_le_bytes(offer[12..16].try_into().unwrap()) as usize, shared_nv12::SLOTS);
+                // No raw frames or descriptors before the receiver confirms mapping.
+                client.set_nonblocking(true).unwrap();
+                assert!(matches!(client.read(&mut tag), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+                client.set_nonblocking(false).unwrap();
+                let mut ack = Vec::new();
+                push_ext(&mut ack, shared_nv12::READY, &(if decline { 0u64 } else { epoch }).to_le_bytes());
+                client.write_all(&ack).unwrap();
+                if decline {
+                    // A valid offer declined due to mapping/resource failure resumes genuine v1 frames.
+                    client.read_exact(&mut tag).unwrap();
+                    assert_eq!(tag, [0]);
+                    client.read_exact(&mut raw).unwrap();
+                    drop(client);
+                    server.join().unwrap();
+                    for h in joins.lock().unwrap().drain(..) { h.join().unwrap(); }
+                    continue;
+                }
+                let mut leases: Vec<Vec<u8>> = Vec::new();
+                for i in 0..(shared_nv12::SLOTS + 1) {
+                    if i == shared_nv12::SLOTS {
+                        let mut release = Vec::new();
+                        push_ext(&mut release, shared_nv12::RELEASE, &leases[0]);
+                        client.write_all(&release).unwrap();
+                    }
+                    client.read_exact(&mut tag).unwrap();
+                    assert_eq!(tag, [shared_nv12::FRAME]);
+                    let mut body = [0; 28];
+                    client.read_exact(&mut body).unwrap();
+                    assert_eq!(&body[..8], &epoch.to_le_bytes());
+                    let slot = read_u32_le(&body, 16);
+                    let seq = u64::from_le_bytes(body[8..16].try_into().unwrap());
+                    assert_eq!(seq, (i + 1) as u64);
+                    assert_eq!(slot, (i % shared_nv12::SLOTS) as u32);
+                    leases.push(body[..20].to_vec());
+                }
+                let mut release = Vec::new();
+                push_ext(&mut release, shared_nv12::RELEASE, &leases[0]);
+                client.write_all(&release).unwrap();
+                assert_eq!(client.read(&mut tag).unwrap(), 0, "old token must close without reusing the current lease");
+            }
+            drop(client);
+            server.join().unwrap();
+            for h in joins.lock().unwrap().drain(..) {
+                h.join().unwrap();
+            }
+        }
     }
 
     #[test]

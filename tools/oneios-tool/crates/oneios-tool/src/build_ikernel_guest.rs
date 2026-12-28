@@ -303,6 +303,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             include_str!("../../../../../userland/ikernel-camera/movie_rates.inc"),
             "\n",
             include_str!("../../../../../userland/ikernel-camera/recording_pool_startup.inc"),
+            include_str!("../../../../../userland/ikernel-camera/recording_state.inc"),
+            include_str!("../../../../../userland/ikernel-camera/shared_transport.inc"),
             "\n",
             "#define ONEIOS_OP_SELECT_ROLE 0x10u\n",
             "#define ONEIOS_OP_AF_MODE 0x14u\n",
@@ -372,9 +374,11 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  int fallbackVideoWidth, fallbackVideoHeight, fallbackVideoFPS;\n",
             "  int formatIndex, videoWidth, videoHeight, videoFPS;\n",
             "  int wireWidth, wireHeight, wireFPS; // Snapshot at Start, before later graph writes.\n",
+            "  bool sharedOfferRequested;\n",
             "  unsigned outputWrites; // Maps supplied since the last Stop.\n",
             "  uint64_t outputRevision; // Monotonic admission token, not consumed by pump.\n",
             "  struct OneIOSPoolStartup recordPoolStartup;\n",
+            "  struct OneIOSRecordingState recordingObserved;\n",
             "  bool separateVideoTransport;\n",
             "  bool formatRestartPending;\n",
             "  bool opening;\n",
@@ -426,6 +430,17 @@ static bool oneios_record_pool_contract(const struct StreamState *state) {
   return oneios_pool_startup_contract(state->separateVideoTransport, state->zoomInventory.hasModeTable,
       state->physicalRole == ONEIOS_ROLE_WIDE, state->front,
       oneios_role_supports_movie(&state->zoomInventory, ONEIOS_ROLE_WIDE, oneios_video_tuple(1920, 1080, 60)));
+}
+// Observe only currently accepted typed Fig writes as evidence, without
+// extending the existing HD60-capable object's advertised property ABI.
+// Unsupported typed attempts are logged, but remain unsupported.
+static bool oneios_recording_live_locked(const struct StreamState *state) {
+  if (!state->control || !state->pumping || state->opening || state->standbyPort || state->formatRestartPending)
+    return false;
+  pthread_mutex_lock(&g_oneios_active_lock);
+  bool live = g_oneios_active_stream == state;
+  pthread_mutex_unlock(&g_oneios_active_lock);
+  return live;
 }
 static bool oneios_record_pool_eligible_locked(const struct StreamState *state) {
   // Start with the exact handset path that has measured pressure: rear wide,
@@ -1216,15 +1231,33 @@ static size_t oneios_record_pool_sample_bytes(CVPixelBufferRef pixel) {
             "      CFEqual(k, CFSTR(\"VideoOutputsEnabled\")) ||\n",
             "      CFEqual(k, CFSTR(\"MinimumFrameRate\")) || CFEqual(k, CFSTR(\"MaximumFrameRate\")))\n",
             "    os_log(OS_LOG_DEFAULT, \"oneios-mode: %{public}@=%{public}@\", (NSString *)k, (id)v);\n",
-            r#"  if (CFEqual(k, CFSTR("VideoRecordingInProgress")) && oneios_record_pool_contract(state)) {
-    if (!v || CFGetTypeID(v) != CFBooleanGetTypeID()) return -12780;
-    bool recording = CFBooleanGetValue((CFBooleanRef)v);
-    pthread_mutex_lock(&state->lock);
-    bool armed = oneios_pool_startup_recording(&state->recordPoolStartup, true, recording,
-        oneios_record_pool_eligible_locked(state), state->session, state->outputRevision, oneios_record_pool_now());
-    pthread_mutex_unlock(&state->lock);
-    if (armed) os_log(OS_LOG_DEFAULT, "oneios-record-pool: armed HD60 startup");
-    return 0;
+            r#"  if (CFEqual(k, CFSTR("VideoRecordingInProgress"))) {
+    bool supported = oneios_record_pool_contract(state);
+    bool typed = v && CFGetTypeID(v) == CFBooleanGetTypeID();
+    if (supported && !typed) return -12780;
+    if (typed) {
+      bool recording = CFBooleanGetValue((CFBooleanRef)v);
+      pthread_mutex_lock(&state->lock);
+      bool live = oneios_recording_live_locked(state);
+      enum OneIOSRecordingObservation previous = oneios_recording_current(&state->recordingObserved,
+          live && supported, state->session, state->outputRevision);
+      bool accepted = oneios_recording_observe(&state->recordingObserved, true, recording, live && supported,
+          state->session, state->outputRevision);
+      enum OneIOSRecordingObservation observed = oneios_recording_current(&state->recordingObserved,
+          live && supported, state->session, state->outputRevision);
+      static unsigned duplicateLogs;
+      if ((accepted && previous != observed) || __atomic_fetch_add(&duplicateLogs, 1u, __ATOMIC_RELAXED) < 64u)
+        os_log(OS_LOG_DEFAULT, "oneios-record-state: role=%{public}u physical=%{public}u supported=%{public}d live=%{public}d value=%{public}d observed=%{public}d session=%{public}llu revision=%{public}llu sequence=%{public}llu size=%{public}dx%{public}d@%{public}d",
+            (unsigned)state->role, (unsigned)state->physicalRole, supported, live, recording, observed,
+            (unsigned long long)state->session, (unsigned long long)state->outputRevision,
+            (unsigned long long)state->recordingObserved.sequence, state->wireWidth, state->wireHeight, state->wireFPS);
+      bool armed = supported && oneios_pool_startup_recording(&state->recordPoolStartup, true, recording,
+          oneios_record_pool_eligible_locked(state), state->session, state->outputRevision, oneios_record_pool_now());
+      pthread_mutex_unlock(&state->lock);
+      if (armed) os_log(OS_LOG_DEFAULT, "oneios-record-pool: armed HD60 startup");
+      if (supported) return 0;
+    }
+    // Unadvertised properties follow the original setter's path unchanged.
   }
   if (CFEqual(k, CFSTR("MinimumFrameRate")) || CFEqual(k, CFSTR("MaximumFrameRate"))) {
     pthread_mutex_lock(&state->lock);
@@ -1649,9 +1682,52 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    uint64_t pumpStarted = torch_now_ns();\n",
             "    uint64_t received[2] = {0}, unbound[2] = {0};\n",
             "    struct { uint64_t attempted, admitted, pool, threshold, conversion, stale, firstPressureMs; } frameStats[3] = {0};\n",
-            "    while (buf && active) {\n",
-            "      uint8_t tag = 0;\n",
-            "      if (!read_all(fd, &tag, 1)) break;\n",
+            r#"    struct OneIOSSharedArena arena = {0};
+    pthread_mutex_lock(&state->lock);
+    bool sharedEnabled = state->session == session && state->sharedOfferRequested &&
+                         oneios_shared_geometry(sizes[0].width, sizes[0].height);
+    pthread_mutex_unlock(&state->lock);
+    uint64_t sharedReceived = 0, sharedReleased = 0;
+    while (buf && active) {
+      uint8_t tag = 0;
+      int arenaFd = -1;
+      if (sharedEnabled ? !oneios_shared_read_tag(fd, &tag, &arenaFd) : !read_all(fd, &tag, 1)) break;
+      if (tag == OneIOSSharedOffer) {
+        uint8_t offer[OneIOSSharedOfferBytes];
+        if (!sharedEnabled || arenaFd < 0) break;
+        if (!read_all(fd, offer, sizeof(offer))) { close(arenaFd); break; }
+        enum OneIOSSharedMapResult mapped = oneios_shared_map(&arena, arenaFd, offer);
+        if (mapped == OneIOSSharedInvalid) break; // malformed/untrusted offer is fatal
+        // READY(0) is a negotiated decline, only after validating the
+        // entire offer/descriptor. Host can safely continue sending V1.
+        uint8_t decline[8] = {0};
+        pthread_mutex_lock(&state->lock);
+        bool ready = state->session == session && state->control != 0 &&
+                     oneios_send_ctrl(fd, OneIOSSharedReady, mapped == OneIOSSharedMapped ? offer : decline, 8);
+        pthread_mutex_unlock(&state->lock);
+        if (!ready) break;
+        if (mapped == OneIOSSharedUnavailable) {
+          sharedEnabled = false; // one offer per socket, no shared descriptors after a decline
+          os_log(OS_LOG_DEFAULT, "oneios-camera-shared: mmap unavailable; continuing V1");
+        } else {
+          os_log(OS_LOG_DEFAULT, "oneios-camera-shared: arena accepted slots=%{public}u bytes=%{public}u",
+                 OneIOSSharedSlots, OneIOSSharedSlotBytes);
+        }
+        continue;
+      }
+      uint8_t descriptor[OneIOSSharedFrameBytes];
+      bool shared = tag == OneIOSSharedFrame;
+      uint8_t *payload = buf + 8;
+      if (shared) {
+        int64_t timestamp = 0;
+        if (!sharedEnabled || !read_all(fd, descriptor, sizeof(descriptor))) break;
+        payload = oneios_shared_frame(&arena, descriptor, &timestamp);
+        if (!payload) break;
+        memcpy(buf, &timestamp, sizeof(timestamp));
+        ++sharedReceived;
+        tag = 0;
+      }
+"#,
             "      if (tag == 2) {\n",
             "        // Latest HAL preview feedback (little endian). Stills keep their separate tag and bias.\n",
             "        uint8_t record[5];\n",
@@ -1681,7 +1757,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "      }\n",
             "      if (tag > 1) break;\n",
             "      int frameWidth = sizes[tag].width, frameHeight = sizes[tag].height;\n",
-            "      if (!sensor && !read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;\n",
+            "      if (!sensor && !shared && !read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;\n",
             "      NSArray *previous = nil;\n",
             "      pthread_mutex_lock(&state->lock);\n",
             "      active = (state->session == session && state->control != 0);\n",
@@ -1836,7 +1912,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "            if (state->session == session && state->control) oneios_send_u8_ctrl(fd, 0x24u, rendered);\n",
             "            pthread_mutex_unlock(&state->lock);\n",
             "            if (!rendered) { ++frameStats[stats].conversion; CVPixelBufferRelease(pixel); continue; }\n",
-            "          } else if (!oneios_processed_nv12_output(pixel) || !fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
+            "          } else if (!oneios_processed_nv12_output(pixel) || !fill_nv12(pixel, payload, frameWidth, frameHeight)) {\n",
             "            ++frameStats[stats].conversion;\n",
             "            CVPixelBufferRelease(pixel);\n",
             "            continue;\n",
@@ -1941,6 +2017,19 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "        }\n",
             "        if (!anyBound) ++unbound[tag];\n",
             "      }\n",
+            r#"      // Every realtime consumer has either copied its own image or
+      // abandoned the frame. Retain no alias to the read-only arena across
+      // this acknowledgment; callbacks only receive their own pool buffers.
+      if (shared) {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        pthread_mutex_lock(&state->lock);
+        bool released = state->session == session && state->control != 0 &&
+                        oneios_send_ctrl(fd, OneIOSSharedRelease, descriptor, OneIOSSharedLeaseBytes);
+        pthread_mutex_unlock(&state->lock);
+        if (!released) break; // Connection teardown retires all outstanding leases.
+        ++sharedReleased;
+      }
+"#,
             "      if ((received[0] + received[1]) % 120 == 0) {\n",
             "        for (unsigned i = 0; i < 3; ++i) {\n",
             "          if (!frameStats[i].attempted) continue;\n",
@@ -1955,6 +2044,9 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    }\n",
             "    os_log(OS_LOG_DEFAULT, \"oneios-frame: final received_video=%{public}llu received_still=%{public}llu unbound_video=%{public}llu unbound_still=%{public}llu\", (unsigned long long)received[0], (unsigned long long)received[1], (unsigned long long)unbound[0], (unsigned long long)unbound[1]);\n",
             "    if (startupRetries) os_log(OS_LOG_DEFAULT, \"oneios-record-pool: final retries=%{public}llu recovered_allocations=%{public}llu rejected_backing=%{public}llu rejected_epoch=%{public}llu\", (unsigned long long)startupRetries, (unsigned long long)startupRecovered, (unsigned long long)startupRejectedBacking, (unsigned long long)startupRejectedEpoch);\n",
+            "    if (arena.epoch) os_log(OS_LOG_DEFAULT, \"oneios-camera-shared: final received=%{public}llu released=%{public}llu\", (unsigned long long)sharedReceived, (unsigned long long)sharedReleased);\n",
+            "    if (arena.epoch) shutdown(fd, SHUT_RDWR); // revoke unreleased leases on every exit\n",
+            "    oneios_shared_unmap(&arena);\n",
             "    [crop[0] release]; [crop[1] release];"
         ).replace("$PORT", meta_port),
         "pump monotonic PTS, still queue, and MetadataDictionary",
@@ -1965,9 +2057,9 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             OSType format = CVPixelBufferGetPixelFormatType(pixel);
             bool nv12 = oneios_processed_nv12_output(pixel);
             uint16_t cropW = frameWidth, cropH = frameHeight;
-            bool filled = nv12 ? fill_nv12(pixel, buf + 8, frameWidth, frameHeight$CROP)
+            bool filled = nv12 ? fill_nv12(pixel, payload, frameWidth, frameHeight$CROP)
                                : !still && format == kCVPixelFormatType_32BGRA &&
-                                 fill_bgra(pixel, buf + 8, frameWidth, frameHeight, &scratch$CROP);
+                                 fill_bgra(pixel, payload, frameWidth, frameHeight, &scratch$CROP);
             if (!filled) { ++frameStats[stats].conversion; CVPixelBufferRelease(pixel); continue; }
           }
           if (CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_32BGRA)
@@ -2039,6 +2131,10 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  oneios_requested_modes_locked(state, wire, strict);\n",
             "  uint8_t opts[32];\n",
             "  size_t n = oneios_initial_options(opts, strict, state->role, wire);\n",
+            "  size_t legacySize = n;\n",
+            "  n = oneios_request_shared(opts, n, sizeof(opts), strict && state->separateVideoTransport &&\n",
+            "      !state->front && state->role == ONEIOS_ROLE_WIDE && state->physicalRole == ONEIOS_ROLE_WIDE &&\n",
+            "      wire[0] > 0 && wire[1] > 0 && oneios_shared_geometry(wire[0], wire[1]) && wire[2] == 60);\n",
             "  ssize_t written;\n",
             "  do { written = send(fd, opts, n, MSG_DONTWAIT); } while (written < 0 && errno == EINTR);\n",
             "  if (written < 0 || (size_t)written != n) {\n",
@@ -2050,10 +2146,12 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  }\n",
             "  state->formatRestartPending = false;\n",
             "  state->wireWidth = wire[0]; state->wireHeight = wire[1]; state->wireFPS = wire[2];\n",
+            "  state->sharedOfferRequested = n != legacySize;\n",
             "  // A group can change primary while open() is outside the lock. Commit its latest role here.\n",
             "  state->feedbackRole = 0;\n",
             "  state->previewFeedback = 0;\n",
             "  state->control = control + 1;\n",
+            "  state->recordingObserved = (struct OneIOSRecordingState){0};\n",
             "  oneios_pool_startup_cancel(&state->recordPoolStartup);\n",
             "  pthread_mutex_lock(&g_oneios_active_lock);\n",
             "  g_oneios_active_stream = state;\n",
@@ -2070,6 +2168,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         concat!(
             "  int fd = state->control ? state->control - 1 : -1;\n",
             "  state->control = 0;\n",
+            "  state->recordingObserved = (struct OneIOSRecordingState){0};\n",
             "  oneios_pool_startup_cancel(&state->recordPoolStartup);\n",
             "  state->opening = false;\n",
             "  state->formatRestartPending = false;\n",
@@ -3893,6 +3992,36 @@ fn prepare_audio_driver(cache: &Path, src: &Path) -> Result<PathBuf> {
     Ok(dst)
 }
 
+fn prepare_camera_nv12_header(source: &Path, prepared: &Path) -> Result<()> {
+    let header = source.with_file_name("nv12.h");
+    let text = fs::read_to_string(&header).map_err(|e| format!("{}: {e}", header.display()))?;
+    // vImage must be able to partition a large preview among workers.
+    let tiled = replace_once(&text, "kvImageDoNotTile", "kvImageNoFlags", "camera BGRA tiling")?;
+    let copy = prepared.with_file_name("nv12.h");
+    if fs::read_to_string(&copy).ok().as_deref() != Some(&tiled) {
+        fs::write(&copy, tiled).map_err(|e| format!("{}: {e}", copy.display()))?;
+    }
+    Ok(())
+}
+
+// A quoted include resolves against the *translation unit's* directory. The
+// display-sink converter must not compile against the unpatched upstream
+// nv12.h while the provider uses the prepared one.
+fn prepare_camera_preview(cache: &Path, src: &Path) -> Result<PathBuf> {
+    let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let dst = cache.join("guest/camera/preview-layer.m");
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    if raw.contains("#include \"nv12.h\"") {
+        prepare_camera_nv12_header(src, &dst)?;
+    }
+    if fs::read_to_string(&dst).ok().as_deref() != Some(raw.as_str()) {
+        fs::write(&dst, raw).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
+    Ok(dst)
+}
+
 fn prepare_camera_provider(cache: &Path, src: &Path) -> Result<PathBuf> {
     let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
     let patched = patch_camera_provider(&raw)?;
@@ -3904,14 +4033,7 @@ fn prepare_camera_provider(cache: &Path, src: &Path) -> Result<PathBuf> {
         fs::write(&dst, &patched).map_err(|e| format!("{}: {e}", dst.display()))?;
     }
     if raw.contains("#include \"nv12.h\"") {
-        let header = src.with_file_name("nv12.h");
-        let text = fs::read_to_string(&header).map_err(|e| format!("{}: {e}", header.display()))?;
-        // vImage must be able to partition a large preview among workers.
-        let tiled = replace_once(&text, "kvImageDoNotTile", "kvImageNoFlags", "camera BGRA tiling")?;
-        let copy = dst.with_file_name("nv12.h");
-        if fs::read_to_string(&copy).ok().as_deref() != Some(&tiled) {
-            fs::write(&copy, tiled).map_err(|e| format!("{}: {e}", copy.display()))?;
-        }
+        prepare_camera_nv12_header(src, &dst)?;
     }
     // Since iDroid #2746 the provider includes the CMBaseObject layout from base.h.
     let header = src.with_file_name("base.h");
@@ -3996,14 +4118,20 @@ pub(crate) fn plan_units(
             GuestPart::Camera => {
                 let upstream_provider = require_file(&idroid_src.join("guest/camera/provider.m"))?;
                 let provider = prepare_camera_provider(cache, &upstream_provider)?;
-                let preview = require_file(&idroid_src.join("guest/camera/preview-layer.m"))?;
+                let upstream_preview = require_file(&idroid_src.join("guest/camera/preview-layer.m"))?;
+                let preview = prepare_camera_preview(cache, &upstream_preview)?;
+                let prepared_header = provider.with_file_name("nv12.h");
+                // Hash the actual compiled include, not only its original.
+                let extra_inputs = [upstream_provider.clone(), upstream_preview]
+                    .into_iter()
+                    .chain(["base.h", "nv12.h"].map(|h| upstream_provider.with_file_name(h)).into_iter().filter(|h| h.is_file()))
+                    .chain([prepared_header].into_iter().filter(|h| h.is_file()))
+                    .collect();
                 units.push(GuestUnit {
                     cache_key: "camera".into(),
                     label: "ISP.mediacapture".into(),
                     sources: vec![provider, preview],
-                    extra_inputs: std::iter::once(upstream_provider.clone())
-                        .chain(["base.h", "nv12.h"].map(|h| upstream_provider.with_file_name(h)).into_iter().filter(|h| h.is_file()))
-                        .collect(),
+                    extra_inputs,
                     entitlements: None,
                     plist_copy: None,
                     dest_rel: PathBuf::from("guest/System/Library/MediaCapture/ISP.mediacapture"),
@@ -5778,7 +5906,8 @@ int main(void) {
                     "}\n"
                 ),
             ),
-            ("guest/camera/preview-layer.m", "void preview(void) {}\n"),
+            ("guest/camera/preview-layer.m", "#include \"nv12.h\"\nvoid preview(void) {}\n"),
+            ("guest/camera/nv12.h", "#define PREVIEW_TILING kvImageDoNotTile\n"),
             ("guest/clipboard/main.m", "int main(void) { return 0; }\n"),
             (
                 "guest/clipboard/Info.plist",
@@ -6095,6 +6224,14 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert_eq!(camera.target, "arm64e-apple-ios16.0");
         assert_eq!(camera.sources.len(), 2);
         assert_eq!(camera.sources[0], cache.join("guest/camera/provider.m"));
+        assert_eq!(camera.sources[1], cache.join("guest/camera/preview-layer.m"));
+        let preview_header = camera.sources[1].with_file_name("nv12.h");
+        assert_eq!(fs::read_to_string(&preview_header).unwrap(), "#define PREVIEW_TILING kvImageNoFlags\n");
+        assert_eq!(fs::read_to_string(dir.join("guest/camera/nv12.h")).unwrap(), "#define PREVIEW_TILING kvImageDoNotTile\n");
+        assert!(camera.extra_inputs.contains(&preview_header));
+        let before_preview = unit_stamp(camera, Path::new("/sdk"), Path::new("/tbd"), "956.6").unwrap();
+        fs::write(&preview_header, "#define PREVIEW_TILING changed\n").unwrap();
+        assert_ne!(unit_stamp(camera, Path::new("/sdk"), Path::new("/tbd"), "956.6").unwrap(), before_preview);
         assert_eq!(camera.dest_rel, Path::new("guest/System/Library/MediaCapture/ISP.mediacapture"));
         let patched_provider = fs::read_to_string(&camera.sources[0]).unwrap();
         assert!(patched_provider.contains(r#"oneios_add_target(targets, @"V68");"#));
@@ -6103,14 +6240,26 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert!(patched_provider.contains("ModuleInfo"));
         assert!(patched_provider.contains("WhiteBalanceGain"));
         assert!(patched_provider.contains("oneios-record-pool: armed HD60 startup"));
-        assert!(patched_provider.contains("CFGetTypeID(v) != CFBooleanGetTypeID()"));
+        assert!(patched_provider.contains("CFGetTypeID(v) == CFBooleanGetTypeID()"));
         assert!(patched_provider.contains("oneios_record_pool_sample_bytes(pixel)"));
+        assert!(patched_provider.contains("oneios_request_shared(opts, n, sizeof(opts)"));
+        assert!(patched_provider.contains("oneios_shared_read_tag(fd, &tag, &arenaFd)"));
+        assert!(patched_provider.contains("!sensor && !shared && !read_all"));
+        assert!(patched_provider.contains("oneios_shared_frame(&arena, descriptor"));
+        assert!(patched_provider.contains("oneios_send_ctrl(fd, OneIOSSharedRelease, descriptor"));
+        assert!(patched_provider.contains("oneios_shared_unmap(&arena)"));
         assert!(patched_provider.contains("state->outputRevision == frameOutputRevision"));
         assert!(patched_provider.contains("oneios_pool_startup_cancel(&state->recordPoolStartup)"));
         assert!(patched_provider.contains("oneios_pool_startup_retry(&state->recordPoolStartup"));
         assert!(patched_provider.contains("tag == 0 && stats == 0 && realtimeBound == 1"));
         assert!(patched_provider.contains("state->physicalRole == ONEIOS_ROLE_WIDE, state->front"));
         assert!(patched_provider.matches("oneios_record_pool_contract(state)").count() >= 4);
+        assert!(!patched_provider.contains("oneios_recording_property_contract(state)"));
+        assert!(patched_provider.contains("if (supported && !typed)"));
+        assert!(patched_provider.contains("if (supported) return 0;"));
+        assert!(patched_provider.contains("oneios_recording_observe(&state->recordingObserved"));
+        assert!(patched_provider.contains("oneios-record-state: role="));
+        assert!(patched_provider.matches("state->recordingObserved = (struct OneIOSRecordingState){0};").count() >= 2);
         assert!(patched_provider.contains("oneios_pool_startup_accept(&state->recordPoolStartup, retryEpoch"));
         assert!(patched_provider.contains("else if (!actual || actual != measuredBacking)"));
         assert!(camera.flags.windows(2).any(|f| f[0] == "-framework" && f[1] == "IOSurface"));
@@ -6316,6 +6465,42 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
             .unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let status = std::process::Command::new(&exe).status().unwrap();
+        let _ = fs::remove_file(exe);
+        assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn camera_provider_validates_shared_transport() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
+        let exe = std::env::temp_dir().join(format!("oneios-camera-shared-{}", std::process::id()));
+        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        let output = Command::new(cc)
+            .current_dir(dir)
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "shared_transport_test.c", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let status = Command::new(&exe).status().unwrap();
+        let _ = fs::remove_file(exe);
+        assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn camera_provider_observes_only_live_typed_recording_state() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
+        let exe = std::env::temp_dir().join(format!("oneios-camera-record-state-{}", std::process::id()));
+        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        let output = Command::new(cc)
+            .current_dir(dir)
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "recording_state_test.c", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let status = Command::new(&exe).status().unwrap();
         let _ = fs::remove_file(exe);
         assert!(status.success());
     }
@@ -7092,7 +7277,7 @@ int main(void) {
         if raw.contains("#include \"nv12.h\"") {
             assert!(patched.contains("bool nv12 = oneios_processed_nv12_output(pixel);"));
             assert!(patched.contains("!still && format == kCVPixelFormatType_32BGRA"));
-            assert!(patched.contains("fill_bgra(pixel, buf + 8"));
+            assert!(patched.contains("fill_bgra(pixel, payload"));
             assert_eq!(patched.matches("free(scratch.bytes)").count(), 1);
             assert!(patched.contains("#define ONEIOS_CAMERA_BGRA 1"));
             assert!(!patched.contains("[video release];"));
