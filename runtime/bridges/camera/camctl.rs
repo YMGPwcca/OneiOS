@@ -6,6 +6,8 @@
 //!   camctl [options] inventory                read-only oneios-camera-v1 records for native profile selection
 //!   camctl [options] modes                    all advertised output sizes and control modes, without capture
 //!   camctl [options] probe-video              opt-in bounded probe of one exact, normal-session YUV video mode
+//!   camctl --backend hal --camera tele3 --size 3840x2160 --fps 60 probe-tele3-logical
+//!                                             S26 Ultra logical-parent experiment; no inventory output
 //!   camctl [options] capture                  opens a camera, takes frames out of the ring, writes one as a PNG
 //!   camctl [options] helper PATH              the same through the helper process (PATH = oneios-camera), the
 //!                                             way xnuhost uses it: socket, ring descriptor, frame notes
@@ -288,7 +290,7 @@ fn report(s: &Stats, f: &OcFrame, nv12: &[u8], out: &str, raw: Option<&str>, ope
     0
 }
 
-const USAGE: &str = "usage: camctl --features | camctl [--control-caps] [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [-v | -vv] list | inventory | modes | probe-video | capture | helper PATH-TO-oneios-camera | torch off|1..100";
+const USAGE: &str = "usage: camctl --features | camctl [--control-caps] [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [-v | -vv] list | inventory | modes | probe-video | probe-tele3-logical | capture | helper PATH-TO-oneios-camera | torch off|1..100";
 
 struct Options {
     backend: String,
@@ -395,7 +397,9 @@ fn options(args: &[String]) -> Option<Options> {
                 o.raw = Some(v.to_owned());
                 i += 1;
             }
-            ("list" | "inventory" | "modes" | "probe-video" | "capture", _) if o.command.is_empty() => {
+            ("list" | "inventory" | "modes" | "probe-video" | "probe-tele3-logical" | "capture", _)
+                if o.command.is_empty() =>
+            {
                 o.command = a.to_owned()
             }
             ("helper", Some(v)) if o.command.is_empty() => {
@@ -429,7 +433,24 @@ fn options(args: &[String]) -> Option<Options> {
             || o.zoom != 0.
             || !crate::proto::FIXED_VIDEO_SIZES.contains(&(o.width as u32, o.height as u32))
             || !crate::proto::FIXED_VIDEO_RATES.contains(&(o.fps as u32)));
-    (!bad && !bad_probe && (!o.control_caps || matches!(o.command.as_str(), "inventory" | "probe-video"))).then_some(o)
+    let bad_logical = o.command == "probe-tele3-logical"
+        && (!o.explicit_camera
+            || o.which != "tele3"
+            || o.backend != "hal"
+            || !o.explicit_size
+            || !o.explicit_fps
+            || (o.width, o.height, o.fps) != (3840, 2160, 60)
+            || o.helper.is_some()
+            || o.zoom != 0.
+            || o.out.is_some()
+            || o.raw.is_some()
+            || o.frames != 60
+            || o.control_caps);
+    (!bad
+        && !bad_probe
+        && !bad_logical
+        && (!o.control_caps || matches!(o.command.as_str(), "inventory" | "probe-video")))
+    .then_some(o)
 }
 
 /// Reads frames until `frames` came, the stream ended, a wait timed out or the time is up: (stats, the last frame,
@@ -549,6 +570,15 @@ fn collect_probe(
         }
         if frame.width != width as u32 || frame.height != height as u32 {
             return Err(format!("returned {}x{}, requested {width}x{height}", frame.width, frame.height));
+        }
+        if frame.format != crate::proto::OC_FMT_NV12
+            || frame.stride != width as u32
+            || frame.bytes != (width * height * 3 / 2) as u32
+        {
+            return Err(format!(
+                "unexpected ring format/stride/bytes: {}/{}/{}",
+                frame.format, frame.stride, frame.bytes
+            ));
         }
         if frame.timestamp_ns <= previous_pts {
             return Err("sensor timestamps are not strictly increasing".into());
@@ -719,7 +749,23 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
     let notes = Arc::new(Notes::default());
     let (n, e) = (Arc::clone(&notes), Arc::clone(&notes));
     // A measurement must never implicitly switch backends or take over Android services.
-    let backend = if o.command == "probe-video" {
+    let logical_probe = o.command == "probe-tele3-logical";
+    if logical_probe && !cfg!(target_os = "android") {
+        eprintln!("probe-tele3-logical: Android S26 Ultra HAL only");
+        return 1;
+    }
+    let backend = if logical_probe {
+        #[cfg(target_os = "android")]
+        {
+            crate::backend_hal::HalBackend::default()
+                .for_logical_tele3_probe()
+                .map(|b| Box::new(b) as Box<dyn crate::core::Backend>)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            None
+        }
+    } else if o.command == "probe-video" {
         match o.backend.as_str() {
             #[cfg(target_os = "android")]
             "hal" => {
@@ -732,7 +778,7 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
         crate::core::backend_by_name(Some(&o.backend))
     };
     let Some(backend) = backend else {
-        eprintln!("{}: unsupported backend for {}", o.backend, o.command);
+        eprintln!("{}: unsupported backend or device ({})", o.command, o.backend);
         return 1;
     };
     let mut core =
@@ -745,6 +791,12 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
         };
     if let Err(err) = core.list() {
         println!("{}: no camera list: {}", core.backend_name(), strerror(err));
+        return 1;
+    }
+    if logical_probe {
+        #[cfg(target_os = "android")]
+        return run_logical_tele3_probe(&mut core, &notes, picture);
+        #[cfg(not(target_os = "android"))]
         return 1;
     }
     if o.command == "probe-video" {
@@ -886,11 +938,65 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
     report(&s, &kept, picture, out, o.raw.as_deref(), first)
 }
 
+/// A separate, non-promoting result. The normal probe-video branch is never
+/// reached by this command and no measured-inventory row can be produced here.
+#[cfg(target_os = "android")]
+fn run_logical_tele3_probe(core: &mut Core, notes: &Notes, picture: &mut [u8]) -> i32 {
+    let result = (|| -> Result<(crate::meta::LogicalTele3Probe, Vec<u64>), String> {
+        let target = crate::meta::logical_tele3_probe(core.cameras())?;
+        let index = core
+            .cameras()
+            .iter()
+            .position(|c| c.id == target.parent && c.parent.is_empty())
+            .ok_or("parent not present")?;
+        let camera = core.cameras()[index].clone();
+        let reader = core.ring_fd().and_then(RingReader::attach).map_err(|e| e.to_string())?;
+        // No physical camera binding here: we intentionally open the logical
+        // parent's exact advertised YUV mode. Its format and role are retained.
+        eprintln!("probe-tele3-logical: opening parent={:?} target_active_member={:?} optical_zoom_ratio={:.4} (not pinned; measured ratio only)", target.parent, target.member, target.zoom);
+        core.start_fixed_video(index, 3840, 2160, 60).map_err(|e| strerror(e).to_string())?;
+        if core.backend_name() != "hal"
+            || core.camera() != Some(&camera)
+            || (core.width(), core.height(), core.fps()) != (3840, 2160, 60)
+        {
+            return Err("selected parent or geometry changed".into());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let request =
+            ProbeRequest { role: camera.role, width: 3840, height: 2160, fps: 60, cadence: ProbeCadence::HalUhd60V2 };
+        let timestamps = collect_probe(notes, &reader, picture, request, deadline)?;
+        let stats = probe_stats(&timestamps, 60);
+        eprintln!("probe-tele3-logical: parent={:?} expected_active_member={:?} zoom={:.4} requested=3840x2160@60 output=NV12 stride=3840 samples={} observed={:.2}fps p95={:.2}ms max={:.2}ms long_intervals={}/{}; verifying per-frame logical primary", target.parent, target.member, target.zoom, timestamps.len(), stats.fps, stats.p95_ms, stats.max_ms, stats.long_count, timestamps.len()-1);
+        crate::backend_hal::HalBackend::verify_probe(&timestamps, deadline)?;
+        if !valid_hal_uhd60_samples(&timestamps) {
+            return Err("physical identity verified but cadence rejected".into());
+        }
+        Ok((target, timestamps))
+    })();
+    core.stop();
+    match result {
+        Ok((target, timestamps)) => {
+            let stats = probe_stats(&timestamps, 60);
+            // A diagnostic identity observation, NOT exclusive native sensor
+            // or encoder/file proof. The HAL may fuse sensors or scale internally.
+            println!("oneios-camera-hal-tele3-logical-probe-v1 parent_hex={} active_member_hex={} zoom={:.4} width=3840 height=2160 ring_format=NV12 ring_stride=3840 warmup=15 samples={} observed_fps={:.2} max_interval_ms={:.2} long_intervals={} logical_primary_verified=1 diagnostic_only=1", id_hex(&target.parent), id_hex(&target.member), target.zoom, timestamps.len(), stats.fps, stats.max_ms, stats.long_count);
+            eprintln!("probe-tele3-logical: accepted verified logical primary and cadence; not a pinned physical stream or encoding measurement");
+            0
+        }
+        Err(reason) => {
+            eprintln!("probe-tele3-logical: rejected: {reason}");
+            1
+        }
+    }
+}
+
 /// camctl's main: its exit code.
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--features" {
         println!("oneios-camera-control-caps-v1\noneios-camera-hal-video-probe-v2");
+        #[cfg(target_os = "android")]
+        println!("oneios-camera-hal-tele3-logical-probe-v1");
         return 0; // query does not enumerate a camera, initialize binder, or open streams
     }
     let Some(o) = options(&args) else {
@@ -934,14 +1040,16 @@ pub fn main() -> i32 {
             "not running (a session, or the framework is stopped)"
         }
     );
-    if o.command == "probe-video" {
+    if matches!(o.command.as_str(), "probe-video" | "probe-tele3-logical") {
         eprintln!("{system_server_status}");
     } else {
         println!("{system_server_status}");
     }
     let mut picture = vec![0u8; (o.width as usize) * (o.height as usize) * 3 / 2];
     #[cfg(target_os = "android")]
-    crate::backend_ndk::set_zoom(o.zoom as f32);
+    if o.command != "probe-tele3-logical" {
+        crate::backend_ndk::set_zoom(o.zoom as f32);
+    }
     if o.command == "helper" {
         helper_command(&o, &out, &mut picture)
     } else {
@@ -955,6 +1063,27 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         std::iter::once("camctl").chain(line.split_whitespace()).map(String::from).collect()
+    }
+
+    #[test]
+    fn logical_tele3_probe_cli_is_explicit_hal_uhd60_only() {
+        let command = "--backend hal --camera tele3 --size 3840x2160 --fps 60 probe-tele3-logical";
+        assert!(options(&args(command)).is_some());
+        for (from, to) in [
+            ("hal", "ndk"),
+            ("--backend hal ", ""),
+            ("tele3", "wide"),
+            ("tele3", "id:6"),
+            ("3840x2160", "1920x1080"),
+            ("--fps 60", "--fps 30"),
+            ("--fps 60 ", ""),
+        ] {
+            // Replace only first token to leave command name untouched.
+            assert!(options(&args(&command.replacen(from, to, 1))).is_none());
+        }
+        for option in ["--zoom 3", "--out dump.png", "--nv12 dump.nv12", "--frames 120", "--control-caps"] {
+            assert!(options(&args(&format!("{command} {option}"))).is_none());
+        }
     }
 
     #[test]

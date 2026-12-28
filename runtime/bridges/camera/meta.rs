@@ -452,6 +452,83 @@ pub struct CamInfo {
     pub fps: Vec<(i32, i32)>,
 }
 
+/// Experimental logical-parent capture target. This is not a native physical
+/// stream, and must never be consumed as an inventory mode or recording capability.
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LogicalTele3Probe {
+    pub parent: String,
+    pub member: String,
+    pub zoom: f32,
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn logical_tele3_probe(cameras: &[CamInfo]) -> Result<LogicalTele3Probe, &'static str> {
+    use crate::backend_hal::{TAG_CONTROL_ZOOM_RATIO, TAG_SCALER_CROP_REGION};
+    let mut teles = cameras.iter().filter(|c| c.role == Role::Tele3);
+    let tele = teles.next().ok_or("no Tele3 role in native inventory")?;
+    if teles.next().is_some()
+        || tele.logical
+        || tele.id.is_empty()
+        || tele.parent.is_empty()
+        || tele.id == tele.parent
+        || tele.facing != OC_FACING_BACK
+        || tele.natural_role() != Role::Tele3
+    {
+        return Err("Tele3 is not a distinct physical member");
+    }
+    let mut parents = cameras.iter().filter(|c| c.id == tele.parent && c.parent.is_empty());
+    let parent = parents.next().ok_or("Tele3 logical parent missing")?;
+    if parents.next().is_some()
+        || !parent.logical
+        || parent.facing != tele.facing
+        || parent.natural_role() != Role::Wide
+    {
+        return Err("Tele3 parent is not an unambiguous rear logical wide camera");
+    }
+    if !parent.normal_fixed_request(3840, 2160, 60)
+        || !parent.modes.outputs.contains(&(FORMAT_YUV_420_888, 3840, 2160))
+        || [CAM_TAG_AE_TARGET_FPS_RANGE, TAG_CONTROL_ZOOM_RATIO, TAG_SCALER_CROP_REGION]
+            .iter()
+            .any(|&key| parent.modes.has_request_key(key) != Some(true))
+    {
+        return Err("parent lacks exact normal CPU YUV UHD60 or required request keys");
+    }
+    // The field of view, not the raw focal-length ratio (sensor sizes may
+    // differ), determines the starting optical zoom. Never guess/clamp.
+    if [
+        tele.focal_mm,
+        tele.equiv35,
+        tele.physical_w,
+        tele.physical_h,
+        parent.focal_mm,
+        parent.equiv35,
+        parent.physical_w,
+        parent.physical_h,
+    ]
+    .iter()
+    .any(|v| !v.is_finite() || *v <= 0.)
+    {
+        return Err("missing calibrated parent/member optics");
+    }
+    let zoom = tele.equiv35 / parent.equiv35;
+    let (lo, hi) = parent.zoom_range.ok_or("parent zoom-ratio range missing")?;
+    if !lo.is_finite()
+        || !hi.is_finite()
+        || lo <= 0.
+        || hi < lo
+        || !zoom.is_finite()
+        || zoom <= 1.
+        || zoom < lo
+        || zoom > hi
+        || parent.active_array[2] <= 0
+        || parent.active_array[3] <= 0
+    {
+        return Err("optical zoom or active array outside advertised parent controls");
+    }
+    Ok(LogicalTele3Probe { parent: parent.id.clone(), member: tele.id.clone(), zoom })
+}
+
 fn short(text: &str) -> String {
     crate::util::truncate(text, ID_MAX).to_owned()
 }
@@ -972,6 +1049,76 @@ pub fn assign_roles(list: &mut [CamInfo]) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    fn logical_tele3_fixture() -> [CamInfo; 2] {
+        use crate::backend_hal::{TAG_CONTROL_ZOOM_RATIO, TAG_SCALER_CROP_REGION};
+        let parent = CamInfo {
+            id: "rear-logical".into(),
+            logical: true,
+            role: Role::Wide,
+            facing: OC_FACING_BACK,
+            focal_mm: 6.0,
+            equiv35: 23.0,
+            physical_w: 9.0,
+            physical_h: 7.0,
+            active_array: [0, 0, 4000, 3000],
+            zoom_range: Some((0.6, 100.)),
+            sizes: vec![(3840, 2160)],
+            fps: vec![(60, 60)],
+            modes: CameraModes {
+                outputs: vec![(FORMAT_YUV_420_888, 3840, 2160)],
+                request_keys: vec![
+                    CAM_TAG_AE_TARGET_FPS_RANGE as i32,
+                    TAG_CONTROL_ZOOM_RATIO as i32,
+                    TAG_SCALER_CROP_REGION as i32,
+                ],
+                ..CameraModes::default()
+            },
+            ..CamInfo::default()
+        };
+        let member = CamInfo {
+            id: "actual-tele".into(),
+            parent: parent.id.clone(),
+            role: Role::Tele3,
+            facing: OC_FACING_BACK,
+            focal_mm: 7.9,
+            equiv35: 69.0,
+            physical_w: 5.0,
+            physical_h: 4.0,
+            ..CamInfo::default()
+        };
+        [parent, member]
+    }
+
+    #[test]
+    fn logical_tele3_candidate_requires_explicit_native_inventory() {
+        let list = logical_tele3_fixture();
+        let target = logical_tele3_probe(&list).unwrap();
+        assert_eq!((target.parent.as_str(), target.member.as_str(), target.zoom), ("rear-logical", "actual-tele", 3.0));
+        assert!(!list[1].normal_fixed_request(3840, 2160, 60));
+        for mutation in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
+            let mut c = list.clone();
+            match mutation {
+                0 => c[1].parent = "other".into(),
+                1 => c[1].id = c[0].id.clone(),
+                2 => c[1].logical = true,
+                3 => c[1].equiv35 = 0.,
+                4 => c[0].logical = false,
+                5 => c[0].modes.request_keys.clear(),
+                6 => c[0].modes.request_keys.retain(|&k| k != crate::backend_hal::TAG_CONTROL_ZOOM_RATIO as i32),
+                7 => c[0].zoom_range = None,
+                8 => c[0].zoom_range = Some((1., 2.99)),
+                9 => c[0].fps = vec![(30, 60)],
+                10 => c[0].modes.outputs.clear(),
+                11 => c[0].active_array = [0; 4],
+                _ => unreachable!(),
+            }
+            assert!(logical_tele3_probe(&c).is_err(), "mutation {mutation}");
+        }
+        let mut duplicate = list.to_vec();
+        duplicate.push(list[1].clone());
+        assert!(logical_tele3_probe(&duplicate).is_err());
+    }
 
     /// A camera_metadata buffer of the entries added: 16 entries at most, data after them.
     pub struct Builder {

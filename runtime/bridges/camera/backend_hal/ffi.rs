@@ -1822,6 +1822,9 @@ pub struct HalBackend {
     /// Standalone opt-in camctl audit must never take over platform services.
     probe_only: bool,
     probe_members: probe::Members,
+    /// Never enabled by the runtime: diagnostic only, unbound logical parent.
+    logical_tele3_only: bool,
+    logical_tele3_target: Option<crate::meta::LogicalTele3Probe>,
     fixed_video: bool,
     device_class: usize,
     session_class: usize,
@@ -1863,6 +1866,15 @@ impl HalBackend {
     pub(crate) fn for_probe(mut self) -> Self {
         self.probe_only = true;
         self
+    }
+
+    pub(crate) fn for_logical_tele3_probe(mut self) -> Option<Self> {
+        if !property(c"ro.product.model").starts_with("SM-S948") {
+            return None;
+        }
+        self.probe_only = true;
+        self.logical_tele3_only = true;
+        Some(self)
     }
 
     /// Results may follow their buffers. Do not wait for missing evidence indefinitely.
@@ -2327,6 +2339,12 @@ impl HalBackend {
                 cam_log!("hal: the preview template has no frame rate range: the camera's own rate is used");
             }
         }
+        if let Some(target) = self.logical_tele3_target.as_ref() {
+            // The parent owns the active array and request settings. Do not
+            // re-label a physical stream or apply a digital crop fallback.
+            settings = probe::logical_zoom_settings(&settings, target.zoom, camera.active_array)
+                .ok_or_else(|| OpenErr::step("logical Tele3 zoom request"))?;
+        }
         // Only S26 Ultra exact UHD60 recording uses a dedicated configuration
         // policy. Probe and normal NativeStart share this same open path.
         let target_uhd60 = model.starts_with("SM-S948")
@@ -2372,6 +2390,13 @@ impl HalBackend {
             st.settings =
                 build_control_settings_with_caps(&st.base_settings, &st.controls, st.torch_level, &st.caps, false)
                     .unwrap_or(settings);
+            if self
+                .logical_tele3_target
+                .as_ref()
+                .is_some_and(|target| !probe::logical_zoom_exact(&st.settings, target.zoom, camera.active_array))
+            {
+                return Err(OpenErr::step("logical Tele3 zoom changed in request construction"));
+            }
         }
         let open_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
         let session_configurable = self.session_configurable.iter().any(|id| id == open_id || id == &camera.id);
@@ -2844,6 +2869,32 @@ impl Backend for HalBackend {
                     .and_then(probe::Optics::of);
             }
         }
+        if self.logical_tele3_only {
+            crate::meta::assign_roles(&mut out);
+            let target = crate::meta::logical_tele3_probe(&out).map_err(|reason| {
+                cam_log!("probe-tele3-logical: {reason}");
+                libc::ENOTSUP
+            })?;
+            let parent = out.iter().find(|c| c.id == target.parent && c.parent.is_empty());
+            let member = out.iter().find(|c| c.id == target.member && c.parent == target.parent);
+            // The parent must have a calibrated wide reference member distinct
+            // from Tele3; the target must be in its advertised physical ID list.
+            if !parent.is_some_and(|p| {
+                matches!(probe::route(p, false, &self.probe_members), Some(probe::Route::Logical(id)) if id != target.member)
+            }) || !member.is_some_and(|m| {
+                self.probe_members.iter().filter(|(p, id, optics)| {
+                    p == &target.parent && id == &target.member && optics.is_some_and(|o| o.matches(m))
+                }).count() == 1
+            }) {
+                cam_log!("probe-tele3-logical: missing independently calibrated parent/member evidence");
+                return Err(libc::ENOTSUP);
+            }
+            if self.logical_tele3_target.as_ref().is_some_and(|old| old != &target) {
+                cam_log!("probe-tele3-logical: target changed during inventory refresh");
+                return Err(libc::ENODEV);
+            }
+            self.logical_tele3_target = Some(target);
+        }
         Ok(out)
     }
 
@@ -2856,6 +2907,20 @@ impl Backend for HalBackend {
         fps_hi: i32,
         sink: Arc<dyn FrameSink>,
     ) -> Result<(), i32> {
+        if self.logical_tele3_only
+            && (!self.probe_only
+                || !self.fixed_video
+                || (width, height, fps_lo, fps_hi) != (3840, 2160, 60, 60)
+                || self.still_wanted.is_some()
+                || self.raw_wanted
+                || !self
+                    .logical_tele3_target
+                    .as_ref()
+                    .is_some_and(|t| camera.id == t.parent && camera.parent.is_empty() && camera.logical))
+        {
+            cam_log!("probe-tele3-logical: attempted non-diagnostic route or capture");
+            return Err(libc::ENOTSUP);
+        }
         if let Some(wait) = self.backoff.check(std::time::Instant::now()) {
             cam_log!(
                 "hal: camera {}: start throttled for {} ms after consecutive HAL failures",
@@ -2889,8 +2954,12 @@ impl Backend for HalBackend {
                             && StreamBinding::new(&property(c"ro.product.model"), &camera.id, camera.role)
                                 .expected_member()
                                 .is_some();
-                        let route = probe::route(camera, binding, &this.probe_members)
-                            .ok_or_else(|| StartOpenErr::Open(OpenErr::step("unverified physical probe route")))?;
+                        let route = if let Some(target) = this.logical_tele3_target.as_ref() {
+                            probe::Route::Logical(target.member.clone())
+                        } else {
+                            probe::route(camera, binding, &this.probe_members)
+                                .ok_or_else(|| StartOpenErr::Open(OpenErr::step("unverified physical probe route")))?
+                        };
                         Some(Box::new(probe::Audit::new(route)))
                     } else {
                         None

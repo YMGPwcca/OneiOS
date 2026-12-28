@@ -23,9 +23,12 @@ const PREVIOUS_S26_ZOOM_PROFILES: [&str; 6] =
     [":s26-zoom-v3=", ":s26-zoom-v4=", ":s26-zoom-v5=", ":s26-zoom-v6=", ":s26-zoom-v7=", ":s26-zoom-v8="];
 const CAMERA_PROVIDER: &str = "System/Library/MediaCapture/ISP.mediacapture";
 const CAMERA_STANDBY_PROFILE_KEY: &[u8] = b"iDroidStandbyVideoModes";
-const CAMERA_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v3";
-const LEGACY_CAMERA_VIDEO_PROBE_STAMPS: [&str; 2] = [":camera-uhd-probe=v1", ":camera-uhd-probe=v2"];
+const CAMERA_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v4";
+const CAMERA_NATIVE_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v3";
+const LEGACY_CAMERA_VIDEO_PROBE_STAMPS: [&str; 3] =
+    [":camera-uhd-probe=v1", ":camera-uhd-probe=v2", CAMERA_NATIVE_VIDEO_PROBE_STAMP];
 const CAMERA_HAL_VIDEO_PROBE_MARKER: &[u8] = b"oneios-camera-hal-video-probe-v2";
+const CAMERA_TELE3_LOGICAL_PROBE_MARKER: &[u8] = b"oneios-camera-hal-tele3-logical-probe-v1";
 const CAMERA_UHD60_ROLES: [&str; 5] = ["wide", "ultrawide", "tele3", "tele5", "front"];
 // Old v7 suffix only: never written by this runtime.
 const CAMERA_FHD25_ALIAS_STAMP: &str = ":camera-fhd25-alias=v1";
@@ -440,8 +443,8 @@ impl Payload {
             // Migrate old roots once and refresh when the effective setting changes.
             stamp.push_str(if native_cellular { ":s25-cell-on" } else { ":s25-cell-off" });
         }
-        if s26 && super::super::session_flag(config, "ikernel-camera-video-probe", false)? {
-            stamp.push_str(CAMERA_VIDEO_PROBE_STAMP);
+        if let Some(probe_stamp) = camera_probe_policy(model, config, &runtime.join("bin/camctl"))?.stamp() {
+            stamp.push_str(probe_stamp);
         }
         for (src, _, _) in &files {
             let size = regular(src).context("incomplete iKernel guest kit. Update the runtime")?;
@@ -1033,6 +1036,45 @@ fn binary_has_marker(mut binary: impl Read, marker: &[u8]) -> std::io::Result<bo
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CameraProbePolicy {
+    Disabled,
+    EnumerationOnly,
+    Native,
+    NativeAndTele3Logical,
+}
+
+impl CameraProbePolicy {
+    fn stamp(self) -> Option<&'static str> {
+        match self {
+            Self::Disabled => None,
+            Self::EnumerationOnly | Self::Native => Some(CAMERA_NATIVE_VIDEO_PROBE_STAMP),
+            Self::NativeAndTele3Logical => Some(CAMERA_VIDEO_PROBE_STAMP),
+        }
+    }
+}
+
+fn camera_probe_policy(model: &str, config: &str, camctl: &Path) -> Result<CameraProbePolicy> {
+    if !super::super::session_flag(config, "ikernel-camera-video-probe", false)? || !model.starts_with("SM-S948") {
+        return Ok(CameraProbePolicy::Disabled);
+    }
+    // Detect the two camctl extensions independently, without invoking a camera.
+    // Preserve the previous stamp for old binaries even with opt-in enabled.
+    // In preflight a missing, special or linked staged executable cannot
+    // advertise the capability; in particular never block reading a FIFO.
+    if regular(camctl).is_err() {
+        return Ok(CameraProbePolicy::EnumerationOnly);
+    }
+    let has = |marker| fs::File::open(camctl).and_then(|file| binary_has_marker(file, marker)).unwrap_or(false);
+    if !has(CAMERA_HAL_VIDEO_PROBE_MARKER) {
+        Ok(CameraProbePolicy::EnumerationOnly)
+    } else if has(CAMERA_TELE3_LOGICAL_PROBE_MARKER) {
+        Ok(CameraProbePolicy::NativeAndTele3Logical)
+    } else {
+        Ok(CameraProbePolicy::Native)
+    }
+}
+
 fn same_camera_release(actual: &str, expected: &str) -> bool {
     fn strip_profile_options(stamp: &str) -> &str {
         let stamp = stamp.strip_suffix(CAMERA_FHD25_ALIAS_STAMP).unwrap_or(stamp);
@@ -1066,40 +1108,47 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str, camera_st
             eprintln!("{line}");
         }
     }
-    if super::super::session_flag(config, "ikernel-camera-video-probe", false)? && model.starts_with("SM-S948") {
-        // A read-only inventory can still generate the normal profile on an old
-        // camctl. Do not use its previous NDK-only probe as direct HAL evidence.
-        let native_probe = fs::File::open(&camctl)
-            .and_then(|file| binary_has_marker(file, CAMERA_HAL_VIDEO_PROBE_MARKER))
-            .unwrap_or(false);
-        if native_probe {
+    let probe_policy = camera_probe_policy(model, config, &camctl)?;
+    match probe_policy {
+        CameraProbePolicy::Native | CameraProbePolicy::NativeAndTele3Logical => {
             // Validate the untouched enumeration before opening any role.
             oneios_fwprep::camera_inventory::parse_inventory(&records)
                 .map_err(|e| anyhow::anyhow!("invalid HAL camera inventory: {e}"))?;
-            // Serial, inactive guest only: at most five attempts, 17s each
-            // and a one-second kill grace. No probe is needed on ordinary boot.
-            records = measure_uhd60_roles(records, |role| {
-                let probe = run_uhd60_probe(stage, Path::new("/system/bin/toybox"), &camctl, control_caps_arg, role)?;
-                // Preserve the measured reason for a rejected mode without
-                // forwarding complete HAL metadata or changing the inventory.
-                for line in
-                    String::from_utf8_lossy(&probe.stderr).lines().chain(String::from_utf8_lossy(&probe.stdout).lines())
-                {
-                    if line.starts_with("probe-video:")
-                        || line.starts_with("oneios-camera: hal: UHD60 config policy")
-                        || line.starts_with("oneios-camera: hal: configured cam")
-                        || line.starts_with("oneios-camera: hal: probe refused")
-                        || line.starts_with("oneios-camera: hal: UHD60 CPU YUV configuration refused")
+            // Serial, inactive guest only: at most five native attempts and,
+            // for a new capable camctl, one diagnostic after unqualified Tele3.
+            // Each is bounded to 17s plus one second kill grace.
+            records = measure_uhd60_roles(
+                records,
+                |role| {
+                    let probe =
+                        run_uhd60_probe(stage, Path::new("/system/bin/toybox"), &camctl, control_caps_arg, role)?;
+                    // Preserve the measured reason for a rejected mode without
+                    // forwarding complete HAL metadata or changing the inventory.
+                    for line in String::from_utf8_lossy(&probe.stderr)
+                        .lines()
+                        .chain(String::from_utf8_lossy(&probe.stdout).lines())
                     {
-                        eprintln!("iKernel: UHD60 {role}: {line}");
+                        if line.starts_with("probe-video:")
+                            || line.starts_with("oneios-camera: hal: UHD60 config policy")
+                            || line.starts_with("oneios-camera: hal: configured cam")
+                            || line.starts_with("oneios-camera: hal: probe refused")
+                            || line.starts_with("oneios-camera: hal: UHD60 CPU YUV configuration refused")
+                        {
+                            eprintln!("iKernel: UHD60 {role}: {line}");
+                        }
                     }
-                }
-                ensure!(probe.status.success(), "HAL video probe unavailable (status {})", probe.status);
-                Ok(std::str::from_utf8(&probe.stdout)?.to_owned())
-            });
-        } else {
+                    ensure!(probe.status.success(), "HAL video probe unavailable (status {})", probe.status);
+                    Ok(std::str::from_utf8(&probe.stdout)?.to_owned())
+                },
+                probe_policy == CameraProbePolicy::NativeAndTele3Logical,
+                || run_tele3_logical_probe(stage, Path::new("/system/bin/toybox"), &camctl),
+            );
+        }
+        CameraProbePolicy::EnumerationOnly => {
+            // Do not use an old NDK-only probe as native HAL evidence.
             eprintln!("iKernel: camctl lacks verified HAL video probing, retaining enumerated video capability only");
         }
+        CameraProbePolicy::Disabled => {}
     }
     let driver = stage.join("runtime").join(pack::IKERNEL_GUEST).join(super::super::CAMERA_AUDIO_DRIVER);
     let microphone = std::env::var("ONEIOS_IKERNEL_MIC").as_deref() != Ok("0")
@@ -1114,13 +1163,28 @@ fn run_uhd60_probe(
     control_caps_arg: Option<&str>,
     role: &str,
 ) -> Result<std::process::Output> {
+    run_camera_probe(stage, toybox, camctl, control_caps_arg, role, "probe-video")
+}
+
+fn run_tele3_logical_probe(stage: &Path, toybox: &Path, camctl: &Path) -> Result<std::process::Output> {
+    run_camera_probe(stage, toybox, camctl, None, "tele3", "probe-tele3-logical")
+}
+
+fn run_camera_probe(
+    stage: &Path,
+    toybox: &Path,
+    camctl: &Path,
+    control_caps_arg: Option<&str>,
+    role: &str,
+    command: &str,
+) -> Result<std::process::Output> {
     // Recheck before every device open. Android's toybox provides timeout, not an sh applet.
     upgrade::stopped(stage).context("cannot confirm native iOS is stopped before probing camera")?;
     Command::new(toybox)
         .args(["timeout", "-k", "1", "17"])
         .arg(camctl)
         .args(control_caps_arg)
-        .args(["--backend", "hal", "--camera", role, "--size", "3840x2160", "--fps", "60", "probe-video"])
+        .args(["--backend", "hal", "--camera", role, "--size", "3840x2160", "--fps", "60", command])
         .output()
         .context("launching the timed camera HAL probe")
 }
@@ -1156,7 +1220,13 @@ fn stage_camera_profile(
 // Attempt each present physical role exactly once, never trade one role's
 // measurement for another's. A malformed/failed probe is local to that role;
 // independently enumerated 24/30/60 tuples survive unchanged.
-fn measure_uhd60_roles(mut records: String, mut probe: impl FnMut(&str) -> Result<String>) -> String {
+fn measure_uhd60_roles(
+    mut records: String,
+    mut probe: impl FnMut(&str) -> Result<String>,
+    tele3_logical: bool,
+    logical_probe: impl FnOnce() -> Result<std::process::Output>,
+) -> String {
+    let mut tele3_unqualified = false;
     for role in CAMERA_UHD60_ROLES {
         if !records
             .lines()
@@ -1169,7 +1239,38 @@ fn measure_uhd60_roles(mut records: String, mut probe: impl FnMut(&str) -> Resul
                 records = merged;
                 eprintln!("iKernel: verified native HAL UHD60 capture for {role} (not an encoder measurement)");
             }
-            Err(e) => eprintln!("iKernel: UHD60 probe did not qualify {role}, keeping enumerated modes ({e})"),
+            Err(e) => {
+                tele3_unqualified |= role == "tele3";
+                eprintln!("iKernel: UHD60 probe did not qualify {role}, keeping enumerated modes ({e})");
+            }
+        }
+    }
+    if tele3_logical && tele3_unqualified {
+        // Complete every native measurement first. This alternative path is a
+        // diagnostic only: no stdout from it ever enters inventory or profile
+        // generation, whether it passed, failed, or returned malformed output.
+        match logical_probe() {
+            Ok(output) => {
+                for line in String::from_utf8_lossy(&output.stderr)
+                    .lines()
+                    .chain(String::from_utf8_lossy(&output.stdout).lines())
+                {
+                    if line.starts_with("probe-tele3-logical:")
+                        || line.starts_with("oneios-camera-hal-tele3-logical-probe-v1 ")
+                        || line.starts_with("oneios-camera: hal: UHD60 config policy")
+                        || line.starts_with("oneios-camera: hal: configured cam")
+                        || line.starts_with("oneios-camera: hal: probe refused")
+                        || line.starts_with("oneios-camera: hal: UHD60 CPU YUV configuration refused")
+                    {
+                        eprintln!("iKernel: UHD60 Tele3 logical diagnostic: {line}");
+                    }
+                }
+                eprintln!(
+                    "iKernel: UHD60 Tele3 logical diagnostic completed (status {}); native modes unchanged",
+                    output.status
+                );
+            }
+            Err(e) => eprintln!("iKernel: UHD60 Tele3 logical diagnostic unavailable; native modes unchanged ({e})"),
         }
     }
     records
@@ -1527,6 +1628,40 @@ mod tests {
     }
 
     #[test]
+    fn camera_logical_probe_policy_requires_opt_in_s26u_and_both_camctl_markers() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let camctl = stage.join("camctl");
+        let enabled = "ikernel-camera-video-probe=1\n";
+        let disabled = "ikernel-camera-video-probe=0\n";
+        assert_eq!(camera_probe_policy("SM-S948B", enabled, &camctl).unwrap(), CameraProbePolicy::EnumerationOnly);
+        for marker in [CAMERA_HAL_VIDEO_PROBE_MARKER, CAMERA_TELE3_LOGICAL_PROBE_MARKER] {
+            fs::write(&camctl, marker).unwrap();
+            let policy = camera_probe_policy("SM-S948B", enabled, &camctl).unwrap();
+            if marker == CAMERA_HAL_VIDEO_PROBE_MARKER {
+                assert_eq!(policy, CameraProbePolicy::Native);
+                assert_eq!(policy.stamp(), Some(CAMERA_NATIVE_VIDEO_PROBE_STAMP));
+            } else {
+                assert_eq!(policy, CameraProbePolicy::EnumerationOnly);
+            }
+        }
+        fs::write(&camctl, [CAMERA_HAL_VIDEO_PROBE_MARKER, b"\0", CAMERA_TELE3_LOGICAL_PROBE_MARKER].concat()).unwrap();
+        let policy = camera_probe_policy("SM-S948B", enabled, &camctl).unwrap();
+        assert_eq!(policy, CameraProbePolicy::NativeAndTele3Logical);
+        assert_eq!(policy.stamp(), Some(CAMERA_VIDEO_PROBE_STAMP));
+        assert_eq!(camera_probe_policy("SM-S948B", disabled, &camctl).unwrap(), CameraProbePolicy::Disabled);
+        assert_eq!(camera_probe_policy("SM-S948B", "", &camctl).unwrap(), CameraProbePolicy::Disabled);
+        let linked_camctl = stage.join("linked-camctl");
+        std::os::unix::fs::symlink(&camctl, &linked_camctl).unwrap();
+        assert_eq!(
+            camera_probe_policy("SM-S948B", enabled, &linked_camctl).unwrap(),
+            CameraProbePolicy::EnumerationOnly
+        );
+        for model in ["SM-S942B", "SM-S947B", "SM-S928B", "treble-gsi"] {
+            assert_eq!(camera_probe_policy(model, enabled, &camctl).unwrap(), CameraProbePolicy::Disabled);
+        }
+    }
+
+    #[test]
     fn camera_probe_launcher_uses_timeout_directly_and_never_opens_an_unverified_stage() {
         let (stage, _guard) = super::super::tests::fixture();
         let toybox = stage.join("toybox");
@@ -1553,9 +1688,16 @@ exec "$@"
                 .collect::<Vec<_>>();
             assert_eq!(std::str::from_utf8(&output.stdout).unwrap().lines().collect::<Vec<_>>(), expected);
         }
+        let logical_output = run_tele3_logical_probe(&stage, &toybox, &camctl).unwrap();
+        assert!(logical_output.status.success());
+        assert_eq!(
+            std::str::from_utf8(&logical_output.stdout).unwrap().lines().collect::<Vec<_>>(),
+            ["--backend", "hal", "--camera", "tele3", "--size", "3840x2160", "--fps", "60", "probe-tele3-logical"]
+        );
         // Malformed PID-file state must fail closed, before trying to start toybox or the camera.
         fs::create_dir_all(stage.join("session/xnuhost.pid")).unwrap();
         assert!(run_uhd60_probe(&stage, &toybox, &camctl, None, "wide").unwrap_err().to_string().contains("stopped"));
+        assert!(run_tele3_logical_probe(&stage, &toybox, &camctl).unwrap_err().to_string().contains("stopped"));
     }
 
     const UHD_RECORD_FIELDS: &str = r#"videoModes=[{"width":3840,"height":2160,"minFrameDurationNs":33333333}] fpsRanges=[{"min":30,"max":30},{"min":60,"max":60}]"#;
@@ -1641,19 +1783,24 @@ exec "$@"
         );
         inventory.push_str(&format!("{ultra}\n{tele3}\n{tele5}\n"));
         let mut attempts = Vec::new();
-        let result = measure_uhd60_roles(inventory.clone(), |role| {
-            attempts.push(role.to_owned());
-            let line = inventory
-                .lines()
-                .find(|line| line.split_ascii_whitespace().any(|word| word.strip_prefix("role=") == Some(role)))
-                .unwrap();
-            match role {
-                "ultrawide" => Err(anyhow::anyhow!("busy HAL")),
-                "front" => Ok(uhd_probe_record(line).replace("\"missedFrames\":0", "\"missedFrames\":1")),
-                // Tele3 has no native UHD raster: even a purported measured tuple must be refused.
-                _ => Ok(uhd_probe_record(line)),
-            }
-        });
+        let result = measure_uhd60_roles(
+            inventory.clone(),
+            |role| {
+                attempts.push(role.to_owned());
+                let line = inventory
+                    .lines()
+                    .find(|line| line.split_ascii_whitespace().any(|word| word.strip_prefix("role=") == Some(role)))
+                    .unwrap();
+                match role {
+                    "ultrawide" => Err(anyhow::anyhow!("busy HAL")),
+                    "front" => Ok(uhd_probe_record(line).replace("\"missedFrames\":0", "\"missedFrames\":1")),
+                    // Tele3 has no native UHD raster: even a purported measured tuple must be refused.
+                    _ => Ok(uhd_probe_record(line)),
+                }
+            },
+            false,
+            || panic!("legacy camctl must not launch logical diagnostic"),
+        );
         assert_eq!(attempts, CAMERA_UHD60_ROLES);
         for (base, output) in inventory.lines().zip(result.lines()) {
             if base.contains("role=wide ") || base.contains("role=tele5 ") {
@@ -1672,13 +1819,81 @@ exec "$@"
         assert_eq!(five.measured_video_modes.len(), 1);
         let mut partial_roles = Vec::new();
         assert_eq!(
-            measure_uhd60_roles(uhd_probe_inventory(), |role| {
-                partial_roles.push(role.to_owned());
-                Err(anyhow::anyhow!("no measurement"))
-            }),
+            measure_uhd60_roles(
+                uhd_probe_inventory(),
+                |role| {
+                    partial_roles.push(role.to_owned());
+                    Err(anyhow::anyhow!("no measurement"))
+                },
+                true,
+                || panic!("missing Tele3 must not launch logical diagnostic")
+            ),
             uhd_probe_inventory()
         );
         assert_eq!(partial_roles, ["wide", "front"]);
+    }
+
+    #[test]
+    fn camera_logical_probe_never_publishes_and_runs_only_after_native_tele3_failure() {
+        use std::cell::RefCell;
+        use std::os::unix::process::ExitStatusExt;
+        let base = uhd_probe_inventory();
+        let tele3 = base.lines().next().unwrap().replace(
+            "role=wide id_hex=30 parent_hex=- facing=back logical=1",
+            "role=tele3 id_hex=36 parent_hex=30 facing=back logical=0",
+        );
+        let inventory = format!("{base}{tele3}\n");
+        let native_record = |role: &str| {
+            let line = inventory
+                .lines()
+                .find(|line| line.split_ascii_whitespace().any(|word| word.strip_prefix("role=") == Some(role)))
+                .unwrap();
+            Ok(uhd_probe_record(line))
+        };
+        let all_verified =
+            measure_uhd60_roles(inventory.clone(), native_record, true, || panic!("native Tele3 qualified"));
+        assert_eq!(all_verified.lines().filter(|line| line.contains("measuredVideoModes=")).count(), 3);
+
+        let without_tele3 = |role: &str| {
+            if role == "tele3" {
+                Err(anyhow::anyhow!("no exact bound stream"))
+            } else {
+                native_record(role)
+            }
+        };
+        let previous_result = measure_uhd60_roles(inventory.clone(), without_tele3, false, || panic!("old marker"));
+        for status in [0, 1, 124] {
+            let events = RefCell::new(Vec::new());
+            let measured = measure_uhd60_roles(
+                inventory.clone(),
+                |role| {
+                    events.borrow_mut().push(role.to_owned());
+                    without_tele3(role)
+                },
+                true,
+                || {
+                    events.borrow_mut().push("logical".to_owned());
+                    // Even a buggy diagnostic emitting a normally valid inventory record
+                    // cannot publish a Tele3 native mode; neither success nor failure changes it.
+                    Ok(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(status << 8),
+                        stdout: format!("probe-tele3-logical: diagnostic\n{}\n", uhd_probe_record(&tele3)).into_bytes(),
+                        stderr: Vec::new(),
+                    })
+                },
+            );
+            assert_eq!(*events.borrow(), ["wide", "tele3", "front", "logical"]);
+            assert_eq!(measured, previous_result);
+            assert!(oneios_fwprep::camera_inventory::parse_inventory(&measured).unwrap()["Back Telephoto Camera"]
+                .measured_video_modes
+                .is_empty());
+        }
+        assert_eq!(
+            measure_uhd60_roles(inventory.clone(), without_tele3, true, || Err(anyhow::anyhow!(
+                "stopped guard refused"
+            ))),
+            previous_result
+        );
     }
 
     fn check_restored_helper(name: &str, model: &str) {
@@ -1961,6 +2176,18 @@ exec "$@"
         assert_eq!(set_probe("1"), 0);
         assert_eq!(set_probe("2"), 1);
         let config = fs::read_to_string(&config_path).unwrap();
+        member(&stage, "runtime/bin/camctl", CAMERA_HAL_VIDEO_PROBE_MARKER);
+        let native_probe = Payload::for_root(&stage, &config, "SM-S948B", "24C69", &root).unwrap();
+        assert!(native_probe.stamp.ends_with(CAMERA_NATIVE_VIDEO_PROBE_STAMP));
+        member(&root, STAMP, native_probe.stamp.as_bytes());
+        assert!(native_probe.installed_guest(&root).unwrap() == InstalledGuest::Current);
+        // A tool-only refresh can retain the checksum manifest; the new staged
+        // diagnostic capability still invalidates an old v3 probe stamp once.
+        member(
+            &stage,
+            "runtime/bin/camctl",
+            &[CAMERA_HAL_VIDEO_PROBE_MARKER, b"\0", CAMERA_TELE3_LOGICAL_PROBE_MARKER].concat(),
+        );
         let probe = Payload::for_root(&stage, &config, "SM-S948B", "24C69", &root).unwrap();
         assert!(probe.stamp.ends_with(CAMERA_VIDEO_PROBE_STAMP));
         assert!(probe.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
@@ -1971,6 +2198,7 @@ exec "$@"
             assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
         }
         member(&root, STAMP, probe.stamp.as_bytes());
+        assert!(probe.installed_guest(&root).unwrap() == InstalledGuest::Current);
         assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
         member(&guest, CAMERA_PROVIDER, &[provider, b"corrupt"].concat());
         assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).is_err());

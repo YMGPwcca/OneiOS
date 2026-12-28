@@ -2,6 +2,33 @@
 //! Opt-in camctl evidence only. No changes to the normal capture or mode-selection path.
 use crate::meta::CamInfo;
 
+/// Fail closed instead of relying on a default request if the zoom/crop
+/// patch does not produce exactly the standard settings we need.
+pub(super) fn logical_zoom_settings(base: &[u8], zoom: f32, array: [i32; 4]) -> Option<Vec<u8>> {
+    use super::{patch_camera_metadata, MetaOverride, TAG_CONTROL_ZOOM_RATIO, TAG_SCALER_CROP_REGION};
+    if !zoom.is_finite() || zoom <= 1. || array[2] <= 0 || array[3] <= 0 {
+        return None;
+    }
+    let patched = patch_camera_metadata(
+        base,
+        &[MetaOverride::f32_val(TAG_CONTROL_ZOOM_RATIO, zoom), MetaOverride::i32s(TAG_SCALER_CROP_REGION, &array)],
+    )?;
+    logical_zoom_exact(&patched, zoom, array).then_some(patched)
+}
+
+pub(super) fn logical_zoom_exact(settings: &[u8], zoom: f32, array: [i32; 4]) -> bool {
+    use super::{TAG_CONTROL_ZOOM_RATIO, TAG_SCALER_CROP_REGION};
+    use crate::meta::{find, CAM_META_FLOAT, CAM_META_INT32};
+    let Ok(ratio) = find(settings, TAG_CONTROL_ZOOM_RATIO) else { return false };
+    let Ok(crop) = find(settings, TAG_SCALER_CROP_REGION) else { return false };
+    ratio.ty == CAM_META_FLOAT
+        && ratio.count == 1
+        && ratio.f32_at(0) == zoom
+        && crop.ty == CAM_META_INT32
+        && crop.count == 4
+        && (0..4).all(|i| crop.i32_at(i) == array[i])
+}
+
 /// Known physical members of this logical camera, from its own ID list, with independent
 /// characteristics when available. A camera ID is local to the device; never infer a lens from its number.
 pub(super) type Members = Vec<(String, String, Option<Optics>)>;
@@ -12,7 +39,7 @@ impl Optics {
         (!c.logical && c.focal_mm.is_finite() && c.equiv35.is_finite() && c.focal_mm > 0. && c.equiv35 > 0.)
             .then_some(Self(c.facing, c.focal_mm, c.equiv35))
     }
-    fn matches(self, wanted: &CamInfo) -> bool {
+    pub(super) fn matches(self, wanted: &CamInfo) -> bool {
         // Both native focal length AND field of view must agree with the wanted logical camera's
         // nominal optics. No guesses based on a zoom ratio or the order of HAL camera IDs.
         self.0 == wanted.facing && (self.1 - wanted.focal_mm).abs() <= 0.05 && (self.2 - wanted.equiv35).abs() <= 0.5
@@ -177,6 +204,42 @@ mod tests {
         assert_eq!(route(&bound, false, &members), None);
         assert_eq!(route(&bound, true, &members), Some(Route::Bound));
     }
+    #[test]
+    fn logical_zoom_patch_is_exact_and_has_no_digital_crop_fallback() {
+        use super::super::{TAG_CONTROL_ZOOM_RATIO, TAG_SCALER_CROP_REGION};
+        use crate::meta::find;
+        let base = Builder::new()
+            .f32s(TAG_CONTROL_ZOOM_RATIO, &[1.0])
+            .i32s(TAG_SCALER_CROP_REGION, &[0, 0, 2000, 1500])
+            .finish();
+        let full = [0, 0, 4000, 3000];
+        let patched = logical_zoom_settings(&base, 2.95, full).unwrap();
+        assert_eq!(find(&patched, TAG_CONTROL_ZOOM_RATIO).unwrap().f32_at(0), 2.95);
+        assert_eq!(find(&patched, TAG_SCALER_CROP_REGION).unwrap().i32_at(2), 4000);
+        assert!(logical_zoom_settings(&base, f32::NAN, full).is_none());
+        assert!(logical_zoom_settings(&base, 3.0, [0; 4]).is_none());
+        assert!(logical_zoom_settings(&[], 3.0, full).is_none());
+    }
+
+    #[test]
+    fn logical_tele3_requires_actual_tele_member_on_every_sample() {
+        let ts = times();
+        let mut audit = Audit::new(Route::Logical("tele3".into()));
+        for (i, &stamp) in ts.iter().enumerate() {
+            audit.shutter(i as u32, stamp);
+            // A physical child metadata result alone cannot prove what backs
+            // an unbound logical output stream.
+            audit.active(i as u32, Some("tele3"), &active(b"tele3\0"));
+        }
+        assert_eq!(audit.verdict(&ts), Verdict::AwaitingPhysical(ts.len()));
+        for i in 0..60 {
+            audit.active(i, None, &active(b"tele3\0"));
+        }
+        assert_eq!(audit.verdict(&ts), Verdict::Verified);
+        audit.active(45, None, &active(b"wide\0"));
+        assert!(matches!(audit.verdict(&ts), Verdict::Rejected(_)));
+    }
+
     #[test]
     fn all_samples_require_contiguous_hal_shutters_and_logical_identity_per_frame() {
         let ns = times();
