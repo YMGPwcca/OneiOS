@@ -88,6 +88,8 @@ pub struct Paths {
     pub mic_headroom_db: f32,
     /// Host-served camera stream socket (`<parent of ikernel-root>/camera.sock`, empty to disable in tests)
     pub camera_socket: String,
+    /// Only the S26 Ultra iOS Camera adapter uses the physical no-contact predicate.
+    pub camera_touch_idle: bool,
     /// Host-served H4 Bluetooth HCI socket (`<scratch>/bt.sock`, empty to disable in tests)
     pub bt_socket: String,
     /// Host-served brightness & ALS socket (`<scratch>/brightness.sock`, empty to disable in tests)
@@ -162,6 +164,7 @@ impl Default for Paths {
             mic_dir: String::new(),
             mic_headroom_db: mic_link::DEFAULT_HEADROOM_DB,
             camera_socket: String::new(),
+            camera_touch_idle: false,
             bt_socket: String::new(),
             brightness_socket: String::new(),
             gnss_socket: String::new(),
@@ -463,8 +466,15 @@ impl Bridge {
             }
         });
         let rim = super::touch::Rim::from_mm(self.paths.touch_rim_mm, self.paths.touch_panel_height_mm);
-        *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
-            Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_wake, rim);
+        *self.input.lock().unwrap_or_else(|e| e.into_inner()) = Reader::start(
+            self.panel.clone(),
+            on_power_key,
+            boost.clone(),
+            self.paths.touch_wake,
+            rim,
+            (self.paths.camera_touch_idle && !self.paths.root_parent.is_empty())
+                .then(|| std::path::Path::new(&self.paths.root_parent)),
+        );
         if self.paths.pen_enabled {
             let kg_pen = boost.clone();
             let on_pen_touch = Box::new(move || {

@@ -389,6 +389,7 @@ static void logMoviePALQuery(unsigned slot)
 }
 
 #include "pal_picker.inc"
+#include "camera_idle.inc"
 
 // Apple's named constants, never a private CAMCaptureDevice number. Do not
 // load a framework just to resolve them. Objects live for the image lifetime.
@@ -625,6 +626,7 @@ static void installCameraZoomFactory(void)
               uiProfile == ZoomUIProfiled ? @"explicit" :
               uiProfile == ZoomUILegacy ? @"legacy" : @"incomplete; leaving stock points");
     });
+    if (uiProfile == ZoomUIProfiled) oneiosInstallIdle();
     if (uiProfile == ZoomUIUnknown && !profileDisablesMoviePAL) return;
     if (atomic_flag_test_and_set_explicit(&installLock, memory_order_acquire)) return;
 

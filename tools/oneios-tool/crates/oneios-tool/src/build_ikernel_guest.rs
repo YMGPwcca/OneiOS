@@ -4463,6 +4463,8 @@ pub(crate) fn plan_units(
                         require_file(&dir.join("movie_uhd60.inc"))?,
                         require_file(&dir.join("movie_modes.inc"))?,
                         require_file(&dir.join("zoom_factory_install.inc"))?,
+                        require_file(&dir.join("camera_idle.inc"))?,
+                        require_file(&dir.join("camera_idle_policy.h"))?,
                     ],
                     entitlements: None,
                     plist_copy: None,
@@ -4479,6 +4481,8 @@ pub(crate) fn plan_units(
                         "-dynamiclib",
                         "-install_name",
                         "/usr/local/lib/liboneios-camera-zoom.dylib",
+                        "-framework",
+                        "UIKit",
                         "-framework",
                         "Foundation",
                         "-framework",
@@ -6023,6 +6027,8 @@ int main(void) {
             ("userland/camera-zoom/movie_uhd60.inc", ""),
             ("userland/camera-zoom/movie_modes.inc", ""),
             ("userland/camera-zoom/zoom_factory_install.inc", ""),
+            ("userland/camera-zoom/camera_idle.inc", ""),
+            ("userland/camera-zoom/camera_idle_policy.h", ""),
             ("runtime/ikernel/tests/netbench.c", ""),
             ("runtime/ikernel/tests/clockcheck.c", ""),
             ("runtime/ikernel/tests/aiocheck.c", ""),
@@ -6272,10 +6278,13 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
                 dir.join("userland/camera-zoom/movie_inventory.inc"),
                 dir.join("userland/camera-zoom/movie_uhd60.inc"),
                 dir.join("userland/camera-zoom/movie_modes.inc"),
-                dir.join("userland/camera-zoom/zoom_factory_install.inc")
+                dir.join("userland/camera-zoom/zoom_factory_install.inc"),
+                dir.join("userland/camera-zoom/camera_idle.inc"),
+                dir.join("userland/camera-zoom/camera_idle_policy.h")
             ]
         );
         assert!(camera_zoom.flags.windows(2).any(|f| f == ["-framework", "CoreFoundation"]));
+        assert!(camera_zoom.flags.windows(2).any(|f| f == ["-framework", "UIKit"]));
         assert!(camera_zoom.entitlements.is_none());
 
         assert_eq!(app.expected_arch, "arm64e");
@@ -6527,7 +6536,7 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
     fn camera_ui_movie_inventory_and_capability_hooks() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/camera-zoom");
         let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-        for name in ["movie_inventory", "movie_uhd60", "movie_modes"] {
+        for name in ["movie_inventory", "movie_uhd60", "movie_modes", "camera_idle"] {
             let exe = std::env::temp_dir().join(format!("oneios-camera-{name}-{}", std::process::id()));
             let output = Command::new(&cc)
                 .current_dir(&dir)

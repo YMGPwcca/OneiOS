@@ -852,6 +852,7 @@ pub fn main(config: &Config) -> i32 {
         mic_dir,
         mic_headroom_db,
         camera_socket: if is_macos { String::new() } else { s.camera_socket() },
+        camera_touch_idle: !is_macos && model.starts_with("SM-S948"),
         bt_socket: s.bt_socket(),
         brightness_socket: s.brightness_socket(),
         gnss_socket: if is_macos { String::new() } else { s.gnss_socket() },

@@ -43,6 +43,7 @@ pub mod strips;
 pub mod supervisor;
 pub mod thermal_link;
 pub mod touch;
+mod touch_idle;
 pub mod unixlink;
 mod usb_mux;
 mod vpn_routes;

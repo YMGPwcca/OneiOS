@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! No host fd is handed to the guest. Only the exact Camera executable can ask for the boolean,
+//! and the existing cameracaptured-only stream device is unchanged.
+#[path = "../../abi/camera_idle_endpoint.rs"]
+mod endpoint;
+
+use endpoint::Supervisor;
+use std::mem::{size_of, zeroed};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+static SESSION: OnceLock<(Supervisor, PathBuf)> = OnceLock::new();
+const PROBE_LIMIT: Duration = Duration::from_millis(12);
+
+/// The runtime directly launches iKernel. Capture the supervisor's boot identity *before* guest forks.
+pub fn init() {
+    let Some(owner) = Supervisor::identify(unsafe { libc::getppid() }) else { return };
+    let root = Path::new(std::ffi::OsStr::from_bytes(crate::path::root().to_bytes()));
+    if let Some(dir) = root.parent() {
+        let _ = SESSION.set((owner, owner.endpoint(dir)));
+    }
+}
+
+pub(super) fn read_for(exe: &[u8]) -> Option<bool> {
+    crate::proc::is_camera_app(exe).then(|| SESSION.get().is_some_and(|(owner, path)| query(owner.pid, path)))
+}
+
+fn query(owner: i32, path: &Path) -> bool {
+    let start = Instant::now();
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: fixed-size local sockaddr; owner-checked AF_UNIX in the host's private session directory.
+    let mut address: libc::sockaddr_un = unsafe { zeroed() };
+    if bytes.is_empty() || bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+        return false;
+    }
+    address.sun_family = libc::AF_UNIX as _;
+    for (c, b) in address.sun_path.iter_mut().zip(bytes) {
+        *c = *b as _;
+    }
+    let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return false;
+    }
+    // SAFETY: socket() returned an owned fd; never forward it to the application.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    if unsafe { libc::connect(fd.as_raw_fd(), (&raw const address).cast(), size_of::<libc::sockaddr_un>() as _) } != 0
+        || !endpoint::same_uid_peer(raw, Some(owner))
+    {
+        return false;
+    }
+    let mut fds = libc::pollfd { fd: raw, events: libc::POLLIN, revents: 0 };
+    let remaining = PROBE_LIMIT.saturating_sub(start.elapsed()).as_millis() as i32;
+    if remaining == 0 || unsafe { libc::poll(&mut fds, 1, remaining) } != 1 || fds.revents & libc::POLLIN == 0 {
+        return false;
+    }
+    let mut byte = 0u8;
+    // A new connection per probe; no earlier session/attempt's success can be reused after a stall.
+    unsafe {
+        libc::recv(raw, (&raw mut byte).cast(), 1, libc::MSG_DONTWAIT) == 1
+            && byte == 1
+            && start.elapsed() < PROBE_LIMIT
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn exact_camera_only_no_success_on_missing_input() {
+        for path in [b"/tmp/Camera".as_slice(), b"/Applications/Fake.app/Camera", b"/usr/libexec/cameracaptured"] {
+            assert_eq!(read_for(path), None);
+        }
+        assert_eq!(read_for(b"/System/Cryptexes/OS/Applications/Camera.app/Camera"), Some(false));
+        assert!(!query(1, Path::new("/no/such/touch-reader.sock")));
+    }
+
+    #[test]
+    fn physical_probe_accepts_only_one_from_this_supervisor() {
+        let owner = std::process::id() as i32;
+        let path = std::env::temp_dir().join(format!("oneios-probe-positive-{owner}.sock"));
+        let socket = UnixListener::bind(&path).unwrap();
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            start_tx.send(()).unwrap();
+            for value in [2u8, 0, 1] {
+                let (mut peer, _) = socket.accept().unwrap();
+                let _ = peer.write_all(&[value]);
+            }
+        });
+        start_rx.recv().unwrap();
+        assert!(!query(owner, &path));
+        assert!(!query(owner, &path));
+        assert!(query(owner, &path));
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn physical_probe_rejects_wrong_peer_and_a_stalled_response() {
+        let process = std::process::id() as i32;
+        let path = std::env::temp_dir().join(format!("oneios-guest-ci-{process}.sock"));
+        let socket = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let _ = socket.accept().unwrap(); // wrong peer: no read
+            let (mut late, _) = socket.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(35));
+            let _ = late.write_all(&[1]);
+        });
+        assert!(!query(process + 1, &path));
+        assert!(!query(process, &path));
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+}
