@@ -322,6 +322,19 @@ const UCLAMP_MAX_ONLY: u64 = 0x08 | 0x10 | 0x40;
 const UCLAMP_MIN_AND_MAX: u64 = 0x08 | 0x10 | 0x20 | 0x40;
 /// Mandatory Android takeover battery safeguard threshold: `55.0 °C` in tenths of a degree C.
 pub const BATTERY_SAFEGUARD_DECI_C: i32 = 550;
+/// Conservative emergency return for the measured S26 Ultra iKernel takeover, not a kernel trip point.
+const S26U_EMERGENCY_DECI_C: i32 = 450;
+
+fn s26u_emergency_for_facts(takeover: bool, facts: &onebridges::hw::HostFacts) -> bool {
+    takeover && facts.model == "SM-S948B" && facts.device == "m3q" && facts.soc_model == "SM8850"
+}
+
+fn s26u_emergency_applies(takeover: bool) -> bool {
+    // Live Android properties only; command-line profiles, fixture roots and saved property files cannot opt in.
+    cfg!(target_os = "android")
+        && takeover
+        && onebridges::hw::host_read("", "").is_ok_and(|facts| s26u_emergency_for_facts(takeover, &facts))
+}
 /// Latched 60% CPU utilization ceiling (`round(0.60 * 1024) = 614`) held across session threads until return.
 pub const BATTERY_SAFEGUARD_UCLAMP_MAX: u32 = 614;
 /// Minimum spacing between descendant refreshes while sustained thermal pressure stays at the same level.
@@ -667,8 +680,10 @@ fn read_treble_battery_temp_deci(root: &str) -> i32 {
 /// whenever battery temperature reaches `>= 55.0 °C` (`550` deci-°C), requests return to One UI
 /// (falling back to `SIGTERM` self in standalone GSI without a session file) and latches a 60%
 /// CPU ceiling (`uclamp.max = 614`, preserving any stricter existing cap) on all session threads
-/// until return, even when the case is cool or another cap is already active.
+/// until return, even when the case is cool or another cap is already active. The measured S26U also
+/// requests return at 45.0 °C case or battery, using the same latch and graceful-return mechanism.
 struct BatterySafeguard {
+    s26u_emergency: bool,
     ops: Box<dyn BgSchedOps>,
     latched: Arc<AtomicBool>,
     return_requested: AtomicBool,
@@ -678,14 +693,18 @@ struct BatterySafeguard {
 }
 
 impl BatterySafeguard {
-    fn new_live(latched: Arc<AtomicBool>, on_return: Option<ReturnCallback>) -> Option<Self> {
-        if std::env::var_os("ONEIOS_BATTERY_SAFEGUARD").is_some_and(|v| v == "0") {
+    fn new_live(latched: Arc<AtomicBool>, on_return: Option<ReturnCallback>, s26u_emergency: bool) -> Option<Self> {
+        if !s26u_emergency && std::env::var_os("ONEIOS_BATTERY_SAFEGUARD").is_some_and(|v| v == "0") {
             logi!("ikernel: thermal: battery safeguard: off (explicit ONEIOS_BATTERY_SAFEGUARD=0)");
             return None;
         }
         // SAFETY: getpid has no preconditions.
         let root = unsafe { libc::getpid() };
+        if s26u_emergency {
+            logi!("ikernel: thermal: S26U emergency safeguard armed: case or battery >= 45.0 C requests return");
+        }
         Some(Self {
+            s26u_emergency,
             ops: Box::new(KernelBgSched { root }),
             latched,
             return_requested: AtomicBool::new(false),
@@ -707,8 +726,17 @@ impl BatterySafeguard {
         on_return: Option<ReturnCallback>,
         fallback_temp: Box<dyn Fn() -> i32 + Send + Sync>,
         self_term: Box<dyn Fn() + Send + Sync>,
+        s26u_emergency: bool,
     ) -> Self {
-        Self { ops, latched, return_requested: AtomicBool::new(false), on_return, fallback_temp, self_term }
+        Self {
+            s26u_emergency,
+            ops,
+            latched,
+            return_requested: AtomicBool::new(false),
+            on_return,
+            fallback_temp,
+            self_term,
+        }
     }
 
     fn is_latched(&self) -> bool {
@@ -716,41 +744,92 @@ impl BatterySafeguard {
     }
 
     fn effective_battery_temp(&self, state: &ThermalState) -> i32 {
-        if state.raw.battery != UNKNOWN {
+        if state.raw.battery != UNKNOWN && (!self.s26u_emergency || (-400..=2000).contains(&state.raw.battery)) {
             state.raw.battery
         } else {
             (self.fallback_temp)()
         }
     }
 
-    /// Evaluates one thermal sample. Once triggered (`battery >= 55.0 °C`), the return request is sent
-    /// once and the 60% CPU ceiling stays latched for the remainder of the session even if battery
-    /// temperature fluctuates below 55.0 °C or case temperature is cool.
+    fn request_return(&self) {
+        if self.return_requested.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let callback_ok = match &self.on_return {
+            Some(cb) => match cb() {
+                Ok(()) => true,
+                Err(e) => {
+                    loge!("ikernel: thermal: battery safeguard return request failed ({e}); sending SIGTERM");
+                    false
+                }
+            },
+            None => false,
+        };
+        // The file-based callback does not acknowledge a live return watcher. Stop the hot workload via
+        // the existing supervisor signal path even if publishing the scoped S26U return request succeeded.
+        // Standalone GSI and failed callbacks keep the older SIGTERM fallback for every device.
+        if self.s26u_emergency || !callback_ok {
+            if self.s26u_emergency && callback_ok {
+                loge!("ikernel: thermal: S26U emergency return requested; also signalling supervisor to stop workload");
+            }
+            (self.self_term)();
+        }
+    }
+
+    /// No thermal bridge at startup is unsafe on the measured hot-running S26U takeover. The shell
+    /// guardian separately handles missing or stale individual readings during the session.
+    fn no_thermal_bridge(&self) {
+        if self.s26u_emergency && !self.latched.swap(true, Ordering::AcqRel) {
+            loge!("ikernel: thermal: S26U emergency safeguard: no readable thermal bridge; requesting return");
+            self.request_return();
+            self.enforce_latched();
+        }
+    }
+
+    /// Once a valid reading crosses the applicable threshold, return once and maintain the same
+    /// 60% CPU ceiling until shutdown, even after sensor cooldown.
     fn observe(&self, state: &ThermalState) -> bool {
-        let batt = self.effective_battery_temp(state);
         if !self.is_latched() {
-            if batt == UNKNOWN || batt < BATTERY_SAFEGUARD_DECI_C {
+            let batt = self.effective_battery_temp(state);
+            // Match the bridge's sensor validity range and its case selection. LRP is the Samsung enclosure
+            // sensor; skin is the bridge's validated fallback (including AP on Samsung with no LRP).
+            let valid = |v: i32| (-400..=2000).contains(&v);
+            let case = if valid(state.raw.lrp) { state.raw.lrp } else { state.raw.skin };
+            let s26u_hot_case = self.s26u_emergency && valid(case) && case >= S26U_EMERGENCY_DECI_C;
+            let s26u_hot_cell = self.s26u_emergency && valid(batt) && batt >= S26U_EMERGENCY_DECI_C;
+            let battery_hot =
+                batt != UNKNOWN && (!self.s26u_emergency || valid(batt)) && batt >= BATTERY_SAFEGUARD_DECI_C;
+            if !s26u_hot_case && !s26u_hot_cell && !battery_hot {
                 return false;
             }
-            self.latched.store(true, Ordering::Release);
-            loge!(
-                "ikernel: thermal: BATTERY SAFEGUARD: battery {} >= 55.0 C (case {}, SoC {}): requesting return to \
-                 One UI and latching 60% CPU ceiling (uclamp.max {})",
-                format_deci(batt),
-                format_deci(state.raw.skin),
-                format_deci(state.raw.soc),
-                BATTERY_SAFEGUARD_UCLAMP_MAX
-            );
-            if !self.return_requested.swap(true, Ordering::AcqRel) {
-                match &self.on_return {
-                    Some(cb) => {
-                        if let Err(e) = cb() {
-                            loge!("ikernel: thermal: battery safeguard return request failed ({e}); sending SIGTERM");
-                            (self.self_term)();
-                        }
-                    }
-                    None => (self.self_term)(),
+            if !self.latched.swap(true, Ordering::AcqRel) {
+                if s26u_hot_case || s26u_hot_cell {
+                    loge!(
+                        "ikernel: thermal: S26U EMERGENCY SAFEGUARD: {} crossed 45.0 C (case {}, battery {}, SoC {}): \
+                         requesting return to One UI and latching 60% CPU ceiling (uclamp.max {})",
+                        if s26u_hot_case && s26u_hot_cell {
+                            "case and battery"
+                        } else if s26u_hot_case {
+                            "case"
+                        } else {
+                            "battery"
+                        },
+                        format_deci(case),
+                        format_deci(batt),
+                        format_deci(state.raw.soc),
+                        BATTERY_SAFEGUARD_UCLAMP_MAX
+                    );
+                } else {
+                    loge!(
+                        "ikernel: thermal: BATTERY SAFEGUARD: battery {} >= 55.0 C (case {}, SoC {}): requesting return to \
+                         One UI and latching 60% CPU ceiling (uclamp.max {})",
+                        format_deci(batt),
+                        format_deci(state.raw.skin),
+                        format_deci(state.raw.soc),
+                        BATTERY_SAFEGUARD_UCLAMP_MAX
+                    );
                 }
+                self.request_return();
             }
         }
         self.enforce_latched();
@@ -1351,14 +1430,19 @@ impl ThermalAlsLink {
         // ikernel mode gives iOS every CPU and never caps GPU/CPU clocks (options.rs).
         // Kernel junction trips and LMh remain completely untouched.
         topts.cap_off = true;
+        let s26u_emergency = s26u_emergency_applies(cfg.takeover);
         if cfg.fast_soc() {
             topts.poll_ms = S25_SOC_SAMPLE_MS;
+        }
+        if s26u_emergency {
+            // Other pressure/backoff settings cannot slow the scoped safety readings below 1 Hz.
+            topts.poll_ms = if topts.poll_ms == 0 { S25_SOC_SAMPLE_MS } else { topts.poll_ms.min(S25_SOC_SAMPLE_MS) };
         }
         if cfg.cap_dwell_ms != 0 {
             topts.cap_dwell_ms = cfg.cap_dwell_ms;
         }
         let thermal = Thermal::open(&topts);
-        Self::start_with_thermal_and_cb(environment, thermal, bright, owns_bright, cfg, on_als)
+        Self::start_with_thermal_and_cb(environment, thermal, bright, owns_bright, cfg, on_als, s26u_emergency)
     }
 
     /// Testable constructor taking an already-opened [`Thermal`] and [`Bright`].
@@ -1369,7 +1453,8 @@ impl ThermalAlsLink {
         owns_bright: bool,
         cfg: ThermalConfig,
     ) -> Self {
-        Self::start_with_thermal_and_cb(environment, thermal, bright, owns_bright, cfg, None)
+        let s26u_emergency = s26u_emergency_applies(cfg.takeover);
+        Self::start_with_thermal_and_cb(environment, thermal, bright, owns_bright, cfg, None, s26u_emergency)
     }
 
     fn start_with_thermal_and_cb(
@@ -1379,13 +1464,14 @@ impl ThermalAlsLink {
         owns_bright: bool,
         cfg: ThermalConfig,
         on_als: Option<AlsCallback>,
+        s26u_emergency: bool,
     ) -> Self {
         let level = Arc::new(AtomicU32::new(NOMINAL));
         let last_millilux = Arc::new(AtomicU32::new(0));
         let mut bg_backoff = None;
         let battery_latched = Arc::new(AtomicBool::new(false));
-        let safeguard = if cfg.takeover && cfg.battery_safeguard && thermal.is_some() {
-            BatterySafeguard::new_live(battery_latched.clone(), cfg.on_return.clone()).map(Arc::new)
+        let safeguard = if s26u_emergency || (cfg.takeover && cfg.battery_safeguard && thermal.is_some()) {
+            BatterySafeguard::new_live(battery_latched.clone(), cfg.on_return.clone(), s26u_emergency).map(Arc::new)
         } else {
             None
         };
@@ -1480,6 +1566,9 @@ impl ThermalAlsLink {
             })));
         } else {
             logi!("ikernel: thermal: off (no readable thermal sensors)");
+            if let Some(sg) = &safeguard {
+                sg.no_thermal_bridge();
+            }
         }
 
         if let Some(br) = &bright {
@@ -2488,6 +2577,7 @@ mod tests {
             Some(ret_cb),
             Box::new(|| UNKNOWN),
             term_cb,
+            false,
         );
 
         let state_with = |skin: i32, soc: i32, battery: i32| ThermalState {
@@ -2553,9 +2643,173 @@ mod tests {
                     gsi_terms.fetch_add(1, Ordering::Relaxed);
                 })
             },
+            false,
         );
         assert!(gsi_sg.observe(&state_with(310, 450, UNKNOWN)));
         assert!(gsi_sg.is_latched());
         assert_eq!(gsi_terms.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn s26u_emergency_requires_exact_live_phone_and_takeover() {
+        use onebridges::hw::HostFacts;
+        let facts = HostFacts {
+            model: "SM-S948B".into(),
+            device: "m3q".into(),
+            soc_model: "SM8850".into(),
+            ..HostFacts::default()
+        };
+        assert!(s26u_emergency_for_facts(true, &facts));
+        assert!(!s26u_emergency_for_facts(false, &facts));
+        for invalid in [
+            HostFacts { model: "SM-S948U1".into(), ..facts.clone() },
+            HostFacts { model: "SM-S942B".into(), device: "m1q".into(), ..facts.clone() },
+            HostFacts { device: "m1q".into(), ..facts.clone() },
+            HostFacts { soc_model: "SM8750".into(), ..facts.clone() },
+            HostFacts::default(),
+        ] {
+            assert!(!s26u_emergency_for_facts(true, &invalid));
+        }
+    }
+
+    fn emergency_state(lrp: i32, skin: i32, battery: i32) -> ThermalState {
+        ThermalState { raw: Raw { lrp, skin, battery, ..Raw::default() }, ..ThermalState::default() }
+    }
+
+    #[test]
+    fn s26u_case_or_battery_emergency_latches_once_and_never_lifts_stricter_cap() {
+        use std::sync::atomic::AtomicUsize;
+        // Independently exercise LRP crossing, bridge skin fallback crossing, battery sensor crossing,
+        // and missing battery telemetry with a valid power_supply fallback. A valid LRP takes precedence.
+        for (hot, fallback) in [
+            (emergency_state(450, 400, 300), UNKNOWN),
+            (emergency_state(UNKNOWN, 450, 300), UNKNOWN),
+            (emergency_state(400, 400, 450), UNKNOWN),
+            (emergency_state(400, 400, UNKNOWN), 450),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let terms = Arc::new(AtomicUsize::new(0));
+            let ops = FakeBgOps::new(
+                vec![
+                    BgThreadSched {
+                        tid: 20,
+                        policy: 0,
+                        nice: 0,
+                        util_min: 0,
+                        util_max: 1024,
+                        proc_comm: "Camera".into(),
+                        thread_comm: String::new(),
+                    },
+                    BgThreadSched {
+                        tid: 21,
+                        policy: 0,
+                        nice: 0,
+                        util_min: 0,
+                        util_max: 320,
+                        proc_comm: "backgroundd".into(),
+                        thread_comm: String::new(),
+                    },
+                ],
+                false,
+            );
+            let sg = BatterySafeguard::with_ops(
+                Box::new(SharedBgOps(ops.clone())),
+                Arc::new(AtomicBool::new(false)),
+                Some({
+                    let calls = calls.clone();
+                    Arc::new(move || {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    })
+                }),
+                Box::new(move || fallback),
+                Box::new({
+                    let terms = terms.clone();
+                    let calls = calls.clone();
+                    move || {
+                        assert_eq!(calls.load(Ordering::Relaxed), 1, "return must be published before SIGTERM");
+                        terms.fetch_add(1, Ordering::Relaxed);
+                    }
+                }),
+                true,
+            );
+            assert!(!sg.observe(&emergency_state(449, 510, 449)), "valid LRP takes precedence over fallback skin");
+            assert!(!sg.is_latched());
+            assert!(sg.observe(&hot));
+            assert!(sg.is_latched());
+            assert_eq!(ops.util_max_of(20), BATTERY_SAFEGUARD_UCLAMP_MAX);
+            assert_eq!(ops.util_max_of(21), 320);
+            assert!(sg.observe(&emergency_state(300, 300, 300)), "cooldown cannot undo emergency latch");
+            assert!(sg.observe(&emergency_state(900, 900, 900)), "later samples are still latched");
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(terms.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn s26u_emergency_falls_back_to_sigterm_if_return_fails_and_leaves_other_device_unchanged() {
+        use std::sync::atomic::AtomicUsize;
+        for s26u in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let terms = Arc::new(AtomicUsize::new(0));
+            let sg = BatterySafeguard::with_ops(
+                Box::new(SharedBgOps(FakeBgOps::new(Vec::new(), false))),
+                Arc::new(AtomicBool::new(false)),
+                Some({
+                    let calls = calls.clone();
+                    Arc::new(move || {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Err(std::io::Error::other("test return callback failure"))
+                    })
+                }),
+                Box::new(|| UNKNOWN),
+                Box::new({
+                    let terms = terms.clone();
+                    move || {
+                        terms.fetch_add(1, Ordering::Relaxed);
+                    }
+                }),
+                s26u,
+            );
+            assert!(!sg.observe(&emergency_state(-2730, UNKNOWN, UNKNOWN)));
+            if s26u {
+                assert!(
+                    !sg.observe(&emergency_state(3000, UNKNOWN, 3000)),
+                    "invalid readings are not valid temperatures"
+                );
+            }
+            assert_eq!(sg.observe(&emergency_state(450, 450, 450)), s26u);
+            assert_eq!(calls.load(Ordering::Relaxed), s26u as usize);
+            assert_eq!(terms.load(Ordering::Relaxed), s26u as usize);
+            assert_eq!(sg.observe(&emergency_state(520, 520, 549)), s26u);
+            assert!(sg.observe(&emergency_state(300, 300, 550)), "general 55 C safeguard remains active");
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(terms.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn s26u_missing_entire_thermal_bridge_requests_return_once() {
+        use std::sync::atomic::AtomicUsize;
+        for s26u in [false, true] {
+            let terms = Arc::new(AtomicUsize::new(0));
+            let sg = BatterySafeguard::with_ops(
+                Box::new(SharedBgOps(FakeBgOps::new(Vec::new(), false))),
+                Arc::new(AtomicBool::new(false)),
+                None,
+                Box::new(|| UNKNOWN),
+                Box::new({
+                    let terms = terms.clone();
+                    move || {
+                        terms.fetch_add(1, Ordering::Relaxed);
+                    }
+                }),
+                s26u,
+            );
+            sg.no_thermal_bridge();
+            sg.no_thermal_bridge();
+            assert_eq!(sg.is_latched(), s26u);
+            assert_eq!(terms.load(Ordering::Relaxed), s26u as usize);
+        }
     }
 }

@@ -691,7 +691,7 @@ case "$(cat "$CTL/state" 2>/dev/null)" in
         fi ;;
     '')
         case "$WHO" in
-            watcher|keys-direct)
+            watcher|keys-direct|thermal-guard-direct)
                 [ "$(getprop init.svc.zygote)" = running ] || pidof system_server >/dev/null 2>&1 ||
                     failsafe "the session's state cannot be read ($CTL/state) and One UI's framework is not running" ;;
         esac
@@ -717,7 +717,10 @@ if ! mkdir "$CTL/returning.lock" 2>/dev/null; then
     say "the return that held the lock is gone (pid '${holder}'): taking over"
 fi
 echo $$ > "$CTL/returning.lock/pid"
-echo returning > "$CTL/state"
+# In the protected S26U session, returning.lock already announces the return request. Serialize the
+# state write with the switch's final running-state publication under stop.lock, so a concurrent
+# manual return cannot have its state overwritten by the switch. Other phones retain the old ordering.
+[ -e "$CTL/base/s26-thermal-guard" ] || echo returning > "$CTL/state"
 # The switch's stop lock (oneios_switch.sh, step 3): taken and kept. A switch in
 # the middle of its stop finishes it first (15 s at most, then the lock counts as
 # that switch's leftover), so the "stopped" mark below is final, and a switch
@@ -725,10 +728,17 @@ echo returning > "$CTL/state"
 n=0
 until mkdir "$CTL/stop.lock" 2>/dev/null; do
     [ -e "$CTL/stop.lock/return" ] && break           # an earlier return's: the switch can stop nothing any more
-    [ $n -lt 75 ] || { say "the switch's stop lock is still held after 15 s: taken over"; break; }
+    if [ $n -ge 75 ]; then
+        # A blocked protected switch could still finish an in-flight sysfs/service write after an in-place
+        # restoration. Use the existing reboot failsafe instead of claiming that restoration is safe.
+        [ ! -e "$CTL/base/s26-thermal-guard" ] || failsafe "S26U protected switch did not release stop.lock within 15 s"
+        say "the switch's stop lock is still held after 15 s: taken over"
+        break
+    fi
     sleep 0.2; n=$((n + 1))
 done
 echo $$ > "$CTL/stop.lock/return"
+[ ! -e "$CTL/base/s26-thermal-guard" ] || echo returning > "$CTL/state"
 echo oneios_return 2>/dev/null > "$T/sys/power/wake_lock"
 GTOK="$$.$(date +%s)"
 echo "$GTOK" > "$CTL/return.guard"

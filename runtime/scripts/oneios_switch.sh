@@ -754,6 +754,7 @@ clocks_tops() {
                     [ "$new" -ge "$s26_global_want" ] || s26_global_want=$new ;;
             esac
         fi
+        guard_switch_check "clock write"
         if echo "$new" 2>/dev/null > "$T$node"; then
             echo "clocks: $node $old -> $new (reads $(cat "$T$node" 2>/dev/null))"
             if [ "$s26_soc" = 1 ]; then
@@ -769,7 +770,10 @@ clocks_tops() {
     if [ "$s26_soc" = 1 ] && [ "$s26_cml_seen" = 1 ]; then
         s26_cml_node=/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit
         s26_cml_pick=$(cpufreq_limit_pick "$s26_global_want")
+        guard_switch_check "vendor clock write"
         if [ "$s26_p0_ok" = 1 ] && [ "$s26_p6_ok" = 1 ]; then
+            if [ -e "$CTL/base/s26-thermal-guard" ] && [ "$s26_cml_old" -gt 0 ] &&
+               { [ "$s26_cml_new" = -1 ] || [ "$s26_cml_old" -lt "$s26_cml_new" ]; }; then s26_cml_new=$s26_cml_old; fi
             if echo "$s26_cml_new" 2>/dev/null > "$T$s26_cml_node"; then
                 echo "clocks: $s26_cml_node $s26_cml_old -> $s26_cml_new (reads $(cat "$T$s26_cml_node" 2>/dev/null))"
             else
@@ -777,6 +781,7 @@ clocks_tops() {
             fi
             # If releasing cpufreq_max_limit left either policy above its boot ceiling, apply the stricter global ceiling.
             if ! soc_verify_boot_clocks; then
+                guard_switch_check "fallback vendor clock write"
                 if echo "$s26_cml_pick" 2>/dev/null > "$T$s26_cml_node"; then
                     echo "$s26_cml_pick" > "$CTL/base/s26-cpufreq-limit"
                     echo "clocks: $s26_cml_node $s26_cml_new -> $s26_cml_pick (reads $(cat "$T$s26_cml_node" 2>/dev/null); S26 global ceiling fallback)"
@@ -1228,6 +1233,7 @@ mem_avail() { awk '$1 == "MemAvailable:" { print int($2 / 1024); exit }' "$P/mem
 # reboot brings every one back; the return starts each one and fails safe (the restart) if one does not come back.
 # TSTOPS and TSTOPS_FROM are the preflight's (takeover_stops_pick): nothing here refuses, One UI is already stopped.
 takeover_stops() {
+    guard_switch_check "takeover service planning"
     rm -f "$CTL/base/stopped"
     stops=$TSTOPS
     if [ "$SMODE" = takeover ] && [ "$DISPLAY_BACK" = drm ]; then
@@ -1250,8 +1256,14 @@ takeover_stops() {
             found) ;;
             *) kept="$kept $s(no .rc names it)"; continue ;;
         esac
-        echo "$s" >> "$CTL/base/stopped" || { kept="$kept $s(control/base/stopped not written)"; continue; }
+        guard_switch_begin "stop Android service $s"
+        if ! echo "$s" >> "$CTL/base/stopped"; then
+            guard_switch_end "record Android service $s"
+            kept="$kept $s(control/base/stopped not written)"; continue
+        fi
+        guard_switch_check "stop Android service $s"
         setprop ctl.stop "$s"
+        guard_switch_end "stop Android service $s"
         done_="$done_ $s"
     done
     n=0
@@ -1303,10 +1315,12 @@ takeover_memory() {
         1)
             a0=$(mem_mib MemAvailable) f0=$(mem_mib MemFree) z0=$(zram_ram) h0=$(heap_pools)
             sync
+            guard_switch_check "reclaim cache"
             how=dropped
             echo 3 2>/dev/null > "$P/sys/vm/drop_caches" || how="not dropped (drop_caches not written)"
             nz=0
             for z in "$T"/sys/block/zram*/compact; do
+                guard_switch_check "compact zram"
                 [ -f "$z" ] && echo 1 2>/dev/null > "$z" && nz=$((nz + 1))
             done
             echo "Android takeover: caches $how, zram compacted on $nz device(s) (takeover-reclaim=1; nothing to put back); host MemAvailable $a0 -> $(mem_mib MemAvailable) MiB, MemFree $f0 -> $(mem_mib MemFree) MiB, zram's RAM $z0 -> $(zram_ram) MiB, dma-buf heap pools $h0 -> $(heap_pools) MiB" ;;
@@ -1330,14 +1344,16 @@ takeover_memory() {
     [ "$v" -le 200 ] || { echo "Android takeover: takeover-swappiness=$v is not keep or 0-200: vm.swappiness left as it is"; return 0; }
     old=$(cat "$P/sys/vm/swappiness" 2>/dev/null)
     case "$old" in ''|*[!0-9]*) echo "Android takeover: vm.swappiness not read: left as it is"; return 0 ;; esac
+    guard_switch_begin "write swappiness"
     if ! { printf '%s\n' "$old" 2>/dev/null > "$CTL/base/swappiness.tmp" && mv -f "$CTL/base/swappiness.tmp" "$CTL/base/swappiness"; }; then
         echo "Android takeover: vm.swappiness $old could not be saved: left as it is"
-    elif echo "$v" 2>/dev/null > "$P/sys/vm/swappiness"; then
+    elif { guard_switch_check "write swappiness"; echo "$v" 2>/dev/null > "$P/sys/vm/swappiness"; }; then
         echo "Android takeover: vm.swappiness $old -> $(cat "$P/sys/vm/swappiness" 2>/dev/null) for the session ($sw_from; control/base/swappiness: the return writes $old back)"
     else
         rm -f "$CTL/base/swappiness"
         echo "Android takeover: vm.swappiness $old could not be written: left as it is"
     fi
+    guard_switch_end "write swappiness"
 }
 # Places the calling shell (which execs xnuhost) into /sys/fs/cgroup/oneios_session with zero-swap enforcement
 # (memory.swap.max=0 when exposed by the memory controller), uncapped memory.max, all online CPUs in cpuset (v2 and
@@ -1587,14 +1603,201 @@ takeover_checks() {
     [ $n -gt 0 ] || refuse "session-mode=takeover (from $SMODE_FROM): no CPU policy for its CPU cap (/sys/devices/system/cpu/cpufreq/policy*)"
     [ -r "$T/sys/class/power_supply/battery/temp" ] ||
         refuse "session-mode=takeover (from $SMODE_FROM): the battery-cell temperature, the CPU cap's battery-safety input, is not readable"
+    s26_guard_preflight
     [ "$AUTOMATIC" != 1 ] || echo "Automatic profile: iKernel with hardware Metal required"
     metal_preflight_check
-    echo "Session mode: Android takeover (session-mode=takeover, from $SMODE_FROM; ${info#host-info: }): iOS gets the touchscreen alone; Android's services stopped for the session: ${TSTOPS:-none} (from $TSTOPS_FROM); battery CPU cap at 50/52/55 C with case policy logged by the watcher (only battery level 3 asks for return); the way back as in every session"
+    echo "Session mode: Android takeover (session-mode=takeover, from $SMODE_FROM; ${info#host-info: }): iOS gets the touchscreen alone; Android's services stopped for the session: ${TSTOPS:-none} (from $TSTOPS_FROM); battery CPU cap at 50/52/55 C with case policy logged by the watcher (plus the S26U development guard when armed); the way back as in every session"
+}
+
+# This development-branch emergency return policy is intentionally separate from thermal pressure
+# sent to the guest, and from the reversible S26 junction/CPU caps. It is not a vendor safety specification.
+# The return watcher independently reads case and cell before clocks/guest start and during the entire session.
+S26_GUARD_LIMIT=450
+S26_GUARD_MISSING=3
+S26_GUARD_HEARTBEAT_MAX=10
+s26_guard_case_pick() {
+    if [ -r "$T/sys/class/power_supply/battery/lrp" ]; then printf 'lrp\n'
+    else printf 'board\n'; fi
+}
+s26_guard_temp() { # strict positive, plausible tenths of C; reject sentinel/overflow values
+    read -r _sg_temp < "$1" 2>/dev/null || return 1
+    case "$_sg_temp" in ''|*[!0-9]*|0*) return 1 ;; esac
+    [ "${#_sg_temp}" -le 4 ] && [ "$_sg_temp" -gt 0 ] && [ "$_sg_temp" -le 1000 ] || return 1
+    printf '%s\n' "$_sg_temp"
+}
+s26_guard_read() {
+    case "$S26_GUARD_CASE_KIND" in
+        lrp) _sg_case_file="$T/sys/class/power_supply/battery/lrp" ;;
+        board) _sg_case_file="$T/sys/class/sec/sec-ap-thermistor/temperature" ;;
+        *) return 1 ;;
+    esac
+    S26_GUARD_CASE=$(s26_guard_temp "$_sg_case_file") || S26_GUARD_CASE=""
+    S26_GUARD_CELL=$(s26_guard_temp "$T/sys/class/power_supply/battery/temp") || S26_GUARD_CELL=""
+    # A valid hot channel wins even if the other channel is malformed.
+    if { [ -n "$S26_GUARD_CASE" ] && [ "$S26_GUARD_CASE" -ge "$S26_GUARD_LIMIT" ]; } ||
+       { [ -n "$S26_GUARD_CELL" ] && [ "$S26_GUARD_CELL" -ge "$S26_GUARD_LIMIT" ]; }; then
+        S26_GUARD_REASON="S26U thermal guard: emergency return (case ${S26_GUARD_CASE:-unknown} cell ${S26_GUARD_CELL:-unknown}; tenths C, limit $S26_GUARD_LIMIT)"
+        return 2
+    fi
+    [ -n "$S26_GUARD_CASE" ] && [ -n "$S26_GUARD_CELL" ]
+}
+s26_guard_preflight() {
+    S26_GUARD_CASE_KIND=""
+    [ "$ENGINE:$SMODE" = ikernel:takeover ] || return 0
+    _sg_model=$(getprop ro.product.model 2>/dev/null)
+    if [ "$_sg_model" != SM-S948B ]; then
+        case "$_sg_model:${HOST_INFO:-}" in
+            :*'matched by ro.product.model=SM-S948B'*) refuse "S26U thermal guard: phone model unavailable for safety profile" ;;
+        esac
+        return 0
+    fi
+    [ "$(getprop ro.product.device 2>/dev/null):$(getprop ro.soc.model 2>/dev/null)" = m3q:SM8850 ] ||
+        refuse "S26U thermal guard: inconsistent or missing physical identity (expected m3q/SM8850)"
+    S26_GUARD_CASE_KIND=$(s26_guard_case_pick)
+    s26_guard_read
+    case "$?" in
+        0) echo "S26U thermal guard: armed policy (case $S26_GUARD_CASE_KIND; emergency case/cell 45 C)" ;;
+        2) refuse "$S26_GUARD_REASON; wait for the phone to cool" ;;
+        *) refuse "S26U thermal guard: case or cell temperature invalid before takeover" ;;
+    esac
+}
+s26_guard_uptime() {
+    read -r _sg_uptime _sg_rest < "$P/uptime" 2>/dev/null || return 1
+    _sg_uptime=${_sg_uptime%%.*}
+    case "$_sg_uptime" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#_sg_uptime}" -le 10 ] || return 1
+    printf '%s\n' "$_sg_uptime"
+}
+s26_guard_proc_start() { # positive PID plus proc start time; match both, not a reusable PID alone
+    case "$1" in ''|*[!0-9]*|0*) return 1 ;; esac
+    read -r _sg_stat < "$P/$1/stat" 2>/dev/null || return 1
+    _sg_stat=${_sg_stat##*) }
+    set -- $_sg_stat
+    [ "$#" -ge 20 ] || return 1
+    case "$1" in Z|X|x|T|t) return 1 ;; esac
+    case "${20}" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "${20}"
+}
+s26_guard_load() {
+    S26_GUARD_CASE_KIND="" S26_GUARD_TOKEN="" S26_GUARD_BAD=0
+    [ -e "$CTL/base/s26-thermal-guard" ] || return 1
+    read -r S26_GUARD_CASE_KIND S26_GUARD_TOKEN < "$CTL/base/s26-thermal-guard" 2>/dev/null || return 1
+    case "$S26_GUARD_CASE_KIND" in lrp|board) ;; *) return 1 ;; esac
+    [ -n "$S26_GUARD_TOKEN" ]
+}
+s26_guard_heartbeat() {
+    _sg_now=$(s26_guard_uptime) && _sg_start=$(s26_guard_proc_start "$$") || return 1
+    # An atomic rename makes the reader see an entire sample, never a partially written heartbeat.
+    printf '%s %s %s %s\n' "$S26_GUARD_TOKEN" "$$" "$_sg_start" "$_sg_now" > "$CTL/$1.heartbeat.tmp.$$" &&
+        mv -f "$CTL/$1.heartbeat.tmp.$$" "$CTL/$1.heartbeat"
+}
+s26_guard_monitor() { # true iff the current monitor has a live identity and recent heartbeat
+    _sg_now=$(s26_guard_uptime) || return 1
+    read -r _sg_token _sg_pid _sg_start _sg_hb _sg_extra < "$CTL/${1:-cpu-cap}.heartbeat" 2>/dev/null || return 1
+    [ "$_sg_token" = "$S26_GUARD_TOKEN" ] && [ -z "$_sg_extra" ] || return 1
+    case "$_sg_hb" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#_sg_hb}" -le 10 ] && [ "$_sg_hb" -le "$_sg_now" ] &&
+        [ $((_sg_now - _sg_hb)) -le "$S26_GUARD_HEARTBEAT_MAX" ] || return 1
+    read -r _sg_registered < "$CTL/${1:-cpu-cap}.pid" 2>/dev/null || return 1
+    [ "$_sg_registered" = "$_sg_pid" ] && [ "$(s26_guard_proc_start "$_sg_pid")" = "$_sg_start" ] &&
+        kill -0 "$_sg_pid" 2>/dev/null
+}
+s26_guard_poll() { # watcher polls before and after xnuhost is started; nonzero means return now
+    S26_GUARD_REASON=""
+    s26_guard_heartbeat watcher || { S26_GUARD_REASON="S26U thermal guard: cannot publish return watcher heartbeat"; return 1; }
+    s26_guard_read
+    case "$?" in
+        0) S26_GUARD_BAD=0 ;;
+        2) return 1 ;;
+        *) S26_GUARD_BAD=$((S26_GUARD_BAD + 1));
+           if [ "$S26_GUARD_BAD" -ge "$S26_GUARD_MISSING" ]; then
+               S26_GUARD_REASON="S26U thermal guard: required case/cell sensor unavailable"
+               return 1
+           fi ;;
+    esac
+    # The monitor is not started until the framework stops. Its deadline is set immediately before spawn;
+    # the watcher may never accept a running guest without a current validated heartbeat.
+    if [ ! -e "$CTL/cpu-cap.armed" ]; then
+        [ "$1" = starting ] && return 0
+    elif s26_guard_monitor; then
+        # Once seen, a killed monitor or stale/PID-reused marker fails without another startup grace.
+        S26_GUARD_SEEN=1
+        return 0
+    elif [ "$1" = starting ] && [ "${S26_GUARD_SEEN:-0}" = 0 ]; then
+        read -r _sg_armed < "$CTL/cpu-cap.armed" 2>/dev/null || _sg_armed=""
+        _sg_now=$(s26_guard_uptime) || _sg_now=""
+        case "$_sg_armed:$_sg_now" in *[!0-9:]*|:*|*:) ;; *)
+            if [ "$_sg_now" -ge "$_sg_armed" ] && [ $((_sg_now - _sg_armed)) -lt "$S26_GUARD_HEARTBEAT_MAX" ]; then return 0; fi ;;
+        esac
+    fi
+    S26_GUARD_REASON="S26U thermal guard: CPU cap monitor missing, stale or identity changed"
+    return 1
+}
+return_asked() { # true when a return was asked or has begun
+    [ -e "$SESSION/return.request" ] && return 0
+    [ ! -e "$CTL/base/s26-thermal-guard" ] || [ ! -d "$CTL/returning.lock" ] || return 0
+    [ "$(cat "$CTL/state" 2>/dev/null)" = starting ] || return 0
+    return 1
+}
+end_for_return() { # <step>: the switch ends; the return (already under way, or the watcher's) restores
+    echo "A return to One UI was asked before $1 ($(head -c 200 "$SESSION/return.request" 2>/dev/null)): the switch ends here; the return restores One UI"
+    exit 4
+}
+guard_switch_unlock() {
+    [ "${GUARD_SWITCH_LOCKED:-0}" = 1 ] || return 0
+    [ -e "$CTL/stop.lock/return" ] || rmdir "$CTL/stop.lock" 2>/dev/null || :
+    GUARD_SWITCH_LOCKED=0
+}
+guard_switch_check() {
+    [ -e "$CTL/base/s26-thermal-guard" ] || return 0
+    if ! s26_guard_load || ! s26_guard_monitor watcher; then
+        guard_switch_unlock
+        s26_guard_direct "S26U thermal guard: return watcher unavailable during takeover"
+        end_for_return "S26U protected takeover: $1"
+    fi
+    if return_asked || [ -e "$CTL/stop.lock/return" ] || [ -d "$CTL/returning.lock" ]; then
+        guard_switch_unlock
+        end_for_return "S26U protected takeover: $1"
+    fi
+}
+guard_switch_begin() {
+    [ -e "$CTL/base/s26-thermal-guard" ] || return 0
+    guard_switch_check "$1"
+    if ! mkdir "$CTL/stop.lock" 2>/dev/null; then
+        s26_guard_request "S26U thermal guard: takeover lock already held"
+        end_for_return "S26U protected takeover: $1"
+    fi
+    GUARD_SWITCH_LOCKED=1
+    guard_switch_check "$1"
+}
+guard_switch_end() {
+    guard_switch_unlock
+    guard_switch_check "$1"
+}
+s26_guard_direct() {
+    s26_guard_request "$1"
+    read -r _sg_state < "$CTL/state" 2>/dev/null || _sg_state=""
+    case "$_sg_state" in returning|returned) return 0 ;; esac
+    # A new detached session survives the return's cleanup of this CPU-cap worker. The existing
+    # return lock arbitrates if another caller is racing it. Never start a phone command from a fixture.
+    if [ -n "$BB" ]; then
+        "$BB" setsid "$SH" "$SELF" --s26-guard-return "$S26_GUARD_TOKEN" </dev/null >>"$STAGE/return.log" 2>&1 &
+    else
+        "$SH" "$SELF" --s26-guard-return "$S26_GUARD_TOKEN" </dev/null >>"$STAGE/return.log" 2>&1 &
+    fi
+}
+s26_guard_request() {
+    # The switch can be in-flight: latch a request before invoking the return path, so no new
+    # takeover work starts while the return acquires stop.lock. Keep an earlier return reason.
+    if [ ! -e "$SESSION/return.request" ]; then
+        (set -C; printf '%s\n' "$1" > "$SESSION/return.request") 2>/dev/null || :
+    fi
 }
 
 # The Android takeover's CPU cap (--cpu-cap) uses two independent readings in tenths of a degree C. The case sensor
 # (Samsung's lrp; the board thermistor where there is none) applies the reversible cap already used by the app's
-# takeover path: 45/47/50 C, with 2 C hysteresis, at 80/65/50 % of each policy's top. The cell
+# takeover path: 45/47/50 C (42/44/46 C on SM-S948B iKernel junction policy with lrp), with 2 C hysteresis,
+# at 80/65/50 % of each policy's top. The cell
 # (power_supply/battery/temp) caps at 80 % at 50 C and 60 % at 52 C. At 55 C it requests return to One UI
 # and holds the cap until the session ends. Case levels and battery levels 1-2 recover one step after three
 # readings 2 C below the holding threshold. S26 junction caps recover independently after 24 quarter-second ticks.
@@ -1616,9 +1819,9 @@ cap_battery_level() { # <cell> <margin>, tenths of a degree: LV
 }
 cap_case_level() { # <case> <margin>, tenths of a degree: LV; matches app/switcher/assets/oneos_switch.sh
     cl_b=$(($1 + $2))
-    if [ "$CASE_POLICY" != s25-lrp ] && [ "$cl_b" -ge 500 ]; then LV=3
-    elif [ $cl_b -ge 470 ]; then LV=2
-    elif [ $cl_b -ge 450 ]; then LV=1
+    if [ "$CASE_POLICY" != s25-lrp ] && [ "$cl_b" -ge "$CASE_L3" ]; then LV=3
+    elif [ "$cl_b" -ge "$CASE_L2" ]; then LV=2
+    elif [ "$cl_b" -ge "$CASE_L1" ]; then LV=1
     else LV=0; fi
 }
 cap_pct() { # choose the stricter percentage, battery wins ties
@@ -1711,6 +1914,16 @@ gpu_freq_pick() { # <node> <want>: the highest available clock <= want, else the
     } } END { if (pick) print pick; else if (lo) print lo }' "$f" 2>/dev/null
 }
 
+soc_gpu_verify() {
+    for _sg_gpu_node in /sys/kernel/gpu/gpu_max_clock /sys/class/kgsl/kgsl-3d0/max_gpuclk; do
+        _sg_gpu_top=$(awk -v n="$_sg_gpu_node" '$1 == n { print $3; exit }' "$CTL/base/clocks")
+        case "$_sg_gpu_top" in ''|*[!0-9]*) return 1 ;; esac
+        _sg_gpu_want=$(gpu_freq_pick "$_sg_gpu_node" "$((_sg_gpu_top / 100 * SOC_PCT))")
+        read -r _sg_gpu_got < "$T$_sg_gpu_node" 2>/dev/null || return 1
+        case "$_sg_gpu_want:$_sg_gpu_got" in *[!0-9:]*|:*|*:) return 1 ;; esac
+        [ "$_sg_gpu_got" -gt 0 ] && [ "$_sg_gpu_got" -le "$_sg_gpu_want" ] || return 1
+    done
+}
 soc_gpu_write() { # cap the S26 GPU clock nodes to SOC_PCT% of their saved top
     # Both vendor and KGSL limits must be saved for return. Never write an unsaved node.
     out="" gpu_ok=1
@@ -1864,6 +2077,32 @@ case "$MODE" in
         clocks_top_pick
         echo "S26_SOC_POLICY=${S26_SOC_POLICY:-0}"
         exit 0 ;;
+    --s26-guard-return)
+        # A detached fallback for the guarded CPU worker if the main return watcher is gone.
+        s26_guard_load && [ "$S26_GUARD_TOKEN" = "$2" ] || exit 1
+        [ -n "$T" ] || out_of_the_way
+        end_display
+        "$SH" "$STAGE/oneios_return.sh" thermal-guard-direct
+        rc=$?
+        [ "$rc" != 0 ] || exit 0
+        [ -z "$T" ] || exit 1 # fixtures may exercise this failure without a reboot command
+        hard_reboot oneios-thermal-guard-failsafe "oneios_return.sh ended with $rc after loss of thermal return watcher"
+        ;;
+    --s26-guard-stop-lock)
+        # Exercise the real switch-side short lock and request check against fake control state.
+        [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        guard_switch_begin "mock locked write"
+        sleep 0.2 # fixture can race a return request/ownership before a write
+        guard_switch_check "mock locked write"
+        echo test-write > "$CTL/guard-test-write"
+        guard_switch_end "mock locked write"
+        exit 0 ;;
+    --s26-guard-preflight)
+        # The tests' way in: same identity and sensor preflight before any takeover changes.
+        [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        ENGINE=${ONEIOS_TEST_ENGINE:-ikernel} SMODE=${ONEIOS_TEST_MODE:-takeover}
+        s26_guard_preflight
+        exit 0 ;;
     --s26-verify-clocks)
         # The tests' way in (test-cpu-cap.sh, against a fake sysfs): the S26 boot ceiling readback alone.
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
@@ -1902,13 +2141,26 @@ case "$MODE" in
         # control/cpu-cap.off, and when the return kills it; the return writes One UI's values back after it is
         # gone. Its lines go to control/cpu-cap.log; its level, for the return, to control/cpu-cap.level.
         [ "$(cat "$CTL/base/mode" 2>/dev/null)" = takeover ] || { echo "$(date '+%F %T') cpu-cap: not an Android takeover session: nothing to do"; exit 0; }
+        if [ -e "$CTL/base/s26-thermal-guard" ]; then
+            [ ! -e "$SESSION/return.request" ] || exit 0
+            case "$(cat "$CTL/state" 2>/dev/null)" in starting|running) ;; *) exit 0 ;; esac
+        fi
         echo $$ > "$CTL/cpu-cap.pid"
         rm -f "$CTL/cpu-cap.ended"
         trap 'echo "$(date +%s)" 2>/dev/null > "$CTL/cpu-cap.ended"' EXIT
         csay() { echo "$(date '+%F %T') cpu-cap: $*"; }
         CASE_F="$T/sys/class/power_supply/battery/lrp" CASE_N=lrp
         [ -r "$CASE_F" ] || CASE_F="$T/sys/class/sec/sec-ap-thermistor/temperature" CASE_N=sec-ap-thermistor
-        CASE_POLICY=standard
+        CASE_POLICY=standard CASE_L1=450 CASE_L2=470 CASE_L3=500
+        GUARD_ON=0 GUARD_CAP_BAD=0 GUARD_SOC_BAD=0 GUARD_GPU_BAD=0
+        if [ -e "$CTL/base/s26-thermal-guard" ]; then
+            s26_guard_load || exit 1
+            GUARD_ON=1
+            case "$S26_GUARD_CASE_KIND" in
+                lrp) CASE_F="$T/sys/class/power_supply/battery/lrp" CASE_N=lrp ;;
+                board) CASE_F="$T/sys/class/sec/sec-ap-thermistor/temperature" CASE_N=sec-ap-thermistor ;;
+            esac
+        fi
         if [ "$(getprop ro.product.model)" = SM-S931B ]; then
             CASE_POLICY=off
             case "$(takeover_conf s25-case-cpu-cap):$(getprop ro.product.device):$(getprop ro.soc.model):$CASE_N" in
@@ -1994,6 +2246,14 @@ case "$MODE" in
                 if [ "$cml_want" != -1 ]; then
                     cml_want=$(cpufreq_limit_pick "$cml_want")
                 fi
+                if [ "$GUARD_ON" = 1 ]; then
+                    read -r _sg_cml_cur < "$T$CPUFREQ_MAX_LIMIT_NODE" 2>/dev/null || _sg_cml_cur=""
+                    case "$_sg_cml_cur" in ''|*[!0-9]*) ;; *)
+                        if [ "$_sg_cml_cur" -gt 0 ] && { [ "$cml_want" = -1 ] || [ "$_sg_cml_cur" -lt "$cml_want" ]; }; then
+                            cml_want=$_sg_cml_cur
+                        fi ;;
+                    esac
+                fi
                 read -r st < "$CTL/state" 2>/dev/null || st=""
                 case "$st" in starting|running) ;; *) return 1 ;; esac
                 [ ! -e "$CTL/cpu-cap.off" ] || return 1
@@ -2008,11 +2268,64 @@ case "$MODE" in
             csay "level $LEVEL ($PCT % of each policy's top; stricter cap from $CAP_SOURCE, battery level $BATTERY_LEVEL, case level $CASE_LEVEL): case $(tdeg "$CASE") ($CASE_N), cell $(tdeg "$CELL"):$out"
             return 0
         }
+        # The old writer logs success/failure but does not guarantee that every policy obeys its ceiling.
+        # Check each policy periodically even when the level stays unchanged. Kernel-selected lower ceilings
+        # are fine; unknown, out-of-range or unverifiable values are not. No writes during verification.
+        guard_verify_cpu() {
+            cap_pct
+            _sg_i=0
+            for _sg_node in $NODES; do
+                _sg_i=$((_sg_i + 1))
+                set -- $TOPS; eval "_sg_top=\${$_sg_i}"
+                set -- $LOS; eval "_sg_low=\${$_sg_i}"
+                case "$_sg_top:$_sg_low" in *[!0-9:]*|:*|*:) return 1 ;; esac
+                _sg_want=$((_sg_top / 100 * PCT))
+                [ "$PCT" != 100 ] || _sg_want=$_sg_top
+                [ "$_sg_want" -ge "$_sg_low" ] || _sg_want=$_sg_low
+                read -r _sg_got < "$T$_sg_node" 2>/dev/null || return 1
+                case "$_sg_got" in ''|*[!0-9]*) return 1 ;; esac
+                [ "$_sg_got" -gt 0 ] && [ "$_sg_got" -le "$_sg_want" ] || return 1
+            done
+        }
+        guard_cpu_tick() {
+            [ "$GUARD_ON" = 1 ] || return 0
+            if ! s26_guard_monitor watcher; then
+                s26_guard_direct "S26U thermal guard: return watcher missing, stale or identity changed"
+                return 1
+            fi
+            if [ "$SOC_ON" = 1 ]; then
+                # Re-read both stable-band GPU ceilings on the ordinary two-second loop; do not spawn
+                # OPP-table utilities eight times a second or raise a lower kernel ceiling.
+                if soc_gpu_verify; then GUARD_GPU_BAD=0
+                else
+                    GPU_APPLIED=unknown # existing junction tick will retry the current target
+                    GUARD_GPU_BAD=$((GUARD_GPU_BAD + 1))
+                    if [ "$GUARD_GPU_BAD" -ge 3 ]; then
+                        s26_guard_request "S26U thermal guard: GPU ceiling verification failed"
+                        return 1
+                    fi
+                    return 0
+                fi
+            fi
+            if guard_verify_cpu; then
+                GUARD_CAP_BAD=0
+                s26_guard_heartbeat cpu-cap || return 1
+            else
+                GUARD_CAP_BAD=$((GUARD_CAP_BAD + 1))
+                if [ "$GUARD_CAP_BAD" -ge 3 ]; then
+                    s26_guard_request "S26U thermal guard: CPU ceiling verification failed"
+                    csay "S26U thermal guard: CPU ceiling verification failed"
+                    return 1
+                fi
+            fi
+            return 0
+        }
         GPU_APPLIED=unknown GPU_FAILURES=0
         SOC_ON=0 SOC_PCT=100 SOC_LEVEL=0 SOC_ASKED=0 SOC_LOW=0
         if [ -s "$CTL/base/s26-soc-policy" ]; then
             SOC_ON=1
             SOC_ZONES=$(soc_zones)
+            if [ "$CASE_N" = lrp ]; then CASE_POLICY=s26-lrp CASE_L1=420 CASE_L2=440 CASE_L3=460; fi
         fi
         soc_tick() {
             [ "$SOC_ON" = 1 ] || return 0
@@ -2024,6 +2337,15 @@ case "$MODE" in
             old_soc_pct=$SOC_PCT
             soc_read
             soc_step
+            if [ "$GUARD_ON" = 1 ]; then
+                if [ "$SOC_COUNT" -lt 27 ]; then
+                    GUARD_SOC_BAD=$((GUARD_SOC_BAD + 1))
+                    if [ "$GUARD_SOC_BAD" -ge 8 ]; then
+                        s26_guard_request "S26U thermal guard: required junction sensor unavailable"
+                        return 1
+                    fi
+                else GUARD_SOC_BAD=0; fi
+            fi
 
             if [ "$SOC_PCT" != "$old_soc_pct" ]; then
                 csay "S26_SOC: $SOC_MAX mC ($SOC_HOT), cap=$SOC_PCT%"
@@ -2048,7 +2370,7 @@ case "$MODE" in
                 SOC_ASKED=1
                 csay "S26_SOC: $SOC_REASON $SOC_MAX mC ($SOC_HOT), cap=$SOC_PCT%"
             fi
-            if [ ! -e "$CTL/cpu-cap.soc-ready" ]; then
+            if [ ! -e "$CTL/cpu-cap.soc-ready" ] && { [ "$GUARD_ON" = 0 ] || [ "$SOC_COUNT" -ge 27 ]; }; then
                 echo 1 > "$CTL/cpu-cap.soc-ready"
                 csay "S26_SOC_READY: $SOC_COUNT sensors, $SOC_MAX mC"
             fi
@@ -2109,7 +2431,7 @@ case "$MODE" in
             return 0
         }
         echo 0 > "$CTL/cpu-cap.level"
-        csay "watching every $CAP_EVERY s: case $CASE_F (policy=$CASE_POLICY), cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), tops$TOPS; independent case and battery caps; only battery level 3 asks for return"
+        csay "watching every $CAP_EVERY s: case $CASE_F (policy=$CASE_POLICY), cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), tops$TOPS; independent case and battery caps; S26U development guard=$GUARD_ON"
         if [ "$BOOT_PACE_ON" = 1 ]; then
             csay "boot pace: capping CPU policies to $BOOT_PCT % of top for first $BOOT_PACE_SECS s (GPU uncapped; lifts to 100 % after boot)"
             cap_write || exit 0
@@ -2118,14 +2440,23 @@ case "$MODE" in
             read -r st < "$CTL/state" 2>/dev/null || st=""
             case "$st" in starting|running) ;; *) csay "the session is over (state '$st'): the cap ends at level $LEVEL"; exit 0 ;; esac
             [ ! -e "$CTL/cpu-cap.off" ] || { csay "control/cpu-cap.off: the cap ends at level $LEVEL"; exit 0; }
+            if [ "$GUARD_ON" = 1 ] && ! s26_guard_monitor watcher; then
+                s26_guard_direct "S26U thermal guard: return watcher missing, stale or identity changed"
+                exit 1
+            fi
             c="" b=""
             OLD_BATTERY_LEVEL=$BATTERY_LEVEL OLD_CASE_LEVEL=$CASE_LEVEL OLD_BOOT_PACE=$BOOT_PACE_ON
             if [ "$BOOT_PACE_ON" = 1 ] && [ "$t" -ge "$BOOT_PACE_SECS" ]; then
                 BOOT_PACE_ON=0 BOOT_PCT=100
                 csay "boot pace: lifted after $t s (restoring CPU policies to 100 % of top)"
             fi
-            if [ "$CASE_POLICY" != off ]; then { read -r c < "$CASE_F"; } 2>/dev/null || c=""; fi
-            { read -r b < "$CELL_F"; } 2>/dev/null || b=""
+            if [ "$GUARD_ON" = 1 ]; then
+                c=$(s26_guard_temp "$CASE_F") || c=""
+                b=$(s26_guard_temp "$CELL_F") || b=""
+            else
+                if [ "$CASE_POLICY" != off ]; then { read -r c < "$CASE_F"; } 2>/dev/null || c=""; fi
+                { read -r b < "$CELL_F"; } 2>/dev/null || b=""
+            fi
             case "${c#-}" in ''|*[!0-9]*) c="" ;; esac
             if [ -n "$c" ]; then
                 CASE=$c
@@ -2154,7 +2485,10 @@ case "$MODE" in
             # One line a minute while capped, so the log shows the readings the level rests on.
             t=$((t + CAP_EVERY))
             cap_pct
-            cap_release_cpufreq_limit || exit 0
+            if [ "$GUARD_ON" = 1 ] && [ "$SOC_ON" != 1 ]; then guard_cpu_tick || exit 1; fi
+            # Never release a vendor CPU cap in the protected development sessions. It may represent a
+            # thermal/HAL request; preserving a stricter ceiling is safer than trying to infer its ownership.
+            if [ "$GUARD_ON" = 0 ]; then cap_release_cpufreq_limit || exit 0; fi
             [ "$PCT" = 100 ] || [ $((t % 60)) -ne 0 ] || csay "level $LEVEL: case $(tdeg "$CASE"), cell $(tdeg "$CELL")"
             if [ "$SOC_ON" = 1 ]; then
                 j=0
@@ -2163,6 +2497,8 @@ case "$MODE" in
                     sleep 0.25
                     j=$((j + 1))
                 done
+                # A ready heartbeat covers the junction-driven CPU cap too, not just its pre-tick value.
+                guard_cpu_tick || exit 1
             else
                 sleep $CAP_EVERY
             fi
@@ -2385,6 +2721,9 @@ case "$MODE" in
         at() { AT=$*; echo "oneios inner: $(date +%T) $*"; }
         trap 'echo "oneios inner: $(date +%T) ended with status $? in step: $AT"' EXIT
         die_inner() { echo "oneios inner: $*"; exit 70; }
+        if [ -e "$CTL/base/s26-thermal-guard" ]; then
+            [ ! -e "$SESSION/return.request" ] && [ "$(cat "$CTL/state" 2>/dev/null)" = starting ] || exit 0
+        fi
         echo $$ 2>/dev/null > "$CTL/inner.pid"
         at "pid $$, mount namespace $(readlink /proc/$$/ns/mnt 2>/dev/null)"
         R_XNUHOST=$(conf "$STAGE/runtime.conf" xnuhost)
@@ -2931,8 +3270,15 @@ case "$MODE" in
             [ $rc = 0 ] && exit 0
             hard_reboot oneios-watcher-failsafe "oneios_return.sh ended with $rc in state '$(cat "$CTL/state" 2>/dev/null)'"
         }
+        S26_WATCH_GUARD=0 S26_GUARD_SEEN=0
+        guard_go() { s26_guard_request "$1"; go "$1"; }
+        if [ -e "$CTL/base/s26-thermal-guard" ]; then
+            s26_guard_load || guard_go "S26U thermal guard: invalid session marker"
+            S26_WATCH_GUARD=1
+        fi
         t=0
         while [ "$(cat "$CTL/state" 2>/dev/null)" = starting ]; do
+            if [ "$S26_WATCH_GUARD" = 1 ]; then s26_guard_poll starting || guard_go "$S26_GUARD_REASON"; fi
             [ -e "$SESSION/return.request" ] && SCREEN="A return to One UI was asked for" && go "return asked before xnuhost started ($(head -c 200 "$SESSION/return.request" 2>/dev/null))"
             [ $t -lt 60 ] || { SCREEN="iOS did not start within 60 s"; go "the switch did not start xnuhost within 60 s"; }
             sleep 1; t=$((t + 1))
@@ -2956,6 +3302,7 @@ case "$MODE" in
                 returning|returned) echo "$(date '+%F %T') watcher: a return is under way or done; nothing to do"; exit 0 ;;
             esac
             [ -e "$SESSION/return.request" ] && SCREEN="A return to One UI was asked for" && go "return asked ($(head -c 200 "$SESSION/return.request" 2>/dev/null))"
+            if [ "$S26_WATCH_GUARD" = 1 ]; then s26_guard_poll running || guard_go "$S26_GUARD_REASON"; fi
             if ! { [ -n "$pid" ] && [ "$(readlink "$P/$pid/ns/mnt" 2>/dev/null)" = "$ns" ]; }; then
                 # How it ended (the inner shell's record) and what the host saw of it, before anything else.
                 how=$(end_of "$pid")
@@ -3143,6 +3490,9 @@ session_mode_pick
 [ "$SMODE" = hosted ] || takeover_checks
 # The CPU clock ceiling (clocks-top=, "ONE UI'S CLOCK CAPS" above): the staged xnuhost's answer, in both modes.
 [ "$ENGINE" = gunyah ] || clocks_top_pick
+if [ -n "${S26_GUARD_CASE_KIND:-}" ] && [ "${S26_SOC_POLICY:-0}" != 1 ]; then
+    refuse "S26U thermal guard: required iKernel One UI junction clock policy unavailable"
+fi
 native_root_check
 
 echo "Preflight passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image iOS $I_VERSION $I_BUILD format $I_FORMAT, busybox $BB, SELinux $(getenforce 2>/dev/null))"
@@ -3227,6 +3577,12 @@ if [ "$ENGINE" = ikernel ]; then
         echo 1 > "$B/require-metal" || refuse "could not record the automatic profile's Metal requirement"
     fi
 fi
+if [ -n "${S26_GUARD_CASE_KIND:-}" ]; then
+    guard_token="$$.$(s26_guard_proc_start "$$")"
+    case "$guard_token" in *.) refuse "S26U thermal guard: cannot identify current switch" ;; esac
+    printf '%s %s\n' "$S26_GUARD_CASE_KIND" "$guard_token" > "$B/s26-thermal-guard" ||
+        refuse "S26U thermal guard: could not record guard identity"
+fi
 echo "Baseline: boot $(cat "$B/boot_id"), SELinux $(cat "$B/selinux"), $(tr '\n' ' ' < "$B/pids")wifi $(cat "$B/wifi_on")"
 
 echo "=== [2/5] $(date +%T) Arming the way back ==="
@@ -3235,6 +3591,13 @@ echo "=== [2/5] $(date +%T) Arming the way back ==="
 # the poll are started here, in init's mount namespace, before xnuhost's
 # namespace and cgroup exist: they are never part of either.
 # Each of them writes its own pid (watcher.pid, keys/pids) once it runs.
+# A hot guarded watcher may request return immediately. Keep all arming publication ahead of its cleanup;
+# this short lock ends before waiting for startup, and before any Android services are stopped.
+if [ -e "$B/s26-thermal-guard" ]; then
+    mkdir "$CTL/stop.lock" 2>/dev/null || end_for_return "S26U guard arming lock"
+    GUARD_SWITCH_LOCKED=1
+    if return_asked; then guard_switch_unlock; end_for_return "S26U guard arming"; fi
+fi
 "$BB" setsid $SH "$SELF" --watch </dev/null >>"$STAGE/return.log" 2>&1 &
 KTOK="$$.$(date +%s)"
 echo "$KTOK" > "$CTL/keys/session"
@@ -3248,16 +3611,23 @@ poll_reader=""
 "$BB" setsid $SH "$SELF" --keys-poll "$KTOK" $poll_reader $KDEVS </dev/null >/dev/null 2>&1 &
 # With One UI's power manager gone nothing would keep the phone awake.
 echo oneios_session > /sys/power/wake_lock 2>/dev/null
+guard_switch_unlock
 # One UI is stopped only with the way back in place: the watcher, a reader
 # for every key device and the poll running, the wakelock held. Otherwise this
 # is where the switch ends, with One UI untouched (the return only ends the
 # helpers: there is no stop mark yet).
 n=0
 while [ $n -lt 25 ]; do
-    [ -s "$CTL/watcher.pid" ] && [ "$(grep -c . "$CTL/keys/pids" 2>/dev/null)" = "$readers" ] && break
+    if [ -s "$CTL/watcher.pid" ] && [ "$(grep -c . "$CTL/keys/pids" 2>/dev/null)" = "$readers" ]; then
+        if [ ! -e "$B/s26-thermal-guard" ] || { s26_guard_load && s26_guard_monitor watcher; }; then break; fi
+    fi
     sleep 0.2; n=$((n + 1))
 done
 armed=""
+if [ -e "$B/s26-thermal-guard" ]; then
+    return_asked && end_for_return "S26U thermal guard arming"
+    if ! s26_guard_load || ! s26_guard_monitor watcher; then armed="return watcher heartbeat not validated"; fi
+fi
 kill -0 "$(cat "$CTL/watcher.pid" 2>/dev/null)" 2>/dev/null || armed="the watcher is not running"
 [ "$(grep -c . "$CTL/keys/pids" 2>/dev/null)" = "$readers" ] || armed="${armed:+$armed, }$(grep -c . "$CTL/keys/pids" 2>/dev/null) of $readers key readers started"
 for p in $(cat "$CTL/keys/pids" 2>/dev/null); do
@@ -3285,15 +3655,6 @@ echo "If that does nothing: hold Power + Volume Down until the phone restarts (a
 # stops anything (2026-11-12 11:04: a return during step 3 found no mark yet,
 # tidied up and ended; the switch then stopped the framework, xnuhost did not
 # start, and nothing returned).
-return_asked() { # true when a return was asked or has begun
-    [ -e "$SESSION/return.request" ] && return 0
-    [ "$(cat "$CTL/state" 2>/dev/null)" = starting ] || return 0
-    return 1
-}
-end_for_return() { # <step>: the switch ends; the return (already under way, or the watcher's) restores
-    echo "A return to One UI was asked before $1 ($(head -c 200 "$SESSION/return.request" 2>/dev/null)): the switch ends here; the return restores One UI"
-    exit 4
-}
 return_asked && end_for_return "One UI's framework was stopped"
 
 echo "=== [3/5] $(date +%T) Stopping the One UI framework ==="
@@ -3327,12 +3688,16 @@ if [ "$ENGINE:$SMODE" = ikernel:takeover ]; then
     fi
 fi
 # The stop lock (above): 15 s at most; a return holds it for good.
+guard_switch_check "initial framework stop"
 n=0
 until mkdir "$CTL/stop.lock" 2>/dev/null; do
     [ $n -lt 75 ] || end_for_return "One UI's framework was stopped (a return holds the stop lock)"
     sleep 0.2; n=$((n + 1))
 done
-return_asked && end_for_return "One UI's framework was stopped"
+if return_asked; then
+    [ -e "$CTL/stop.lock/return" ] || rmdir "$CTL/stop.lock" 2>/dev/null || :
+    end_for_return "One UI's framework was stopped"
+fi
 # The shmem THP mode: xnuhost's 2 MiB host pages map the guest's RAM with
 # MADV_HUGEPAGE, which shmem honours only in the advise mode (OneiOS 8a9caf3,
 # docs/booter.md 2.6c). One UI never advises, so advise changes nothing for it.
@@ -3364,9 +3729,11 @@ n=0
 while [ $n -lt 50 ] && pidof system_server >/dev/null 2>&1; do sleep 0.2; n=$((n + 1)); done
 kill -9 $(pidof system_server) 2>/dev/null
 kill -9 $(pidof zygote64) $(pidof zygote) 2>/dev/null
-rmdir "$CTL/stop.lock" 2>/dev/null
+[ -e "$CTL/stop.lock/return" ] || rmdir "$CTL/stop.lock" 2>/dev/null
 # system_server is gone, so nothing of One UI writes the clock caps any more.
+guard_switch_begin "write clock policy"
 clocks_tops
+guard_switch_end "write clock policy"
 if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
     if [ ! -s "$CTL/base/s26-soc-policy" ] || ! soc_verify_boot_clocks; then
         echo "S26_SOC: boot ceiling verification failed" > "$SESSION/return.request"
@@ -3374,14 +3741,25 @@ if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
     fi
     echo "S26_SOC_BOOT_CLOCKS=VERIFIED"
 fi
-# The Android takeover's CPU cap: case 45/47/50 C, battery 50/52/55 C; only battery level 3 asks for return.
-# Not a condition of the session: without it the session runs as a hosted one does (the kernel's trips, xnuhost's
-# thermal step); the return writes One UI's clocks back either way.
+# Takeover CPU caps: case and battery policy as above. The separate S26U development guard requires
+# a healthy monitor; on other devices a watcher startup failure retains the older session policy.
 if [ "$SMODE" = takeover ]; then
+    guard_switch_begin "CPU monitor launch"
     rm -f "$CTL/cpu-cap.pid"
+    if [ -e "$B/s26-thermal-guard" ]; then
+        guard_now=$(s26_guard_uptime) && printf '%s\n' "$guard_now" > "$CTL/cpu-cap.armed" || {
+            echo "S26U thermal guard: cannot arm CPU cap monitor deadline" > "$SESSION/return.request"
+            guard_switch_unlock
+            end_for_return "S26U thermal guard initialization"
+        }
+    fi
     "$BB" setsid /system/bin/sh "$SELF" --cpu-cap </dev/null >>"$CTL/cpu-cap.log" 2>&1 &
     n=0
-    while [ $n -lt 10 ] && [ ! -s "$CTL/cpu-cap.pid" ]; do sleep 0.2; n=$((n + 1)); done
+    while [ $n -lt 10 ] && [ ! -s "$CTL/cpu-cap.pid" ]; do
+        guard_switch_check "CPU monitor launch"
+        sleep 0.2; n=$((n + 1))
+    done
+    guard_switch_end "CPU monitor launch"
     if [ -s "$CTL/cpu-cap.pid" ]; then echo "CPU cap (Android takeover): pid $(cat "$CTL/cpu-cap.pid"), log $CTL/cpu-cap.log"
     else echo "CPU cap (Android takeover): did not start within 2 s (log $CTL/cpu-cap.log): the session goes on without it"; fi
     if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
@@ -3398,18 +3776,40 @@ if [ "$SMODE" = takeover ]; then
         return_asked && end_for_return "S26 SOC monitor initialization"
         echo "S26_SOC_MONITOR=READY"
     fi
+    if [ -e "$B/s26-thermal-guard" ]; then
+        # The watcher may be in its startup grace period; don't launch the guest without a verified worker.
+        s26_guard_load || end_for_return "S26U thermal guard marker"
+        n=0
+        while [ "$n" -lt 40 ] && ! s26_guard_monitor; do
+            return_asked && end_for_return "S26U thermal guard monitor initialization"
+            sleep 0.2; n=$((n + 1))
+        done
+        if ! s26_guard_monitor; then
+            echo "S26U thermal guard: CPU cap monitor not ready" > "$SESSION/return.request"
+            end_for_return "S26U thermal guard monitor initialization"
+        fi
+        return_asked && end_for_return "S26U thermal guard monitor initialization"
+    fi
     # Its stops (takeover_stops): recorded in control/base/stopped before each, so the stop loop below keeps them
     # stopped and every return starts them again; before xnuhost, so that ram=auto gives the guest what they held.
     takeover_stops
     # Its memory steps (takeover_memory): the caches dropped, zram compacted, vm.swappiness if the image asks for it.
     takeover_memory
 fi
+guard_switch_begin "launch helper processes"
 "$BB" setsid /system/bin/sh "$SELF" --stop-loop "$X" </dev/null >/dev/null 2>&1 &
 echo $! > "$CTL/stop-loop.pid"
 # UsbDeviceManager went with system_server: from here the USB watcher keeps
 # adb on the gadget, across unplug and replug (control/usb.log).
 if [ "$(conf "$CTL/base/usb" adb)" = 1 ]; then
     "$BB" setsid /system/bin/sh "$SELF" --usb-watch </dev/null >>"$CTL/usb.log" 2>&1 &
+    if [ -e "$B/s26-thermal-guard" ]; then
+        n=0
+        while [ "$n" -lt 10 ] && [ ! -s "$CTL/usb-watch.pid" ]; do
+            guard_switch_check "launch helper processes"
+            sleep 0.2; n=$((n + 1))
+        done
+    fi
     echo "USB watcher: started (log $CTL/usb.log)"
 else
     echo "USB watcher: not started (USB debugging was off in One UI)"
@@ -3421,6 +3821,7 @@ for wd in /dev/watchdog /dev/softdog $(cat "$CTL/softdog_nodes"); do
 done
 "$BB" setsid /system/bin/sh "$SELF" --feed </dev/null >/dev/null 2>&1 &
 echo $! > "$CTL/feeder.pid"
+guard_switch_end "launch helper processes"
 echo "One UI's zygote: $(getprop init.svc.zygote); system_server: $(pidof system_server 2>/dev/null || echo gone); surfaceflinger $(pidof surfaceflinger) kept"
 
 # From here a return finds the mark and restores One UI in place.
@@ -3430,18 +3831,29 @@ echo "=== [4/5] $(date +%T) Starting xnuhost ==="
 if [ "$ENGINE" = ikernel ]; then screen status "Starting iKernel"; else screen status "Starting xnuhost"; fi
 # A new mount namespace made from init's; --inner binds the stage over /data
 # there and execs xnuhost, so the pid it writes is xnuhost's own.
+guard_switch_begin "launch xnuhost"
 "$BB" setsid "$BB" unshare -m /system/bin/sh "$SELF" --inner </dev/null >>"$SESSION/xnuhost.log" 2>&1 &
+if [ -e "$B/s26-thermal-guard" ]; then
+    n=0
+    while [ "$n" -lt 10 ] && [ ! -s "$CTL/inner.pid" ]; do
+        guard_switch_check "launch xnuhost"
+        sleep 0.2; n=$((n + 1))
+    done
+fi
+guard_switch_end "launch xnuhost"
 # Waited for by its progress, not for a fixed time: until it wrote the pid, for
 # as long as that shell runs (control/inner.pid), 30 s at most. A shell that
 # ended is not waited for; its trace in the log says where it stopped.
 n=0
 while [ $n -lt 150 ] && [ ! -s "$SESSION/xnuhost.pid" ]; do
+    guard_switch_check "waiting for xnuhost"
     if [ $n -ge 10 ]; then
         ip=$(cat "$CTL/inner.pid" 2>/dev/null)
         [ -n "$ip" ] && kill -0 "$ip" 2>/dev/null || break
     fi
     sleep 0.2; n=$((n + 1))
 done
+guard_switch_check "waiting for xnuhost"
 XP=$(cat "$SESSION/xnuhost.pid" 2>/dev/null)
 XNS=$(readlink "/proc/$XP/ns/mnt" 2>/dev/null)
 if [ -z "$XP" ] || [ -z "$XNS" ] || [ "$XNS" = "$INIT_NS" ]; then
@@ -3454,14 +3866,24 @@ if [ -z "$XP" ] || [ -z "$XNS" ] || [ "$XNS" = "$INIT_NS" ]; then
     $SH "$STAGE/oneios_return.sh" switch-failed
     exit 4
 fi
+guard_switch_begin "publish running state"
 # The switch's own record of the two, where the guest cannot write: what the
 # watcher and the return go by (mntns first, atomic renames so an early return
 # never reads a half-written file).
 echo "$XNS" > "$CTL/mntns.tmp" && mv -f "$CTL/mntns.tmp" "$CTL/mntns"
 echo "$XP" > "$CTL/xnuhost.pid.tmp" && mv -f "$CTL/xnuhost.pid.tmp" "$CTL/xnuhost.pid"
 # Never overwrite returning/returned if a return began while xnuhost was starting.
-return_asked && end_for_return "the session entered running"
+if return_asked; then
+    guard_switch_unlock
+    end_for_return "the session entered running"
+fi
 echo running > "$CTL/state"
+# Return may mark state=returning before acquiring stop.lock. The latched request still wins.
+if [ -e "$CTL/base/s26-thermal-guard" ] && { [ -e "$SESSION/return.request" ] || [ -d "$CTL/returning.lock" ]; }; then
+    guard_switch_unlock
+    end_for_return "the session entered running"
+fi
+guard_switch_unlock
 echo "xnuhost: pid $XP in mount namespace $XNS, log $SESSION/xnuhost.log"
 
 # The guest's screen: the runtime's display helper, when it carries one. It

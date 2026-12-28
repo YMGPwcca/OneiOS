@@ -863,6 +863,11 @@ impl Payload {
                 updates.push((CAM, 0o644));
             }
             Err(e) => {
+                // Heat or missing thermometry must stop takeover, not mark a
+                // profile refresh pending and silently proceed to iOS.
+                if e.is::<CameraProbeTemperatureStop>() {
+                    return Err(e);
+                }
                 // Downgrading to an ISP without the standby contract while
                 // retaining that contract's old profile would be unsafe. Abort
                 // the whole publish; leave the previous working kit in place.
@@ -1045,6 +1050,10 @@ enum CameraProbePolicy {
 }
 
 impl CameraProbePolicy {
+    fn captures(self) -> bool {
+        matches!(self, Self::Native | Self::NativeAndTele3Logical)
+    }
+
     fn stamp(self) -> Option<&'static str> {
         match self {
             Self::Disabled => None,
@@ -1088,18 +1097,86 @@ fn same_camera_release(actual: &str, expected: &str) -> bool {
     actual == expected || PREVIOUS_S26_ZOOM_PROFILES.iter().any(|old| actual == expected.replace(S26_ZOOM_PROFILE, old))
 }
 
+/// A fatal safety stop for opt-in camera probing, distinct from a normal
+/// per-role HAL failure. The latter can leave this role's existing modes alone.
+#[derive(Debug)]
+struct CameraProbeTemperatureStop(String);
+
+impl std::fmt::Display for CameraProbeTemperatureStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "S26 Ultra UHD60 probe temperature stop: {}", self.0)
+    }
+}
+
+impl std::error::Error for CameraProbeTemperatureStop {}
+
+// These are deliberately conservative probe limits, not device trip points.
+// Use only the real Samsung case/board thermistor (lrp, sec-ap fallback)
+// and battery cell reading, never a CPU temperature as a substitute. An absent
+// or implausible measurement must not authorize additional capture or takeover.
+fn check_camera_probe_temperature(sysfs_root: &str, case_sensor: &mut Option<&'static str>) -> Result<()> {
+    use oneios_common::job::{BATTERY_TEMP_FILE, CASE_FILE, CASE_FILE_2};
+    const LIMIT_DECI_C: i32 = 400;
+    let read = |rel| fs::read_to_string(format!("{sysfs_root}{rel}"));
+    let failed = |rel, error| CameraProbeTemperatureStop(format!("cannot read {rel}: {error}"));
+    // Choose the source once, falling back only if lrp is absent at entry.
+    // Do not hide malformed, hot or subsequently missing lrp data by changing
+    // to a potentially cooler sensor during the same suite.
+    let (case, case_text) = if let Some(case) = *case_sensor {
+        (case, read(case).map_err(|e| failed(case, e))?)
+    } else {
+        match read(CASE_FILE) {
+            Ok(text) => (CASE_FILE, text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (CASE_FILE_2, read(CASE_FILE_2).map_err(|e| failed(CASE_FILE_2, e))?)
+            }
+            Err(e) => return Err(failed(CASE_FILE, e).into()),
+        }
+    };
+    *case_sensor = Some(case);
+    let battery_text = read(BATTERY_TEMP_FILE).map_err(|e| failed(BATTERY_TEMP_FILE, e))?;
+    for (sensor, raw) in [(case, case_text), (BATTERY_TEMP_FILE, battery_text)] {
+        // Samsung's nodes report tenths of a degree C. For this optional
+        // high-load measurement, treat zero/off sentinels and temperatures
+        // outside an intentionally conservative 0 < C <= 100 range as unsafe.
+        let Some(temperature) = raw.trim().parse::<i32>().ok().filter(|v| (1..=1000).contains(v)) else {
+            return Err(CameraProbeTemperatureStop(format!("invalid {sensor} temperature")).into());
+        };
+        if temperature >= LIMIT_DECI_C {
+            return Err(CameraProbeTemperatureStop(format!(
+                "{sensor} at {:.1} C; requires below {:.1} C, let the phone cool",
+                temperature as f64 / 10.0,
+                LIMIT_DECI_C as f64 / 10.0,
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str, camera_standby: bool) -> Result<()> {
     let product = android_model()?;
     let model = product.as_str();
     let camctl = stage.join("runtime/bin/camctl");
     regular(&camctl)?;
     let control_caps_arg = camera_control_caps_arg(fs::File::open(&camctl)?).context("checking camctl capabilities")?;
+    let probe_policy = camera_probe_policy(model, config, &camctl)?;
+    let mut case_sensor = None;
+    let mut guard = || {
+        if probe_policy.captures() {
+            check_camera_probe_temperature("", &mut case_sensor)?;
+        }
+        Ok(())
+    };
+    guard()?;
     let inventory = Command::new("/system/bin/toybox")
         .args(["timeout", "-k", "1", "12"])
         .arg(&camctl)
         .args(control_caps_arg)
         .args(["--backend", "hal", "inventory"])
-        .output()?;
+        .output();
+    guard()?;
+    let inventory = inventory?;
     ensure!(inventory.status.success(), "camera HAL inventory unavailable");
     let mut records = std::str::from_utf8(&inventory.stdout)?.to_owned();
     // Keep diagnostics distinct from the strict inventory contract; do not print full HAL stderr.
@@ -1108,7 +1185,6 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str, camera_st
             eprintln!("{line}");
         }
     }
-    let probe_policy = camera_probe_policy(model, config, &camctl)?;
     match probe_policy {
         CameraProbePolicy::Native | CameraProbePolicy::NativeAndTele3Logical => {
             // Validate the untouched enumeration before opening any role.
@@ -1119,6 +1195,7 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str, camera_st
             // Each is bounded to 17s plus one second kill grace.
             records = measure_uhd60_roles(
                 records,
+                &mut guard,
                 |role| {
                     let probe =
                         run_uhd60_probe(stage, Path::new("/system/bin/toybox"), &camctl, control_caps_arg, role)?;
@@ -1142,7 +1219,7 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str, camera_st
                 },
                 probe_policy == CameraProbePolicy::NativeAndTele3Logical,
                 || run_tele3_logical_probe(stage, Path::new("/system/bin/toybox"), &camctl),
-            );
+            )?;
         }
         CameraProbePolicy::EnumerationOnly => {
             // Do not use an old NDK-only probe as native HAL evidence.
@@ -1153,7 +1230,9 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str, camera_st
     let driver = stage.join("runtime").join(pack::IKERNEL_GUEST).join(super::super::CAMERA_AUDIO_DRIVER);
     let microphone = std::env::var("ONEIOS_IKERNEL_MIC").as_deref() != Ok("0")
         && fs::read(driver).is_ok_and(|bytes| super::super::driver_has_microphone(&bytes));
-    stage_camera_profile(root, tmp, model, &records, microphone, camera_standby)
+    let prepared = stage_camera_profile(root, tmp, model, &records, microphone, camera_standby);
+    guard()?;
+    prepared
 }
 
 fn run_uhd60_probe(
@@ -1222,10 +1301,11 @@ fn stage_camera_profile(
 // independently enumerated 24/30/60 tuples survive unchanged.
 fn measure_uhd60_roles(
     mut records: String,
+    mut guard: impl FnMut() -> Result<()>,
     mut probe: impl FnMut(&str) -> Result<String>,
     tele3_logical: bool,
     logical_probe: impl FnOnce() -> Result<std::process::Output>,
-) -> String {
+) -> Result<String> {
     let mut tele3_unqualified = false;
     for role in CAMERA_UHD60_ROLES {
         if !records
@@ -1234,7 +1314,13 @@ fn measure_uhd60_roles(
         {
             continue;
         }
-        match probe(role).and_then(|measured| merge_video_probe_record(&records, &measured, role)) {
+        // The timeout still owns/reaps the camera process. Check both before
+        // and after every bounded command, including failures. Safety errors
+        // must escape this per-role recovery loop immediately.
+        guard()?;
+        let measured = probe(role);
+        guard()?;
+        match measured.and_then(|measured| merge_video_probe_record(&records, &measured, role)) {
             Ok(merged) => {
                 records = merged;
                 eprintln!("iKernel: verified native HAL UHD60 capture for {role} (not an encoder measurement)");
@@ -1249,7 +1335,10 @@ fn measure_uhd60_roles(
         // Complete every native measurement first. This alternative path is a
         // diagnostic only: no stdout from it ever enters inventory or profile
         // generation, whether it passed, failed, or returned malformed output.
-        match logical_probe() {
+        guard()?;
+        let diagnostic = logical_probe();
+        guard()?;
+        match diagnostic {
             Ok(output) => {
                 for line in String::from_utf8_lossy(&output.stderr)
                     .lines()
@@ -1273,7 +1362,7 @@ fn measure_uhd60_roles(
             Err(e) => eprintln!("iKernel: UHD60 Tele3 logical diagnostic unavailable; native modes unchanged ({e})"),
         }
     }
-    records
+    Ok(records)
 }
 
 fn merge_video_probe_record(inventory: &str, probe: &str, role: &str) -> Result<String> {
@@ -1700,6 +1789,112 @@ exec "$@"
         assert!(run_tele3_logical_probe(&stage, &toybox, &camctl).unwrap_err().to_string().contains("stopped"));
     }
 
+    #[test]
+    fn camera_probe_temperature_requires_valid_case_and_battery_below_limit() {
+        use oneios_common::job::{BATTERY_TEMP_FILE, CASE_FILE, CASE_FILE_2};
+        let (stage, _guard) = super::super::tests::fixture();
+        let root = stage.to_str().unwrap();
+        let set = |rel: &str, value: &[u8]| member(&stage, rel.trim_start_matches('/'), value);
+        let check = || check_camera_probe_temperature(root, &mut None);
+        assert!(check().unwrap_err().is::<CameraProbeTemperatureStop>());
+        set(BATTERY_TEMP_FILE, b"399\n");
+        assert!(check().is_err());
+        set(CASE_FILE_2, b"399\n");
+        assert!(check().is_ok(), "real board thermistor is a supported fallback");
+        set(CASE_FILE, b"400\n");
+        assert!(check().is_err(), "hot lrp must not be hidden by cooler board reading");
+        set(CASE_FILE, b"399\n");
+        assert!(check().is_ok());
+        for invalid in [b"400\n".as_slice(), b"-2730\n", b"cold\n", b"-1\n", b"0\n", b"1001\n", b"99999\n"] {
+            set(BATTERY_TEMP_FILE, invalid);
+            assert!(check().is_err());
+        }
+        set(BATTERY_TEMP_FILE, b"350\n");
+        for invalid in [b"-2730\n".as_slice(), b"cold\n", b"-1\n", b"0\n", b"1001\n"] {
+            set(CASE_FILE, invalid);
+            assert!(check().is_err(), "invalid primary lrp must not fall back to cooler board");
+        }
+        set(CASE_FILE, b"350\n");
+        let mut source = None;
+        assert!(check_camera_probe_temperature(root, &mut source).is_ok());
+        assert_eq!(source, Some(CASE_FILE));
+        fs::remove_file(stage.join(CASE_FILE.trim_start_matches('/'))).unwrap();
+        assert!(check_camera_probe_temperature(root, &mut source).is_err(), "lost lrp must stop an ongoing suite");
+        assert!(check().is_ok(), "missing primary lrp can use valid board fallback on entry");
+        set(CASE_FILE_2, b"400\n");
+        assert!(check().is_err());
+        set(CASE_FILE_2, b"cold\n");
+        assert!(check().is_err());
+    }
+
+    #[test]
+    fn camera_probe_temperature_stops_next_probe_even_after_local_hal_failure() {
+        use oneios_common::job::{BATTERY_TEMP_FILE, CASE_FILE};
+        let (stage, _guard) = super::super::tests::fixture();
+        let root = stage.to_str().unwrap();
+        let set = |rel: &str, value: &[u8]| member(&stage, rel.trim_start_matches('/'), value);
+        set(CASE_FILE, b"400\n");
+        set(BATTERY_TEMP_FILE, b"350\n");
+        let mut source = None;
+        let result = measure_uhd60_roles(
+            uhd_probe_inventory(),
+            || check_camera_probe_temperature(root, &mut source),
+            |_| panic!("an unsafe preflight must prevent the first probe"),
+            true,
+            || panic!("an unsafe preflight must prevent the logical probe"),
+        );
+        assert!(result.unwrap_err().is::<CameraProbeTemperatureStop>());
+        set(CASE_FILE, b"350\n");
+        let mut attempts = Vec::new();
+        let mut source = None;
+        let result = measure_uhd60_roles(
+            uhd_probe_inventory(),
+            || check_camera_probe_temperature(root, &mut source),
+            |role| {
+                attempts.push(role.to_owned());
+                set(BATTERY_TEMP_FILE, b"broken\n");
+                Err(anyhow::anyhow!("busy HAL"))
+            },
+            true,
+            || panic!("invalid battery must terminate all remaining attempts"),
+        );
+        assert!(result.unwrap_err().is::<CameraProbeTemperatureStop>());
+        assert_eq!(attempts, ["wide"]);
+    }
+
+    #[test]
+    fn camera_probe_temperature_stop_is_fatal_even_after_logical_diagnostic() {
+        use oneios_common::job::{BATTERY_TEMP_FILE, CASE_FILE};
+        let (stage, _guard) = super::super::tests::fixture();
+        let root = stage.to_str().unwrap();
+        let set = |rel: &str, value: &[u8]| member(&stage, rel.trim_start_matches('/'), value);
+        set(CASE_FILE, b"350\n");
+        set(BATTERY_TEMP_FILE, b"350\n");
+        let base = uhd_probe_inventory();
+        let tele3 = base.lines().next().unwrap().replace(
+            "role=wide id_hex=30 parent_hex=- facing=back logical=1",
+            "role=tele3 id_hex=36 parent_hex=30 facing=back logical=0",
+        );
+        let inventory = format!("{base}{tele3}\n");
+        // A failed logical measurement must not conceal an unsafe temperature
+        // from the last attempt, even though no other role follows it.
+        let mut logical = false;
+        let mut source = None;
+        let result = measure_uhd60_roles(
+            inventory,
+            || check_camera_probe_temperature(root, &mut source),
+            |_| Err(anyhow::anyhow!("unqualified")),
+            true,
+            || {
+                logical = true;
+                set(CASE_FILE, b"400\n");
+                Err(anyhow::anyhow!("timed out"))
+            },
+        );
+        assert!(logical);
+        assert!(result.unwrap_err().is::<CameraProbeTemperatureStop>());
+    }
+
     const UHD_RECORD_FIELDS: &str = r#"videoModes=[{"width":3840,"height":2160,"minFrameDurationNs":33333333}] fpsRanges=[{"min":30,"max":30},{"min":60,"max":60}]"#;
 
     fn uhd_probe_record(line: &str) -> String {
@@ -1785,6 +1980,7 @@ exec "$@"
         let mut attempts = Vec::new();
         let result = measure_uhd60_roles(
             inventory.clone(),
+            || Ok(()),
             |role| {
                 attempts.push(role.to_owned());
                 let line = inventory
@@ -1800,7 +1996,8 @@ exec "$@"
             },
             false,
             || panic!("legacy camctl must not launch logical diagnostic"),
-        );
+        )
+        .unwrap();
         assert_eq!(attempts, CAMERA_UHD60_ROLES);
         for (base, output) in inventory.lines().zip(result.lines()) {
             if base.contains("role=wide ") || base.contains("role=tele5 ") {
@@ -1821,13 +2018,15 @@ exec "$@"
         assert_eq!(
             measure_uhd60_roles(
                 uhd_probe_inventory(),
+                || Ok(()),
                 |role| {
                     partial_roles.push(role.to_owned());
                     Err(anyhow::anyhow!("no measurement"))
                 },
                 true,
                 || panic!("missing Tele3 must not launch logical diagnostic")
-            ),
+            )
+            .unwrap(),
             uhd_probe_inventory()
         );
         assert_eq!(partial_roles, ["wide", "front"]);
@@ -1851,7 +2050,8 @@ exec "$@"
             Ok(uhd_probe_record(line))
         };
         let all_verified =
-            measure_uhd60_roles(inventory.clone(), native_record, true, || panic!("native Tele3 qualified"));
+            measure_uhd60_roles(inventory.clone(), || Ok(()), native_record, true, || panic!("native Tele3 qualified"))
+                .unwrap();
         assert_eq!(all_verified.lines().filter(|line| line.contains("measuredVideoModes=")).count(), 3);
 
         let without_tele3 = |role: &str| {
@@ -1861,11 +2061,13 @@ exec "$@"
                 native_record(role)
             }
         };
-        let previous_result = measure_uhd60_roles(inventory.clone(), without_tele3, false, || panic!("old marker"));
+        let previous_result =
+            measure_uhd60_roles(inventory.clone(), || Ok(()), without_tele3, false, || panic!("old marker")).unwrap();
         for status in [0, 1, 124] {
             let events = RefCell::new(Vec::new());
             let measured = measure_uhd60_roles(
                 inventory.clone(),
+                || Ok(()),
                 |role| {
                     events.borrow_mut().push(role.to_owned());
                     without_tele3(role)
@@ -1881,7 +2083,8 @@ exec "$@"
                         stderr: Vec::new(),
                     })
                 },
-            );
+            )
+            .unwrap();
             assert_eq!(*events.borrow(), ["wide", "tele3", "front", "logical"]);
             assert_eq!(measured, previous_result);
             assert!(oneios_fwprep::camera_inventory::parse_inventory(&measured).unwrap()["Back Telephoto Camera"]
@@ -1889,9 +2092,14 @@ exec "$@"
                 .is_empty());
         }
         assert_eq!(
-            measure_uhd60_roles(inventory.clone(), without_tele3, true, || Err(anyhow::anyhow!(
-                "stopped guard refused"
-            ))),
+            measure_uhd60_roles(
+                inventory.clone(),
+                || Ok(()),
+                without_tele3,
+                true,
+                || Err(anyhow::anyhow!("stopped guard refused"))
+            )
+            .unwrap(),
             previous_result
         );
     }
@@ -1992,6 +2200,13 @@ exec "$@"
             .is_err());
         assert!(changes.is_empty() && !tmp.join(STAMP).exists());
         member(&root, CAMERA_PROVIDER, b"guest");
+        let stop = || Err(CameraProbeTemperatureStop("case at 40 C".into()).into());
+        for profile_only_refresh in [false, true] {
+            let error =
+                payload.stage_camera_result(&root, &tmp, &mut changes, profile_only_refresh, stop()).unwrap_err();
+            assert!(error.is::<CameraProbeTemperatureStop>());
+            assert!(changes.is_empty() && !tmp.join(STAMP).exists());
+        }
         payload.stage_camera_result(&root, &tmp, &mut changes, true, Err(anyhow::anyhow!("busy HAL"))).unwrap();
         assert_eq!(changes, [(STAMP, 0o600)]);
         publish(work, &root, &changes, &[]).unwrap();

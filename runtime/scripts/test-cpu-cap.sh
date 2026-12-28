@@ -588,6 +588,259 @@ add_gpu_nodes() {
     printf '1200000000\n' > "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk"
 }
 
+# The #650 case policy is independently reversible, with the board/other-phone policy unchanged.
+new_fixture 419 300
+add_soc_zones 27 67500
+add_gpu_nodes
+printf '1\n' > "$stage/control/base/s26-soc-policy"
+printf '%s\n' 420 439 440 452 460 439 439 439 419 419 419 399 399 399 |
+    awk '{for (i=0; i<8; i++) print $1, 300}' > "$FIXTURE/thermal-next"
+run_cap || fail 'S26 enclosure loop exited unsuccessfully'
+contains 'policy=s26-lrp'
+contains 'case 42.0 C (lrp), cell 30.0 C: policy0=2400000'
+contains 'case 44.0 C (lrp), cell 30.0 C: policy0=1950000'
+contains 'case 46.0 C (lrp), cell 30.0 C: policy0=1500000'
+[ ! -e "$stage/session/return.request" ] || fail 'reversible case policy alone requested return'
+cleanup
+new_fixture 449 300
+add_soc_zones 27 67500
+add_gpu_nodes
+printf '1\n' > "$stage/control/base/s26-soc-policy"
+mkdir -p "$FIXTURE/sys/class/sec/sec-ap-thermistor"
+mv "$FIXTURE/sys/class/power_supply/battery/lrp" "$FIXTURE/sys/class/sec/sec-ap-thermistor/temperature"
+: > "$FIXTURE/thermal-next"
+run_cap || fail 'S26 fallback failed'
+contains 'policy=standard'
+equals_file "$stage/control/cpu-cap.level" 0
+cleanup
+echo 'S26 thermal test: pass (#650 lrp caps, fallback unchanged)'
+
+s26_guard_fixture() { # <case> <cell>
+    new_fixture "$1" "$2"
+    cat > "$FIXTURE/bin/getprop" <<'GUARD_PROP'
+#!/bin/sh
+case "$1" in
+    ro.product.model) echo "${GUARD_TEST_MODEL:-SM-S948B}" ;;
+    ro.product.device) echo "${GUARD_TEST_DEVICE:-m3q}" ;;
+    ro.soc.model) echo "${GUARD_TEST_SOC:-SM8850}" ;;
+esac
+GUARD_PROP
+    chmod 700 "$FIXTURE/bin/getprop"
+    printf 'lrp fixture-session\n' > "$stage/control/base/s26-thermal-guard"
+}
+run_guard_preflight() {
+    OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --s26-guard-preflight 2>&1)
+}
+s26_guard_fixture 449 449
+run_guard_preflight || fail 'safe preflight refused'
+contains 'emergency case/cell 45 C'
+cleanup
+for guard_pair in '450 300' '300 450' 'invalid 300' '300 invalid' '99999999999999 300'; do
+    set -- $guard_pair
+    s26_guard_fixture "$1" "$2"
+    if run_guard_preflight; then fail "unsafe S26U preflight accepted: $guard_pair"; fi
+    contains 'PREFLIGHT REFUSED'
+    cleanup
+done
+s26_guard_fixture 450 450
+GUARD_TEST_MODEL=SM-S928B run_guard_preflight || fail 'other model changed'
+ONEIOS_TEST_MODE=hosted run_guard_preflight || fail 'hosted mode changed'
+ONEIOS_TEST_ENGINE=xnu run_guard_preflight || fail 'other engine changed'
+if GUARD_TEST_DEVICE=other run_guard_preflight; then fail 'contradictory hardware identity accepted'; fi
+contains 'inconsistent or missing physical identity'
+mkdir -p "$FIXTURE/sys/class/sec/sec-ap-thermistor"
+mv "$FIXTURE/sys/class/power_supply/battery/lrp" "$FIXTURE/sys/class/sec/sec-ap-thermistor/temperature"
+if run_guard_preflight; then fail 'hot fallback accepted'; fi
+contains 'PREFLIGHT REFUSED'
+cleanup
+echo 'S26 thermal test: pass (preflight case/cell cutoff, validation, scoped identity, fallback)'
+
+# Drive the real --watch entry point; the return script is a private stub, never a device operation.
+s26_watch_fixture() {
+    s26_guard_fixture "$1" "$2"
+    mkdir -p "$FIXTURE/proc/900/ns" "$FIXTURE/proc/901" "$FIXTURE/sys/fs/cgroup" "$FIXTURE/sys/power"
+    printf '100.00 0.00\n' > "$FIXTURE/proc/uptime"
+    # Fields 3..22: state + 18 integers + actual starttime. The comm includes a space and a ')'.
+    { printf '901 (cap ) proc) S'; i=0; while [ "$i" -lt 18 ]; do printf ' 0'; i=$((i+1)); done; printf ' 456\n'; } > "$FIXTURE/proc/901/stat"
+    ln -s 'mnt:[4242]' "$FIXTURE/proc/900/ns/mnt"
+    printf 'mnt:[4242]\n' > "$stage/control/mntns"
+    printf '900\n' > "$stage/control/xnuhost.pid"
+    printf '901\n' > "$stage/control/cpu-cap.pid"
+    printf '100\n' > "$stage/control/cpu-cap.armed"
+    printf 'fixture-session 901 456 100\n' > "$stage/control/cpu-cap.heartbeat"
+    touch "$stage/session/ready"
+    cat > "$FIXTURE/bin/kill" <<'GUARD_KILL'
+#!/bin/sh
+exit 0
+GUARD_KILL
+    cat > "$stage/oneios_return.sh" <<'GUARD_RETURN'
+#!/bin/sh
+printf 'returned\n' > "$ONEIOS_TEST_ROOT/data/local/tmp/oneios/control/state"
+GUARD_RETURN
+    cat > "$FIXTURE/bin/sleep" <<'GUARD_SLEEP'
+#!/bin/sh
+t=$ONEIOS_TEST_ROOT
+q="$t/data/local/tmp/oneios/control"
+read -r now rest < "$t/proc/uptime"
+now=$((${now%%.*} + 1))
+printf '%s.00 0.00\n' "$now" > "$t/proc/uptime"
+case "$GUARD_TEST_SCENARIO" in
+    case-hot) echo 450 > "$t/sys/class/power_supply/battery/lrp" ;;
+    cell-hot) echo 450 > "$t/sys/class/power_supply/battery/temp" ;;
+    missing) rm -f "$t/sys/class/power_supply/battery/temp" ;;
+    killed) rm -f "$t/proc/901/stat" ;;
+    stopped) sed -i 's/) S /) T /' "$t/proc/901/stat" ;;
+    reused) sed -i 's/456$/457/' "$t/proc/901/stat" ;;
+    stale) ;; # time advances but the heartbeat doesn't
+    fallback) echo 450 > "$t/sys/class/sec/sec-ap-thermistor/temperature" ;;
+    starting-hot) echo 450 > "$t/sys/class/power_supply/battery/lrp" ;;
+    starting-timeout) ;; # no heartbeat appears during the arm grace
+    *) exit 1 ;;
+esac
+case "$GUARD_TEST_SCENARIO" in case-hot|cell-hot|missing|fallback)
+    printf 'fixture-session 901 456 %s\n' "$now" > "$q/cpu-cap.heartbeat" ;;
+esac
+# Keep fixtures finite even for a broken guard.
+if [ "$now" -gt 116 ]; then echo returned > "$q/state"; fi
+GUARD_SLEEP
+    chmod 700 "$FIXTURE/bin/kill" "$FIXTURE/bin/sleep"
+}
+expect_guard_return() {
+    OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" -c '
+        mkdir -p "$ONEIOS_TEST_ROOT/proc/$$" && cp "/proc/$$/stat" "$ONEIOS_TEST_ROOT/proc/$$/stat"
+        exec "$0" "$1" --watch
+    ' "$TEST_SH" "$SWITCH" 2>&1) || fail 'watcher entry point failed'
+    contains "$1"
+    contains 'returning to One UI'
+    grep -F "$1" "$stage/session/return.request" >/dev/null || fail 'watcher did not latch return request'
+    equals_file "$stage/control/state" returned
+}
+for scenario in case-hot cell-hot missing killed stopped reused stale starting-hot starting-timeout fallback; do
+    s26_watch_fixture 400 400
+    case "$scenario" in
+        starting-hot|starting-timeout)
+            echo starting > "$stage/control/state"
+            rm -f "$stage/control/cpu-cap.heartbeat"
+            [ "$scenario" != starting-hot ] || rm -f "$stage/control/cpu-cap.armed" ;;
+        fallback)
+            mkdir -p "$FIXTURE/sys/class/sec/sec-ap-thermistor"
+            mv "$FIXTURE/sys/class/power_supply/battery/lrp" "$FIXTURE/sys/class/sec/sec-ap-thermistor/temperature"
+            printf 'board fixture-session\n' > "$stage/control/base/s26-thermal-guard" ;;
+    esac
+    case "$scenario" in
+        case-hot|cell-hot|starting-hot|fallback) reason='S26U thermal guard: emergency return' ;;
+        missing) reason='S26U thermal guard: required case/cell sensor unavailable' ;;
+        *) reason='S26U thermal guard: CPU cap monitor missing, stale or identity changed' ;;
+    esac
+    GUARD_TEST_SCENARIO="$scenario" expect_guard_return "$reason"
+    cleanup
+done
+# A hot cell must win regardless of missing case, and vice versa.
+s26_watch_fixture 450 invalid
+GUARD_TEST_SCENARIO=case-hot expect_guard_return 'S26U thermal guard: emergency return'
+cleanup
+s26_watch_fixture invalid 450
+GUARD_TEST_SCENARIO=cell-hot expect_guard_return 'S26U thermal guard: emergency return'
+cleanup
+# A different session token must not be accepted even when PID, starttime and time all match.
+s26_watch_fixture 400 400
+printf 'old-session 901 456 100\n' > "$stage/control/cpu-cap.heartbeat"
+GUARD_TEST_SCENARIO=stale expect_guard_return 'S26U thermal guard: CPU cap monitor missing, stale or identity changed'
+cleanup
+echo 'S26 thermal test: pass (real watcher: startup/running heat, missing sensor, stale/dead/reused/stopped PID, fallback, session ID)'
+
+# A host-only real PID/uptime source is safe here: worker only reads proc and the fake kill cannot signal a real PID.
+s26_worker_fixture() {
+    s26_guard_fixture "$1" "$2"
+    ln -s /proc "$FIXTURE/proc"
+    start=$(sed 's/^.*) //' "/proc/$$/stat" | awk '{ print $20 }')
+    now=$(cut -d. -f1 /proc/uptime)
+    printf '%s\n' "$$" > "$stage/control/watcher.pid"
+    printf 'fixture-session %s %s %s\n' "$$" "$start" "$now" > "$stage/control/watcher.heartbeat"
+    cat > "$FIXTURE/bin/kill" <<'GUARD_KILL'
+#!/bin/sh
+exit 0
+GUARD_KILL
+    chmod 700 "$FIXTURE/bin/kill"
+    cp "$SWITCH" "$stage/oneios_switch.sh"
+    cat > "$stage/oneios_return.sh" <<'GUARD_DIRECT_RETURN'
+#!/bin/sh
+printf 'returned\n' > "$ONEIOS_TEST_ROOT/data/local/tmp/oneios/control/state"
+printf '%s\n' "$1" > "$ONEIOS_TEST_ROOT/direct-return"
+GUARD_DIRECT_RETURN
+}
+# Actual CPU worker entry: steady readback failure must request return even when no later level transition occurs.
+s26_worker_fixture 450 300
+chmod 400 "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq"
+printf '450 300\n450 300\n450 300\n' > "$FIXTURE/thermal-next"
+if run_cap; then fail 'guard worker accepted persistent unapplied CPU cap'; fi
+contains 'CPU ceiling verification failed'
+grep -F 'CPU ceiling verification failed' "$stage/session/return.request" >/dev/null || fail 'worker did not request return'
+cleanup
+# Stricter current kernel CPU ceiling is acceptable and the worker produces a real heartbeat.
+s26_worker_fixture 350 300
+printf '1000000\n' > "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq"
+: > "$FIXTURE/thermal-next"
+run_cap || fail 'stricter CPU ceiling rejected'
+grep -E '^fixture-session [0-9]+ [0-9]+ [0-9]+$' "$stage/control/cpu-cap.heartbeat" >/dev/null || fail 'no current worker heartbeat'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1000000
+[ ! -e "$stage/session/return.request" ] || fail 'stricter ceiling requested return'
+cleanup
+echo 'S26 thermal test: pass (real CPU worker verifies ceiling and publishes heartbeat)'
+
+s26_worker_fixture 350 300
+rm -f "$stage/control/watcher.heartbeat"
+: > "$FIXTURE/thermal-next"
+if run_cap; then fail 'worker accepted absent return watcher'; fi
+n=0
+while [ "$n" -lt 10 ] && [ ! -s "$FIXTURE/direct-return" ]; do sleep 0.1; n=$((n + 1)); done
+equals_file "$FIXTURE/direct-return" thermal-guard-direct
+grep -F 'return watcher missing, stale or identity changed' "$stage/session/return.request" >/dev/null || fail 'reverse watcher failure not latched'
+cleanup
+echo 'S26 thermal test: pass (CPU worker independently starts direct return on watcher loss)'
+
+s26_worker_fixture 350 300
+add_soc_zones 26 67500
+add_gpu_nodes
+printf '1\n' > "$stage/control/base/s26-soc-policy"
+i=0; while [ "$i" -lt 10 ]; do printf '350 300\n' >> "$FIXTURE/thermal-next"; i=$((i+1)); done
+run_cap || fail 'guarded missing junction case exited unexpectedly'
+[ ! -e "$stage/control/cpu-cap.soc-ready" ] && [ ! -e "$stage/control/cpu-cap.heartbeat" ] || fail 'guard declared ready with incomplete junction inventory'
+grep -F 'required junction sensor unavailable' "$stage/session/return.request" >/dev/null || fail 'persistent junction loss did not request return'
+cleanup
+echo 'S26 thermal test: pass (incomplete junction inventory never arms, requests return)'
+
+# The real guarded switch's lock must serialize changes against a queued return; abort a write and
+# release only our own lock, without deleting a lock already acquired by the return process.
+for guard_race in request return-owner manual-return success; do
+    s26_worker_fixture 350 300
+    echo starting > "$stage/control/state"
+    cat > "$FIXTURE/bin/sleep" <<'GUARD_LOCK_SLEEP'
+#!/bin/sh
+q="$ONEIOS_TEST_ROOT/data/local/tmp/oneios/control"
+case "$GUARD_LOCK_SCENARIO" in
+    request) echo thermal > "$q/../session/return.request" ;;
+    return-owner) echo 123 > "$q/stop.lock/return" ;;
+    manual-return) mkdir "$q/returning.lock" ;;
+esac
+GUARD_LOCK_SLEEP
+    chmod 700 "$FIXTURE/bin/sleep"
+    if OUTPUT=$(GUARD_LOCK_SCENARIO="$guard_race" ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --s26-guard-stop-lock 2>&1); then
+        [ "$guard_race" = success ] || fail "guarded lock permitted a raced write: $guard_race"
+        equals_file "$stage/control/guard-test-write" test-write
+    else
+        [ "$guard_race" != success ] || fail "uncontended guarded lock rejected: $OUTPUT"
+        [ ! -e "$stage/control/guard-test-write" ] || fail 'unsafe write occurred before lock abort'
+    fi
+    if [ "$guard_race" = return-owner ]; then
+        equals_file "$stage/control/stop.lock/return" 123
+    else
+        [ ! -e "$stage/control/stop.lock" ] || fail 'switch leaked its own stop lock'
+    fi
+    cleanup
+done
+echo 'S26 thermal test: pass (guarded stop.lock serializes heat/manual return, preserves return ownership)'
+
 # A stable 86 C must retry the same target after a failed write, even without a level transition.
 gpu_failure_fixture() {
     new_fixture 350 300
