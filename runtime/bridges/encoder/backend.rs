@@ -175,6 +175,11 @@ pub trait Session: Send {
     fn coding(&self) -> Coding {
         Coding::Eight
     }
+    /// Optional backend's actual selected component and configured format,
+    /// queried after a successful open. This is not a sustained-rate claim.
+    fn open_info(&self) -> Option<String> {
+        None
+    }
     /// The device's worker hands its wake-up over once, when the session opens (2026-11-25). A session that keeps it
     /// and calls it each time a poll would find something (a coded unit, a drain's end, its helper gone) says true;
     /// so does one whose units are ready only after a `feed` or `drain`, which come in a guest's command, and a

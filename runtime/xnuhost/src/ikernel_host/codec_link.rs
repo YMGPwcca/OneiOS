@@ -999,6 +999,30 @@ impl Drop for CodecServer {
     }
 }
 
+// Dispatch directly from the receive allocation. A UHD raw input is
+// ~12 MiB and the backend consumes it synchronously; copying each complete
+// message to another Vec just to call message() wastes allocation/bandwidth.
+// Only compact an incomplete trailing suffix, once per batch.
+fn dispatch_rx(rx: &mut Vec<u8>, mut dispatch: impl FnMut(Header, &[u8]) -> bool) -> bool {
+    let mut consumed = 0;
+    while rx.len() - consumed >= HEADER_LEN {
+        let Some(h) = Header::decode(&rx[consumed..]) else { return false };
+        let total = HEADER_LEN + h.len as usize;
+        if rx.len() - consumed < total {
+            break;
+        }
+        let end = consumed + total;
+        if !dispatch(h, &rx[consumed + HEADER_LEN..end]) {
+            return false;
+        }
+        consumed = end;
+    }
+    if consumed > 0 {
+        rx.drain(..consumed);
+    }
+    true
+}
+
 impl Loop {
     fn run(&mut self) {
         loop {
@@ -1117,22 +1141,14 @@ impl Loop {
                 return matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted);
             }
             c.rx.extend_from_slice(&buf[..n as usize]);
-            loop {
-                let Some(c) = self.conns.get_mut(&id) else { return false };
-                if c.rx.len() < HEADER_LEN {
-                    break;
-                }
-                let Some(h) = Header::decode(&c.rx) else { return false };
-                let total = HEADER_LEN + h.len as usize;
-                if c.rx.len() < total {
-                    break;
-                }
-                let payload = c.rx[HEADER_LEN..total].to_vec();
-                c.rx.drain(..total);
-                if !self.message(id, h, &payload) {
-                    return false;
-                }
+            // Move the Vec ownership, not its pixels, so message() may
+            // mutate the connection/session tables or close this client.
+            let mut rx = std::mem::take(&mut c.rx);
+            if !dispatch_rx(&mut rx, |h, payload| self.message(id, h, payload) && self.conns.contains_key(&id)) {
+                return false;
             }
+            let Some(c) = self.conns.get_mut(&id) else { return false };
+            c.rx = rx;
         }
     }
 
@@ -2018,6 +2034,83 @@ mod tests {
             p.extend_from_slice(nv12);
             self.send(MSG_ENC_FEED, session, &p);
         }
+    }
+
+    #[test]
+    fn receive_uhd_feed_and_controls_borrow_rx_in_fifo_order() {
+        let mut payload = vec![0x6a; 12 + 3840 * 2160 * 3 / 2];
+        payload[..8].copy_from_slice(&42i64.to_le_bytes());
+        payload[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let raw = message(MSG_ENC_FEED, 7, &payload);
+        let close = message(MSG_ENC_CLOSE, 7, &[]);
+        let next = message(MSG_ENC_SET_BITRATE, 8, &123u32.to_le_bytes());
+        let mut rx = Vec::new();
+        let mut calls = 0;
+        // Split both the wire header and a full UHD payload across reads.
+        rx.extend_from_slice(&raw[..7]);
+        assert!(dispatch_rx(&mut rx, |_, _| panic!("incomplete header")));
+        for chunk in raw[7..raw.len() - 1].chunks(64 * 1024) {
+            rx.extend_from_slice(chunk);
+            assert!(dispatch_rx(&mut rx, |_, _| panic!("incomplete raw frame")));
+        }
+        rx.extend_from_slice(&raw[raw.len() - 1..]);
+        rx.extend_from_slice(&close);
+        rx.extend_from_slice(&next[..HEADER_LEN + 1]);
+        let raw_payload_ptr = rx.as_ptr().wrapping_add(HEADER_LEN);
+        assert!(dispatch_rx(&mut rx, |h, b| {
+            match calls {
+                0 => {
+                    assert_eq!((h.kind, h.session), (MSG_ENC_FEED, 7));
+                    assert_eq!(b, payload);
+                    // The exact receive allocation is passed to the backend.
+                    assert_eq!(b.as_ptr(), raw_payload_ptr);
+                }
+                1 => {
+                    assert_eq!((h.kind, h.session, b.len()), (MSG_ENC_CLOSE, 7, 0));
+                }
+                _ => panic!("incomplete following message"),
+            }
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 2);
+        assert_eq!(rx, next[..HEADER_LEN + 1]);
+        rx.extend_from_slice(&next[HEADER_LEN + 1..]);
+        assert!(dispatch_rx(&mut rx, |h, b| {
+            assert_eq!((h.kind, h.session), (MSG_ENC_SET_BITRATE, 8));
+            assert_eq!(b, &123u32.to_le_bytes());
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 3);
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn receive_rejects_bad_headers_and_stops_on_session_fault() {
+        let close = message(MSG_ENC_CLOSE, 7, &[]);
+        let drain = message(MSG_ENC_DRAIN, 7, &[]);
+        let mut bad = close.clone();
+        bad[0] = b'X';
+        bad.extend_from_slice(&drain);
+        assert!(!dispatch_rx(&mut bad, |_, _| panic!("invalid magic dispatched")));
+
+        let mut oversized =
+            Header { kind: MSG_ENC_FEED, session: 7, len: (MAX_PAYLOAD + 1) as u32, ..Header::default() }
+                .encode()
+                .to_vec();
+        oversized.extend_from_slice(&drain);
+        assert!(!dispatch_rx(&mut oversized, |_, _| panic!("oversized input dispatched")));
+
+        let mut rx = close;
+        rx.extend_from_slice(&drain);
+        let mut calls = 0;
+        assert!(!dispatch_rx(&mut rx, |h, _| {
+            assert_eq!(h.kind, MSG_ENC_CLOSE);
+            calls += 1;
+            false // the message handler disconnected / faulted this session
+        }));
+        assert_eq!(calls, 1);
     }
 
     #[test]

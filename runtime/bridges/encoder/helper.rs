@@ -668,10 +668,19 @@ pub fn main() -> i32 {
                     say(&link, false, &format!("an open of {what} came back after {took} ms ({how})"));
                 }
                 let (ok, coding) = enc.as_ref().map_or((false, 0), |e| (true, e.coding() as u32));
+                let info = enc.as_ref().and_then(|enc| enc.open_info());
                 if let Some(enc) = enc {
                     sessions.push((m.session, enc, 0, m.pts == ENC_OPEN_TERMINAL_ERRORS));
                 }
                 send(&link, EncMsg { a: u32::from(ok), b: coding, ..EncMsg::new(ENC_MSG_OPEN_REPLY, m.session) }, &[]);
+                // The OPEN reply is not held behind the diagnostic write.
+                if let Some(info) = info {
+                    say(
+                        &link,
+                        false,
+                        &format!("encoder helper session {}: requested {what} @{} fps; {info}", m.session, config.fps),
+                    );
+                }
             }
             (ENC_MSG_FEED, Some(i)) => {
                 let (_, enc, waiting, terminal_errors) = &mut sessions[i];
