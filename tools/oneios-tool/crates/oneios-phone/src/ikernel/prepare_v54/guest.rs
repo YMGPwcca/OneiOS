@@ -23,7 +23,10 @@ const PREVIOUS_S26_ZOOM_PROFILES: [&str; 6] =
     [":s26-zoom-v3=", ":s26-zoom-v4=", ":s26-zoom-v5=", ":s26-zoom-v6=", ":s26-zoom-v7=", ":s26-zoom-v8="];
 const CAMERA_PROVIDER: &str = "System/Library/MediaCapture/ISP.mediacapture";
 const CAMERA_STANDBY_PROFILE_KEY: &[u8] = b"iDroidStandbyVideoModes";
-const CAMERA_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v1";
+const CAMERA_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v2";
+const LEGACY_CAMERA_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v1";
+const CAMERA_HAL_VIDEO_PROBE_MARKER: &[u8] = b"oneios-camera-hal-video-probe-v1";
+const CAMERA_UHD60_ROLES: [&str; 5] = ["wide", "ultrawide", "tele3", "tele5", "front"];
 // Old v7 suffix only: never written by this runtime.
 const CAMERA_FHD25_ALIAS_STAMP: &str = ":camera-fhd25-alias=v1";
 const ZOOM_V27_MARKER: &[u8] = b"oneios-camera-ui-v27-v1";
@@ -1033,7 +1036,10 @@ fn binary_has_marker(mut binary: impl Read, marker: &[u8]) -> std::io::Result<bo
 fn same_camera_release(actual: &str, expected: &str) -> bool {
     fn strip_profile_options(stamp: &str) -> &str {
         let stamp = stamp.strip_suffix(CAMERA_FHD25_ALIAS_STAMP).unwrap_or(stamp);
-        stamp.strip_suffix(CAMERA_VIDEO_PROBE_STAMP).unwrap_or(stamp)
+        stamp
+            .strip_suffix(CAMERA_VIDEO_PROBE_STAMP)
+            .or_else(|| stamp.strip_suffix(LEGACY_CAMERA_VIDEO_PROBE_STAMP))
+            .unwrap_or(stamp)
     }
     let actual = strip_profile_options(actual);
     let expected = strip_profile_options(expected);
@@ -1054,30 +1060,55 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str, camera_st
         .output()?;
     ensure!(inventory.status.success(), "camera HAL inventory unavailable");
     let mut records = std::str::from_utf8(&inventory.stdout)?.to_owned();
+    // Keep diagnostics distinct from the strict inventory contract; do not print full HAL stderr.
+    for line in String::from_utf8_lossy(&inventory.stderr).lines() {
+        if line.starts_with("oneios-camera-uhd60-diagnostic ") {
+            eprintln!("{line}");
+        }
+    }
     if super::super::session_flag(config, "ikernel-camera-video-probe", false)? && model.starts_with("SM-S948") {
-        let probe_result = (|| -> Result<String> {
-            let probe = Command::new("/system/bin/toybox")
-                .args([
-                    "sh",
-                    "-c",
-                    "if pidof xnuhost ikernel >/dev/null 2>&1; then exit 2; fi; exec timeout -k 1 17 \"$@\"",
-                    "oneios-camera-probe",
-                ])
-                .arg(&camctl)
-                .args(control_caps_arg)
-                .args(["--backend", "ndk", "--camera", "wide", "--size", "3840x2160", "--fps", "60", "probe-video"])
-                .output()?;
-            ensure!(probe.status.success(), "4K60 wide-camera probe unavailable");
-            let probe_record = std::str::from_utf8(&probe.stdout)?;
-            merge_video_probe_record(&records, probe_record, "wide")
-        })();
-        match probe_result {
-            Ok(merged) => records = merged,
-            // The bounded optional probe must not block independently
-            // enumerated 4K24/30 or FHD modes. No probe evidence is emitted.
-            Err(e) => {
-                eprintln!("iKernel: 4K60 measurement unavailable, retaining enumerated video capability only ({e})")
-            }
+        // A read-only inventory can still generate the normal profile on an old
+        // camctl. Do not use its previous NDK-only probe as direct HAL evidence.
+        let native_probe = fs::File::open(&camctl)
+            .and_then(|file| binary_has_marker(file, CAMERA_HAL_VIDEO_PROBE_MARKER))
+            .unwrap_or(false);
+        if native_probe {
+            // Validate the untouched enumeration before opening any role.
+            oneios_fwprep::camera_inventory::parse_inventory(&records)
+                .map_err(|e| anyhow::anyhow!("invalid HAL camera inventory: {e}"))?;
+            // Serial, inactive guest only: at most five attempts, 17s each
+            // and a one-second kill grace. No probe is needed on ordinary boot.
+            records = measure_uhd60_roles(records, |role| {
+                let probe = Command::new("/system/bin/toybox")
+                    .args([
+                        "sh",
+                        "-c",
+                        "if pidof xnuhost ikernel >/dev/null 2>&1; then exit 2; fi; exec timeout -k 1 17 \"$@\"",
+                        "oneios-camera-probe",
+                    ])
+                    .arg(&camctl)
+                    .args(control_caps_arg)
+                    .args(["--backend", "hal", "--camera", role, "--size", "3840x2160", "--fps", "60", "probe-video"])
+                    .output()?;
+                // Preserve the measured reason for a rejected mode without
+                // forwarding complete HAL metadata or changing the inventory.
+                for line in
+                    String::from_utf8_lossy(&probe.stderr).lines().chain(String::from_utf8_lossy(&probe.stdout).lines())
+                {
+                    if line.starts_with("probe-video:")
+                        || line.starts_with("oneios-camera: hal: UHD60 config policy")
+                        || line.starts_with("oneios-camera: hal: configured cam")
+                        || line.starts_with("oneios-camera: hal: probe refused")
+                        || line.starts_with("oneios-camera: hal: UHD60 CPU YUV configuration refused")
+                    {
+                        eprintln!("iKernel: UHD60 {role}: {line}");
+                    }
+                }
+                ensure!(probe.status.success(), "HAL video probe unavailable (status {})", probe.status);
+                Ok(std::str::from_utf8(&probe.stdout)?.to_owned())
+            });
+        } else {
+            eprintln!("iKernel: camctl lacks verified HAL video probing, retaining enumerated video capability only");
         }
     }
     let driver = stage.join("runtime").join(pack::IKERNEL_GUEST).join(super::super::CAMERA_AUDIO_DRIVER);
@@ -1114,6 +1145,28 @@ fn stage_camera_profile(
     Ok(())
 }
 
+// Attempt each present physical role exactly once, never trade one role's
+// measurement for another's. A malformed/failed probe is local to that role;
+// independently enumerated 24/30/60 tuples survive unchanged.
+fn measure_uhd60_roles(mut records: String, mut probe: impl FnMut(&str) -> Result<String>) -> String {
+    for role in CAMERA_UHD60_ROLES {
+        if !records
+            .lines()
+            .any(|line| line.split_ascii_whitespace().any(|word| word.strip_prefix("role=") == Some(role)))
+        {
+            continue;
+        }
+        match probe(role).and_then(|measured| merge_video_probe_record(&records, &measured, role)) {
+            Ok(merged) => {
+                records = merged;
+                eprintln!("iKernel: verified native HAL UHD60 capture for {role} (not an encoder measurement)");
+            }
+            Err(e) => eprintln!("iKernel: UHD60 probe did not qualify {role}, keeping enumerated modes ({e})"),
+        }
+    }
+    records
+}
+
 fn merge_video_probe_record(inventory: &str, probe: &str, role: &str) -> Result<String> {
     fn fields(record: &str) -> Result<std::collections::HashMap<&str, &str>> {
         let mut words = record.split_ascii_whitespace();
@@ -1132,12 +1185,29 @@ fn merge_video_probe_record(inventory: &str, probe: &str, role: &str) -> Result<
     let probe = probe.trim();
     ensure!(!probe.contains('\n'), "camera probe returned multiple records");
     let probed_fields = fields(probe)?;
+    ensure!(CAMERA_UHD60_ROLES.contains(&role), "unexpected UHD60 camera role");
     ensure!(probed_fields.get("role") == Some(&role), "camera probe returned an unexpected role");
-    ensure!(probed_fields.contains_key("measuredVideoModes"), "camera probe omitted measured modes");
+    let mode = probed_fields.get("measuredVideoModes").context("camera probe omitted measured modes")?;
+    let parsed: serde_json::Value = serde_json::from_str(mode).context("invalid HAL measured modes")?;
+    let rows = parsed.as_array().context("HAL measured modes must be an array")?;
+    ensure!(rows.len() == 1, "HAL probe must return exactly one requested mode");
+    let row = &rows[0];
+    ensure!(
+        row.get("fixedRequest").and_then(serde_json::Value::as_bool) == Some(true)
+            && row.get("requestedWidth").and_then(serde_json::Value::as_i64) == Some(3840)
+            && row.get("requestedHeight").and_then(serde_json::Value::as_i64) == Some(2160)
+            && row.get("width").and_then(serde_json::Value::as_i64) == Some(3840)
+            && row.get("height").and_then(serde_json::Value::as_i64) == Some(2160)
+            && row.get("fps").and_then(serde_json::Value::as_i64) == Some(60),
+        "HAL probe did not return the exact fixed UHD60 tuple"
+    );
 
     let mut result = String::with_capacity(inventory.len() + probe.len());
     let mut matched = false;
     for line in inventory.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
         let current_fields = fields(line)?;
         if current_fields.get("role") == Some(&role) {
             ensure!(!matched, "HAL inventory contains a duplicate camera role");
@@ -1147,6 +1217,25 @@ fn merge_video_probe_record(inventory: &str, probe: &str, role: &str) -> Result<
             expected.remove("measuredVideoModes");
             actual.remove("measuredVideoModes");
             ensure!(actual == expected, "camera probe identity differs from HAL inventory");
+            // This is evidence for an advertised native YUV configuration, not
+            // authorization to invent one. The full parser below also vets timing.
+            let advertises = |field: &str, first: (&str, i64), second: (&str, i64)| -> bool {
+                current_fields
+                    .get(field)
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .and_then(|rows| rows.as_array().cloned())
+                    .is_some_and(|rows| {
+                        rows.iter().any(|row| {
+                            row.get(first.0).and_then(serde_json::Value::as_i64) == Some(first.1)
+                                && row.get(second.0).and_then(serde_json::Value::as_i64) == Some(second.1)
+                        })
+                    })
+            };
+            ensure!(
+                advertises("videoModes", ("width", 3840), ("height", 2160))
+                    && advertises("fpsRanges", ("min", 60), ("max", 60)),
+                "HAL inventory has no exact normal YUV UHD60 request for this role"
+            );
             let modes = probed_fields["measuredVideoModes"];
             result.push_str(
                 line.split_ascii_whitespace()
@@ -1164,6 +1253,11 @@ fn merge_video_probe_record(inventory: &str, probe: &str, role: &str) -> Result<
         }
     }
     ensure!(matched, "HAL inventory has no requested camera role");
+    // In particular this rejects missing frames, impossible timestamps, and
+    // implausible cadence. Never poison the complete profile with a malformed
+    // optional record from an otherwise healthy camera route.
+    oneios_fwprep::camera_inventory::parse_inventory(&result)
+        .map_err(|e| anyhow::anyhow!("invalid HAL measurement: {e}"))?;
     Ok(result)
 }
 
@@ -1420,20 +1514,123 @@ mod tests {
         assert!(super::super::super::CAMERA_INVENTORY.contains("set -- --control-caps"));
     }
 
+    const UHD_RECORD_FIELDS: &str = r#"videoModes=[{"width":3840,"height":2160,"minFrameDurationNs":33333333}] fpsRanges=[{"min":30,"max":30},{"min":60,"max":60}]"#;
+
+    fn uhd_probe_record(line: &str) -> String {
+        let timestamps = (1u64..=60).map(|frame| (frame * 16_666_666).to_string()).collect::<Vec<_>>().join(",");
+        format!(
+            r#"{line} measuredVideoModes=[{{"fixedRequest":true,"requestedWidth":3840,"requestedHeight":2160,"width":3840,"height":2160,"fps":60,"frameTimestampsNs":[{timestamps}],"missedFrames":0}}]"#
+        )
+    }
+
+    fn uhd_probe_inventory() -> String {
+        INVENTORY.replace("videoModes=- fpsRanges=-", UHD_RECORD_FIELDS)
+    }
+
     #[test]
     fn camera_probe_replaces_only_matching_hal_role_evidence() {
-        let inventory = INVENTORY;
-        let probe = "oneios-camera-v1 role=wide id_hex=30 parent_hex=- facing=back logical=1 orientation=90 still_w=4080 still_h=3060 min_focus_d=10 equiv35_mm=22 pixel_um=2.4 focal_mm=6.3 aperture=1.7 videoModes=- fpsRanges=- measuredVideoModes=[{\"requestedWidth\":3840,\"requestedHeight\":2160,\"width\":3840,\"height\":2160,\"fps\":60,\"frameTimestampsNs\":[1,2],\"missedFrames\":0}]";
-        let merged = merge_video_probe_record(inventory, probe, "wide").unwrap();
+        let inventory = uhd_probe_inventory();
+        let wide = inventory.lines().next().unwrap();
+        let probe = uhd_probe_record(wide);
+        let merged = merge_video_probe_record(&inventory, &probe, "wide").unwrap();
         assert!(merged.contains("role=wide"));
         assert!(merged.contains("measuredVideoModes="));
-        assert!(merged.contains("role=front"));
-        assert!(merge_video_probe_record(inventory, &probe.replace("id_hex=30", "id_hex=32"), "wide").is_err());
-        assert!(merge_video_probe_record(inventory, probe, "tele3").is_err());
+        assert_eq!(merged.lines().nth(1), inventory.lines().nth(1));
+        assert!(merge_video_probe_record(&inventory, &probe.replace("id_hex=30", "id_hex=32"), "wide").is_err());
+        assert!(merge_video_probe_record(&inventory, &probe, "tele3").is_err());
+        assert!(merge_video_probe_record(
+            &inventory,
+            &probe.replace("\"fixedRequest\":true", "\"fixedRequest\":false"),
+            "wide"
+        )
+        .is_err());
+        assert!(merge_video_probe_record(
+            &inventory,
+            &probe.replace("\"missedFrames\":0", "\"missedFrames\":1"),
+            "wide"
+        )
+        .is_err());
+        assert!(merge_video_probe_record(&inventory, &probe.replace("\"fps\":60", "\"fps\":30"), "wide").is_err());
+        assert!(merge_video_probe_record(
+            &inventory,
+            &probe.replace("\"requestedWidth\":3840", "\"requestedWidth\":1920"),
+            "wide"
+        )
+        .is_err());
+        assert!(merge_video_probe_record(
+            &inventory,
+            &probe.replace("\"frameTimestampsNs\":[16666666,", "\"frameTimestampsNs\":[0,"),
+            "wide"
+        )
+        .is_err());
         let caps = r#" controlCaps={"autoFocus":true,"manualFocus":false,"manualExposure":false}"#;
         let extended = inventory.replacen('\n', &format!("{caps}\n"), 1);
         assert!(merge_video_probe_record(&extended, &format!("{probe}{caps}"), "wide").is_ok());
-        assert!(merge_video_probe_record(&extended, probe, "wide").is_err());
+        assert!(merge_video_probe_record(&extended, &probe, "wide").is_err());
+        let no_native = inventory.replace(UHD_RECORD_FIELDS, "videoModes=- fpsRanges=-");
+        assert!(
+            merge_video_probe_record(&no_native, &uhd_probe_record(no_native.lines().next().unwrap()), "wide").is_err()
+        );
+    }
+
+    #[test]
+    fn camera_probes_all_present_roles_and_preserves_independent_failures() {
+        let mut inventory = uhd_probe_inventory();
+        let base = inventory.lines().next().unwrap().to_owned();
+        let ultra = base.replace(
+            "role=wide id_hex=30 parent_hex=- facing=back logical=1",
+            "role=ultrawide id_hex=32 parent_hex=- facing=back logical=0",
+        );
+        let tele3 = base
+            .replace(
+                "role=wide id_hex=30 parent_hex=- facing=back logical=1",
+                "role=tele3 id_hex=36 parent_hex=30 facing=back logical=0",
+            )
+            .replace("\"width\":3840,\"height\":2160", "\"width\":3648,\"height\":2052");
+        let tele5 = base.replace(
+            "role=wide id_hex=30 parent_hex=- facing=back logical=1",
+            "role=tele5 id_hex=37 parent_hex=30 facing=back logical=0",
+        );
+        inventory.push_str(&format!("{ultra}\n{tele3}\n{tele5}\n"));
+        let mut attempts = Vec::new();
+        let result = measure_uhd60_roles(inventory.clone(), |role| {
+            attempts.push(role.to_owned());
+            let line = inventory
+                .lines()
+                .find(|line| line.split_ascii_whitespace().any(|word| word.strip_prefix("role=") == Some(role)))
+                .unwrap();
+            match role {
+                "ultrawide" => Err(anyhow::anyhow!("busy HAL")),
+                "front" => Ok(uhd_probe_record(line).replace("\"missedFrames\":0", "\"missedFrames\":1")),
+                // Tele3 has no native UHD raster: even a purported measured tuple must be refused.
+                _ => Ok(uhd_probe_record(line)),
+            }
+        });
+        assert_eq!(attempts, CAMERA_UHD60_ROLES);
+        for (base, output) in inventory.lines().zip(result.lines()) {
+            if base.contains("role=wide ") || base.contains("role=tele5 ") {
+                assert_eq!(output, uhd_probe_record(base));
+            } else {
+                assert_eq!(output, base);
+            }
+        }
+        let lenses = oneios_fwprep::camera_inventory::parse_inventory(&result).unwrap();
+        assert_eq!(lenses["Back Camera"].measured_video_modes.len(), 1);
+        assert!(lenses["Front Camera"].measured_video_modes.is_empty());
+        let oneios_fwprep::camera::TelephotoRoute::Shared { five } = &lenses["Back Telephoto Camera"].telephoto else {
+            panic!("missing tele5 route");
+        };
+        assert!(lenses["Back Telephoto Camera"].measured_video_modes.is_empty());
+        assert_eq!(five.measured_video_modes.len(), 1);
+        let mut partial_roles = Vec::new();
+        assert_eq!(
+            measure_uhd60_roles(uhd_probe_inventory(), |role| {
+                partial_roles.push(role.to_owned());
+                Err(anyhow::anyhow!("no measurement"))
+            }),
+            uhd_probe_inventory()
+        );
+        assert_eq!(partial_roles, ["wide", "front"]);
     }
 
     fn check_restored_helper(name: &str, model: &str) {
@@ -1703,6 +1900,10 @@ mod tests {
         let probe = Payload::for_root(&stage, "ikernel-camera-video-probe=1\n", "SM-S948B", "24C69", &root).unwrap();
         assert!(probe.stamp.ends_with(CAMERA_VIDEO_PROBE_STAMP));
         assert!(probe.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
+        let old_probe_stamp = probe.stamp.replace(CAMERA_VIDEO_PROBE_STAMP, LEGACY_CAMERA_VIDEO_PROBE_STAMP);
+        member(&root, STAMP, old_probe_stamp.as_bytes());
+        assert!(probe.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
+        assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
         member(&root, STAMP, probe.stamp.as_bytes());
         assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
         member(&guest, CAMERA_PROVIDER, &[provider, b"corrupt"].concat());

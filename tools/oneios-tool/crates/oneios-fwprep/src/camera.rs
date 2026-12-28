@@ -3460,6 +3460,129 @@ mod tests {
     }
 
     #[test]
+    fn s26_uhd60_measured_per_physical_role_and_virtual_intersections() {
+        let devices = [
+            ("Back Camera", &[1][..]),
+            ("Back Ultra Wide Camera", &[3][..]),
+            ("Back Telephoto Camera", &[4, 5][..]),
+            ("Front Camera", &[2][..]),
+            ("Back Dual Camera", &[1, 4, 5][..]),
+            ("Back Dual Wide Camera", &[1, 3][..]),
+            ("Back Triple Camera", &[1, 3, 4, 5][..]),
+        ];
+        let source = marshal_binary(&dict([(
+            "AVCaptureDevices",
+            PlistValue::Array(devices.iter().map(|(name, _)| dict([("uniqueName", s(*name))])).collect()),
+        )]))
+        .unwrap();
+        // Each physical route owns its own independent measured sample.
+        // Model the actual understated HAL duration with a verified fixed-rate observation.
+        let lens = |offset: u64| CameraLens {
+            width: 4000,
+            height: 3000,
+            native_still: Some((4000, 3000)),
+            video_modes: vec![
+                VideoMode { width: 1920, height: 1080, min_frame_duration_ns: 16_666_667 },
+                VideoMode { width: 3840, height: 2160, min_frame_duration_ns: 33_333_333 },
+            ],
+            fps_ranges: [24, 30, 60].into_iter().map(|fps| FpsRange { min: fps, max: fps }).collect(),
+            measured_video_modes: vec![MeasuredVideoMode {
+                width: 3840,
+                height: 2160,
+                fps: 60,
+                fixed_request: true,
+                frame_timestamps_ns: (1..=60).map(|f| offset + f * 16_666_666).collect(),
+                missed_frames: 0,
+            }],
+            ..Default::default()
+        };
+        let mut tele = lens(4_000_000_000);
+        tele.telephoto = TelephotoRoute::Shared { five: Box::new(lens(5_000_000_000)) };
+        let mut lenses = HashMap::from([
+            ("Back Camera".to_owned(), lens(1_000_000_000)),
+            ("Front Camera".to_owned(), lens(2_000_000_000)),
+            ("Back Ultra Wide Camera".to_owned(), lens(3_000_000_000)),
+            ("Back Telephoto Camera".to_owned(), tele),
+        ]);
+        let generate = |lenses: &HashMap<String, CameraLens>, standby| {
+            let profile = configure_camera_profile_with_standby_video(
+                &source,
+                lenses,
+                "SM-S948B",
+                CameraMicrophone::Disabled,
+                standby,
+            )
+            .unwrap();
+            assert!(s26_movie_profile_current(&profile));
+            unmarshal(&profile).unwrap()
+        };
+        let device = |profile: &PlistValue, name: &str| -> Dictionary {
+            profile.as_dictionary().unwrap()["AVCaptureDevices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(PlistValue::as_dictionary)
+                .find(|d| d["uniqueName"].as_string() == Some(name))
+                .unwrap()
+                .clone()
+        };
+        for standby in [false, true] {
+            let profile = generate(&lenses, standby);
+            for (name, roles) in devices {
+                let d = device(&profile, name);
+                assert!(!d.contains_key("iDroidStandbyVideoModes"));
+                let rows = d["iDroidVideoModesByRole"].as_dictionary().unwrap();
+                assert_eq!(rows.len(), roles.len(), "{name}");
+                for role in roles {
+                    let row = rows[&role.to_string()].as_dictionary().unwrap();
+                    assert_eq!(row["inventoryState"], s("enumerated"));
+                    assert!(row["formats"].as_array().unwrap().contains(&s("2160p60")), "{name}/{role}");
+                }
+                let m = d["MultiStream"].as_dictionary().unwrap();
+                let f = m["AVCaptureDeviceFormats"].as_dictionary().unwrap()["2160p60"].as_dictionary().unwrap();
+                let st = m["FigCaptureStreamFormats"].as_dictionary().unwrap()["2160p60"].as_dictionary().unwrap();
+                let preset = m["AVCaptureSessionPresets"].as_dictionary().unwrap()["AVCaptureSessionPreset2160p60"]
+                    .as_dictionary()
+                    .unwrap();
+                assert_eq!(f["Width"], int(3840));
+                assert_eq!(f["Height"], int(2160));
+                assert_eq!(f["MinFrameRate"], int(60));
+                assert_eq!(f["MaxFrameRate"], int(60));
+                assert_eq!(f["MaxFrameRateOverride"], int(60));
+                assert_eq!(f["CaptureStreamFormat"], s("2160p60"));
+                assert_eq!(st["SensorWidth"], int(3840));
+                assert_eq!(st["SensorHeight"], int(2160));
+                assert_eq!(st["MaxFrameRate"], int(60));
+                assert_eq!(preset["DeviceFormat"], s("2160p60"));
+            }
+        }
+        // A seemingly credible probe may not conjure a missing native YUV size.
+        // Preserve the real tele5 evidence and disqualify tele3 independently.
+        lenses.get_mut("Back Telephoto Camera").unwrap().video_modes.retain(|m| m.width != 3840);
+        assert!(lenses["Back Telephoto Camera"].measured_video_modes[0].is_credible());
+        for standby in [false, true] {
+            let profile = generate(&lenses, standby);
+            let tele = device(&profile, "Back Telephoto Camera");
+            let rows = tele["iDroidVideoModesByRole"].as_dictionary().unwrap();
+            assert!(!rows["4"].as_dictionary().unwrap()["formats"].as_array().unwrap().contains(&s("2160p60")));
+            assert!(rows["5"].as_dictionary().unwrap()["formats"].as_array().unwrap().contains(&s("2160p60")));
+            assert!(!tele["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"]
+                .as_dictionary()
+                .unwrap()
+                .contains_key("2160p60"));
+            assert_eq!(tele.contains_key("iDroidStandbyVideoModes"), standby);
+            let triple = device(&profile, "Back Triple Camera");
+            assert_eq!(
+                triple["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"]
+                    .as_dictionary()
+                    .unwrap()
+                    .contains_key("2160p60"),
+                standby
+            ); // Only the verified Wide can seed a group.
+        }
+    }
+
+    #[test]
     fn measured_probe_can_confirm_wide_4k60_without_promoting_other_routes() {
         let source = marshal_binary(&dict([(
             "AVCaptureDevices",

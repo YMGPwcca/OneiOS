@@ -67,16 +67,17 @@ static MovieValue prof(void) {
 }
 static MovieValue dev(MovieValue p,int i){return mvAt(mvGet(p,"AVCaptureDevices"),i);}
 static MovieValue row(MovieValue p,int i,int r){return mvGet(mvGet(dev(p,i),"iDroidVideoModesByRole"),rk[r]);}
-static void supportFront(MovieValue p){
-    MovieValue m=mvGet(dev(p,6),"MultiStream"),f=val(MAP),s=val(MAP),v=val(MAP);
+static void supportUHD60(MovieValue p,unsigned index){
+    MovieValue m=mvGet(dev(p,index),"MultiStream"),f=val(MAP),s=val(MAP),v=val(MAP);
     put(mvGet(m,"AVCaptureDeviceFormats"),"2160p60",f);put(mvGet(m,"FigCaptureStreamFormats"),"2160p60",s);
     put(mvGet(m,"AVCaptureSessionPresets"),"AVCaptureSessionPreset2160p60",v);
     put(f,"CaptureStreamFormat",str("2160p60"));put(f,"Width",num(3840));put(f,"Height",num(2160));
     put(f,"MinFrameRate",num(60));put(f,"MaxFrameRate",num(60));put(f,"MaxFrameRateOverride",num(60));
     put(s,"SensorWidth",num(3840));put(s,"SensorHeight",num(2160));put(s,"MaxFrameRate",num(60));
     put(v,"DeviceFormat",str("2160p60"));put(v,"MinFrameRate",num(60));put(v,"MaxFrameRate",num(60));
-    add(mvGet(row(p,6,2),"formats"),str("2160p60"));
+    for(unsigned r=1;r<=5;r++)if(req[index]&(1u<<r))add(mvGet(row(p,index,r),"formats"),str("2160p60"));
 }
+static void supportFront(MovieValue p){ supportUHD60(p,6); }
 static MovieValue uhd30(MovieValue d){
     MovieValue m=mvGet(d,"MultiStream"),f=val(MAP),s=val(MAP),p=val(MAP);
     put(mvGet(m,"AVCaptureDeviceFormats"),"2160p30",f);put(mvGet(m,"FigCaptureStreamFormats"),"2160p30",s);
@@ -98,6 +99,15 @@ static void uhd24(MovieValue d){
 }
 int main(void){
     MovieValue p=prof();struct MovieSides s=readMovieInventory(p);assert(s.front==MovieAbsent&&s.back==MovieAbsent);
+    // All five independently certified physical routes: all seven device
+    // declarations agree, so UHD60 must not be vetoed or capped to 24/30.
+    p=prof();for(unsigned i=0;i<7;i++)supportUHD60(p,i);
+    s=readMovieInventory(p);assert(s.back==MoviePresent&&s.front==MoviePresent);
+    assert(readMovieSDRUHDMaxFPS(p,0)==0&&readMovieSDRUHDMaxFPS(p,5)==0&&readMovieSDRUHDMaxFPS(p,6)==0);
+    // Removing tele3's capability is not evidence that all rear cameras lack 60.
+    mvGet(row(p,2,4),"formats")->n--;
+    s=readMovieInventory(p);assert(s.back==MovieUnknown&&s.front==MoviePresent);
+    p=prof();
     MovieValue thirty=uhd30(dev(p,0));assert(readMovieInventory(p).back==MovieAbsent);
     put(thirty,"MaxFrameRate",num(60));assert(readMovieInventory(p).back==MovieUnknown);
     put(thirty,"MaxFrameRate",num(30));
