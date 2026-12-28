@@ -40,6 +40,7 @@ pub const CTL_OP_SCAN_CLEAR: u16 = 16;
 const CTL_OP_AWDL_REQUEST: u16 = 17;
 const CTL_OP_AWDL_SUBSCRIBE: u16 = 18;
 const CTL_OP_CURRENT_BSS: u16 = 19;
+const CTL_OP_LAST_DEAUTH: u16 = 20;
 const CTL_AWDL_SOCK_NAME: &str = "awdl.sock";
 pub(crate) const AWDL_MAX_REQUEST: usize = 4096;
 pub const CTL_REPLY: u16 = 0x8000;
@@ -438,24 +439,39 @@ pub fn parse_associate(data: &[u8], req_len: u32) -> Result<Join, c_int> {
     })
 }
 
-/// Extracts an optional directed SSID from `APPLE80211_IOC_SCAN_REQ` (`struct apple80211_scan_data` v1: version at 0,
-/// bss_type at 4, bssid[6] at 8, pad[2] at 14, ssid_len at 16, ssid[32] at 20) into the 33-byte `CTL_OP_SCAN`
-/// payload `[len, ssid...]`. Wildcard scans, `IOC_SCAN_REQ_MULTIPLE`, and invalid inputs return `[0u8; 33]`.
+/// CTL_OP_SCAN carries one directed SSID alongside the host's wildcard probe.
+/// IO80211 on 24B156 and 24C69 uses request 10 for both SSID_STR and SCAN_SSID_LIST.
+/// Request 86 has a different layout. Never send a short SSID hash as a network name.
 pub fn parse_scan_ssid(ty: i32, data: &[u8]) -> [u8; 33] {
+    fn name(field: &[u8]) -> Option<&[u8]> {
+        let n = ne_u32_at(field, 0) as usize;
+        let bytes = field.get(4..36)?;
+        ((1..=bytes.len()).contains(&n) && bytes[0] != 0).then(|| &bytes[..n])
+    }
+
     let mut out = [0u8; 33];
     if ty != IOC_SCAN_REQ || data.len() < 52 || ne_u32_at(data, 0) != 1 {
         return out;
     }
-    let ssid_len = ne_u32_at(data, 16) as usize;
-    if !(1..=32).contains(&ssid_len) {
-        return out;
+    let ssid = if ne_u32_at(data, 16) == 0 && data.len() == 5528 {
+        // Ten v1 rows: version, length, name[32], security metadata[16].
+        // Skip empty rows. A wildcard alone can reuse a scan without the target.
+        let count = ne_u32_at(data, 4884) as usize;
+        if count > 10 {
+            return out;
+        }
+        data[4888..5448]
+            .chunks_exact(56)
+            .take(count)
+            .filter(|row| ne_u32_at(row, 0) == 1)
+            .find_map(|row| name(&row[4..40]))
+    } else {
+        name(&data[16..52])
+    };
+    if let Some(ssid) = ssid {
+        out[0] = ssid.len() as u8;
+        out[1..1 + ssid.len()].copy_from_slice(ssid);
     }
-    let ssid = &data[20..20 + ssid_len];
-    if ssid[0] == 0 {
-        return out;
-    }
-    out[0] = ssid_len as u8;
-    out[1..1 + ssid_len].copy_from_slice(ssid);
     out
 }
 
@@ -1122,7 +1138,14 @@ fn call_on(conn: &mut Conn, op: u16, payload: &[u8]) -> Result<(i32, Vec<u8>), c
     }
     // State replies have a fixed size. Association identity reads must not
     // allocate a full 32 KiB scan page for each small control response.
-    let mut buf = vec![0u8; if op == CTL_OP_GET_STATE { CTL_REPLY_HDR_LEN + CTL_STATE_LEN } else { CTL_MAX_MSG }];
+    let mut buf = vec![
+        0u8;
+        if matches!(op, CTL_OP_GET_STATE | CTL_OP_LAST_DEAUTH) {
+            CTL_REPLY_HDR_LEN + CTL_STATE_LEN
+        } else {
+            CTL_MAX_MSG
+        }
+    ];
     loop {
         // SAFETY: receives one packet into our buffer (SO_RCVTIMEO bounds the wait).
         let n = unsafe { libc::recv(conn.fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
@@ -1338,15 +1361,13 @@ pub fn apply_guest_power(mut st: WifiState, guest_on: bool) -> WifiState {
     st
 }
 
-fn state_inner(fresh: bool, fallback: impl FnOnce() -> WifiState) -> WifiState {
+fn state_inner(reuse: impl FnOnce(&WifiState) -> bool, fallback: impl FnOnce() -> WifiState) -> WifiState {
     // Hold through publication so a GET_STATE started before a local leave
     // cannot repopulate the cache after the leave invalidated it.
     let mut cached = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if !fresh {
-        if let Some((at, st)) = cached.as_ref() {
-            if !matches!(st.link, LINK_AUTH | LINK_ASSOC) && at.elapsed() < STATE_FRESH {
-                return st.clone();
-            }
+    if let Some((at, st)) = cached.as_ref() {
+        if reuse(st) && !matches!(st.link, LINK_AUTH | LINK_ASSOC) && at.elapsed() < STATE_FRESH {
+            return st.clone();
         }
     }
     if let Ok((0, b)) = call(CTL_OP_GET_STATE, &[]) {
@@ -1365,16 +1386,31 @@ fn state_inner(fresh: bool, fallback: impl FnOnce() -> WifiState) -> WifiState {
 
 /// The radio's state: GET_STATE (cached for a burst of gets), or `fallback` (uplink.state) without the control.
 pub fn state(fallback: impl FnOnce() -> WifiState) -> WifiState {
-    state_inner(false, fallback)
+    state_inner(|_| true, fallback)
 }
 
 /// An interface query can be the first observation of a link event in this
 /// process. Use the same fresh association as an Apple80211 state query.
 pub(crate) fn link_state(fallback: impl FnOnce() -> WifiState) -> WifiState {
-    state_inner(true, fallback)
+    state_inner(|_| false, fallback)
 }
 
 fn request_get(ty: i32, capacity: usize, fallback: impl FnOnce() -> WifiState) -> Answer {
+    if ty == IOC_DEAUTH {
+        // GET 29 is a read, even before the first association. apple80211_deauth_data
+        // contains a version, a reason, a six-byte peer address and two pad bytes.
+        let mut record = u32s(&[1, 0, 0, 0]);
+        match call(CTL_OP_LAST_DEAUTH, &[]) {
+            Ok((0, b)) if b.len() == 10 => {
+                record[4..8].copy_from_slice(&le_u32(&b, 0).to_ne_bytes());
+                record[8..14].copy_from_slice(&b[4..]);
+            }
+            Ok((rc, _)) if rc == -libc::EOPNOTSUPP => {} // older hosts keep no history
+            Err(_) => {}                                 // no live control
+            _ => return Answer::Err(d::EIO_),
+        }
+        return Answer::Out(record);
+    }
     // wifid drains the independent background batch before a foreground scan.
     // We do no offloaded scans. End its empty cursor without querying the radio
     // or consuming/restarting the foreground reader (iDroid d0164e72).
@@ -1388,8 +1424,16 @@ fn request_get(ty: i32, capacity: usize, fallback: impl FnOnce() -> WifiState) -
     // Control Center and Settings can hold separate command and event sockets.
     // Refresh association identity before consulting scan records. A visible AP
     // can remain in the scan after DISASSOCIATE. Other gets share the snapshot.
-    let fresh = matches!(ty, IOC_POWER | IOC_ASSOCIATE_RESULT | IOC_STATE | IOC_SSID | IOC_BSSID | IOC_CURRENT_NETWORK);
-    let st = if fresh { link_state(fallback) } else { state(fallback) };
+    let st = match ty {
+        IOC_POWER | IOC_ASSOCIATE_RESULT | IOC_STATE | IOC_SSID | IOC_BSSID | IOC_CURRENT_NETWORK => {
+            link_state(fallback)
+        }
+        // SCAN_DONE may be the first indication another process powered on.
+        // Recheck an off snapshot before returning EIO, then share the powered
+        // snapshot across the rest of the list without a round trip per AP.
+        IOC_SCAN_RESULT => state_inner(|st| st.powered, fallback),
+        _ => state(fallback),
+    };
     get(ty, &st, capacity)
 }
 
@@ -1637,6 +1681,7 @@ fn set_with_val(ty: i32, data: &[u8], req_len: u32, has_payload: bool, req_val: 
             }
         }
         IOC_SCAN_REQ | IOC_SCAN_REQ_MULTIPLE => {
+            let data = data.get(..req_len as usize).ok_or(d::EINVAL_)?;
             if !FIRST_SCAN_SAID.swap(true, Ordering::Relaxed) {
                 logf!("ikernel: wifi: first SCAN request (req=%d)", ty);
             }
@@ -2750,6 +2795,49 @@ mod tests {
         assert_eq!(parse_scan_ssid(IOC_SCAN_REQ, &scan[..51]), [0u8; 33]);
     }
 
+    // 24B156 and 24C69 IO80211 use SCAN_REQ for both SSID_STR and SCAN_SSID_LIST.
+    // Keep the fixture independent of the decoder's offsets.
+    fn list_scan(names: &[&[u8]]) -> Vec<u8> {
+        let mut scan = vec![0; 5528];
+        scan[..4].copy_from_slice(&1u32.to_ne_bytes());
+        scan[4884..4888].copy_from_slice(&(names.len() as u32).to_ne_bytes());
+        for (row, name) in scan[4888..5448].chunks_exact_mut(56).zip(names) {
+            row[..4].copy_from_slice(&1u32.to_ne_bytes());
+            row[4..8].copy_from_slice(&(name.len() as u32).to_ne_bytes());
+            row[8..8 + name.len()].copy_from_slice(name);
+            row[40..].fill(0xaa); // security fields are not part of the SSID
+        }
+        scan
+    }
+
+    #[test]
+    fn ios27_list_scan_preserves_one_directed_name_and_never_probes_a_short_id() {
+        let mut name = [0xff; 32];
+        name[7] = 0;
+        let mut scan = list_scan(&[b"", &name, b"Later"]);
+        let parsed = parse_scan_ssid(IOC_SCAN_REQ, &scan);
+        assert_eq!(parsed[0], 32);
+        assert_eq!(&parsed[1..], &name);
+        assert_eq!(parse_scan_ssid(IOC_SCAN_REQ_MULTIPLE, &scan), [0; 33]);
+        assert_eq!(parse_scan_ssid(IOC_SCAN_REQ, &scan[..5000]), [0; 33]);
+        scan[4884..4888].copy_from_slice(&1u32.to_ne_bytes());
+        assert_eq!(parse_scan_ssid(IOC_SCAN_REQ, &scan), [0; 33], "ignore rows past the advertised count");
+        scan[4884..4888].copy_from_slice(&11u32.to_ne_bytes());
+        assert_eq!(parse_scan_ssid(IOC_SCAN_REQ, &scan), [0; 33]);
+        let mut scan = list_scan(&[b"Test"]);
+        scan[4888..4892].copy_from_slice(&2u32.to_ne_bytes());
+        assert_eq!(parse_scan_ssid(IOC_SCAN_REQ, &scan), [0; 33]);
+        scan[4888..4892].copy_from_slice(&1u32.to_ne_bytes());
+        scan[4892..4896].copy_from_slice(&33u32.to_ne_bytes());
+        assert_eq!(parse_scan_ssid(IOC_SCAN_REQ, &scan), [0; 33]);
+        scan[4892..4896].copy_from_slice(&4u32.to_ne_bytes());
+        scan[16..20].copy_from_slice(&4u32.to_ne_bytes());
+        scan[5448..5452].copy_from_slice(&0x12345678u32.to_ne_bytes());
+        assert_eq!(parse_scan_ssid(IOC_SCAN_REQ, &scan), [0; 33]);
+        scan[20..24].copy_from_slice(b"Main");
+        assert_eq!(&parse_scan_ssid(IOC_SCAN_REQ, &scan)[..5], b"\x04Main");
+    }
+
     /// A stand-in for xnuhost's control: answers GET_STATE, GET_SCAN and the sets, records what it was asked,
     /// and writes one kernel event to the subscribed socket after a FILTER.
     fn fake_control(path: &str, asked: std::sync::Arc<Mutex<Vec<(u16, Vec<u8>)>>>) -> std::thread::JoinHandle<()> {
@@ -3053,6 +3141,44 @@ mod tests {
         host_state: std::sync::Arc<Mutex<Vec<u8>>>,
         power_sets: std::sync::Arc<Mutex<Vec<u8>>>,
     ) -> std::thread::JoinHandle<()> {
+        scripted_control(path, move |op, request| match op {
+            CTL_OP_GET_STATE => (0, host_state.lock().unwrap().clone()),
+            CTL_OP_LAST_DEAUTH => (0, vec![0; 10]),
+            CTL_OP_SET_POWER => {
+                let on = request[0];
+                power_sets.lock().unwrap().push(on);
+                let mut state = host_state.lock().unwrap();
+                if state[0] != on {
+                    *state = encode_test_state(on != 0, b"");
+                }
+                (0, Vec::new())
+            }
+            CTL_OP_DISCONNECT => {
+                *host_state.lock().unwrap() = encode_test_state(true, b"");
+                (0, Vec::new())
+            }
+            CTL_OP_JOIN => {
+                *host_state.lock().unwrap() = encode_test_state(true, &request[1..1 + request[0] as usize]);
+                (0, Vec::new())
+            }
+            CTL_OP_GET_SCAN => {
+                let mut p = Vec::new();
+                for v in [1u32, 1, 0, 1] {
+                    p.extend_from_slice(&v.to_le_bytes());
+                }
+                p.resize(16 + CTL_SCAN_ENTRY_FIXED, 0);
+                p[16..22].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+                p[22..27].copy_from_slice(b"\x04Home");
+                (0, p)
+            }
+            _ => (0, Vec::new()),
+        })
+    }
+
+    fn scripted_control(
+        path: &str,
+        mut respond: impl FnMut(u16, &[u8]) -> (i32, Vec<u8>) + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
         let _ = std::fs::remove_file(path);
         // SAFETY: test-only listener socket.
         let lfd = unsafe {
@@ -3072,49 +3198,18 @@ mod tests {
             if c < 0 {
                 return;
             }
+            // SAFETY: keep ownership of the accepted socket even if a fixture panics.
+            let client = unsafe { OwnedFd::from_raw_fd(c) };
             let mut buf = vec![0u8; CTL_MAX_MSG];
             loop {
                 // SAFETY: test-only receive.
-                let n = unsafe { libc::recv(c, buf.as_mut_ptr().cast(), buf.len(), 0) };
+                let n = unsafe { libc::recv(client.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
                 if n <= 0 {
-                    // SAFETY: test-only close.
-                    unsafe { libc::close(c) };
                     return;
                 }
                 let m = &buf[..n as usize];
                 let (op, seq) = (le_u16(m, 0), le_u32(m, 4));
-                let (rc, payload): (i32, Vec<u8>) = match op {
-                    CTL_OP_GET_STATE => (0, host_state.lock().unwrap().clone()),
-                    CTL_OP_SET_POWER => {
-                        let on = m[CTL_HDR_LEN];
-                        power_sets.lock().unwrap().push(on);
-                        let mut state = host_state.lock().unwrap();
-                        if state[0] != on {
-                            *state = encode_test_state(on != 0, b"");
-                        }
-                        (0, Vec::new())
-                    }
-                    CTL_OP_DISCONNECT => {
-                        *host_state.lock().unwrap() = encode_test_state(true, b"");
-                        (0, Vec::new())
-                    }
-                    CTL_OP_JOIN => {
-                        let request = &m[CTL_HDR_LEN..];
-                        *host_state.lock().unwrap() = encode_test_state(true, &request[1..1 + request[0] as usize]);
-                        (0, Vec::new())
-                    }
-                    CTL_OP_GET_SCAN => {
-                        let mut p = Vec::new();
-                        for v in [1u32, 1, 0, 1] {
-                            p.extend_from_slice(&v.to_le_bytes());
-                        }
-                        p.resize(16 + CTL_SCAN_ENTRY_FIXED, 0);
-                        p[16..22].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
-                        p[22..27].copy_from_slice(b"\x04Home");
-                        (0, p)
-                    }
-                    _ => (0, Vec::new()),
-                };
+                let (rc, payload) = respond(op, &m[CTL_HDR_LEN..]);
                 let mut r = Vec::with_capacity(CTL_REPLY_HDR_LEN + payload.len());
                 r.extend_from_slice(&(op | CTL_REPLY).to_le_bytes());
                 r.extend_from_slice(&0u16.to_le_bytes());
@@ -3122,9 +3217,129 @@ mod tests {
                 r.extend_from_slice(&rc.to_le_bytes());
                 r.extend_from_slice(&payload);
                 // SAFETY: test-only reply.
-                unsafe { libc::send(c, r.as_ptr().cast(), r.len(), 0) };
+                unsafe { libc::send(client.as_raw_fd(), r.as_ptr().cast(), r.len(), 0) };
             }
         })
+    }
+
+    #[test]
+    fn ios27_bsd_directed_scan_selects_a_wpa2_candidate_before_join() {
+        const SET: u32 = 0x8028_69c8;
+        const GET: u32 = 0xc028_69c9;
+        const PEER: [u8; 6] = [2, 0, 0, 0, 0, 2];
+        let _guard = CONTROL_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("oneios-ik-wifi-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CTL_SOCK_NAME).to_string_lossy().into_owned();
+        let mut directed = false;
+        let mut joined = false;
+        let server = scripted_control(&path, move |op, request| match op {
+            CTL_OP_GET_STATE => {
+                let mut state = encode_test_state(true, if joined { b"Test" } else { b"" });
+                if joined {
+                    state[37..43].copy_from_slice(&PEER);
+                }
+                state[88..92].copy_from_slice(&(1 + u32::from(directed)).to_le_bytes());
+                (0, state)
+            }
+            CTL_OP_SCAN => {
+                directed =
+                    request.len() == 33 && request.starts_with(b"\x04Test") && request[5..].iter().all(|&b| b == 0);
+                (0, vec![])
+            }
+            CTL_OP_GET_SCAN => {
+                // A wildcard may reuse the old 2.4 GHz result. Only a directed
+                // probe also discovers the requested 5 GHz WPA2 network.
+                let count = if directed { 2 } else { 1 };
+                let mut page = u32s(&[count, count, 0, count]);
+                for (ssid, freq, peer) in
+                    [(b"Side", 2437u16, [2, 0, 0, 0, 0, 1]), (b"Test", 5180, PEER)].into_iter().take(count as usize)
+                {
+                    let ies = [&[0, 4][..], ssid, &[1, 4, 0x8c, 0x12, 0x98, 0x24], &RSN_WPA2_PSK_CCMP].concat();
+                    let mut row = [0; CTL_SCAN_ENTRY_FIXED];
+                    row[..6].copy_from_slice(&peer);
+                    row[6] = 4;
+                    row[7..11].copy_from_slice(ssid);
+                    row[39..41].copy_from_slice(&(-52i16).to_le_bytes());
+                    row[41..43].copy_from_slice(&(-95i16).to_le_bytes());
+                    row[43..45].copy_from_slice(&freq.to_le_bytes());
+                    row[45..47].copy_from_slice(&100u16.to_le_bytes());
+                    row[47..49].copy_from_slice(&0x0411u16.to_le_bytes());
+                    row[53..55].copy_from_slice(&(ies.len() as u16).to_le_bytes());
+                    page.extend_from_slice(&row);
+                    page.extend_from_slice(&ies);
+                }
+                (0, page)
+            }
+            CTL_OP_LAST_DEAUTH => (0, vec![0; 10]),
+            CTL_OP_JOIN
+                if directed
+                    && !joined
+                    && request.len() == CTL_JOIN_LEN
+                    && request.starts_with(b"\x04Test")
+                    && request[33..39] == PEER
+                    && request[39..41] == [KEY_PMK, 32]
+                    && request[41..73] == [0x55; 32]
+                    && request[105] == 1 =>
+            {
+                joined = true;
+                (0, vec![])
+            }
+            _ => (-libc::EINVAL, vec![]),
+        });
+        set_sock_path_for_test(Some(path));
+        clear_scan_view();
+        let socket = std::os::unix::net::UnixDatagram::unbound().unwrap();
+        let page = crate::vm::test_guest_page();
+        let ioctl = |command, ty, bytes: &mut [u8]| {
+            write_request(page, ty, page + 64, bytes.len() as u32);
+            assert!(copy_out(page + 64, bytes.as_ptr().cast(), bytes.len()));
+            let mut result = Sys::fail(d::EINVAL_);
+            assert!(crate::bsd_if::net_ioctl(socket.as_raw_fd(), command, page, &mut result));
+            assert!(copy_in(bytes.as_mut_ptr().cast(), page + 64, bytes.len()));
+            result
+        };
+        let mut record = [0; 2280];
+        assert_eq!(ioctl(GET, 390, &mut record), Sys::fail(d::EIO_));
+        let rq = Apple80211Req { req_type: IOC_SCAN_REQ, req_len: 5528, ..Default::default() };
+        let mut directed = list_scan(&[b"", b"Test"]);
+        assert_eq!(userclient_request(true, &rq, &directed[..52], 0, WifiState::default), Err(d::EINVAL_));
+        assert_eq!(ioctl(SET, 10, &mut list_scan(&[])), Sys::ok(0));
+        assert_eq!(ioctl(GET, 11, &mut record), Sys::ok(0));
+        assert_eq!(&record[96..101], b"\x04Side");
+        assert_eq!(ioctl(GET, 11, &mut record), Sys::fail(d::EIO_));
+        let mut history = [0xff; 16];
+        assert_eq!(ioctl(GET, 29, &mut history), Sys::ok(0));
+        assert_eq!(history.as_slice(), u32s(&[1, 0, 0, 0]));
+        assert_eq!(ioctl(SET, 10, &mut directed), Sys::ok(0));
+        assert_eq!(ioctl(GET, 11, &mut record), Sys::ok(0));
+        assert_eq!(words(&record[..16]), [1, 1, 6, 0x0a]);
+        assert_eq!(ioctl(GET, 11, &mut record), Sys::ok(0), "directed candidate missing");
+        assert_eq!(words(&record[..16]), [1, 1, 36, 0x12]);
+        assert_eq!(&record[96..101], b"\x04Test");
+        assert_eq!(&record[28..34], &PEER);
+        let ies = &record[140..140 + usize::from(le_u16(&record, 138))];
+        assert_eq!(security_of(ies), Some(WPA2_PERSONAL));
+        let mut join = [0; 656];
+        join[..20].copy_from_slice(&u32s(&[1, 1, 1, 8, u32::from(record[96])]));
+        join[20..24].copy_from_slice(&record[97..101]);
+        join[52..58].copy_from_slice(&record[28..34]);
+        join[60..72].copy_from_slice(&u32s(&[1, 32, 6]));
+        join[76..108].fill(0x55);
+        assert_eq!(ioctl(GET, 11, &mut record), Sys::fail(d::EIO_));
+        assert_eq!(ioctl(SET, 20, &mut join), Sys::ok(0));
+        let mut ssid = [0; 4];
+        assert_eq!(ioctl(GET, 1, &mut ssid), Sys::ok(0));
+        assert_eq!(&ssid, b"Test");
+        let mut peer = [0; 6];
+        assert_eq!(ioctl(GET, 9, &mut peer), Sys::ok(0));
+        assert_eq!(peer, PEER);
+        // SAFETY: this test owns the private page.
+        unsafe { libc::munmap(page as *mut _, crate::vm::kPage as usize) };
+        clear_scan_view();
+        set_sock_path_for_test(None);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3149,6 +3364,7 @@ mod tests {
         assert_eq!(userclient_request(false, &short, &[], 139, WifiState::default), Err(d::EINVAL_));
         let network = read(IOC_SCAN_RESULT).unwrap();
         assert_eq!(&network[0x60..0x65], b"\x04Home");
+        assert_eq!(read(IOC_DEAUTH), Ok(u32s(&[1, 0, 0, 0])));
         assert_eq!(read(IOC_BATCH_SCAN_RESULT), Err(d::EIO_));
         assert_eq!(read(IOC_SCAN_RESULT), Err(d::EIO_), "the foreground cursor must not restart");
         assert_eq!(&read(IOC_SCAN_RESULT).unwrap()[0x60..0x65], b"\x04Home");
@@ -3158,6 +3374,7 @@ mod tests {
         join[0x10..0x14].copy_from_slice(&4u32.to_ne_bytes());
         join[0x14..0x18].copy_from_slice(&network[0x61..0x65]);
         assert_eq!(set(IOC_ASSOCIATE, &join, ASSOC_REQUEST27_LEN), Ok(()));
+        assert_eq!(read(IOC_DEAUTH), Ok(u32s(&[1, 0, 0, 0])));
         assert_eq!(read(IOC_SSID), Ok(b"Home".to_vec()));
         clear_scan_view();
         set_sock_path_for_test(None);
@@ -3228,6 +3445,10 @@ mod tests {
         assert!(!off.powered);
         assert_eq!(call_on(&mut other, CTL_OP_SET_POWER, &[1]).unwrap().0, 0);
         *STATE.lock().unwrap() = Some((Instant::now(), off));
+        // SCAN_DONE can arrive on the reader's event socket before it asks
+        // for POWER. A cached off state must not end that new list at once.
+        assert!(read(IOC_SCAN_RESULT).is_ok(), "lost the scan completed by another client");
+        assert_eq!(read(IOC_SCAN_RESULT), Err(d::EIO_));
         assert_eq!(read(IOC_POWER), Ok(u32s(&[1, 1, 1, 0, 0, 0])));
         assert_eq!(state(WifiState::default), idle);
         assert!(local_power(), "fallback follows the last acknowledged radio state");

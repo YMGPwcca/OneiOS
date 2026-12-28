@@ -2388,7 +2388,10 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
   headroom (`ram-session-reserve`) stays the measured one (below, "The RAM").
   The runtime switch applies the stricter of these two `scaling_max_freq` caps. The reversible case cap uses the
   Samsung `lrp` case sensor (or the board thermistor fallback): 45/47/50 C selects 80/65/50 % of each saved CPU
-  policy's top on other phones. On the Galaxy S25 SM-S931B (pa1q / SM8750), the runtime watcher uses battery only
+  policy's top by default. On the [Galaxy S26 Ultra SM-S948B](s26.md#s26-ultra-junction-caps-2026-12-16)
+  with the iKernel junction monitor, `policy=s26-lrp` applies those percentages at 42/44/46 C
+  on `lrp` only. The board fallback keeps the standard thresholds. On the Galaxy S25 SM-S931B
+  (pa1q / SM8750), the runtime watcher uses battery only
   by default. Set `s25-case-cpu-cap=1` in the session config (for example, `oneios-tool phone conf set s25-case-cpu-cap=1`
   before switching) to opt in to `lrp` at 45/47 C (80/60 %). With no readable `lrp`, it stays battery-only.
   Set it back to `0` to return to battery-only for the next session. This does not affect the battery cap or
@@ -2399,8 +2402,8 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
   for levels 1-2; **battery level 3 alone** requests `session/return.request` and holds its 60 % cap until return.
   A case-only level 3 is reversible and never requests return; if both caps are active,
   the lower percentage applies (for example, case level 3 caps at 50 % while battery level 3 still requests return
-  with its own 60 % cap). The switch writes only CPU `scaling_max_freq`, bounded by the saved top and hardware
-  minimum; it does not write thermal, GPU, or power nodes.
+  with its own 60 % cap). The case and battery rules limit CPU clocks only, bounded by the saved top and
+  hardware minimum. On SM-S948B the independent junction rule can further limit CPU and GPU clocks.
 
 For a full Android identity without a named match, the line begins
 `host-info: device=automatic takeover=untested engine=ikernel metal=required` followed by single-word
@@ -2885,6 +2888,14 @@ On the Galaxy S26 Ultra, the native control link accepts an optional string `req
 for a decoded request. The [companion app](../userland/OneiOSApp/README.md) uses that ID to
 ignore replies from earlier updates.
 
+Before hiding Android data, the native iOS switch runs `xnuhost --prepare-wifi-picker` once.
+It extracts eligible names, security flags and hidden flags from Android shared and user 0 Wi-Fi
+XML stores to `control/wifi-choices.json` (0600, read-only in the session, removed on return).
+The native control link accepts `import_wifi.request` with action `import_wifi` and a nonempty
+`request_id` up to 64 bytes, then returns the ID and network choices (`ssid`, `secured`, `hidden`) in
+a mode 0600 `import_wifi.response.json`. The [UIKit picker](userland.md#import-a-saved-wi-fi-network)
+removes the matched reply. Only the count is logged. The guest never receives the Android store.
+
 The native control link accepts `touch_rotate.request` (`action: touch_rotate`, `degrees` 0, 90, 180 or 270,
 optional `request_id`; issue #520) in an iOS touch session: xnuhost turns the session's touch to that angle at once
 and saves `touch-rotate=N` in the separate `config/xnuhost.conf`, then writes `touch_rotate.response.json` (`ok`,
@@ -2907,7 +2918,11 @@ by these queries. See the [memory and process backports](port-handoff/idroid-nex
 
 The OneOS switch checks the effective `ikernel-root` before stopping Android.
 In the mount namespace `/data/ikernel-root` means `/data/local/tmp/oneios/ikernel-root`
-outside it. A read-only check runs `bin/ikernel --root DIR --check-root` for existing
+outside it. In the switch's session layout, xnuhost translates the app's
+`/data/local/tmp/oneios/` prefix to `/data/` for both `ikernel-root` and
+`ikernel-scratch` before OS detection, bridge setup and launch. This keeps
+[OneMacOS](macos-ikernel.md#41-setting-up-on-the-phone-oneos-app-onemacos) on the
+same root that preflight checked. A read-only check runs `bin/ikernel --root DIR --check-root` for existing
 installations. An empty or absent default root can be [prepared from a staged V54
 image](building.md#first-ikernel-switch-on-iphone182-24b156). Only the actual switch
 does this. It then restarts preflight to check current power, temperature, space,
@@ -3127,11 +3142,24 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   including after a long AOD interval. A stale entry forces discovery. The worker
   indexes children by parent and skips processes already visited. See the
   [scan timings and phone checks](gpu.md#native-aod-input-and-wake-latency).
+- With the native Bluetooth socket available, the loader checks the 24C69
+  `/usr/sbin/bluetoothd` dispatcher fingerprint before guarding its
+  [missing H4 callback](hardware.md#native-bluetooth-h4-callback-on-24c69).
+  The selected Mach-O slice must also have an empty optional callback slot
+  and a populated close slot. Only the private process mapping changes.
+  Reverting the runtime restores the original behavior.
+  During [Bluetooth initialization](native-runtime.md#settings-and-bluetooth-power-changes-on-24c69),
+  xnuhost watches the guest socket for hangup. Closing the session waits
+  up to 250 ms for an outstanding Reset without sending a duplicate.
 - Native network (`net_uplink.rs`) reports [Wi-Fi association](hardware.md#native-wi-fi-join-results)
   as soon as the supplicant completes the join. The worker checks the selection
   number on every queued callback. It also checks for a newer request when
   publishing the result so a correction during a radio call stays pending.
   The worker releases the queue lock before calling the radio or starting DHCP.
+  Native `wifi.sock` operation 20 returns the last involuntary disconnection reason
+  and peer for Apple80211 GET 29. Power-off and a new join clear the record.
+  A directed scan that overlaps a wildcard scan keeps its target. The host
+  rechecks the target and cache validity before completing delayed scan reuse.
   DHCP has a separate deadline and
   sends the address event after configuring the lease and routing. If the
   initial address request fails, the radio worker retries after 500 ms with exponential backoff
@@ -3149,6 +3177,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   carries up to 2,048 bytes of complete information elements per network. Each
   page still fits one 32 KiB control packet. The first successful BSD scan
   copy per process logs its size without network names or addresses.
+  The control socket preserves the original SSID bytes through DHCP. In the
+  `uplink.state` fallback, letters, numbers, spaces, dots, hyphens and underscores
+  can appear directly in `wifi_ssid`. Other names use `wifi_ssid_hex` with two
+  hex digits per byte, up to 32 bytes. The uplink summary logs only the SSID length.
   A private eventfd interrupts the worker's DHCP receive wait on leave,
   power-off, replacement join, loss of the selected link or teardown.
   This covers discovery, renewal and rebinding. The next association
@@ -3489,10 +3521,17 @@ releases its clients without repeating the NAS startup request on reopen. Power-
 releases the watcher. A rejected power request returns `-EAGAIN` without changing
 the power preference. See the [Boot 37 QMUX lifetime analysis](port-handoff/qmux-lifetime.md).
 
+The [SCG13](s22.md) and [NX809J](redmagic.md) rows retain the automatic
+profile's iKernel takeover and hardware Metal checks. Both advertise
+`engine=ikernel metal=required` in `--host-info`. Preflight rejects an
+incompatible engine or missing GPU host before stopping Android.
+
 For [S25 Ultra and S26 Ultra packet data](cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra),
 xnuhost checks the live board and selected host profile before passing
 `ONEIOS_S25_PDN=1` to iKernel. Despite its name, the flag also covers the
-matched S26 Ultra. Other launches receive zero. The two guest proxies share
+matched S26 Ultra and both named and automatic REDMAGIC NX809J sessions (NX809J, canoe, SM8850, QTI)
+with explicit `native-cellular=1` (issue #642). `ONEIOS_S25_PDN=0` disables this
+bearer. Other launches receive zero. The two guest proxies share
 the backend session's bearer. Data and radio requests use the same worker
 queue as channel operations. The baseband server joins the worker and
 releases the bearer before the network manager stops.

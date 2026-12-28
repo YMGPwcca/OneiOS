@@ -61,7 +61,10 @@ Builds emit phase changes, completed units, measured units per second, and a pha
 Long-running build, release, fetch, GSI, image, fwprep, and phone commands also report live progress, stages,
 and ETA through `akcode-progress` (`oneios-common/src/progress.rs`):
 - In AK Code (`T3CODE_PROGRESS_URL` / `AKCODE_PROGRESS_URL` / `T3CODE_THREAD_ID`) and interactive OSC 9;4
-  terminals, updates stream via loopback HTTP and/or OSC 9;4 with RAII cleanup on drop or failure.
+  terminals, every pipeline, task, and parallel orchestrator (`build all`, `release`) streams `akcode-progress`
+  v0.2 `BuildReporter` / `LaneHandle` updates via loopback HTTP and/or OSC 9;4 (per-stage or parallel-lane
+  progress, EWMA ETAs, child PIDs, and live process-tree CPU/RAM/Disk I/O telemetry) with RAII cleanup on
+  drop or failure.
 - When `stderr` is non-interactive or `T3CODE_THREAD_ID` is set, throttled plain-text single-line milestones
   go to `stderr` only on stage transitions, every >=10% step or >=15s elapsed, and on done/error
   (`[oneios progress] 42% | Stage 2/4: ... | ... | ETA ...`), keeping `stdout` clean and forwarding child
@@ -168,9 +171,17 @@ uses the host CLI for sync and needs no separate fwprep installation.
 oneios-tool build ikernel fwprep
 oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,camera-zoom,oneios-app
 oneios-tool build ikernel jailbreak
-oneios-tool phone ikernel install-jailbreak --archive out/ikernel-cache/jailbreak/jb.tar.gz # after return to One UI
+oneios-tool phone ikernel install-jailbreak # after return to One UI
 oneios-tool build ikernel guest --guest-parts netbench
 ```
+
+`oneios-tool build all --with-jailbreak` also builds the Sileo setup archive. The phone installer
+defaults to `out/ikernel-cache/jailbreak/jb.tar.gz`. Use `--replace` only to back up and replace
+a managed root. The normal refresh preserves package state. Android uses `--local` with the APK
+asset on stdin. Build the Apps tab and its user-app installer together with
+`oneios-tool build ikernel guest --guest-parts oneios-app,installer`. Check `xtool sdk status`
+and `swift sdk list` on a cross-build host. Standalone OneInstaller is optional.
+The shipped installer omits debug symbols so Linux cross-builds do not require `dsymutil`.
 
 Compressed tar extraction reads a pipe once, drains padding, and checks the child
 exit status. It needs no temporary copy of the full uncompressed archive.
@@ -187,15 +198,19 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   The reference helper needs its original Mach listener. See [DNS routing](../../docs/port-handoff/airplay-resolver.md).
 - **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench`
   or omit `--guest-parts` for the fourteen default iOS parts (all except `oneinstaller`).
+  The `oneios-app` build links NetworkExtension and signs the UIKit companion with the
+  hotspot configuration entitlement for [saved Wi-Fi selection](../../docs/userland.md#import-a-saved-wi-fi-network).
   `oneios-tool build ikernel guest --guest-parts status-bar` builds only the signed
   [2× notch helper](../../docs/userland.md#split-status-bar) in `guest/usr/libexec/`.
   `oneios-tool build ikernel guest --guest-parts boot-guard` builds the signed
   [S25 FE startup guard](../../docs/native-runtime.md#s25-fe-springboard-startup) alone.
-  On a macOS host with the macOS SDK, opt-in
-  `--gpu-parts bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` and
-  `--guest-parts audio-mac,dns-mac,mac-input` builds the macOS audio HAL driver, DNS daemon and
-  input helper under `out/ikernel/guest-mac/` (optionally staged into `lib/guest-mac/` in the
-  runtime package). Use `oneios-tool phone ikernel prepare-macos [--ipsw PATH_OR_URL] [--root /data/ikernel-macos-root] [--scratch /data/ikernel-macos-scratch] [--guest-mac DIR] [--force]`
+  With a full macOS SDK, `build runtime`, `build package` and `build all` with `--with-ikernel` also build
+  the universal macOS graphics bundle, audio driver, DNS daemon and input helper. To build just those files, run
+  `oneios-tool build ikernel gpu guest --gpu-parts bundle-mac --guest-parts audio-mac,dns-mac,mac-input`.
+  A Linux host without a full SDK can stage the matching signed files under `out/ikernel/guest-mac/`.
+  Publishing requires graphics, audio and DNS in the final runtime's `lib/guest-mac/`.
+  An iOS-only local release build can use `--build-only`.
+  Use `oneios-tool phone ikernel prepare-macos [--ipsw PATH_OR_URL] [--root /data/ikernel-macos-root] [--scratch /data/ikernel-macos-scratch] [--guest-mac DIR] [--force]`
   to install `MacBookAir10,1` (`26B131`) into an isolated root without touching `ikernel-root` or `image/`.
   On macOS build hosts, the Android GPU library build uses the NDK's `llvm-ar` and `llvm-ranlib` for Cargo and
   jemalloc's Autoconf build; Apple's host archiver cannot create a usable archive from Android ELF members. Its
@@ -1033,6 +1048,12 @@ when the model and codename are known but have no matching row. This reports the
 session mode. Verify actual acceleration in the session log. Automatic profiles do not appear
 in `devices --json` and never inherit another phone's tested status from a shared SoC.
 
+The named `galaxy-s22` (SCG13) and `redmagic-11-pro-plus` (NX809J) rows
+require iKernel and hardware Metal. Their `tested` and `takeover` flags
+remain false pending boots of the named profiles. Their `images` lists contain
+only `24C69` and `24B156`. See the
+[S22](../../docs/s22.md) and [REDMAGIC](../../docs/redmagic.md) reports.
+
 `oneios-tool devices` (crate `crates/oneios-phone`, `devices.rs`) prints the OneiOS host table — the phones xnuhost
 knows, from `runtime/bridges/hw/host_device.rs` (the source of truth; `crates/oneios-phone/src/host.rs` mirrors it and
 `table_matches_the_bridges` keeps them in sync) — so the OneOS app's device-support check can read the host-device list
@@ -1045,9 +1066,11 @@ oneios-tool devices [--json] [--runtime DIR]   # --json the manifest ({devices: 
 
 `devices --json` is `{"devices": [{"name", "label", "models": [...], "devices": [...], "socs": [...], "platforms": [...],
 "takeover", "tested", "note", "images": [...]}], "images": [...]}`, one object per host row plus the image-build catalog.
-The OneOS app reads it with `OneiosSystem.hostDevicesOf` (docs/oneios.md,
-"the device list is de-centralized into the OneiOS repo") and matches a phone's `ro.product.model`/soc with
-`hostDeviceFor` / `offeredOnHost`. Test: `devices.rs`'s `the_manifest_lists_every_host_row`.
+For the two native profiles, `exact_models` replaces the prefix list and
+`requires_metal` is true. An empty `models` list keeps older apps on automatic detection.
+OneOS reads the manifest with `OneiosSystem.hostDevicesOf`. For exact matches it checks
+the model, device, SoC, board platform and any required `soc_manufacturer` (QTI for NX809J).
+See `the_manifest_lists_every_host_row` in `devices.rs`.
 
 ## checks: hardware-check catalog and classifier (2026-12-07)
 
@@ -1066,6 +1089,8 @@ oneios-tool checks classify <id> --missing TOOL [--kv]
 `app_summary.rs`) provide the structured session-log summary (`stage`, `stages`, `panic`, `deaths`, `end`,
 `summary_lines`) for the OneOS app, and `oneios-serve` (`plain.rs`) attaches `plain_title` and `plain_line` to
 `refused`/`failed` events.
+The `vulkan_frame` field records direct Vulkan scanout in the latest boot. A missing or false field
+leaves the renderer unknown, including on iKernel sessions with a hosted `gpu=2d` profile.
 
 **The committed copy at the repo root** (2026-12-03): `devices.json` is the same manifest, committed at the repo root
 so the OneOS app can fetch it from
@@ -2891,7 +2916,7 @@ both kernel rollback files and verify them against the staged manifest.
 OneOS handles ordinary updates on the next iKernel switch. `build package --with-ikernel`
 includes the signed DNS, audio, camera, GPS, Ultra layout, VPN status, SpringBoard startup guard, Camera zoom and OneiOS companion files under `lib/guest/ikernel/24B156/`.
 For prebuilt inputs, supply the guest files from
-`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app`.
+`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,installer`.
 The Camera zoom shim is prepared automatically only on verified `SM-S948*` devices; unsupported models do not receive it. Older kits can omit the Ultra helper or the companion. New releases require both.
 On SM-S928 the optional helper
 corrects the compact Home grid without changing Island preferences.

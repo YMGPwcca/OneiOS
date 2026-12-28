@@ -270,6 +270,49 @@ then confirm `phone ikernel status` shows an address, gateway and DNS servers.
 
 ### Native Wi-Fi join results
 
+The S24 Ultra reports [#643](https://github.com/akshaynexus/OneiOS/issues/643)
+on 24B156 and [#645](https://github.com/akshaynexus/OneiOS/issues/645) on 24C69
+show 13 and 7 successful scans respectively with native runtime 0.1.123. Both
+delivered a 2,280-byte scan result. Neither recorded a join request or a rejected
+association. The captures lack the guest Wi-Fi daemon's reason for stopping there.
+
+Those two sessions and [#646](https://github.com/akshaynexus/OneiOS/issues/646)
+on 24C69 all logged `unhandled APPLE80211 req=29 set=0` after receiving scan
+records. The native bridge only handled the write side of DEAUTH. A read
+now returns a versioned record with a zero reason and peer before the first
+join, or the reported reason and former peer after an involuntary disconnect.
+The record is independent of the current AP and clears on power-off or a new
+join. Reading it never disconnects the radio or advances a scan.
+
+The host socket replay now reads request 29 between a scan result and a
+simulated association. The native control tests also cover link loss and
+reset. Phone not booted. The captures do not establish whether this error
+alone stopped the guest from attempting to join.
+
+The native host also lost a directed probe when a general scan was already
+queued, running or about to return cached results. The worker now preserves
+the latest requested SSID and waits for a scan that includes its probe before
+sending scan completion. Clearing the cache during delayed reuse forces a
+fresh scan. Repeated requests for the same target share a radio operation.
+The host regression covers both races. The reports do not record the target
+of each probe, so this is still unverified on the S24 Ultra. Look for
+`first JOIN request`, `join done: associated` and `DHCP lease` in sequence.
+
+On both builds, [the guest scan reader](../runtime/ikernel/PORTING.md#wi-fi-scan-generations)
+now forwards the first usable SSID in a request 10 list when the inline name
+is empty. After another client turns Wi-Fi on, the reader checks a cached
+off state again before ending the scan. The host replay reaches a simulated
+5 GHz WPA2 join. The original captures do not show the requested SSID fields.
+
+A host test found a scan mismatch with two WPA2 networks whose 32-byte names
+differed by one non-UTF-8 byte. Converting the names to text made them identical
+and the bridge could no longer match the selected network. The native bridge now
+preserves the exact SSID bytes from the radio through AP selection and DHCP.
+The reports omit the network names, so the cause of those alerts remains open.
+Host tested only. With matching `xnuhost` and `ikernel` on the phone, check
+`first JOIN request`, `join done: associated` and `DHCP lease` after selecting
+a test network in Settings. Keep network names and keys out of reports.
+
 On the [S26 Ultra running 24C69](port-handoff/wifi-autojoin.md#s26-ultra-on-24c69),
 iOS requests a background scan batch before its first live scan. Native iKernel
 returns the end of an empty batch without consuming any live results. The live
@@ -469,6 +512,12 @@ for the separate delay when routing Safari media.
   0660). Cause [I]: AOSP lets the supplicant send to a client socket only of the `su` domain and only on userdebug
   and eng builds (`hal_wifi_supplicant.te`, `userdebug_or_eng(unix_socket_send(hal_wifi_supplicant, wpa, su))`), so
   its replies to `ksu` are refused. Not used.
+- On the [Galaxy S23 FE SM-S711B](https://github.com/akshaynexus/OneiOS/issues/641), scanning succeeded but
+  the AIDL service lookup returned ENOENT four times. Join sessions now try the vendor HIDL station in
+  that case. The fallback supports open and WPA/WPA2 personal networks. SAE and OWE require newer setters than HIDL 1.0.
+  The [Snapdragon S22 Ultra](s22-ultra.md) uses HIDL 1.4 callbacks and can use a HIDL camera provider when AIDL is absent.
+  Host tests cover parcel decoding and security selection. Check `vendor HIDL station ready`,
+  `completed: joined`, a DHCP lease and Android connectivity after return on the phone.
 - The supplicant's **AIDL service answers root**, and so does nl80211 (both run with our own client on 2026-11-12,
   One UI running, SELinux Enforcing, no policy change; "On the phone" below).
 - No SIM in the phone on 2026-11-12 (`gsm.sim.state` ABSENT), mobile data off. One UI's Wi-Fi was on and joined to no
@@ -683,7 +732,7 @@ xnuhost: `wifi=auto` (the default; `xnuhost.conf` or `--set wifi=...`) takes wla
 makes no network device, `wifi=tap` is the old route, `wifi=sim` is `sim.rs`: a made-up radio with two networks
 ("OneiOS open", and "OneiOS WPA2" with the passphrase `password`) for a boot on a PC, where the guest's side can be
 run and read in the log; no frame goes anywhere (unit-tested; not yet run in a boot). Log lines: `wifi: wlan0 is iOS's for the session: ...`, `wifi:
-on: wlan0 (..) is the guest's en0`, `wifi: the vendor's supplicant is the bridge's`, `wifi: the guest's driver is up`,
+on: wlan0 (..) is the guest's en0`, `wifi: the vendor's supplicant is ready for joins`, `wifi: the guest's driver is up`,
 `wifi: join: network N in the supplicant, WPA2 (passphrase): selected`, `wifi: supplicant: <state>`, `wifi: join done`
 or `join failed (status S, code C)`, `wifi: link down (reason R)`, `wifi: 60 s: to iOS ...` (the traffic line, section "After
 the join" below), `wifi: scans while joined: flags 0x...`, `wifi: wlan0's AF_PACKET socket: receive buffer N KiB, send buffer N KiB (...)`, `wifi: closed (...)`, `wifi: wlan0 given back`.
@@ -758,7 +807,7 @@ logs `wifi: One UI had no Wi-Fi connection but mobile data on rmnet_dataN: iOS g
     (`frames::nl_group`).
 - **First session with it (prelink's session 2, 2026-11-12 10:28, `kernel.kc` 66faa3e8 and runtime 0.1.8-dev from
   `924a0d9`)**: worked: `ONEIOS WIFI: classes registered ...`, `on: the phone's Wi-Fi, address a6:a4:20:b8:00:0c`,
-  `the host has the phone's radio`; xnuhost: `the vendor's supplicant is the bridge's: joins by its AIDL service`,
+  `the host has the phone's radio`; xnuhost: `the vendor's supplicant is ready for joins`,
   `the guest's driver is up; it gets the radio` (so the binder client, the callback registration and the station's
   messages on the virtio-net queues work in a session). Did not work: no scan. 41 requests reached the driver in 20
   minutes, the first 261 s after the driver's start (en0 is named that late: for the owner of the boot), none of
@@ -1436,6 +1485,31 @@ The [native Skywalk rings](https://github.com/tiann/iDroid/commit/93ea84aa)
 publish completed packets when a later transmit slot fails. After repair
 the retry starts at the failed slot. Twenty host tests covered partial
 errors and delivery order. Bluetooth audio on a phone remains unverified.
+
+### Native Bluetooth H4 callback on 24C69
+
+The native Skywalk channel belongs to the control that opened it, even if
+Android reuses a file descriptor during a power cycle. A disconnect marks
+the channel inactive before waking readers. Host tests cover an old open
+finishing after replacement and a disconnect before registration.
+The host also [cancels interrupted initialization](native-runtime.md#settings-and-bluetooth-power-changes-on-24c69)
+and ends the session if the HAL rejects a command so the next client can reconnect.
+
+The S24 Ultra in [#646](https://github.com/akshaynexus/OneiOS/issues/646) recorded 17
+`bluetoothd` null calls with link register `0x100318218`. The same fault appears in
+[#645](https://github.com/akshaynexus/OneiOS/issues/645). The transport dispatcher
+called an empty H4 callback after controller startup. iKernel now includes H4 in
+the dispatcher's existing skip list for this one callback. The loader checks
+the H4 table in the selected slice and preserves normal shutdown. If the
+optional callback is implemented, the dispatcher stays unchanged. Other HCI traffic and
+the hardware HAL stay on their usual path.
+
+Host-tested against the local 24C69 executable, phone not booted. From
+`runtime/ikernel`, run `ONEIOS_TEST_BLUETOOTHD_24C69=/path/to/bluetoothd cargo test --locked h4_callback`
+to verify the table entry and exact dispatcher match. Stage the updated iKernel,
+look for `bt: guarded absent H4 callback (24C69)` and `bt: sk init ok`, toggle
+Bluetooth in Control Center and reopen Settings. Confirm discovery works and the
+null call and repeated HAL restarts are gone. Settings responsiveness is unverified.
 
 ### Native Bluetooth startup without host flow control
 
@@ -6692,7 +6766,11 @@ The separate 24A446 BBUpdater transport error remains unverified.
 ### S25 Ultra and S26 Ultra data handoff
 
 The [native packet data fallback](cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra)
-requires a matched SM-S938 / pa3q / SM8750 or SM-S948B / m3q / SM8850.
+accepts a matched SM-S938 / pa3q / SM8750 or SM-S948B / m3q / SM8850.
+On the REDMAGIC NX809J (canoe, SM8850, QTI) with named or automatic detection, explicit `native-cellular=1`
+also enables the bearer. Report #642 recorded `primary=cellular nameservers=0`.
+Verify a live PDN, nonzero nameservers and a page load with Wi-Fi off on the phone.
+Use `ONEIOS_S25_PDN=0` to restore the previous bearer selection.
 The S25 Ultra profile enables native cellular by default for takeover. A saved
 `native-cellular=0` still wins. S26 Ultra retains its separate opt-in.
 Each session owns its network changes and preserves pre-existing Android routes,
@@ -7105,3 +7183,19 @@ second.
 (Fold5 and S26 Ultra; no `iOS started recording` line, the same as the open S24 Ultra case in "the microphone is
 there but iOS never records"); the S26 Ultra Magnifier crash (no guest fault for it in the xnuhost log). Rear video
 recording is covered by the camera preset fallback in #541 and the S26 rear viewfinder routing in #537.
+
+### Native call routing on REDMAGIC
+
+For [#642](https://github.com/akshaynexus/OneiOS/issues/642), the physical iKernel
+[baseband bridge](../runtime/bridges/baseband/README.md#native-call-notifications)
+subscribes to call notifications on each VOICE connection. It also uses fresh call
+snapshots to route audio. The NX809J uses Android call mode directly so refusal
+of Samsung-specific parameters cannot block routing. Incoming setup leaves ringing to iOS. The original NX809J
+log showed a prepared AudioRecord with capture stopped. Incoming calls, microphone
+samples and two-way speech still need a phone test.
+
+All four submitted sessions logged `the server took no frames in 300 ms` on
+exclusive MMAP playback. The [NX809J profile](redmagic.md) starts on the
+shared mixer that recovered playback. The [au Galaxy S22](s22.md) matches
+SCG13 model and device on taro with SM8450 and keeps
+Samsung bridges and Treble haptics. Both profiles require iKernel and hardware Metal.

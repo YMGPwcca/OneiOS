@@ -86,7 +86,7 @@ pub enum GuestPart {
     MacInput,
 }
 
-const V54_PARTS: [GuestPart; 10] = [
+const V54_PARTS: [GuestPart; 11] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Dns,
@@ -97,11 +97,23 @@ const V54_PARTS: [GuestPart; 10] = [
     GuestPart::StatusBar,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
+    GuestPart::Installer,
 ];
 
 /// The benchmark is built alongside the native stack but never copied to the runtime.
 pub(crate) fn runtime_guest_parts() -> Vec<GuestPart> {
     V54_PARTS.into_iter().chain([GuestPart::Netbench]).collect()
+}
+
+/// Both package entry points pass explicit part lists, so the standalone builders' SDK defaults do not run.
+pub(crate) fn runtime_parts(with_mac: bool) -> (Vec<GpuPart>, Vec<GuestPart>) {
+    let mut gpu = vec![GpuPart::Lib, GpuPart::Driver, GpuPart::Bundle];
+    let mut guest = runtime_guest_parts();
+    if with_mac {
+        gpu.push(GpuPart::BundleMac);
+        guest.extend([GuestPart::AudioMac, GuestPart::DnsMac, GuestPart::MacInput]);
+    }
+    (gpu, guest)
 }
 
 #[derive(ClapArgs, Debug, Default)]
@@ -145,7 +157,7 @@ pub fn plan(targets: &[Target], skip: &[Target]) -> Result<Vec<Target>> {
         targets
     };
     let mut out: Vec<Target> = EVERY.into_iter().filter(|t| wanted.contains(t) && !skip.contains(t)).collect();
-    if wanted.contains(&Target::Jailbreak) && !skip.contains(&Target::Jailbreak) {
+    if targets.contains(&Target::Jailbreak) && !skip.contains(&Target::Jailbreak) {
         out.push(Target::Jailbreak);
     }
     if out.is_empty() {
@@ -848,7 +860,7 @@ fn stage_port(ctx: &Ctx, built: &Path, bin: &str) -> Result<PathBuf> {
 pub(crate) const ADRENOTOOLS_HOOK_LIBS: [&str; 4] =
     ["libmain_hook.so", "libhook_impl.so", "libfile_redirect_hook.so", "libgsl_alloc_hook.so"];
 
-fn copy_bundle_dir(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn copy_bundle_dir(src: &Path, dst: &Path) -> Result<()> {
     if dst.exists() {
         fs::remove_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
     }
@@ -1096,7 +1108,7 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
         let ctx =
             Ctx::new(root, root.join("out/ikernel-cache/runtime"), jobs()?, None, vec![], V54_PARTS.to_vec(), false);
         crate::build_ikernel_guest::build(&ctx).map_err(|e| {
-            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app` outputs)", dir.display())
+            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,installer` outputs)", dir.display())
         })?;
         source = ctx.out.join("guest");
         raw = true;
@@ -1141,6 +1153,7 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
         pack::IKERNEL_BOOT_GUARD,
         pack::IKERNEL_STATUS_BAR,
         pack::IKERNEL_CAMERA_ZOOM,
+        pack::IKERNEL_INSTALLER,
     ] {
         if source.join(optional).is_file() {
             continue;
@@ -1155,16 +1168,20 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn stage_mac_guest(dir: &Path, out: &Path) -> Result<()> {
+pub(crate) fn mac_guest_source(dir: &Path) -> PathBuf {
     let raw_src = dir.join("guest-mac");
-    let staged_src = dir.join(pack::MAC_GUEST);
-    let source = if raw_src.is_dir() {
+    if raw_src.is_dir() {
         raw_src
-    } else if staged_src.is_dir() {
-        staged_src
     } else {
+        dir.join(pack::MAC_GUEST)
+    }
+}
+
+fn stage_mac_guest(dir: &Path, out: &Path) -> Result<()> {
+    let source = mac_guest_source(dir);
+    if !source.is_dir() {
         return Ok(());
-    };
+    }
     let files = pack::mac_guest_files_in(&source);
     if files.is_empty() {
         return Ok(());
@@ -1202,11 +1219,11 @@ pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
     if let Some(dir) = std::env::var_os("IKERNEL_DIR").filter(|v| !v.is_empty()) {
         return stage_runtime_from_dir(root, Path::new(&dir), out);
     }
-    let mut gpu_parts = vec![GpuPart::Lib, GpuPart::Driver, GpuPart::Bundle];
+    let (mut gpu_parts, guest_parts) = runtime_parts(resolve_macos_sdk(root).is_ok());
     if !metal_dir_has_nativemetal() {
         gpu_parts.push(GpuPart::NativeMetal);
     }
-    let ctx = Ctx::new(root, root.join("out/ikernel"), jobs()?, None, gpu_parts, runtime_guest_parts(), false);
+    let ctx = Ctx::new(root, root.join("out/ikernel"), jobs()?, None, gpu_parts, guest_parts, false);
     for bin in ["ikernel", "ikernel-gpuhost"] {
         build_and_stage_port(&ctx, bin)?;
     }
@@ -1435,15 +1452,14 @@ fn build_jailbreak(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         return Err(format!("oneios-ipa compile failed: {status}"));
     }
     let entitlements = store.join("oneios-ipa.entitlements");
-    let status = Command::new("ldid")
-        .arg(format!("-S{}", entitlements.display()))
-        .arg("-Icom.oneios.ipa")
-        .arg(&ipa_tool)
-        .status()
-        .map_err(|e| format!("run ldid: {e}"))?;
-    if !status.success() {
-        return Err(format!("ldid failed to sign oneios-ipa: {status}"));
-    }
+    let ent = fs::read(&entitlements).map_err(|e| format!("{}: {e}", entitlements.display()))?;
+    oneios_ios::sign::sign(
+        ipa_tool.to_str().ok_or("invalid helper path")?,
+        "com.oneios.ipa",
+        Some(&ent),
+        &ios_allocator(&ctx.root)?,
+    )
+    .map_err(|e| format!("sign oneios-ipa: {e:#}"))?;
     let mut opts = crate::jailbreak::BuildOptions::default();
     opts.oneios_ipa = Some(ipa_tool);
     let manifest = crate::jailbreak::build_jailbreak_bundle(&ctx.root, &opts)?;
@@ -1551,6 +1567,7 @@ pub(crate) fn write_test_guest(guest: &Path, raw: bool) {
         (pack::IKERNEL_VPN_AUTH, "org.oneios.VPNAuth", 6, "VPN authentication status"),
         (pack::IKERNEL_BOOT_GUARD, "org.oneios.BootGuard", 6, "SpringBoard startup guard"),
         (pack::IKERNEL_STATUS_BAR, "org.oneios.StatusBar", 6, "status bar"),
+        (pack::IKERNEL_INSTALLER, "idroid-installd", 2, "kern.oneios_jailbreak"),
         (pack::IKERNEL_CAMERA_ZOOM, "org.oneios.CameraZoom", 6, "camera zoom"),
         ("Applications/OneiOS.app/OneiOS", "org.oneios.ControlCenter", 2, "app"),
     ] {
@@ -1605,6 +1622,7 @@ mod tests {
     fn plans() {
         assert_eq!(plan(&[], &[]).unwrap(), RUST_PORTS);
         assert_eq!(plan(&[Target::All], &[]).unwrap(), EVERY);
+        assert_eq!(plan(&[Target::All, Target::Jailbreak], &[]).unwrap().last(), Some(&Target::Jailbreak));
         assert_eq!(plan(&[Target::All], &[Target::Gpu]).unwrap().len(), 5);
         assert_eq!(plan(&[Target::Fwprep, Target::Ref, Target::Ref], &[]).unwrap(), [Target::Ref, Target::Fwprep]);
         assert!(plan(&[Target::Ref], &[Target::Ref]).is_err());
@@ -1887,7 +1905,7 @@ mod tests {
         }
 
         let kit = dst.join(pack::IKERNEL_GUEST);
-        assert_eq!(pack::files_of(&kit).unwrap().len(), 14);
+        assert_eq!(pack::files_of(&kit).unwrap().len(), 15);
         for (name, mode) in pack::IKERNEL_APP_FILES {
             let staged = kit.join(name);
             assert_eq!(
@@ -1905,6 +1923,7 @@ mod tests {
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_VPN_AUTH).is_file());
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_BOOT_GUARD).is_file());
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_STATUS_BAR).is_file());
+        assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_INSTALLER).is_file());
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).join("OneiOS").is_file());
         fs::remove_dir_all(src.join("guest").join(pack::IKERNEL_APP)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_ISLAND)).unwrap();
@@ -1912,6 +1931,7 @@ mod tests {
         fs::remove_file(src.join("guest").join(pack::IKERNEL_BOOT_GUARD)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_STATUS_BAR)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_CAMERA_ZOOM)).unwrap();
+        fs::remove_file(src.join("guest").join(pack::IKERNEL_INSTALLER)).unwrap();
         stage_runtime_from_dir(&dir, &src, &dst).unwrap();
         assert_eq!(pack::files_of(&kit).unwrap().len(), 5);
         assert!(!kit.join(pack::IKERNEL_ISLAND).exists());
