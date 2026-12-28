@@ -85,12 +85,47 @@ fn copy_uv_rows(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize, start_row: usi
     }
 }
 
+fn try_copy_packed_nv12(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize) -> bool {
+    let (w, h) = (src.width, src.height);
+    if w == 0
+        || w & 1 != 0
+        || h == 0
+        || src.y_stride != w
+        || src.c_stride != w
+        || dst_stride != w
+        || src.c_step != 2
+        || !std::ptr::eq(src.cr.as_ptr(), src.cb.as_ptr().wrapping_add(1))
+    {
+        return false;
+    }
+    let Some(y_bytes) = w.checked_mul(h) else { return false };
+    let Some(uv_bytes) = w.checked_mul(h.div_ceil(2)) else { return false };
+    let Some(total_bytes) = y_bytes.checked_add(uv_bytes) else { return false };
+    // w is positive and even, so there are at least two chroma bytes.
+    // Yuv::from_raw exposes the Cb plane only through its last Cb sample;
+    // even with overlapping NV12 planes, do not read past that slice.
+    let Some(y) = src.y.get(..y_bytes) else { return false };
+    let Some(uv_head) = src.cb.get(..uv_bytes - 1) else { return false };
+    let Some(&uv_tail) = src.cr.get(uv_bytes - 2) else { return false };
+    let Some(out) = dst.get_mut(..total_bytes) else { return false };
+
+    let (out_y, out_uv) = out.split_at_mut(y_bytes);
+    out_y.copy_from_slice(y);
+    out_uv[..uv_bytes - 1].copy_from_slice(uv_head);
+    out_uv[uv_bytes - 1] = uv_tail;
+    true
+}
+
 /// Into `dst` as NV12 with rows `dst_stride` apart (`cam_yuv_to_nv12`). The padding of a wider stride is not written.
-/// Splits full frames (`height >= 64`) across parallel CPU row strips (never single-threaded on the camera hot path).
+/// Packed NV12 uses bulk copies; otherwise large frames use parallel CPU row strips.
 pub fn yuv_to_nv12(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize) {
     let (w, h) = (src.width, src.height);
     let ch = h.div_ceil(2);
     if w == 0 || h == 0 {
+        return;
+    }
+    // Do not spawn per-frame strip workers just to copy a packed NV12 image.
+    if try_copy_packed_nv12(src, dst, dst_stride) {
         return;
     }
     // Interleaved CbCr already (the usual gralloc layout): whole rows. The last sample of the last row of such a
@@ -246,6 +281,75 @@ pub fn png_write(path: &str, rgb: &[u8], width: usize, height: usize) -> io::Res
 mod tests {
     use super::*;
     use xh_core::bytes::be;
+
+    #[test]
+    fn packed_nv12_bulk_copy_matches_rows_with_exact_plane_spans() {
+        // Include the minimum chroma pair, single row, odd height, a multi-row
+        // image large enough for the strip path, and the native UHD geometry.
+        for (w, h) in [(2usize, 1usize), (2, 2), (6, 3), (128, 96), (3840, 2160)] {
+            let y_len = w * h;
+            let uv_len = w * h.div_ceil(2);
+            let y: Vec<u8> = (0..y_len).map(|i| (i * 3 % 251) as u8).collect();
+            let uv: Vec<u8> = (0..uv_len).map(|i| ((i * 7 + 113) % 251) as u8).collect();
+            let src = Yuv {
+                y: &y,
+                cb: &uv[..uv_len - 1],
+                cr: &uv[1..],
+                y_stride: w,
+                c_stride: w,
+                c_step: 2,
+                width: w,
+                height: h,
+            };
+            let len = y_len + uv_len;
+            let mut reference = vec![0xee; len + 9];
+            let (ref_y, ref_uv) = reference[..len].split_at_mut(y_len);
+            copy_y_rows(&src, ref_y, w, 0, h);
+            copy_uv_rows(&src, ref_uv, w, 0, h.div_ceil(2), true);
+            assert_eq!(reference[len - 1], uv[uv_len - 1]);
+            let mut out = vec![0xee; len + 9];
+            assert!(try_copy_packed_nv12(&src, &mut out, w));
+            assert_eq!(out, reference);
+            out.fill(0xee);
+            yuv_to_nv12(&src, &mut out, w);
+            assert_eq!(out, reference);
+        }
+    }
+
+    #[test]
+    fn packed_nv12_bulk_copy_rejects_invalid_spans_and_other_layouts() {
+        let y = [10, 11, 12, 13];
+        let uv = [101, 201, 102, 202];
+        let src = Yuv { y: &y, cb: &uv[..1], cr: &uv[1..2], y_stride: 2, c_stride: 2, c_step: 2, width: 2, height: 2 };
+        let mut out = [0xee; 6];
+        assert!(!try_copy_packed_nv12(&Yuv { y: &y[..3], ..src }, &mut out, 2));
+        assert!(!try_copy_packed_nv12(&Yuv { cb: &uv[..0], ..src }, &mut out, 2));
+        assert!(!try_copy_packed_nv12(&Yuv { cr: &uv[1..1], ..src }, &mut out, 2));
+        assert!(!try_copy_packed_nv12(&src, &mut out[..5], 2));
+        assert!(!try_copy_packed_nv12(&src, &mut out, 4));
+        assert!(!try_copy_packed_nv12(&Yuv { c_stride: 4, ..src }, &mut out, 2));
+        // Reject before arithmetic overflow, pointer access or destination mutation.
+        let wide = usize::MAX - 1;
+        let overflow = Yuv { width: wide, y_stride: wide, c_stride: wide, ..src };
+        assert!(!try_copy_packed_nv12(&overflow, &mut out, wide));
+        let overflow_total = Yuv { height: 1, ..overflow };
+        assert!(!try_copy_packed_nv12(&overflow_total, &mut out, wide));
+        assert_eq!(out, [0xee; 6]);
+
+        let nv21 = Yuv { cb: &uv[1..2], cr: &uv[..1], ..src };
+        let planar = Yuv { cb: &uv[..1], cr: &uv[1..2], c_step: 1, c_stride: 1, ..src };
+        assert!(!try_copy_packed_nv12(&nv21, &mut out, 2));
+        assert!(!try_copy_packed_nv12(&planar, &mut out, 2));
+        yuv_to_nv12(&nv21, &mut out, 2);
+        assert_eq!(out, [10, 11, 12, 13, 201, 101]);
+        yuv_to_nv12(&planar, &mut out, 2);
+        assert_eq!(out, [10, 11, 12, 13, 101, 201]);
+
+        // A packed input into padded destination still uses the old row path.
+        let mut padded = [0xee; 12];
+        yuv_to_nv12(&src, &mut padded, 4);
+        assert_eq!(padded, [10, 11, 0xee, 0xee, 12, 13, 0xee, 0xee, 101, 201, 0xee, 0xee]);
+    }
 
     #[test]
     fn to_nv12() {
