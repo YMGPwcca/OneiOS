@@ -41,7 +41,8 @@ struct State {
     still_height: u32,
     cameras: Vec<OcCamera>,
     fixed_video_map: Option<u64>,
-    logical_video_roles: u8,
+    logical_video_modes: u16,
+    logical_video_v2_modes: u16,
     fixed_video: bool,
     fixed_overruns: u64,
     torch_steps: u32,
@@ -131,7 +132,11 @@ impl Shared {
                 Some(Kind::LogicalVideo) => {
                     let mut state = self.lock();
                     if !state.listed && got == std::mem::size_of::<Msg>() && passed.is_none() {
-                        state.logical_video_roles = msg::logical_video_roles(&message);
+                        let modes = msg::logical_video_mode_map(&message);
+                        state.logical_video_modes |= modes;
+                        if message.status == msg::LOGICAL_VIDEO_CAP_V2 {
+                            state.logical_video_v2_modes |= modes;
+                        }
                     }
                 }
                 Some(Kind::Cameras) => {
@@ -145,7 +150,8 @@ impl Shared {
                         mask | (1u8.checked_shl(camera.role).unwrap_or(0) & msg::LOGICAL_VIDEO_REAR_ROLES)
                     });
                     if state.fixed_video_map.is_none() || rear_roles != msg::LOGICAL_VIDEO_REAR_ROLES {
-                        state.logical_video_roles = 0;
+                        state.logical_video_modes = 0;
+                        state.logical_video_v2_modes = 0;
                     }
                     state.listed = true;
                     state.torch_steps = message.b;
@@ -201,7 +207,8 @@ impl Shared {
         let mut state = self.lock();
         state.running = false;
         state.gone = true;
-        state.logical_video_roles = 0;
+        state.logical_video_modes = 0;
+        state.logical_video_v2_modes = 0;
         state.listed = true;
         self.changed.notify_all();
         drop(state);
@@ -261,7 +268,8 @@ impl Camera {
             still_height: 0,
             cameras: Vec::new(),
             fixed_video_map: None,
-            logical_video_roles: 0,
+            logical_video_modes: 0,
+            logical_video_v2_modes: 0,
             fixed_video: false,
             fixed_overruns: 0,
             torch_steps: 0,
@@ -388,7 +396,7 @@ impl Camera {
         raw: bool,
         require_fixed_fps: bool,
     ) -> Result<(), i32> {
-        self.start_capture(role, width, height, fps, still, raw, require_fixed_fps, false, false)
+        self.start_capture(role, width, height, fps, still, raw, require_fixed_fps, false, None)
     }
 
     /// An older helper may understand fixed AE without supporting the strict Video contract.
@@ -396,26 +404,57 @@ impl Camera {
         if self.supports_fixed_mode(role, width, height, fps) != Some(true) {
             return Err(libc::ENOTSUP);
         }
-        self.start_capture(role, width, height, fps, None, false, true, true, false)
+        self.start_capture(role, width, height, fps, None, false, true, true, None)
     }
 
     /// A logical group may be requested only after the helper explicitly advertised this tuple.
     /// The mask identifies calibrated roles, not the lens actually selected for any frame.
     pub fn logical_video_roles(&self, width: u32, height: u32, fps: u32) -> u8 {
         let state = self.shared.lock();
-        if state.listed && !state.gone && (width, height, fps) == msg::LOGICAL_VIDEO_MODE {
-            state.logical_video_roles
+        if state.listed
+            && !state.gone
+            && msg::logical_video_mode_bit(width, height, fps).is_some_and(|bit| state.logical_video_modes & bit != 0)
+        {
+            msg::LOGICAL_VIDEO_REAR_ROLES
         } else {
             0
         }
     }
 
-    /// Start the wide-anchored logical video lane. No request is sent to an older helper.
+    /// Start the wide-anchored logical video lane at the original 1x default.
     pub fn start_logical_video(&self, width: u32, height: u32, fps: u32) -> Result<(), i32> {
-        if self.logical_video_roles(width, height, fps) == 0 {
+        self.start_logical_video_at(width, height, fps, 1000)
+    }
+
+    /// Read-only preflight: never retire a working stream based on an LGV1-only
+    /// offer if the replacement requests non-neutral global framing.
+    pub fn supports_logical_video_at(&self, width: u32, height: u32, fps: u32, zoom_milli: u32) -> bool {
+        self.logical_start_status(width, height, fps, zoom_milli).is_ok()
+    }
+
+    fn logical_start_status(&self, width: u32, height: u32, fps: u32, zoom_milli: u32) -> Result<u32, i32> {
+        if !(600..=5000).contains(&zoom_milli) {
+            return Err(libc::EINVAL);
+        }
+        let bit = msg::logical_video_mode_bit(width, height, fps).ok_or(libc::ENOTSUP)?;
+        let state = self.shared.lock();
+        if !state.listed || state.gone || state.logical_video_modes & bit == 0 {
             return Err(libc::ENOTSUP);
         }
-        self.start_capture(crate::proto::OC_ROLE_WIDE, width, height, fps, None, false, true, true, true)
+        if state.logical_video_v2_modes & bit != 0 {
+            Ok(zoom_milli)
+        } else if zoom_milli == 1000 {
+            Ok(0)
+        } else {
+            Err(libc::ENOTSUP)
+        }
+    }
+
+    /// LGV2 can set initial global zoom before the first HAL request. LGV1 receives
+    /// its original zero status at 1x only; no silent wrong framing on a legacy helper.
+    pub fn start_logical_video_at(&self, width: u32, height: u32, fps: u32, zoom_milli: u32) -> Result<(), i32> {
+        let status = self.logical_start_status(width, height, fps, zoom_milli)?;
+        self.start_capture(crate::proto::OC_ROLE_WIDE, width, height, fps, None, false, true, true, Some(status))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -429,7 +468,7 @@ impl Camera {
         raw: bool,
         require_fixed_fps: bool,
         exact_video: bool,
-        logical_video: bool,
+        logical_zoom: Option<u32>,
     ) -> Result<(), i32> {
         let gone = {
             let mut state = self.shared.lock();
@@ -447,11 +486,11 @@ impl Camera {
         }
         let still_packed = still.map_or(0, |(w, h)| msg::pack_dims(w, h));
         self.shared.send_capture_change(&Msg {
-            status: still_packed,
+            status: logical_zoom.unwrap_or(still_packed),
             seq: (u64::from(raw && still.is_some()) * msg::START_FLAG_RAW_STILL)
                 | if require_fixed_fps { msg::START_FLAG_FIXED_FPS } else { 0 }
                 | if exact_video { msg::START_FLAG_EXACT_VIDEO } else { 0 }
-                | if logical_video { msg::START_FLAG_LOGICAL_VIDEO } else { 0 },
+                | if logical_zoom.is_some() { msg::START_FLAG_LOGICAL_VIDEO } else { 0 },
             a: role,
             b: width,
             c: height,

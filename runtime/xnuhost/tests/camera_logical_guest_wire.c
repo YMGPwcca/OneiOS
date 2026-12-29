@@ -16,11 +16,12 @@ enum { ONEIOS_ROLE_WIDE=1, ONEIOS_ROLE_FRONT=2, ONEIOS_ROLE_ULTRAWIDE=3,
 #include "../../../userland/camera-zoom/route_inventory.inc"
 
 int main(int argc, char **argv) {
-  if (argc == 4 && !strcmp(argv[1], "open")) {
-    const int mode[3] = {3840, 2160, atoi(argv[3])};
+  if (argc == 8 && !strcmp(argv[1], "open")) {
+    const int mode[3] = {atoi(argv[3]), atoi(argv[4]), atoi(argv[5])};
+    const uint8_t role = (uint8_t)atoi(argv[6]);
     uint8_t out[32] = {0};
-    size_t n = oneios_initial_options(out, true, ONEIOS_ROLE_WIDE, mode);
-    n = oneios_logical_offer(out, n, sizeof(out), atoi(argv[2]) != 0);
+    size_t n = oneios_initial_options(out, true, role, mode);
+    n = oneios_logical_offer_zoom(out, n, sizeof(out), atoi(argv[2]) != 0, (uint32_t)atoi(argv[7]));
     return fputc(5, stdout) == EOF || fwrite(out, 1, n, stdout) != n;
   }
   if (argc == 5 && !strcmp(argv[1], "zoom")) {

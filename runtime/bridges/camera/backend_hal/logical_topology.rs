@@ -6,7 +6,7 @@
 use super::{TAG_CONTROL_ZOOM_RATIO, TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID, TAG_SCALER_CROP_REGION};
 use crate::meta::{
     find, CamInfo, CAM_MAX_LIST, CAM_META_BYTE, CAM_META_INT32, CAM_TAG_ACTIVE_ARRAY_SIZE, CAM_TAG_AE_TARGET_FPS_RANGE,
-    CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, FORMAT_YUV_420_888,
+    CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS,
 };
 use crate::proto::{Role, OC_FACING_BACK};
 
@@ -138,6 +138,16 @@ impl LogicalGroups {
         h: i32,
         fps: i32,
     ) -> Option<(CamInfo, Vec<(String, Role)>)> {
+        self.candidate_where(requested, |c| c.logical_fixed_video_request(w, h, fps))
+    }
+
+    /// Look up the calibrated parent/member identities independently of any media mode. The
+    /// caller must verify its exact stream combination separately; identity alone is not support.
+    pub(super) fn candidate_where(
+        &self,
+        requested: &CamInfo,
+        accepts: impl Fn(&CamInfo) -> bool,
+    ) -> Option<(CamInfo, Vec<(String, Role)>)> {
         if requested.role != Role::Wide || !calibrated(requested) || requested.natural_role() != Role::Wide {
             return None;
         }
@@ -151,18 +161,7 @@ impl LogicalGroups {
                         .iter()
                         .any(|(id, lens)| id == &requested.id && lens.is_some_and(|l| l.role == Role::Wide))
             };
-            if !anchor
-                || !same_optics(requested, c)
-                || !c.normal_fixed_request(w, h, fps)
-                || !c.modes.outputs.contains(&(FORMAT_YUV_420_888, w, h))
-            {
-                continue;
-            }
-            // Do not combine a 60 FPS AE range with a standard 33 ms YUV tuple (also true of PRIVATE
-            // in the stock dump). Ambiguous per-format durations fail closed. No vendor-table guess.
-            let mut rows = c.modes.video_modes.iter().filter(|&&(mw, mh, _)| (mw, mh) == (w, h));
-            let Some(&(_, _, ns)) = rows.next() else { continue };
-            if ns <= 0 || ns > (1_000_000_000u64.div_ceil(fps as u64) as i64) || rows.any(|&(_, _, n)| n != ns) {
+            if !anchor || !same_optics(requested, c) || !accepts(c) {
                 continue;
             }
             if ROLES
@@ -309,7 +308,8 @@ mod tests {
         assert!(g.candidate(&c, 1920, 1080, 60).is_none());
         g.observe("parent", &lens("l", "", Role::Tele5));
         assert!(g.candidate(&c, 1920, 1080, 60).is_some());
-        g.0[0].camera.modes.video_modes.push((1920, 1080, 33333333));
+        // Exact duration absent/conflicting even though the ordinary inventory still has a row.
+        g.0[0].camera.modes.logical_yuv_min_ns[1] = None;
         assert!(g.candidate(&c, 1920, 1080, 60).is_none());
         let mut front = c.clone();
         front.role = Role::Front;

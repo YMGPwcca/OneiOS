@@ -18,8 +18,10 @@ static int oneios_set_movie_rate_locked(struct StreamState *state, CFTypeRef val
     indices[r] = -1;
     int fps = oneios_movie_rates[r];
     uint16_t tuple = oneios_video_tuple(state->videoWidth, state->videoHeight, fps);
-    if (!oneios_can_configure_movie_tuple(&state->zoomInventory, state->role, state->physicalRole,
-        tuple, state->standbyVideoModes, state->separateVideoTransport, oneios_stream_busy_for_standby(state))) continue;
+    const uint8_t effective = oneios_group_intended_role(state, tuple);
+    if (!oneios_can_configure_movie_tuple(&state->zoomInventory, effective, state->physicalRole,
+        tuple, state->standbyVideoModes, state->separateVideoTransport, oneios_stream_busy_for_standby(state)) &&
+        !oneios_can_try_group_for_missing_physical(state, state->zoomGroupMask, effective, tuple)) continue;
     for (NSUInteger i = 0; i < state->supportedFormats.count; ++i) {
       // Only select a real rate at the CURRENT dimensions. A bound alone
       // never changes the resolution or switches optics to satisfy a request.

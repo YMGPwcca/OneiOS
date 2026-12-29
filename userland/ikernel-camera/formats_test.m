@@ -26,11 +26,14 @@ struct StreamState {
   bool separateVideoTransport, hasStillOutput, formatRestartPending, opening;
   uint64_t session, outputRevision;
   bool outputsChanged;
-  uint8_t role, physicalRole;
+  uint8_t role, physicalRole, zoomGroupMask, logicalRoles;
+  float groupWideBase, requestedDisplay, requestedOptical, zoomFactor;
+  bool front, standbyPort;
   uint16_t zoomVideoMode, standbyVideoModes;
   struct OneIOSZoomInventory zoomInventory;
   struct OneIOSRateBounds movieRateBounds;
 };
+static bool g_oneios_logical_mux_ready;
 #include "formats.inc"
 #include "movie_rate_set.inc"
 

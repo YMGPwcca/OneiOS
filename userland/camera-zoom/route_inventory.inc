@@ -162,7 +162,7 @@ static uint8_t oneios_choose_zoom_role(const struct OneIOSZoomInventory *routes,
   return 0;
 }
 
-// Logical group v1: exact negotiated unbound UHD30 Video only. The mask is
+// Confirmed unbound logical Video at this fd's exact tuple. The rear mask is
 // topology, NOT a claim which lens served this zoom nor a per-lens mode table.
 enum { OneIOSLogicalRequest = 9, OneIOSLogicalReady = 7,
        OneIOSLogicalRearRoles = (1u << ONEIOS_ROLE_WIDE) | (1u << ONEIOS_ROLE_ULTRAWIDE) |
@@ -171,6 +171,20 @@ static inline size_t oneios_logical_offer(uint8_t *opts, size_t n, size_t cap, b
   if (eligible && n > 1 && n < cap && opts[0] == 4 && opts[n-1] == 6) {
     opts[n-1] = OneIOSLogicalRequest; opts[n++] = 6;
   }
+  return n;
+}
+
+// Keep every byte below 0x10 and outside previous controls. An older reader
+// must ignore a non-neutral offer entirely, never ACK its default 1x instead.
+// The explicit seven base-4 digits encode milli zoom, including between stops.
+static inline size_t oneios_logical_offer_zoom(uint8_t *opts, size_t n, size_t cap,
+                                              bool eligible, uint32_t milli) {
+  if (milli == 1000) return oneios_logical_offer(opts, n, cap, eligible);
+  if (!eligible || milli < 600 || milli > 5000 || n < 2 || n > cap ||
+      cap-n < 8 || opts[0] != 4 || opts[n-1] != 6) return n;
+  opts[n-1] = 10;
+  for (int shift = 12; shift >= 0; shift -= 2) opts[n++] = (uint8_t)(12u+((milli >> shift) & 3u));
+  opts[n++] = 6;
   return n;
 }
 

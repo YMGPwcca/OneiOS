@@ -245,6 +245,9 @@ pub struct CameraModes {
     pub maximum_outputs: Vec<(i32, i32, i32)>,
     /// YUV output modes with a known positive Android minimum frame duration in nanoseconds.
     pub video_modes: Vec<(i32, i32, i64)>,
+    /// Exact, unambiguous normal YUV duration per public video size (including rows beyond the
+    /// generic inventory's log-size limit). For logical recording only; not measured cadence.
+    pub logical_yuv_min_ns: [Option<i64>; crate::proto::FIXED_VIDEO_SIZES.len()],
     pub session_keys: Vec<i32>,
     pub stream_use_cases: Vec<i64>,
     /// Normal IMPLEMENTATION_DEFINED 3840x2160 positive duration, only for diagnostics.
@@ -324,6 +327,7 @@ impl CameraModes {
                 }),
             outputs: outputs(CAM_TAG_STREAM_CONFIGURATIONS),
             maximum_outputs: outputs(CAM_TAG_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION),
+            logical_yuv_min_ns: Self::logical_durations(meta),
             video_modes: meta
                 .entry(CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS)
                 .and_then(|e| e.of(CAM_META_INT64, 0))
@@ -350,6 +354,34 @@ impl CameraModes {
                 })
                 .unwrap_or_default(),
         }
+    }
+
+    fn logical_durations(
+        meta: &(impl Characteristics + ?Sized),
+    ) -> [Option<i64>; crate::proto::FIXED_VIDEO_SIZES.len()] {
+        let mut result = [None; crate::proto::FIXED_VIDEO_SIZES.len()];
+        let Some(e) = meta
+            .entry(CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS)
+            .and_then(|e| e.of(CAM_META_INT64, 4))
+            .filter(|e| e.count % 4 == 0)
+        else {
+            return result;
+        };
+        for i in (0..e.count as usize).step_by(4) {
+            if e.i64_at(i) != i64::from(FORMAT_YUV_420_888) {
+                continue;
+            }
+            let size = (e.i64_at(i + 1), e.i64_at(i + 2));
+            if let Some(index) =
+                crate::proto::FIXED_VIDEO_SIZES.iter().position(|&(w, h)| (i64::from(w), i64::from(h)) == size)
+            {
+                let ns = e.i64_at(i + 3);
+                // A malformed or contradictory row poisons only its exact tuple; do not erase the
+                // disagreement by taking min(), skipping zero, or truncating the table.
+                result[index] = Some(if ns > 0 && result[index].is_none_or(|old| old == ns) { ns } else { 0 });
+            }
+        }
+        result.map(|x| x.filter(|ns| *ns > 0))
     }
 
     pub fn has_request_key(&self, tag: u32) -> Option<bool> {
@@ -456,7 +488,8 @@ pub struct CamInfo {
 /// stream, and must never be consumed as an inventory mode or recording capability.
 #[cfg(any(target_os = "android", test))]
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct LogicalTele3Probe {
+pub(crate) struct LogicalProbeTarget {
+    pub case: crate::logical_probe::Case,
     pub parent: String,
     pub member: String,
     /// Requested app-wide zoom stop; not evidence the HAL actually selected this member.
@@ -468,7 +501,7 @@ pub(crate) struct LogicalTele3Probe {
 }
 
 #[cfg(any(target_os = "android", test))]
-pub(crate) fn logical_tele3_probe(cameras: &[CamInfo]) -> Result<LogicalTele3Probe, &'static str> {
+pub(crate) fn logical_tele3_probe(cameras: &[CamInfo]) -> Result<LogicalProbeTarget, &'static str> {
     let mut teles = cameras.iter().filter(|c| c.role == Role::Tele3);
     let tele = teles.next().ok_or("no Tele3 role in native inventory")?;
     if teles.next().is_some()
@@ -503,7 +536,22 @@ pub(crate) fn logical_tele3_group_target(
     parent: &CamInfo,
     member: &str,
     (member_focal, member_equiv): (f32, f32),
-) -> Result<LogicalTele3Probe, &'static str> {
+) -> Result<LogicalProbeTarget, &'static str> {
+    logical_group_probe_target(parent, member, (member_focal, member_equiv), crate::logical_probe::Case::LEGACY)
+}
+
+/// Discovery establishes the calibrated role within this parent's physical ID list, not by a global ID.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn logical_group_probe_target(
+    parent: &CamInfo,
+    member: &str,
+    (member_focal, member_equiv): (f32, f32),
+    case: crate::logical_probe::Case,
+) -> Result<LogicalProbeTarget, &'static str> {
+    use crate::logical_probe::Case;
+    if Case::new(case.role, case.width, case.height, case.fps) != Some(case) {
+        return Err("out-of-scope probe mode");
+    }
     use crate::backend_hal::{TAG_CONTROL_ZOOM_RATIO, TAG_SCALER_CROP_REGION};
     if !parent.logical
         || parent.facing != OC_FACING_BACK
@@ -513,10 +561,11 @@ pub(crate) fn logical_tele3_group_target(
         || member.is_empty()
         || member == parent.id
     {
-        return Err("invalid logical parent or Tele3 member");
+        return Err("invalid logical parent or member");
     }
-    if !parent.normal_fixed_request(3840, 2160, 60)
-        || !parent.modes.outputs.contains(&(FORMAT_YUV_420_888, 3840, 2160))
+    if !parent.sizes.contains(&(case.width, case.height))
+        || parent.pick_fixed_fps(case.fps).is_none()
+        || !parent.modes.outputs.contains(&(FORMAT_YUV_420_888, case.width, case.height))
         || [CAM_TAG_AE_TARGET_FPS_RANGE, TAG_CONTROL_ZOOM_RATIO, TAG_SCALER_CROP_REGION]
             .iter()
             .any(|&key| parent.modes.has_request_key(key) != Some(true))
@@ -532,29 +581,30 @@ pub(crate) fn logical_tele3_group_target(
         return Err("missing calibrated parent/member optics");
     }
     let optical_ratio = member_equiv / parent.equiv35;
-    // This command diagnoses the Tele3 button. Using e.g. 2.89x from the
-    // optics here would send a different request from tapping 3x in Camera.
-    const TELE3_UI_STOP: f32 = 3.0;
+    let zoom = case.zoom();
     let (lo, hi) = parent.zoom_range.ok_or("parent zoom-ratio range missing")?;
     if !lo.is_finite()
         || !hi.is_finite()
         || lo <= 0.
         || hi < lo
-        || !(TELE3_UI_STOP * 0.8..=TELE3_UI_STOP * 1.2).contains(&optical_ratio)
-        || !(lo..=hi).contains(&TELE3_UI_STOP)
+        || !(zoom * 0.8..=zoom * 1.2).contains(&optical_ratio)
+        || !(lo..=hi).contains(&zoom)
         || parent.active_array[2] <= 0
         || parent.active_array[3] <= 0
     {
-        return Err("uncalibrated Tele3, unavailable 3x zoom stop or invalid parent active array");
+        return Err("uncalibrated member, unavailable requested zoom stop or invalid parent active array");
     }
-    let mut durations =
-        parent.modes.video_modes.iter().filter(|&&(w, h, _)| (w, h) == (3840, 2160)).map(|&(_, _, ns)| ns);
-    let first = durations.next();
-    let advertised = first.is_some_and(|ns| (1..=16_666_667).contains(&ns) && durations.all(|other| other == ns));
-    Ok(LogicalTele3Probe {
+    let idx = crate::proto::FIXED_VIDEO_SIZES
+        .iter()
+        .position(|&(w, h)| (w as i32, h as i32) == (case.width, case.height))
+        .ok_or("unknown size")?;
+    let advertised = parent.modes.logical_yuv_min_ns[idx]
+        .is_some_and(|ns| (1..=1_000_000_000u64.div_ceil(case.fps as u64) as i64).contains(&ns));
+    Ok(LogicalProbeTarget {
+        case,
         parent: parent.id.clone(),
         member: member.to_owned(),
-        zoom: TELE3_UI_STOP,
+        zoom,
         optical_ratio,
         requires_session_query: !advertised,
     })
@@ -1023,6 +1073,24 @@ impl CamInfo {
                     })))
     }
 
+    /// Production unbound parent, one normal CPU-readable YUV output. This only permits an
+    /// exact configure/start attempt. Physical-member identity and delivery are observed in results.
+    /// UHD60/120 must be qualified on the actual logical capture path before they can be published;
+    /// neither a global AE range nor a physical-recording probe qualifies that path.
+    pub(crate) fn logical_fixed_video_request(&self, w: i32, h: i32, fps: i32) -> bool {
+        let Some(i) = crate::proto::FIXED_VIDEO_SIZES.iter().position(|&(mw, mh)| (mw as i32, mh as i32) == (w, h))
+        else {
+            return false;
+        };
+        matches!(fps, 24 | 30 | 60)
+            && (w, h, fps) != (3840, 2160, 60)
+            && self.normal_fixed_request(w, h, fps)
+            && self.modes.has_request_key(CAM_TAG_AE_TARGET_FPS_RANGE) == Some(true)
+            && self.modes.outputs.contains(&(FORMAT_YUV_420_888, w, h))
+            && self.modes.logical_yuv_min_ns[i]
+                .is_some_and(|ns| ns > 0 && ns <= 1_000_000_000u64.div_ceil(fps as u64) as i64)
+    }
+
     pub(crate) fn fixed_video_map(&self) -> u64 {
         let mut bits = 0;
         for (w, h) in crate::proto::FIXED_VIDEO_SIZES {
@@ -1131,10 +1199,29 @@ pub(crate) mod tests {
         parent.modes.video_modes.push((3840, 2160, 16_666_667));
         assert!(group(&parent).requires_session_query);
         parent.modes.video_modes = vec![(3840, 2160, 16_666_667)];
+        parent.modes.logical_yuv_min_ns[2] = Some(16_666_667);
         assert!(!group(&parent).requires_session_query);
         // No PRIVATE row, high-speed table or fixed AE range can repair a missing CPU YUV stream.
         parent.modes.outputs = vec![(FORMAT_IMPLEMENTATION_DEFINED, 3840, 2160)];
         assert!(logical_tele3_group_target(&parent, &tele.id, (tele.focal_mm, tele.equiv35)).is_err());
+    }
+
+    #[test]
+    fn hd120_probe_does_not_require_uhd30_or_accept_hd60_duration_as_proof() {
+        let [mut p, _] = logical_tele3_fixture();
+        let c = crate::logical_probe::Case::new(Role::Ultrawide, 1920, 1080, 120).unwrap();
+        p.sizes = vec![(1920, 1080)];
+        p.fps = vec![(120, 120)];
+        p.modes.outputs = vec![(FORMAT_YUV_420_888, 1920, 1080)];
+        p.modes.logical_yuv_min_ns[1] = Some(16_666_667);
+        let make = |p: &CamInfo| logical_group_probe_target(p, "different-id", (2.2, p.equiv35 * 0.6), c);
+        let t = make(&p).unwrap();
+        assert!(t.requires_session_query);
+        assert_eq!(t.zoom, 0.6);
+        p.modes.logical_yuv_min_ns[1] = Some(8_333_334);
+        assert!(!make(&p).unwrap().requires_session_query);
+        p.fps = vec![(30, 120)];
+        assert!(make(&p).is_err());
     }
 
     #[test]
@@ -1538,6 +1625,45 @@ pub(crate) mod tests {
         assert_eq!(row, "oneios-camera-v1 role=tele3 id_hex=360a3d parent_hex=30 facing=back logical=0 orientation=0 still_w=4000 still_h=3000 min_focus_d=0 equiv35_mm=86.54 pixel_um=1 focal_mm=20 aperture=2.8 videoModes=[] fpsRanges=[]");
         c.role = Role::Other;
         assert!(c.inventory_line().is_none());
+    }
+
+    #[test]
+    fn logical_video_uses_every_normal_yuv_duration_and_never_private_or_high_speed_rows() {
+        let build = |durations: &[i64]| {
+            let m = Builder::new()
+                .i32s(CAM_TAG_AVAILABLE_REQUEST_KEYS, &[CAM_TAG_AE_TARGET_FPS_RANGE as i32])
+                .i32s(CAM_TAG_STREAM_CONFIGURATIONS, &[35, 1920, 1080, 0, 35, 3840, 2160, 0, 34, 1280, 720, 0])
+                .i32s(CAM_TAG_AE_AVAILABLE_FPS_RANGES, &[24, 24, 30, 30, 60, 60, 120, 120])
+                .i64s(CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS, durations)
+                .finish();
+            let mut c = CamInfo::named("test", "");
+            c.read(&m[..]);
+            c
+        };
+        let mut rows = vec![35, 1920, 1080, 16_666_667, 35, 3840, 2160, 16_666_667, 34, 1280, 720, 16_666_667];
+        let c = build(&rows);
+        assert!(c.logical_fixed_video_request(1920, 1080, 60));
+        assert!(c.logical_fixed_video_request(3840, 2160, 24));
+        assert!(!c.logical_fixed_video_request(1280, 720, 30)); // PRIVATE never grants normal YUV.
+        assert!(!c.logical_fixed_video_request(3840, 2160, 60)); // Fast metadata is not delivery proof.
+        assert!(!c.logical_fixed_video_request(1920, 1080, 120));
+        // A contradiction beyond the log inventory cap still disqualifies HD while UHD is intact.
+        for n in 0..CAM_MAX_SIZES as i64 {
+            rows.extend([35, 32 + 2 * n, 32, 12_345_678]);
+        }
+        let hd = [35, 1920, 1080, 16_666_667];
+        rows.extend(hd);
+        assert!(build(&rows).logical_fixed_video_request(1920, 1080, 60)); // Identical duplicate OK.
+        for bad in [0, -1, 33_333_333] {
+            let mut conflict = rows.clone();
+            conflict.extend([35, 1920, 1080, bad]);
+            conflict.extend(hd);
+            let c = build(&conflict);
+            assert!(!c.logical_fixed_video_request(1920, 1080, 30));
+            assert!(c.logical_fixed_video_request(3840, 2160, 30));
+        }
+        rows.push(35);
+        assert!(!build(&rows).logical_fixed_video_request(3840, 2160, 24)); // Partial row.
     }
 
     #[test]

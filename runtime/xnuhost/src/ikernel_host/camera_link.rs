@@ -61,6 +61,10 @@ const CMD_OPTIONS_READY: u8 = 6;
 /// Low optional byte inside 4…6 is ignored by older hosts; no extended logical
 /// command may be sent until a matching exact frame commits the handshake.
 const CMD_LOGICAL_GROUP: u8 = 9;
+/// Optional initial zoom encoded entirely as ignored low bytes for older hosts.
+const CMD_LOGICAL_GROUP_AT: u8 = 10;
+const GROUP_DIGIT_BASE: u8 = 12; // seven base-4 digits for a 14-bit milli ratio
+const GROUP_ZOOM_DIGITS: u8 = 7;
 const TAG_LOGICAL_GROUP: u8 = 7;
 const OP_GROUP_ZOOM: u8 = 0x28;
 const LOGICAL_REAR_ROLES: u8 =
@@ -74,6 +78,7 @@ pub struct NativeStart {
     raw: bool,
     feedback: bool,
     logical: bool,
+    initial_group_zoom: Option<u32>,
 }
 const START_OPTIONS_WINDOW: Duration = Duration::from_millis(40);
 pub const OP_SELECT_ROLE: u8 = 0x10;
@@ -144,6 +149,7 @@ pub struct ControlStreamParser {
     expected_len: Option<usize>,
     buf: Vec<u8>,
     native_start: Option<NativeStart>,
+    group_zoom_digits: Option<(u8, u32)>,
     shared_opt_in: bool,
     shared_dynamic: bool,
     /// A trailing standalone FPS packet can be a stale Photo AE hint. The exact
@@ -260,6 +266,21 @@ impl ControlStreamParser {
 
     fn feed(&mut self, bytes: &[u8], out: &mut Vec<GuestCommand>) -> Result<(), ()> {
         for &b in bytes {
+            if let Some((remaining, value)) = self.group_zoom_digits.take() {
+                if !(GROUP_DIGIT_BASE..=15).contains(&b) {
+                    return Err(());
+                }
+                let value = (value << 2) | u32::from(b - GROUP_DIGIT_BASE);
+                if remaining == 1 {
+                    if !(600..=5000).contains(&value) {
+                        return Err(());
+                    }
+                    self.native_start.as_mut().ok_or(())?.initial_group_zoom = Some(value);
+                } else {
+                    self.group_zoom_digits = Some((remaining - 1, value));
+                }
+                continue;
+            }
             match (self.opcode, self.expected_len) {
                 (None, _) => {
                     if b == CMD_STILL {
@@ -272,9 +293,15 @@ impl ControlStreamParser {
                         if self.native_start.replace(NativeStart::default()).is_some() {
                             return Err(());
                         }
-                    } else if b == CMD_LOGICAL_GROUP {
+                    } else if matches!(b, CMD_LOGICAL_GROUP | CMD_LOGICAL_GROUP_AT) {
                         if let Some(start) = &mut self.native_start {
+                            if start.logical {
+                                return Err(());
+                            }
                             start.logical = true;
+                            if b == CMD_LOGICAL_GROUP_AT {
+                                self.group_zoom_digits = Some((GROUP_ZOOM_DIGITS, 0));
+                            }
                         }
                     } else if b == shared_nv12::REQUEST {
                         self.shared_opt_in = true;
@@ -995,6 +1022,24 @@ fn can_start_video(
     })
 }
 
+// A trial is allowed only on the matched rear-group candidate, for this
+// particular helper version, fixed tuple and initial wide-relative framing.
+fn eligible_logical_video(
+    session: &HelperSession,
+    is_s26: bool,
+    requested: u32,
+    actual: u32,
+    size: (u32, u32),
+    fps: Option<u32>,
+    zoom: Option<u32>,
+) -> bool {
+    is_s26
+        && requested == actual
+        && matches!(requested, OC_ROLE_WIDE | OC_ROLE_ULTRAWIDE | OC_ROLE_TELE3 | OC_ROLE_TELE5)
+        && (actual == OC_ROLE_WIDE || zoom.is_some())
+        && fps.is_some_and(|rate| session.camera.supports_logical_video_at(size.0, size.1, rate, zoom.unwrap_or(1000)))
+}
+
 /// The helper's frame.fps is the configured sensor rate, not measured throughput. Do not let a
 /// stale frame, a HAL fallback or the photo resizer produce seemingly native fixed-video pixels.
 fn fixed_frame_matches(frame: &OcFrame, role: u32, size: (u32, u32), fps: u32, wire_dims: Option<(u32, u32)>) -> bool {
@@ -1695,7 +1740,7 @@ impl Incoming {
         }
     }
 
-    fn valid_replacement(&mut self, events: i16, session: &HelperSession) -> bool {
+    fn valid_replacement(&mut self, events: i16, session: &HelperSession, is_s26: bool) -> bool {
         let Some(peer) = &self.pending else { return false };
         if events & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0 {
             // A profiled client sends its complete startup options in one small write. When already
@@ -1722,7 +1767,19 @@ impl Incoming {
                     if let Some(GuestCommand::NativeStart(opt)) = commands.first() {
                         let wanted = opt.role.unwrap_or(mode_role(data[0]).unwrap());
                         if select_stream_camera(wanted, &session.cameras, true).is_some_and(|(actual, w, h, _)| {
-                            can_start_video(session, wanted, actual, opt.size.unwrap_or((w, h)), opt.fps)
+                            let size = opt.size.unwrap_or((w, h));
+                            can_start_video(session, wanted, actual, size, opt.fps)
+                                || (opt.logical
+                                    && opt.feedback
+                                    && eligible_logical_video(
+                                        session,
+                                        is_s26,
+                                        wanted,
+                                        actual,
+                                        size,
+                                        opt.fps,
+                                        opt.initial_group_zoom,
+                                    ))
                         }) {
                             return true;
                         }
@@ -1970,19 +2027,16 @@ fn note_raw_hang(raw_still: bool, forced: bool, raw_hung: &mut bool) -> bool {
 /// for the HAL preview and let the guest stream crop it to its unchanged 16:9 wire shape.
 fn camera_preview_request(is_s26: bool, raw_still: bool, fixed_rate: bool, width: u32, height: u32) -> (u32, u32) {
     // All fixed video formats describe the actual HAL stream. Only Photo needs the 4:3 workaround.
-    if fixed_rate {
-        return (width, height);
-    }
-    if is_s26 && !raw_still && width == 1920 && height == 1080 {
-        (1440, 1080)
+    if is_s26 && !fixed_rate {
+        onecamera::photo::s26u_preview(raw_still, width, height)
     } else {
         (width, height)
     }
 }
 
 fn camera_preview_fps(is_s26: bool, raw_still: bool, role: u32) -> u32 {
-    if is_s26 && !raw_still && role == OC_ROLE_TELE5 {
-        60
+    if is_s26 {
+        onecamera::photo::s26u_preview_fps(raw_still, role)
     } else {
         DEFAULT_FPS
     }
@@ -2239,6 +2293,7 @@ fn stream_peer(
     let mut feedback = false;
     let mut native_zoom = false;
     let mut request_group = false;
+    let mut initial_group_zoom = None;
     let mut after_offer = Vec::new();
     let mut raw_still = false;
     for cmd in initial_cmds {
@@ -2269,6 +2324,7 @@ fn stream_peer(
             GuestCommand::NativeStart(opt) => {
                 native_zoom = true;
                 request_group = opt.logical && opt.feedback;
+                initial_group_zoom = opt.initial_group_zoom;
                 requested_role = opt.role.unwrap_or(mode_role(mode).unwrap());
                 requested_size = opt.size;
                 requested_fps = RateRequest::profiled(opt.fps);
@@ -2289,7 +2345,26 @@ fn stream_peer(
         // OP_SET_SIZE was validated, bounded and aligned by the parser.
         (req_w, req_h) = (sw, sh);
     }
-    if !can_start_video(session, requested_role, role, (req_w, req_h), requested_fps.video()) {
+    // Distinguish the originally selected physical fallback from the logical
+    // parent's session identity. Tele3 may lack an independent UHD YUV mode
+    // even though the unbound parent legitimately negotiates that tuple.
+    let physical_role = role;
+    let physical_ok = can_start_video(session, requested_role, role, (req_w, req_h), requested_fps.video());
+    let mut pending_group = if request_group
+        && eligible_logical_video(
+            session,
+            is_s26,
+            requested_role,
+            role,
+            (req_w, req_h),
+            requested_fps.video(),
+            initial_group_zoom,
+        ) {
+        LOGICAL_REAR_ROLES
+    } else {
+        0
+    };
+    if pending_group == 0 && !physical_ok {
         loge!(
             "ikernel: camera: role {} does not advertise requested video {}x{}@{:?}",
             requested_role,
@@ -2329,25 +2404,26 @@ fn stream_peer(
         still_req,
         session.camera.pid()
     );
-    // Begin only on an exact, already working physical Wide tuple. A failure
-    // before publishing the header can therefore restore precisely the old path.
-    let mut pending_group = if request_group
-        && is_s26
-        && role == OC_ROLE_WIDE
-        && requested_role == role
-        && (preview_w, preview_h, requested_fps.video()) == (3840, 2160, Some(30))
-    {
-        session.camera.logical_video_roles(preview_w, preview_h, preview_fps)
+    // Prime the requested HAL zoom *before the first capture*, not with a
+    // later control following the first visible buffer. Known only for LGV2;
+    // the link will reject non-neutral zoom on an LGV1-only helper.
+    let start_milli = initial_group_zoom.unwrap_or(1000);
+    let group_started = pending_group != 0
+        && session.camera.start_logical_video_at(preview_w, preview_h, preview_fps, start_milli).is_ok();
+    if group_started {
+        role = OC_ROLE_WIDE; // stable helper ring identity, never the reported physical sensor
     } else {
-        0
-    };
-    if pending_group != LOGICAL_REAR_ROLES {
         pending_group = 0;
-    }
-    let group_started =
-        pending_group != 0 && session.camera.start_logical_video(preview_w, preview_h, preview_fps).is_ok();
-    if !group_started {
-        pending_group = 0;
+        if !physical_ok {
+            logi!(
+                "ikernel: camera: no exact physical fallback for role {} {}x{}@{}",
+                requested_role,
+                req_w,
+                req_h,
+                preview_fps
+            );
+            return;
+        }
     }
     if let Err(e) = if group_started {
         Ok(())
@@ -2360,17 +2436,17 @@ fn stream_peer(
     }
     // As with a live lens switch, queue controls behind Start so they reach
     // the selected backend even if opening it required a teardown and retry.
-    let mut before_offer_zoom = None;
+    // A pending logical Start already includes its initial HAL ratio. Defer
+    // controls, including Reset, until commit so none can undo it before
+    // the proven first frame. They are replayed in order on physical fallback.
+    let mut deferred_controls = Vec::new();
     for ctrl in initial_controls {
-        if group_started && matches!(ctrl, CameraControl::ZoomRatio(_)) {
-            before_offer_zoom = Some(ctrl);
-            continue;
+        if group_started {
+            deferred_controls.push(GuestCommand::Control(ctrl));
+        } else {
+            let ctrl = routed_control(ctrl, zoom_factor);
+            forward_control(&session.camera, &mut active_controls, ctrl, active_rotation);
         }
-        if ctrl == CameraControl::Reset {
-            before_offer_zoom = None;
-        }
-        let ctrl = routed_control(ctrl, zoom_factor);
-        forward_control(&session.camera, &mut active_controls, ctrl, active_rotation);
     }
     if zoom_factor != 1.0 && active_controls.zoom_ratio.is_none() {
         let zoom = routed_control(CameraControl::ZoomRatio(1.0), zoom_factor);
@@ -2422,10 +2498,8 @@ fn stream_peer(
     // Only one untagged helper Start may be outstanding. Buffer commands read while
     // opening; coalesce only compatible lens/zoom bursts and preserve all barriers.
     // Backpressure the peer once the bounded queue is full.
-    let mut cmds = after_offer;
-    if let Some(zoom) = before_offer_zoom {
-        cmds.insert(0, GuestCommand::Control(zoom));
-    }
+    let mut cmds = deferred_controls;
+    cmds.extend(after_offer);
     let mut read_cmds = Vec::new();
     // At most one additional parser batch (64 commands) is read while below
     // this watermark. Keep parsing a fragmented NativeStart in its own batch.
@@ -2526,6 +2600,16 @@ fn stream_peer(
             // listener and sequence prevent a stale State or frame satisfying Start.
             let Some(fresh) = camera_session(helper, source) else { return };
             session = fresh;
+            if retry_group {
+                // The timed-out helper never proved a group. Do not turn its
+                // Wide ring anchor into a fallback lens, even across respawn.
+                if !can_start_video(session, requested_role, physical_role, (req_w, req_h), requested_fps.video()) {
+                    return;
+                }
+                role = physical_role;
+                active_rotation = sensor_to_guest_rotation(default_orientation);
+                zoom_factor = stream_zoom_scale(native_zoom, requested_role, physical_role, &session.cameras);
+            }
             if stopped.load(Ordering::Acquire) || peer_already_closed(peer.as_raw_fd()) {
                 return;
             }
@@ -2655,7 +2739,7 @@ fn stream_peer(
         if fds[2].revents != 0 || stopped.load(Ordering::Acquire) {
             break;
         }
-        if fds[4].revents != 0 && incoming.valid_replacement(fds[4].revents, session) {
+        if fds[4].revents != 0 && incoming.valid_replacement(fds[4].revents, session, is_s26) {
             logi!("ikernel: camera: preempting role {} for incoming stream request", role);
             break;
         }
@@ -3174,10 +3258,21 @@ fn stream_peer(
             // NDK may also deliver EBUSY asynchronously. Without an ID that
             // distinguishes it from a Start failure, recycle the helper instead.
             // A candidate is not a promise: HAL can reject it, or deliver pixels
-            // without current sensor identity. Retry the negotiated physical Wide
-            // path once, before any logical ACK or pixel reaches this peer.
+            // without current sensor identity. Retry the requested physical lens
+            // once, only if it supports this exact mode, before any ACK or pixels.
             if pending_group != 0 && !header_sent && state_seq == expected_start_seq && !session.camera.is_gone() {
                 pending_group = 0;
+                if !physical_ok {
+                    logi!(
+                        "ikernel: camera: logical start failed, no exact physical fallback for role {}",
+                        physical_role
+                    );
+                    recycle_helper = true;
+                    break;
+                }
+                role = physical_role;
+                active_rotation = sensor_to_guest_rotation(default_orientation);
+                zoom_factor = stream_zoom_scale(native_zoom, requested_role, physical_role, &session.cameras);
                 header_wait = None;
                 header_deadline = None;
                 candidate_frame = None;
@@ -3205,7 +3300,7 @@ fn stream_peer(
                 )
                 .is_ok()
                 {
-                    logi!("ikernel: camera: logical route declined; restoring physical Wide");
+                    logi!("ikernel: camera: logical route declined; restoring physical role {}", physical_role);
                     continue;
                 }
                 recycle_helper = true;
@@ -3591,6 +3686,7 @@ fn stream_peer(
                 // Ordered after dimensions, before metadata and pixels of the proven
                 // frame. The ACK is scoped to this fd and its immutable video tuple.
                 tx.logical_roles = pending_group;
+                active_controls.apply(CameraControl::ZoomRatio(start_milli as f32 / 1000.0));
                 tx.prefix.extend_from_slice(&[
                     TAG_LOGICAL_GROUP,
                     pending_group,
@@ -4889,7 +4985,8 @@ mod tests {
                 fps: Some(120),
                 raw: true,
                 feedback: true,
-                logical: false
+                logical: false,
+                initial_group_zoom: None,
             })]
         );
         let mut malformed = ControlStreamParser::default();
@@ -5868,6 +5965,39 @@ mod tests {
             assert_eq!(decode_extended_command(OP_SET_FPS, &fps.to_le_bytes()), Some(GuestCommand::SetFps(fps)));
         }
         assert!(decode_extended_command(OP_SET_FPS, &25u32.to_le_bytes()).is_none());
+    }
+
+    #[test]
+    fn logical_initial_zoom_is_atomic_bounded_and_fragmentable() {
+        for n in [600u32, 1000, 1375, 2488, 3000, 5000] {
+            let mut wire = vec![CMD_NATIVE_LENS_ZOOM, CMD_LOGICAL_GROUP_AT];
+            for k in (0..GROUP_ZOOM_DIGITS).rev() {
+                wire.push(GROUP_DIGIT_BASE + ((n >> (k * 2)) & 3) as u8);
+            }
+            wire.push(CMD_OPTIONS_READY);
+            let mut p = ControlStreamParser::default();
+            let mut out = Vec::new();
+            for &b in &wire[..wire.len() - 1] {
+                p.feed(&[b], &mut out).unwrap();
+                assert!(out.is_empty());
+            }
+            p.feed(&[CMD_OPTIONS_READY], &mut out).unwrap();
+            assert_eq!(
+                out,
+                [GuestCommand::NativeStart(NativeStart {
+                    logical: true,
+                    initial_group_zoom: Some(n),
+                    ..Default::default()
+                })]
+            );
+        }
+        for body in [vec![12; 7], vec![15; 7], vec![12, 6], vec![12, OP_SELECT_ROLE]] {
+            let mut wire = vec![CMD_NATIVE_LENS_ZOOM, CMD_LOGICAL_GROUP_AT];
+            wire.extend(body);
+            let mut out = Vec::new();
+            assert!(ControlStreamParser::default().feed(&wire, &mut out).is_err());
+            assert!(out.is_empty());
+        }
     }
 
     #[test]

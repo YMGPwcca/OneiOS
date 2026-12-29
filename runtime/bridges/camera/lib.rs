@@ -25,6 +25,7 @@ pub mod convert;
 pub mod core;
 pub mod meta;
 pub mod msg;
+pub mod photo;
 pub mod proto;
 pub mod ring;
 pub mod spawn;
@@ -32,6 +33,7 @@ pub mod spawn;
 pub mod camctl;
 pub mod helper;
 pub mod link;
+mod logical_probe;
 pub mod virtio_camera;
 
 #[cfg(target_os = "android")]

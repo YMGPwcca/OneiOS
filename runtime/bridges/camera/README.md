@@ -1,8 +1,10 @@
 # runtime/bridges/camera: the Galaxy S24 Ultra's cameras for iOS
 
-**S26 Ultra logical rear Video experiment (host-tested only).** The first
-negotiated lane is 3840×2160 at 30 fps, not UHD60. It discovers the provider's
-logical parent/member graph without relying on numeric camera IDs and
+**S26 Ultra logical rear Video experiment (host-tested only).** The helper
+negotiates independent exact 1280×720 and 1920×1080 modes at 24/30/60 fps,
+and 3840×2160 at 24/30 fps, when the provider proves the corresponding normal
+YUV tuple and fixed AE range. This is not a claim of measured device FPS.
+It discovers the provider's logical parent/member graph without relying on numeric camera IDs and
 requires all four calibrated rear optics, a normal YUV stream at the exact
 size/rate, standard zoom/crop request keys and active-member result metadata.
 The legacy physical-role inventory and nonmatching modes are unchanged.
@@ -12,17 +14,27 @@ start failure selects the existing physical path before guest acknowledgement.
 The transport frame role remains the session's Wide anchor; actual physical
 role is separate, derived from the matching HAL frame result. Camera selection
 by the HAL may differ from the requested zoom, especially in poor light.
+LGV2 sends the initial wide-relative zoom with the Start, before the first
+request, so entering Video with a previously selected non-Wide rear lens need
+not show a transient 1× image. Older helpers negotiate their original UHD30
+lane only and require a 1× initial start. Photo retains its dedicated still/RAW capture routing: normal
+single-stream YUV/RAW metadata alone cannot establish a simultaneous logical
+preview-and-still session.
 
 Stage the camera helper, xnuhost and ISP provider from the same build. This
-experiment needs a handset check of one continuous Video run at 0.6×, 1×,
-3× and 5× and back, checking frame-bound physical identity, uninterrupted
-session generation and actual video PTS. A successful configuration or a
+experiment needs handset checks of the available Video modes at 0.6×, 1×,
+3× and 5× and back, including opening from a previously selected rear lens,
+checking frame-bound physical identity, uninterrupted session generation and actual video PTS. A successful configuration or a
 UI zoom label alone does not prove a lens switch or delivered frame cadence.
-A separate opt-in Tele3 UHD60 probe may test a settings-aware exact HAL
-stream configuration when the ordinary minimum duration is too slow.
-It still requires contiguous real returned buffers and sensor timestamps
-at the requested cadence and does not promote the normal UHD60 mode from
-a vendor metadata row, a fixed AE range or a successful settings query alone.
+The opt-in `camctl --backend hal probe-logical-matrix` checks the six
+disputed candidates: UHD60 on each rear lens and HD120 on Wide/Ultra-wide.
+It uses an exact HAL settings query when normal duration does not guarantee the
+rate, then requires real contiguous returned buffers, sensor timestamps and
+frame-bound active lens identity. It does not publish unverified modes or
+claim video encoder cadence. The optional `--all-modes` makes a much longer
+diagnostic sweep; do not run it unattended on a heating device.
+`camctl query-photo-logical` checks the separate exact preview/still output
+pairs without opening a camera. See the Photo diagnostics below.
 
 **Native Photo and Video changes ([Galaxy S26 Ultra #468](https://github.com/akshaynexus/OneiOS/issues/468), host-tested only).**
 The 24C69 report shows a 1440x1080 rear preview followed by a stream flush.
@@ -329,6 +341,23 @@ If a primary back end refuses an open, the helper checks the other back end's ow
 role and facing. When available, that route supplies its physical ID, logical parent,
 orientation, preview, frame rate and still size, including after a later switch.
 A missing telephoto cannot silently turn into a wide capture labeled telephoto.
+
+### S26 Ultra: one read-only logical Photo configuration report
+
+Run `camctl query-photo-logical` for all four rear roles together. It asks the AIDL v3+
+device about the exact unbound pair: CPU-readable preview **and** a separate native-size
+still, independently for processed YUV and RAW16. It uses the existing role's helper
+dimensions, not the size written into the guest JPEG. With the ordinary 1920×1080 Photo
+request, the processed preview target is 1440×1080; RAW follows its existing preview path.
+There is no camera open, capture, reconfiguration or automatic inventory promotion.
+
+`query=accepted` is a positive HAL configuration answer at the reported dataspace, **not**
+a delivered still, selected physical lens, usable RAW calibration or verified AF/AE.
+`fps_in_query=0` means geometry only: this device did not advertise the session FPS key.
+Missing static tuples are marked not run, unsupported pairs and query errors are distinct.
+To replace the physical Photo route still requires a real dual-output capture, exact
+negotiated native buffers and frame-correlated primary-lens evidence during zoom.
+No extra static dumpsys can establish those. Front remains independent.
 
 ## On the phone: camctl (root, One UI running)
 

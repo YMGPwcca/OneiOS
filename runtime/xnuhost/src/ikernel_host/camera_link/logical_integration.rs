@@ -18,11 +18,20 @@ mod logical_integration {
 
     const W: u32 = 3840;
     const H: u32 = 2160;
-    const PIXELS: usize = (W * H * 3 / 2) as usize;
+    #[derive(Clone, Copy)]
+    struct Route {
+        role: u32,
+        milli: u32,
+        physical: bool,
+    }
+    const WIDE: Route = Route { role: OC_ROLE_WIDE, milli: 1000, physical: true };
+
     struct Guest(PathBuf);
     impl Guest {
         fn compile() -> Self {
-            let dir = std::env::temp_dir().join(format!("oneios-logical-wire-{}", std::process::id()));
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("oneios-logical-wire-{}-{id}", std::process::id()));
             // Exclusive creation: do not follow an existing path supplied by another process.
             std::fs::create_dir(&dir).unwrap();
             let guest = Self(dir);
@@ -50,6 +59,13 @@ mod logical_integration {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum Capability {
+        None,
+        V1,
+        V2(u16),
+    }
+
     struct Session {
         peer: UnixStream,
         helper: OwnedFd,
@@ -57,34 +73,66 @@ mod logical_integration {
         ring: RingWriter,
         seq: u64,
         fps: u32,
+        w: u32,
+        h: u32,
+        route: Route,
+        v2: bool,
     }
     impl Session {
         fn open(guest: &Guest, advertise: bool, offer: bool, fps: u32, queued_lens_zoom: bool) -> Self {
+            Self::mode(
+                guest,
+                if advertise { Capability::V1 } else { Capability::None },
+                offer,
+                (W, H, fps),
+                WIDE,
+                queued_lens_zoom,
+            )
+        }
+        fn mode(
+            guest: &Guest,
+            capability: Capability,
+            offer: bool,
+            (w, h, fps): (u32, u32, u32),
+            route: Route,
+            queued_lens_zoom: bool,
+        ) -> Self {
             let (host, helper) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
             let host = Mutex::new(Some(host));
             let (mut peer, server) = paired_stream_for_model(
                 Box::new(move || Camera::from_socket(host.lock().unwrap().take()?, 0)),
                 Some("SM-S948B"),
             );
-            let ring = RingWriter::create(2, PIXELS as u32).unwrap();
+            let ring = RingWriter::create(2, w * h * 3 / 2).unwrap();
             let send = |m: Msg, payload: &[u8], fd| msg::send(helper.as_fd(), &m, payload, fd).unwrap();
             send(Msg { a: CAM_RING_VERSION, ..Msg::new(Kind::Hello) }, &[], Some(ring.fd()));
             let mask = msg::LOGICAL_VIDEO_REAR_ROLES;
-            if advertise {
-                send(msg::logical_video_capability(u32::from(mask)).unwrap(), &[], None);
+            match capability {
+                Capability::None => {}
+                Capability::V1 => send(msg::logical_video_capability(u32::from(mask)).unwrap(), &[], None),
+                Capability::V2(bitset) => send(msg::logical_video_capability_v2(bitset).unwrap(), &[], None),
             }
             let mut fixed = 0;
-            let list: Vec<_> = [OC_ROLE_WIDE, OC_ROLE_ULTRAWIDE, OC_ROLE_TELE3, OC_ROLE_TELE5]
+            let list: Vec<_> = [OC_ROLE_WIDE, OC_ROLE_FRONT, OC_ROLE_ULTRAWIDE, OC_ROLE_TELE3, OC_ROLE_TELE5]
                 .into_iter()
                 .map(|role| {
-                    fixed |= proto::fixed_video_mode_bit(role, W, H, fps).unwrap();
+                    if role != route.role || route.physical {
+                        fixed |= proto::fixed_video_mode_bit(role, w, h, fps).unwrap();
+                    }
                     OcCamera {
                         role,
-                        facing: OC_FACING_BACK as u32,
+                        facing: (if role == OC_ROLE_FRONT { OC_FACING_FRONT } else { OC_FACING_BACK }) as u32,
+                        equiv35_mm: match role {
+                            OC_ROLE_ULTRAWIDE => 13,
+                            OC_ROLE_WIDE => 24,
+                            OC_ROLE_TELE3 => 72,
+                            OC_ROLE_TELE5 => 120,
+                            _ => 24,
+                        },
                         orientation: 90,
-                        max_width: W,
-                        max_height: H,
-                        max_fps: 60,
+                        max_width: w,
+                        max_height: h,
+                        max_fps: fps.max(60),
                         ..OcCamera::default()
                     }
                 })
@@ -95,14 +143,22 @@ mod logical_integration {
                 &payload,
                 None,
             );
-            let mut wire = guest.bytes(&["open", if offer { "1" } else { "0" }, &fps.to_string()]);
+            let mut wire = guest.bytes(&[
+                "open",
+                if offer { "1" } else { "0" },
+                &w.to_string(),
+                &h.to_string(),
+                &fps.to_string(),
+                &route.role.to_string(),
+                &route.milli.to_string(),
+            ]);
             if queued_lens_zoom {
                 // CMCapture can replay a lens-relative crop immediately after startup.
                 wire.extend_from_slice(&[OP_ZOOM, 4]);
                 wire.extend_from_slice(&2_500u32.to_le_bytes());
             }
             peer.write_all(&wire).unwrap();
-            Self { peer, helper, server, ring, seq: 0, fps }
+            Self { peer, helper, server, ring, seq: 0, fps, w, h, route, v2: matches!(capability, Capability::V2(_)) }
         }
         fn command(&self, kind: Kind) -> Msg {
             assert_ne!(poll_one(self.helper.as_fd(), libc::POLLIN, 4_000, false).unwrap() & libc::POLLIN, 0);
@@ -115,7 +171,15 @@ mod logical_integration {
         }
         fn start(&self, logical: bool) {
             let m = self.command(Kind::Start);
-            assert_eq!((m.a, m.b, m.c, m.d), (OC_ROLE_WIDE, W, H, self.fps));
+            assert_eq!(
+                (m.a, m.b, m.c, m.d),
+                (if logical { OC_ROLE_WIDE } else { self.route.role }, self.w, self.h, self.fps)
+            );
+            assert_eq!(
+                m.status,
+                if logical && self.v2 { self.route.milli } else { 0 },
+                "initial framing must reach the same first logical Start"
+            );
             assert_eq!(
                 m.seq,
                 msg::START_FLAG_EXACT_VIDEO
@@ -129,8 +193,8 @@ mod logical_integration {
                 &Msg {
                     status: err,
                     a: u32::from(err == 0),
-                    b: W,
-                    c: H,
+                    b: self.w,
+                    c: self.h,
                     d: self.fps,
                     seq: self.seq << 32,
                     ..Msg::new(Kind::State)
@@ -141,19 +205,22 @@ mod logical_integration {
             .unwrap();
         }
         fn frame(&mut self, member: u32) {
+            self.frame_from(OC_ROLE_WIDE, member)
+        }
+        fn frame_from(&mut self, transport_role: u32, member: u32) {
             self.seq += 1;
             let slot = self.ring.begin();
             self.ring.picture(slot)[0] = self.seq as u8;
             let frame = OcFrame {
                 magic: OC_FRAME_MAGIC,
                 sequence: self.seq,
-                timestamp_ns: self.seq * 33_333_333,
-                width: W,
-                height: H,
-                stride: W,
+                timestamp_ns: self.seq * (1_000_000_000 / u64::from(self.fps)),
+                width: self.w,
+                height: self.h,
+                stride: self.w,
                 format: OC_FMT_NV12,
-                bytes: PIXELS as u32,
-                role: OC_ROLE_WIDE,
+                bytes: self.w * self.h * 3 / 2,
+                role: transport_role,
                 orientation: 90,
                 fps: self.fps,
                 reserved: [0, member << 12],
@@ -165,7 +232,10 @@ mod logical_integration {
         fn header(&mut self) {
             let mut dims = [0; 16];
             self.peer.read_exact(&mut dims).unwrap();
-            assert_eq!(dims.as_slice(), [W, H, W, H].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+            assert_eq!(
+                dims.as_slice(),
+                [self.w, self.h, self.w, self.h].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()
+            );
         }
         fn read<const N: usize>(&mut self) -> [u8; N] {
             let mut buf = [0; N];
@@ -179,7 +249,7 @@ mod logical_integration {
             }
             assert_eq!(self.read::<1>(), [0]);
             self.read::<8>();
-            let mut pixels = vec![0; PIXELS];
+            let mut pixels = vec![0; (self.w * self.h * 3 / 2) as usize];
             self.peer.read_exact(&mut pixels).unwrap();
             assert_eq!(pixels[0], self.seq as u8);
         }
@@ -252,5 +322,133 @@ mod logical_integration {
         refused.header();
         refused.preview(Some(OC_ROLE_WIDE as u8));
         refused.close();
+    }
+
+    #[test]
+    fn lg_v2_selects_only_the_advertised_geometry_and_rate() {
+        let guest = Guest::compile();
+        let stock = [
+            (1280, 720, 24),
+            (1280, 720, 30),
+            (1280, 720, 60),
+            (1920, 1080, 24),
+            (1920, 1080, 30),
+            (1920, 1080, 60),
+            (3840, 2160, 24),
+            (3840, 2160, 30),
+        ];
+        let mask = stock.iter().fold(0, |acc, &(w, h, f)| acc | msg::logical_video_mode_bit(w, h, f).unwrap());
+        for mode in stock {
+            let mut s = Session::mode(&guest, Capability::V2(mask), true, mode, WIDE, false);
+            s.start(true);
+            s.state(0);
+            s.frame(OC_ROLE_WIDE);
+            s.header();
+            assert_eq!(s.read::<3>(), [7, msg::LOGICAL_VIDEO_REAR_ROLES, OC_ROLE_WIDE as u8]);
+            s.preview(Some(OC_ROLE_WIDE as u8));
+            s.close();
+        }
+
+        // Deliberately advertise a native fallback for modes missing from the
+        // logical session. A fixed physical rate, UHD30 or an HD60 logical
+        // mode is not an authorization for UHD60; a fast table is not 120.
+        for mode in [(3840, 2160, 60), (1920, 1080, 120)] {
+            let mut s = Session::mode(&guest, Capability::V2(mask), true, mode, WIDE, false);
+            s.start(false);
+            s.state(0);
+            s.frame(0);
+            s.header();
+            s.preview(Some(OC_ROLE_WIDE as u8));
+            s.close();
+        }
+
+        // Front is an independent camera. Even an overenthusiastic old client
+        // cannot put it on the rear group simply because the tuple is valid.
+        let mut front = Session::mode(
+            &guest,
+            Capability::V2(mask),
+            true,
+            (1920, 1080, 60),
+            Route { role: OC_ROLE_FRONT, milli: 1000, physical: true },
+            false,
+        );
+        front.start(false);
+        front.state(0);
+        front.frame_from(OC_ROLE_FRONT, 0);
+        front.header();
+        front.preview(Some(OC_ROLE_FRONT as u8));
+        front.close();
+    }
+
+    #[test]
+    fn lg_v2_nonwide_start_preserves_the_initial_view_and_original_physical_fallback() {
+        let guest = Guest::compile();
+        let mode = (1920, 1080, 60);
+        let cap = Capability::V2(msg::logical_video_mode_bit(mode.0, mode.1, mode.2).unwrap());
+        for (role, milli) in
+            [(OC_ROLE_TELE3, 3000), (OC_ROLE_ULTRAWIDE, 600), (OC_ROLE_TELE5, 5000), (OC_ROLE_WIDE, 2500)]
+        {
+            let route = Route { role, milli, physical: true };
+            let mut s = Session::mode(&guest, cap, true, mode, route, true);
+            s.start(true); // Asserts exact initial framing, not just the Wide transport anchor.
+            s.state(0);
+            s.frame(0);
+            assert_eq!(
+                poll_one(s.peer.as_fd(), libc::POLLIN, 100, false).unwrap(),
+                0,
+                "no active sensor proof for initial {milli}"
+            );
+            // HAL may keep Wide at 3x in low light. This is not a Tele3 frame.
+            let actual = if role == OC_ROLE_TELE3 { OC_ROLE_WIDE } else { role };
+            s.frame(actual);
+            s.header();
+            assert_eq!(s.read::<3>(), [7, msg::LOGICAL_VIDEO_REAR_ROLES, actual as u8]);
+            s.preview(Some(actual as u8));
+            // Queued physical 2.5x must never stack on top of HAL logical framing.
+            assert_eq!(poll_one(s.helper.as_fd(), libc::POLLIN, 100, false).unwrap(), 0);
+            s.close();
+        }
+
+        let tele = Route { role: OC_ROLE_TELE3, milli: 3000, physical: true };
+        let mut s = Session::mode(&guest, cap, true, mode, tele, false);
+        s.start(true);
+        s.state(libc::ENOTSUP as u32);
+        s.start(false);
+        s.state(0);
+        s.frame_from(OC_ROLE_TELE3, 0);
+        s.header();
+        s.preview(Some(OC_ROLE_TELE3 as u8));
+        s.close();
+
+        // A v1 helper can do only UHD30 at 1x. The exact requested physical
+        // route, not a silent substitution with a logical 1x stream, must win.
+        let mut legacy = Session::mode(&guest, Capability::V1, true, (W, H, 30), tele, false);
+        legacy.start(false);
+        legacy.state(0);
+        legacy.frame_from(OC_ROLE_TELE3, 0);
+        legacy.header();
+        legacy.preview(Some(OC_ROLE_TELE3 as u8));
+        legacy.close();
+
+        // A logical parent can expose UHD30 even when the physical Tele3 does
+        // not. Its mode must not appear or be issued as a standalone mode.
+        let uhd = (W, H, 30);
+        let cap = Capability::V2(msg::logical_video_mode_bit(W, H, 30).unwrap());
+        let group_only = Route { physical: false, ..tele };
+        let mut group = Session::mode(&guest, cap, true, uhd, group_only, false);
+        group.start(true);
+        group.state(0);
+        group.frame(OC_ROLE_TELE3);
+        group.header();
+        assert_eq!(group.read::<3>(), [7, msg::LOGICAL_VIDEO_REAR_ROLES, OC_ROLE_TELE3 as u8]);
+        group.preview(Some(OC_ROLE_TELE3 as u8));
+        group.close();
+
+        let mut refused = Session::mode(&guest, cap, true, uhd, group_only, false);
+        refused.start(true);
+        refused.state(libc::ENOTSUP as u32);
+        // No header, no pixels pretending to come from Tele3, no UHD physical fallback.
+        assert_eq!(refused.peer.read(&mut [0; 1]).unwrap(), 0);
+        refused.server.join().unwrap();
     }
 }

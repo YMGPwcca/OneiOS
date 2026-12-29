@@ -33,7 +33,7 @@ pub enum Kind {
     /// helper -> xnuhost: a still frame is in the ring's still lane; seq = its sequence, a = tag
     StillFrame = 10,
     /// Optional helper -> host capability before Cameras. A separate message so old peers ignore it;
-    /// status = LGV1, a/b/c = exact width/height/fps, d = calibrated rear role mask.
+    /// LGV1 exact UHD30 or LGV2 independent eligible tuple bitmap.
     LogicalVideo = 11,
 }
 
@@ -510,9 +510,12 @@ pub const START_FLAG_FIXED_FPS: u64 = 2;
 /// Profiled Video: single exact YUV stream, RECORD template and ordered reads.
 pub const START_FLAG_EXACT_VIDEO: u64 = 4;
 /// Opt into one unbound rear logical capture, never a legacy physical fallback.
+/// For LGV2 logical-only Starts, status is initial zoom milli-units (600–5000); 0 is legacy 1x.
 pub const START_FLAG_LOGICAL_VIDEO: u64 = 8;
 pub const LOGICAL_VIDEO_CAP_V1: u32 = u32::from_le_bytes(*b"LGV1");
-/// The first negotiated lane is UHD30 only; do not infer UHD60 from an AE range.
+/// a = complete rear role mask, seq = eligible geometry/rate bitmap; b/c/d = 0.
+pub const LOGICAL_VIDEO_CAP_V2: u32 = u32::from_le_bytes(*b"LGV2");
+/// LGV1 peers understand UHD30 only. LGV2 carries independently eligible exact tuples.
 pub const LOGICAL_VIDEO_MODE: (u32, u32, u32) = (3840, 2160, 30);
 pub const LOGICAL_VIDEO_REAR_ROLES: u8 = (1 << crate::proto::OC_ROLE_WIDE)
     | (1 << crate::proto::OC_ROLE_ULTRAWIDE)
@@ -537,6 +540,47 @@ pub fn logical_video_roles(message: &Msg) -> u8 {
         && message.seq == 0
     {
         LOGICAL_VIDEO_REAR_ROLES
+    } else {
+        0
+    }
+}
+
+/// One bit per standard geometry and rate, independent of each physical camera's mode map.
+pub const LOGICAL_VIDEO_ALL_BITS: u16 =
+    (1 << (crate::proto::FIXED_VIDEO_SIZES.len() * crate::proto::FIXED_VIDEO_RATES.len())) - 1;
+pub fn logical_video_mode_bit(width: u32, height: u32, fps: u32) -> Option<u16> {
+    let size = crate::proto::FIXED_VIDEO_SIZES.iter().position(|&wh| wh == (width, height))?;
+    let rate = crate::proto::FIXED_VIDEO_RATES.iter().position(|&f| f == fps)?;
+    Some(1 << (size * crate::proto::FIXED_VIDEO_RATES.len() + rate))
+}
+
+pub fn logical_video_capability_v2(modes: u16) -> Option<Msg> {
+    if modes == 0 || modes & !LOGICAL_VIDEO_ALL_BITS != 0 {
+        return None;
+    }
+    Some(Msg {
+        status: LOGICAL_VIDEO_CAP_V2,
+        a: u32::from(LOGICAL_VIDEO_REAR_ROLES),
+        seq: u64::from(modes),
+        ..Msg::new(Kind::LogicalVideo)
+    })
+}
+
+/// Old helpers advertise only UHD30. Unknown versions or malformed fields never authorize a Start.
+pub fn logical_video_mode_map(message: &Msg) -> u16 {
+    if logical_video_roles(message) == LOGICAL_VIDEO_REAR_ROLES {
+        let (w, h, f) = LOGICAL_VIDEO_MODE;
+        return logical_video_mode_bit(w, h, f).unwrap_or(0);
+    }
+    if message.kind == Kind::LogicalVideo as u32
+        && message.status == LOGICAL_VIDEO_CAP_V2
+        && message.a == u32::from(LOGICAL_VIDEO_REAR_ROLES)
+        && message.b == 0
+        && message.c == 0
+        && message.d == 0
+        && message.seq & !u64::from(LOGICAL_VIDEO_ALL_BITS) == 0
+    {
+        message.seq as u16
     } else {
         0
     }

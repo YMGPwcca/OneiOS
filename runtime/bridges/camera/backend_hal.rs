@@ -578,16 +578,33 @@ pub fn configure_uhd60_stream_plan(
 /// Full RECORD templates may contain unrelated, unsupported session keys.
 /// Preserve metadata version and vendor ID. No unadvertised vendor overrides.
 pub fn uhd60_session_params(record: &[u8]) -> Option<Vec<u8>> {
+    fixed_rate_session_params(record, 60)
+}
+fn fixed_rate_session_params(record: &[u8], expected: i32) -> Option<Vec<u8>> {
     use crate::meta::{find, CAM_META_INT32, CAM_TAG_AE_TARGET_FPS_RANGE};
     let fps = find(record, CAM_TAG_AE_TARGET_FPS_RANGE).ok()?;
-    if fps.ty != CAM_META_INT32 || fps.count != 2 || fps.i32_at(0) != 60 || fps.i32_at(1) != 60 {
+    if !matches!(expected, 24 | 30 | 60 | 120)
+        || fps.ty != CAM_META_INT32
+        || fps.count != 2
+        || fps.i32_at(0) != expected
+        || fps.i32_at(1) != expected
+    {
+        return None;
+    }
+    only_fps_session_params(record, [expected, expected])
+}
+
+/// Construct a fresh metadata envelope under the device template's version/vendor ID, containing
+/// only an explicitly supported standard session key, never all vendor preview template settings.
+fn only_fps_session_params(record: &[u8], range: [i32; 2]) -> Option<Vec<u8>> {
+    if range[0] <= 0 || range[1] < range[0] {
         return None;
     }
     let mut empty = record.get(..48)?.to_vec();
     for (off, value) in [(0, 48u32), (8, 0), (12, 0), (16, 0), (20, 48), (24, 0), (28, 0), (32, 48), (36, 0)] {
         empty[off..off + 4].copy_from_slice(&value.to_ne_bytes());
     }
-    patch_camera_metadata(&empty, &[MetaOverride::i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &[60, 60])])
+    patch_camera_metadata(&empty, &[MetaOverride::i32s(crate::meta::CAM_TAG_AE_TARGET_FPS_RANGE, &range)])
 }
 
 fn put_output_stream(
@@ -1668,6 +1685,22 @@ impl ControlCaps {
         armed
     }
 
+    /// On grouped rear video, a generic control reset releases AF/AE/flash/etc but is not
+    /// a zoom of the shared logical lens. Do not accidentally restore the initial framing.
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn apply_control_for_lane(
+        &self,
+        state: &mut crate::msg::ControlState,
+        command: crate::msg::CameraControl,
+        logical: bool,
+    ) {
+        let zoom = state.zoom_ratio;
+        self.apply_control(state, command);
+        if logical && matches!(command, crate::msg::CameraControl::Reset) {
+            state.zoom_ratio = zoom;
+        }
+    }
+
     /// Don't turn AE off on lenses that cannot honor the manual sensor requests.
     /// ControlState may have been replayed from a different lens.
     pub(crate) fn exposure_settings(&self, mut controls: crate::msg::ControlState) -> crate::msg::ControlState {
@@ -2295,6 +2328,8 @@ pub(crate) mod hidl_sensor;
 #[cfg(target_os = "android")]
 pub use ffi::{restore_cameraserver, sensor_stand_in_main, HalBackend};
 
+#[cfg(any(target_os = "android", test))]
+mod logical_photo;
 #[cfg(any(target_os = "android", test))]
 mod logical_topology;
 
@@ -4040,6 +4075,32 @@ pub(crate) mod tests {
         assert_eq!(ControlCaps::default().focus_settings(&controls), (Some(0), Some(2.25)));
         controls.apply(CameraControl::AfMode(4));
         assert_eq!(controls.manual_focus, None);
+    }
+
+    #[test]
+    fn logical_reset_keeps_current_global_zoom_in_one_settings_packet() {
+        use crate::meta::tests::Builder;
+        use crate::msg::{CameraControl, ControlState};
+        let base = Builder::new()
+            .f32s(TAG_CONTROL_ZOOM_RATIO, &[0.6])
+            .i32s(TAG_SCALER_CROP_REGION, &[8, 12, 4000, 3000])
+            .finish();
+        let caps =
+            ControlCaps { active_array: [8, 12, 4000, 3000], zoom_range: Some((0.6, 20.0)), ..ControlCaps::empty() };
+        for current in [0.6, 1., 2., 3., 5., 3.7] {
+            let controls =
+                ControlState { zoom_ratio: Some(current), iso: Some(640), af_trigger: 1, ..ControlState::default() };
+            let mut state = controls;
+            caps.apply_control_for_lane(&mut state, CameraControl::Reset, true);
+            assert_eq!(state, ControlState { zoom_ratio: Some(current), ..ControlState::default() });
+            let patched = build_control_settings_with_caps(&base, &state, 0, &caps, true).unwrap();
+            assert!(probe::logical_zoom_exact(&patched, current, caps.active_array));
+            let mut legacy = controls;
+            caps.apply_control_for_lane(&mut legacy, CameraControl::Reset, false);
+            assert_eq!(legacy, ControlState::default());
+            let patched = build_control_settings_with_caps(&base, &legacy, 0, &caps, true).unwrap();
+            assert!(probe::logical_zoom_exact(&patched, 0.6, caps.active_array));
+        }
     }
 
     #[test]

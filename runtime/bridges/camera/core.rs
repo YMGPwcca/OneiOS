@@ -54,9 +54,22 @@ pub trait FrameSink: Send + Sync {
 pub struct LogicalVideoGroup {
     pub parent: CamInfo,
     pub members: Vec<(String, Role)>,
+    /// Global UI ratio (1000=1×), not a claim about the active sensor. Applies before first request.
+    pub initial_zoom_milli: u32,
 }
 
 impl LogicalVideoGroup {
+    pub(crate) fn initial_zoom(&self) -> Option<f32> {
+        let zoom = self.initial_zoom_milli as f32 / 1000.;
+        let (min, max) = self.parent.zoom_range?;
+        ((600..=5000).contains(&self.initial_zoom_milli)
+            && min.is_finite()
+            && max.is_finite()
+            && min > 0.
+            && (min..=max).contains(&zoom))
+        .then_some(zoom)
+    }
+
     fn valid_mask(&self) -> Option<u8> {
         if self.parent.role != Role::Wide
             || !self.parent.logical
@@ -120,6 +133,11 @@ pub trait Backend: Send {
     fn stop(&mut self);
     /// Exact recording/probe contract for the next start. Best-effort preview leaves this off.
     fn set_fixed_video(&mut self, _enabled: bool) {}
+    /// Only the opt-in AIDL diagnostic may reach the settings-aware normal-session query for an
+    /// exact 120 Hz tuple whose static duration alone is insufficient. Never a capability signal.
+    fn probe_requires_settings_query(&self, _camera: &CamInfo, _w: i32, _h: i32, _fps: i32) -> bool {
+        false
+    }
     /// Requests an optional second YUV still output stream (`None` = preview-only) for the next `start`.
     fn set_still(&mut self, _size: Option<(i32, i32)>) {}
     fn set_raw_still(&mut self, _enabled: bool) {}
@@ -716,6 +734,7 @@ pub struct Core {
     stream: Arc<Stream>,
     cameras: Vec<CamInfo>,
     running: bool,
+    logical_video_active: bool,
     camera: Option<CamInfo>,
     width: i32,
     height: i32,
@@ -782,6 +801,7 @@ impl Core {
             stream,
             cameras: Vec::new(),
             running: false,
+            logical_video_active: false,
             camera: None,
             width: 0,
             height: 0,
@@ -881,13 +901,14 @@ impl Core {
 
     fn negotiated_logical_group(&self, index: usize, w: i32, h: i32, fps: i32) -> Option<LogicalVideoGroup> {
         let listed = self.cameras.get(index)?;
-        // The logical 30 FPS handoff is independent of proving 60 FPS. No new modes are advertised.
-        if listed.role != Role::Wide || (w, h, fps) != (3840, 2160, 30) {
+        // The listed Wide is an identity anchor, not a requirement that each physical member
+        // advertises this tuple as an independently bound output.
+        if listed.role != Role::Wide {
             return None;
         }
         let group = self.backend.logical_video_group(listed, w, h, fps)?;
         group.valid_mask()?;
-        group.parent.normal_fixed_request(w, h, fps).then_some(group)
+        group.parent.logical_fixed_video_request(w, h, fps).then_some(group)
     }
 
     pub fn logical_video_roles(&self, index: usize, w: i32, h: i32, fps: i32) -> u8 {
@@ -897,7 +918,22 @@ impl Core {
     /// An explicit capability-negotiated recording request. Do not call the physical
     /// fallback inside this operation: success is specifically an unbound parent stream.
     pub fn start_logical_video(&mut self, index: usize, w: i32, h: i32, fps: i32) -> Result<(), i32> {
-        let group = self.negotiated_logical_group(index, w, h, fps).ok_or(libc::ENOTSUP)?;
+        self.start_logical_video_at(index, w, h, fps, 1000)
+    }
+
+    pub fn start_logical_video_at(
+        &mut self,
+        index: usize,
+        w: i32,
+        h: i32,
+        fps: i32,
+        zoom_milli: u32,
+    ) -> Result<(), i32> {
+        let mut group = self.negotiated_logical_group(index, w, h, fps).ok_or(libc::ENOTSUP)?;
+        group.initial_zoom_milli = zoom_milli;
+        // Reject before stopping an existing stream. Do not clamp, select a bound lens, or submit
+        // a transient Wide (1×) request before the requested framing is applied.
+        let zoom = group.initial_zoom().ok_or(libc::ERANGE)?;
         if self.running {
             self.stop();
         }
@@ -907,6 +943,10 @@ impl Core {
         self.backend.arm_logical_group(Some(group));
         let result = self.open_camera(parent, w, h, fps, None, true, true);
         self.backend.arm_logical_group(None);
+        if result.is_ok() {
+            self.logical_video_active = true;
+            self.controls.zoom_ratio = Some(zoom);
+        }
         result
     }
 
@@ -959,7 +999,10 @@ impl Core {
         };
         let mode = (width, height);
         let exact_high_resolution = width > OC_MAX_WIDTH as i32;
-        if exact_video && !camera.normal_fixed_request(width, height, fps) {
+        if exact_video
+            && !camera.normal_fixed_request(width, height, fps)
+            && !self.backend.probe_requires_settings_query(&camera, width, height, fps)
+        {
             cam_log!("camera {} does not offer exact normal YUV {width}x{height} at [{fps},{fps}]", camera.id);
             return Err(libc::ENOTSUP);
         }
@@ -1043,6 +1086,7 @@ impl Core {
 
     /// Closes the camera (`cam_core_stop`); harmless when none runs.
     pub fn stop(&mut self) {
+        self.logical_video_active = false;
         if !self.running {
             return;
         }
@@ -1102,6 +1146,17 @@ impl Core {
 
     /// Applies a live capture control override (AF, AE, exposure bias, ISO, duration, zoom, flash).
     pub fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
+        if self.logical_video_active {
+            // Unlike best-effort legacy controls, a grouped logical request was checked exactly
+            // by the backend. Never remember a failed logical zoom which Reset could resurrect.
+            self.backend.set_control(control)?;
+            let zoom = self.controls.zoom_ratio;
+            self.controls.apply(control);
+            if matches!(control, CameraControl::Reset) {
+                self.controls.zoom_ratio = zoom;
+            }
+            return Ok(());
+        }
         self.controls.apply(control);
         self.backend.set_control(control)
     }
@@ -1698,6 +1753,7 @@ mod tests {
             zooms: Vec<f32>,
             stops: usize,
             reject: bool,
+            initial: Vec<(i32, i32, i32, i32, u32)>,
         }
         struct GroupBackend(Arc<Mutex<Observer>>, Option<LogicalVideoGroup>);
         impl Backend for GroupBackend {
@@ -1708,9 +1764,18 @@ mod tests {
                 TestBackend::default().list(max)
             }
             fn logical_video_group(&self, camera: &CamInfo, _w: i32, _h: i32, _fps: i32) -> Option<LogicalVideoGroup> {
-                let parent = CamInfo { id: "logical-rear".into(), logical: true, ..camera.clone() };
+                let mut parent = CamInfo { id: "logical-rear".into(), logical: true, ..camera.clone() };
+                // Not combined with any bound member: only the unbound parent describes this stream.
+                parent.fps.extend([(24, 24), (120, 120)]);
+                parent.modes.outputs = crate::proto::FIXED_VIDEO_SIZES
+                    .iter()
+                    .map(|&(w, h)| (crate::meta::FORMAT_YUV_420_888, w as i32, h as i32))
+                    .collect();
+                parent.modes.request_keys = vec![crate::meta::CAM_TAG_AE_TARGET_FPS_RANGE as i32];
+                parent.modes.logical_yuv_min_ns = [Some(8_333_334), Some(16_666_667), Some(16_666_667)];
                 Some(LogicalVideoGroup {
                     parent,
+                    initial_zoom_milli: 1000,
                     members: vec![
                         ("w".into(), Role::Wide),
                         ("u".into(), Role::Ultrawide),
@@ -1725,14 +1790,17 @@ mod tests {
             fn start(
                 &mut self,
                 c: &CamInfo,
-                _w: i32,
-                _h: i32,
-                _lo: i32,
-                _hi: i32,
+                w: i32,
+                h: i32,
+                lo: i32,
+                hi: i32,
                 _sink: Arc<dyn FrameSink>,
             ) -> Result<(), i32> {
                 assert_eq!(self.1.is_some(), c.id == "logical-rear");
                 let mut s = self.0.lock().unwrap();
+                if let Some(group) = &self.1 {
+                    s.initial.push((w, h, lo, hi, group.initial_zoom_milli));
+                }
                 s.opens.push(c.id.clone());
                 if s.reject && self.1.is_some() {
                     Err(libc::EOPNOTSUPP)
@@ -1745,6 +1813,9 @@ mod tests {
             }
             fn set_control(&mut self, c: CameraControl) -> Result<(), i32> {
                 if let CameraControl::ZoomRatio(z) = c {
+                    if !(0.6..=100.0).contains(&z) {
+                        return Err(libc::ERANGE);
+                    }
                     self.0.lock().unwrap().zooms.push(z);
                 }
                 Ok(())
@@ -1756,8 +1827,18 @@ mod tests {
         core.list().unwrap();
         let wide = core.by_role(Role::Wide as u32).unwrap();
         let front = core.by_role(Role::Front as u32).unwrap();
-        assert_eq!(core.logical_video_roles(wide, 3840, 2160, 30), 0x3a);
-        assert_eq!(core.logical_video_roles(wide, 3840, 2160, 60), 0);
+        for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
+            for fps in [24, 30, 60, 120] {
+                let supported = fps <= 60 && (w, h, fps) != (3840, 2160, 60);
+                assert_eq!(
+                    core.logical_video_roles(wide, w, h, fps),
+                    if supported { 0x3a } else { 0 },
+                    "{w}x{h}@{fps}"
+                );
+            }
+        }
+        assert_eq!(core.logical_video_roles(wide, 640, 480, 30), 0);
+        assert_eq!(core.logical_video_roles(wide, 1920, 1080, 25), 0);
         assert_eq!(core.logical_video_roles(front, 3840, 2160, 30), 0);
         core.start_logical_video(wide, 3840, 2160, 30).unwrap();
         for z in [0.6, 1., 2.0, 3.0, 5.0, 2.7] {
@@ -1767,6 +1848,7 @@ mod tests {
         {
             let s = obs.lock().unwrap();
             assert_eq!(s.opens, ["logical-rear"]);
+            assert_eq!(s.initial, [(3840, 2160, 30, 30, 1000)]);
             assert_eq!(s.zooms, [0.6, 1., 2., 3., 5., 2.7]);
             assert_eq!(s.stops, 0);
         }
@@ -1778,6 +1860,27 @@ mod tests {
         // The caller explicitly requests the legacy physical fallback; no group was left armed.
         core.start_fixed_video(wide, 3840, 2160, 30).unwrap();
         assert_eq!(obs.lock().unwrap().opens.last().unwrap(), &core.cameras()[wide].id);
+        obs.lock().unwrap().reject = false;
+        for (w, h, fps, milli) in [(1280, 720, 24, 600), (1920, 1080, 60, 3000), (3840, 2160, 24, 5000)] {
+            core.start_logical_video_at(wide, w, h, fps, milli).unwrap();
+            assert_eq!(obs.lock().unwrap().initial.last(), Some(&(w, h, fps, fps, milli)));
+            assert_eq!(core.controls().zoom_ratio, Some(milli as f32 / 1000.));
+        }
+        let attempts = obs.lock().unwrap().initial.len();
+        for invalid in [0, 599, 5001, u32::MAX] {
+            assert_eq!(core.start_logical_video_at(wide, 1920, 1080, 60, invalid), Err(libc::ERANGE));
+        }
+        assert!(core.running());
+        assert_eq!(obs.lock().unwrap().initial.len(), attempts);
+        core.set_control(CameraControl::ZoomRatio(3.7)).unwrap();
+        core.set_control(CameraControl::AfTrigger(1)).unwrap();
+        assert_eq!(core.set_control(CameraControl::ZoomRatio(0.5)), Err(libc::ERANGE));
+        core.set_control(CameraControl::Reset).unwrap();
+        assert_eq!(core.controls(), ControlState { zoom_ratio: Some(3.7), ..ControlState::default() });
+        core.start_fixed_video(wide, 1920, 1080, 30).unwrap();
+        core.set_control(CameraControl::ZoomRatio(3.7)).unwrap();
+        core.set_control(CameraControl::Reset).unwrap();
+        assert_eq!(core.controls(), ControlState::default());
     }
 
     #[test]

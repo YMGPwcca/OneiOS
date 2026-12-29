@@ -40,8 +40,8 @@ impl FrameRoles {
         let slot = &mut self.records[number as usize % SLOTS];
         match *slot {
             // The shorter live window must not be displaced by an old, very late partial.
-            Some((f, _)) if f != number && number.wrapping_sub(f) > i32::MAX as u32 => return,
-            Some((f, Evidence::Seen(old))) if f == number && Some(old) == role => return,
+            Some((f, _)) if f != number && number.wrapping_sub(f) > i32::MAX as u32 => (),
+            Some((f, Evidence::Seen(old))) if f == number && Some(old) == role => (),
             Some((f, _)) if f == number => *slot = Some((number, Evidence::Invalid)),
             _ => *slot = Some((number, role.map_or(Evidence::Invalid, Evidence::Seen))),
         }

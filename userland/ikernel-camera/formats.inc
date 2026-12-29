@@ -292,6 +292,60 @@ static bool oneios_stream_busy_for_standby(const struct StreamState *state) {
   return state->control || state->pumping || state->opening || state->formatRestartPending;
 }
 
+// A genuine rear-group master is the only Fig namespace allowed to try an
+// unbound stream. The parent must advertise the exact Video tuple; this is
+// permission to *ask*, not proof of the requested optic or HAL capability.
+static bool oneios_group_movie_candidate(const struct StreamState *st, uint8_t members,
+                                         unsigned role, uint16_t mode) {
+  return __atomic_load_n(&g_oneios_logical_mux_ready, __ATOMIC_ACQUIRE) &&
+      st->separateVideoTransport && !st->front && !st->standbyPort &&
+      st->physicalRole == ONEIOS_ROLE_WIDE && st->groupWideBase > 0 &&
+      members == OneIOSLogicalRearRoles && (members & oneios_role_bit(role)) &&
+      (st->zoomInventory.present & members) == members && st->zoomInventory.hasModeTable &&
+      oneios_valid_movie_tuple(mode) && (st->zoomInventory.modes[ONEIOS_ROLE_WIDE] & mode);
+}
+
+// On a logical socket role is the fixed transport owner (Wide), not a
+// fallback candidate or an observation. Preserve the user's actual field of
+// view across a *format restart*. Do not carry it through a true Stop, into
+// a new namespace, or from Video into Photo.
+static uint8_t oneios_group_intended_role(const struct StreamState *st, uint16_t mode) {
+  if (!st->logicalRoles || !mode) return st->role;
+  if (!oneios_logical_zoom_allowed(&st->zoomInventory, st->zoomGroupMask, st->logicalRoles, st->requestedDisplay))
+    return 0;
+  return oneios_choose_zoom_role(&st->zoomInventory, st->zoomGroupMask, 0, st->requestedDisplay);
+}
+
+static bool oneios_preserve_movie_zoom_for_restart(struct StreamState *st) {
+  if (!st->formatRestartPending || !st->zoomVideoMode) return false;
+  uint8_t role = oneios_group_intended_role(st, st->zoomVideoMode);
+  float display = st->requestedDisplay;
+  if (!oneios_group_movie_candidate(st, st->zoomGroupMask, role, st->zoomVideoMode) || !(display > 0)) return false;
+  float optical = oneios_optical_for_display(&st->zoomInventory, st->zoomGroupMask, display);
+  float base = oneios_optical_base(&st->zoomInventory, role);
+  if (!(base > 0 && optical > 0) || !isfinite(optical)) return false;
+  st->role = role;
+  st->requestedOptical = optical;
+  st->zoomFactor = fminf(20.f, fmaxf(1.f, optical / base)); // accurate physical decline path
+  return true;
+}
+
+// A refusal before first frame may leave this socket closed, never silently
+// start Wide or downgrade the mode. A *live* physical stream is not retired
+// on a speculative group capability; a positive ACK is scoped to its tuple.
+static bool oneios_can_try_group_for_missing_physical(const struct StreamState *st, uint8_t members,
+                                                      unsigned role, uint16_t mode) {
+  if (!oneios_group_movie_candidate(st, members, role, mode)) return false;
+  if (st->logicalRoles)
+    return st->logicalRoles == members && st->control &&
+        oneios_video_tuple(st->wireWidth, st->wireHeight, st->wireFPS) == mode;
+  // No current logical UHD60/high-speed evidence. An independently real
+  // physical tuple can still be opened (and may offer logical negotiation).
+  uint16_t unproven = oneios_video_tuple(1280,720,120) | oneios_video_tuple(1920,1080,120) |
+      oneios_video_tuple(3840,2160,120) | oneios_video_tuple(3840,2160,60);
+  return !st->control && !st->pumping && !(mode & unproven);
+}
+
 // Photo and Video can share the same NV12 transport. A pump draining
 // after Stop cannot accept a new mode, even if its dimensions match.
 static bool oneios_reuse_transport(bool pumping, int control, bool separateVideo, int width, int height, int fps,

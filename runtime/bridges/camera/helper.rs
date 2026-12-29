@@ -211,12 +211,27 @@ pub fn main() -> i32 {
         .collect();
     let payload: Vec<u8> = list.iter().flat_map(|c| c.as_bytes().to_vec()).collect();
     let steps = core.default_torch_camera().map_or(0, |i| core.cameras()[i].flash_max_level.max(1) as u32);
-    // Send the optional extension BEFORE Cameras, which releases the host's list wait.
-    let (w, h, fps) = msg::LOGICAL_VIDEO_MODE;
-    if let Some(capability) = core.by_role(Role::Wide as u32).and_then(|i| {
-        msg::logical_video_capability(u32::from(core.logical_video_roles(i, w as i32, h as i32, fps as i32)))
-    }) {
+    // Each mode is checked against the actual calibrated parent, not inferred from a maximum width or FPS.
+    // Send LGV2 first, then LGV1 (only if UHD30 qualifies), before Cameras releases the host's list wait.
+    // An old host ignores LGV2 and still receives its original exact UHD30 advertisement last.
+    let mut logical_modes = 0u16;
+    if let Some(i) = core.by_role(Role::Wide as u32) {
+        for (w, h) in crate::proto::FIXED_VIDEO_SIZES {
+            for fps in crate::proto::FIXED_VIDEO_RATES {
+                if core.logical_video_roles(i, w as i32, h as i32, fps as i32) == msg::LOGICAL_VIDEO_REAR_ROLES {
+                    logical_modes |= msg::logical_video_mode_bit(w, h, fps).unwrap_or(0);
+                }
+            }
+        }
+    }
+    if let Some(capability) = msg::logical_video_capability_v2(logical_modes) {
         let _ = msg::send(channel, &capability, &[], None);
+    }
+    let (w, h, fps) = msg::LOGICAL_VIDEO_MODE;
+    if msg::logical_video_mode_bit(w, h, fps).is_some_and(|bit| logical_modes & bit != 0) {
+        if let Some(capability) = msg::logical_video_capability(u32::from(msg::LOGICAL_VIDEO_REAR_ROLES)) {
+            let _ = msg::send(channel, &capability, &[], None);
+        }
     }
     let _ = msg::send(
         channel,
@@ -278,9 +293,10 @@ pub fn main() -> i32 {
                                 != (msg::START_FLAG_LOGICAL_VIDEO
                                     | msg::START_FLAG_EXACT_VIDEO
                                     | msg::START_FLAG_FIXED_FPS)
-                                || message.status != 0
+                                || (message.status != 0 && !(600..=5000).contains(&message.status))
                                 || message.a != Role::Wide as u32
-                                || (message.b, message.c, message.d) != msg::LOGICAL_VIDEO_MODE) =>
+                                || msg::logical_video_mode_bit(message.b, message.c, message.d)
+                                    .is_none_or(|bit| logical_modes & bit == 0)) =>
                     {
                         Err(libc::EINVAL)
                     }
@@ -288,7 +304,8 @@ pub fn main() -> i32 {
                         let (w, h, fps) = (message.b as i32, message.c as i32, message.d as i32);
                         if u32::from(core.logical_video_roles(i, w, h, fps)) == u32::from(msg::LOGICAL_VIDEO_REAR_ROLES)
                         {
-                            core.start_logical_video(i, w, h, fps)
+                            let zoom = if message.status == 0 { 1000 } else { message.status };
+                            core.start_logical_video_at(i, w, h, fps, zoom)
                         } else {
                             Err(libc::ENOTSUP)
                         }
