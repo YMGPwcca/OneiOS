@@ -9,7 +9,7 @@
 use super::*;
 use crate::cam_log;
 use crate::convert::Yuv;
-use crate::core::{Backend, FrameSink};
+use crate::core::{Backend, FrameSink, LogicalVideoGroup};
 use crate::meta::{
     find as meta_find, set_i32, torch_strength_level, CamInfo, CAM_MAX_LIST, CAM_META_BYTE,
     CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_BUFFER_MANAGEMENT, STREAM_USE_CASE_VIDEO_RECORD,
@@ -162,7 +162,7 @@ extern "C" fn string_allocator(ctx: *mut c_void, length: i32, out: *mut *mut c_c
     let into = unsafe { &mut *ctx.cast::<Option<Vec<u8>>>() };
     // length counts the terminator; -1 is a null string.
     if length < 0 {
-        *into = Some(Vec::new());
+        *into = None;
         return true;
     }
     if length > 256 {
@@ -245,15 +245,15 @@ impl Parcel for AParcelRef {
         // SAFETY: a live parcel.
         ok(unsafe { AParcel_readBool(self.0, &mut v) }).map(|()| v)
     }
-    fn read_string(&mut self) -> Option<String> {
+    fn read_nullable_string(&mut self) -> Option<Option<String>> {
         let mut into: Option<Vec<u8>> = None;
-        // SAFETY: a live parcel; the allocator fills `into`.
+        // SAFETY: a live parcel; the allocator distinguishes a null field from a real empty String.
         ok(unsafe { AParcel_readString(self.0, (&mut into as *mut Option<Vec<u8>>).cast(), string_allocator) })?;
-        let mut v = into.unwrap_or_default();
+        let Some(mut v) = into else { return Some(None) };
         if v.last() == Some(&0) {
             v.pop();
         }
-        Some(String::from_utf8_lossy(&v).into_owned())
+        Some(Some(String::from_utf8_lossy(&v).into_owned()))
     }
     fn read_bytes(&mut self) -> Option<Vec<u8>> {
         let mut into: Option<Vec<u8>> = None;
@@ -375,6 +375,8 @@ struct Stream {
     result_queue: Option<fmq::ResultQueue>,
     physical_id: String,
     physical_trace: ActivePhysicalTrace,
+    logical_frames: Option<logical_frames::FrameRoles>,
+    last_reported_role: Option<crate::proto::Role>,
     probe: Option<Box<probe::Audit>>,
     /// Continuously tracked control metadata from CaptureResults.
     ae: ResultAe,
@@ -494,6 +496,8 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     result_queue: None,
     physical_id: String::new(),
     physical_trace: ActivePhysicalTrace::new(),
+    logical_frames: None,
+    last_reported_role: None,
     probe: None,
     ae: ResultAe::new(),
     results_said: 0,
@@ -556,6 +560,7 @@ fn handle_of(buffer: *mut AHardwareBuffer) -> Option<NativeHandle> {
 }
 
 struct CopyJob {
+    frame: u32,
     raw: Option<[u8; crate::proto::OC_RAW_HEADER_BYTES]>,
     feedback: u32,
     buffer: usize,
@@ -589,8 +594,27 @@ fn deliver_fixed_video() {
     use shutter_join::Poll;
     let mut st = stream();
     while st.running {
-        match st.video_join.poll(std::time::Instant::now()) {
+        let Stream { video_join, logical_frames, .. } = &mut *st;
+        match video_join
+            .poll_with_evidence(std::time::Instant::now(), |f| logical_frames.as_ref().is_none_or(|l| l.reported(f)))
+        {
             Poll::Ready(mut job, stamp) => {
+                if let Some(results) = st.logical_frames.as_ref() {
+                    let actual = results.role(job.frame);
+                    if let Some(role) = actual {
+                        job.feedback |= (role as u32) << 12;
+                    }
+                    if actual.is_some() && actual != st.last_reported_role {
+                        cam_log!(
+                            "hal: logical member on returned frame={} sensor_ns={} parent={:?} role={:?}",
+                            job.frame,
+                            stamp,
+                            st.active_id,
+                            actual
+                        );
+                        st.last_reported_role = actual;
+                    }
+                }
                 st.copying += 1;
                 job.time = stamp;
                 drop(st);
@@ -653,7 +677,7 @@ fn dispatch_still_copy(job: CopyJob) {
 /// Locks `job.buffer`, converts and delivers it to the ring (preview or still lane), unlocks, and releases
 /// buffer ownership (`held = false`, `copying -= 1`) back to the request thread.
 fn copy_out(job: CopyJob) {
-    let CopyJob { buffer, index, width, height, sink, time, still, feedback, raw } = job;
+    let CopyJob { buffer, index, width, height, sink, time, still, feedback, raw, .. } = job;
     let buffer = buffer as *mut AHardwareBuffer;
     let lock_err = if let Some(header) = raw {
         let result = with_raw_buffer(buffer, width, height, |ptr, len, stride| {
@@ -850,7 +874,7 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
         });
         // Keep `held = true` and bump `copying` so neither submit()/CALLBACK_REQUEST_BUFFERS nor teardown()
         // reuses or releases this AHardwareBuffer until the copy + unlock finishes.
-        let job = CopyJob { buffer, index, width, height, sink, time, still: still_req, feedback, raw };
+        let job = CopyJob { frame: r.frame, buffer, index, width, height, sink, time, still: still_req, feedback, raw };
         if fixed {
             if let Err(job) = st.video_join.submit(r.frame, job, std::time::Instant::now()) {
                 st.video_stamp_drops += 1;
@@ -904,6 +928,10 @@ fn result_meta(frame: u32, physical: Option<&str>, fmq: i64, inline: &[u8]) {
         }
     }
     if st.running {
+        if let Some(group) = st.logical_frames.as_mut() {
+            group.observe(frame, physical, meta);
+            WAKE.notify_all();
+        }
         if let Some(probe) = st.probe.as_mut() {
             probe.active(frame, physical, meta);
             WAKE.notify_all();
@@ -1195,6 +1223,17 @@ fn submit() {
             })
         };
         st = stream();
+        if st.logical_frames.is_some()
+            && reply.as_ref().is_some_and(|r| !accepted_single_request(&mut AParcelRef(r.0 .0)))
+        {
+            // Binder success alone cannot confirm the settings or even the request.
+            // A malformed count leaves ownership unclear: stop submitting, and hold
+            // buffers until the regular helper error path flushes/closes the session.
+            cam_log!("hal: logical request {frame}: missing or inconsistent accepted-request count (expected 1)");
+            st.submitting = false;
+            stream_error(st, libc::EPROTO);
+            return;
+        }
         if let Some(b) = buffer {
             st.buffers[b].state.sent = true;
         }
@@ -1887,10 +1926,14 @@ pub struct HalBackend {
     /// Standalone opt-in camctl audit must never take over platform services.
     probe_only: bool,
     probe_members: probe::Members,
+    /// New logical route is local to this provider connection; never merged into the legacy role list.
+    logical_groups: logical_topology::LogicalGroups,
     /// Never enabled by the runtime: diagnostic only, unbound logical parent.
     logical_tele3_only: bool,
-    logical_tele3_target: Option<crate::meta::LogicalTele3Probe>,
+    logical_tele3_target: Option<Arc<std::sync::OnceLock<crate::meta::LogicalTele3Probe>>>,
     fixed_video: bool,
+    // Only populated during explicit group starts; never an implicit lens fallback.
+    pending_group: Option<LogicalVideoGroup>,
     device_class: usize,
     session_class: usize,
     provider: usize,
@@ -1924,6 +1967,17 @@ pub struct HalBackend {
 }
 
 impl HalBackend {
+    /// Unbound logical parent and the membership table used to verify delivered capture results.
+    fn logical_group_candidate(
+        &self,
+        requested: &CamInfo,
+        w: i32,
+        h: i32,
+        fps: i32,
+    ) -> Option<(CamInfo, Vec<(String, crate::proto::Role)>)> {
+        self.logical_groups.candidate(requested, w, h, fps)
+    }
+
     pub(crate) fn for_inventory(mut self) -> Self {
         self.inventory_only = true;
         self
@@ -1934,13 +1988,21 @@ impl HalBackend {
         self
     }
 
-    pub(crate) fn for_logical_tele3_probe(mut self) -> Option<Self> {
+    pub(crate) fn for_logical_tele3_probe(
+        mut self,
+        target: Arc<std::sync::OnceLock<crate::meta::LogicalTele3Probe>>,
+    ) -> Option<Self> {
         if !property(c"ro.product.model").starts_with("SM-S948") {
             return None;
         }
         self.probe_only = true;
         self.logical_tele3_only = true;
+        self.logical_tele3_target = Some(target);
         Some(self)
+    }
+
+    fn diagnostic_target(&self) -> Option<&crate::meta::LogicalTele3Probe> {
+        self.logical_tele3_target.as_ref()?.get()
     }
 
     /// Results may follow their buffers. Do not wait for missing evidence indefinitely.
@@ -2079,6 +2141,7 @@ impl HalBackend {
     /// Releases every binder reference held for the current `ICameraProvider` connection and marks the backend
     /// uninitialized. Safe to call on dead providers and during `Drop`.
     fn reset_provider(&mut self) {
+        self.logical_groups = Default::default();
         for (_, d) in self.devices.drain(..) {
             // SAFETY: our reference to a camera device binder, released once.
             unsafe { AIBinder_decStrong(d as *mut AIBinder) };
@@ -2138,6 +2201,8 @@ impl HalBackend {
         let mut st = stream();
         st.result_queue = None;
         st.probe = None;
+        st.logical_frames = None;
+        st.last_reported_role = None;
         st.physical_id.clear();
         discard_join(&mut st);
         if st.video_stamp_drops != 0 {
@@ -2265,6 +2330,30 @@ impl HalBackend {
         let step = "configureStreams";
         let mut last_failure: Option<CallFailure> = None;
         let mut skip_v2 = false;
+        // This is a diagnostic-only gate. A 4K YUV row with a 33 ms minimum,
+        // a separate [60,60] range or a vendor mode table does not establish
+        // 4K60. Only test a faster candidate if the *same* device accepts
+        // the actual stream + fixed-FPS session parameters together.
+        let query_device = if let Some(target) = self.diagnostic_target().filter(|t| t.requires_session_query) {
+            let id = &target.parent;
+            let device = self
+                .devices
+                .iter()
+                .find(|(d, _)| d == id)
+                .map(|(_, d)| *d as *mut AIBinder)
+                .ok_or((None, "lost logical UHD60 query device"))?;
+            let version = call_with_status(device, METHOD_INTERFACE_VERSION, "getInterfaceVersion(device)", |_| {})
+                .map_err(|e| (Some(e), "logical UHD60 query device version"))?;
+            let version = AParcelRef(version.0 .0).read_i32().ok_or((None, "invalid logical UHD60 device version"))?;
+            if version < 3 {
+                cam_log!("probe-tele3-logical: standard duration does not guarantee UHD60; device v{version} lacks settings-aware query");
+                return Err((None, "unsupported stream configuration"));
+            }
+            Some(device)
+        } else {
+            None
+        };
+        let mut queried = Vec::new();
         for &attempt in plan {
             if attempt.use_v2 && skip_v2 {
                 continue;
@@ -2291,20 +2380,56 @@ impl HalBackend {
                 (SESSION_CONFIGURE_STREAMS, step)
             };
             let format = still.map_or(FORMAT_YCBCR_420_888, |(_, _, fmt)| fmt);
-            match call_with_status(session, method, name, |p| {
-                write_configuration_with_use_case(p, &spec, format, attempt.use_case)
-            }) {
+            let write = |p: &mut AParcelRef| write_configuration_with_use_case(p, &spec, format, attempt.use_case);
+            if let Some(device) = query_device {
+                if !probe::settings_query_tuple(&spec, format) {
+                    cam_log!(
+                        "probe-tele3-logical: cannot query exact unbound normal YUV UHD60 tuple with fixed session FPS"
+                    );
+                    return Err((None, "unsupported stream configuration"));
+                }
+                // configureStreams and configureStreamsV2 can attempt the same tuple.
+                // Counter/id do not identify a different stream combination.
+                let key = (attempt.dataspace, attempt.use_case);
+                let supported = if let Some((_, result)) = queried.iter().find(|(k, _)| *k == key) {
+                    *result
+                } else {
+                    let r = call_with_status(
+                        device,
+                        DEVICE_STREAM_COMBINATION_WITH_SETTINGS,
+                        "isStreamCombinationWithSettingsSupported",
+                        write,
+                    )
+                    .map_err(|err| (Some(err), "logical UHD60 settings query"))?;
+                    let supported =
+                        AParcelRef(r.0 .0).read_bool().ok_or((None, "invalid logical UHD60 settings query"))?;
+                    cam_log!("probe-tele3-logical: 3840x2160 YUV [60,60] settings query dataspace={} use_case={} supported={supported}", attempt.dataspace, attempt.use_case);
+                    queried.push((key, supported));
+                    supported
+                };
+                if !supported {
+                    continue;
+                }
+            }
+            match call_with_status(session, method, name, write) {
                 Ok(reply) => {
-                    let parsed = if attempt.use_v2 {
-                        read_configure_streams_ret_for(&mut AParcelRef(reply.0 .0), binding.expected_member())
+                    // Both independent logical paths requested *one unbound* output.
+                    // A HAL that echoes a bound member is not delivering the route we asked for.
+                    let expected_member = if self.pending_group.is_some() || self.diagnostic_target().is_some() {
+                        Some("")
                     } else {
-                        read_hal_streams_for(&mut AParcelRef(reply.0 .0), binding.expected_member())
+                        binding.expected_member()
+                    };
+                    let parsed = if attempt.use_v2 {
+                        read_configure_streams_ret_for(&mut AParcelRef(reply.0 .0), expected_member)
+                    } else {
+                        read_hal_streams_for(&mut AParcelRef(reply.0 .0), expected_member)
                     };
                     drop(reply);
                     let Some(streams) = parsed else {
                         cam_log!(
                             "hal: {name}: invalid stream configuration reply (expected physical member {:?})",
-                            binding.expected_member()
+                            expected_member
                         );
                         flush_stderr();
                         return Err((None, step));
@@ -2336,6 +2461,9 @@ impl HalBackend {
                     }
                 }
             }
+        }
+        if query_device.is_some() && !queried.iter().any(|(_, supported)| *supported) {
+            return Err((None, "unsupported stream configuration"));
         }
         Err((last_failure, step))
     }
@@ -2409,11 +2537,15 @@ impl HalBackend {
                 cam_log!("hal: the preview template has no frame rate range: the camera's own rate is used");
             }
         }
-        if let Some(target) = self.logical_tele3_target.as_ref() {
+        if let Some(target) = self.diagnostic_target() {
             // The parent owns the active array and request settings. Do not
             // re-label a physical stream or apply a digital crop fallback.
             settings = probe::logical_zoom_settings(&settings, target.zoom, camera.active_array)
                 .ok_or_else(|| OpenErr::step("logical Tele3 zoom request"))?;
+        }
+        if self.pending_group.is_some() {
+            settings = probe::logical_zoom_settings(&settings, 1.0, camera.active_array)
+                .ok_or_else(|| OpenErr::step("logical zoom and full active crop"))?;
         }
         // Only S26 Ultra exact UHD60 recording uses a dedicated configuration
         // policy. Probe and normal NativeStart share this same open path.
@@ -2454,15 +2586,20 @@ impl HalBackend {
                     .still_quality_keys
                     .retain(|key| parent.is_some_and(|(_, p, _)| p.still_quality_keys.contains(key)));
             }
+            if self.pending_group.is_some() {
+                st.controls.zoom_ratio = Some(1.0);
+            }
             st.base_settings = settings.clone();
             let armed = st.controls.af_trigger != 0;
             st.pending_af_idle_reset = armed;
             st.settings =
                 build_control_settings_with_caps(&st.base_settings, &st.controls, st.torch_level, &st.caps, false)
                     .unwrap_or(settings);
+            if self.pending_group.is_some() && !probe::logical_zoom_exact(&st.settings, 1.0, camera.active_array) {
+                return Err(OpenErr::step("logical zoom changed in request construction"));
+            }
             if self
-                .logical_tele3_target
-                .as_ref()
+                .diagnostic_target()
                 .is_some_and(|target| !probe::logical_zoom_exact(&st.settings, target.zoom, camera.active_array))
             {
                 return Err(OpenErr::step("logical Tele3 zoom changed in request construction"));
@@ -2639,12 +2776,12 @@ impl HalBackend {
         }
         let (hal, still_cfg, used_attempt) = match configured {
             Ok(v) => v,
-            Err((last_failure, _)) => {
+            Err((last_failure, failed_step)) => {
                 flush_stderr();
                 return Err(match last_failure {
                     Some(f) if f.is_dead_object() => OpenErr::dead(step),
                     Some(f) if preview_configuration_refused(f) => OpenErr::step("unsupported stream configuration"),
-                    _ => OpenErr::step(step),
+                    _ => OpenErr::step(failed_step),
                 });
             }
         };
@@ -2657,9 +2794,9 @@ impl HalBackend {
         // A successful configure reply is not evidence that an opaque
         // vendor override can be CPU-mapped as YUV. Do not let the legacy
         // allocation fallback reinterpret a private-format UHD60 stream.
-        if target_uhd60 && !matches!(hal.format, 0 | FORMAT_YCBCR_420_888) {
-            cam_log!("hal: UHD60 CPU YUV configuration refused opaque override format {:#x}", hal.format);
-            return Err(OpenErr::step("unsupported UHD60 YUV override format"));
+        if (target_uhd60 || self.pending_group.is_some()) && !matches!(hal.format, 0 | FORMAT_YCBCR_420_888) {
+            cam_log!("hal: fixed CPU YUV configuration refused opaque override format {:#x}", hal.format);
+            return Err(OpenErr::step("unsupported stream configuration"));
         }
         let hal_buffers = resolve_hal_buffers(hal.hal_buffers, camera.hal_buffers);
         let max_inflight = (hal.max_buffers.max(1) as usize).min(MAX_BUFFERS - 1);
@@ -2782,6 +2919,18 @@ impl HalBackend {
 }
 
 impl Backend for HalBackend {
+    fn logical_video_group(&self, listed: &CamInfo, w: i32, h: i32, fps: i32) -> Option<LogicalVideoGroup> {
+        if self.probe_only || self.inventory_only || !property(c"ro.product.model").starts_with("SM-S948") {
+            return None;
+        }
+        let (parent, members) = self.logical_group_candidate(listed, w, h, fps)?;
+        Some(LogicalVideoGroup { parent, members })
+    }
+
+    fn arm_logical_group(&mut self, group: Option<LogicalVideoGroup>) {
+        self.pending_group = group;
+    }
+
     fn set_fixed_video(&mut self, enabled: bool) {
         self.fixed_video = enabled;
     }
@@ -2790,6 +2939,7 @@ impl Backend for HalBackend {
     }
 
     fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+        self.logical_groups = Default::default();
         self.init()?;
         let reply = retry_once_on_dead_object(
             self,
@@ -2825,6 +2975,18 @@ impl Backend for HalBackend {
         let is_session_configurable = |meta: &[u8]| {
             meta_find(meta, CAM_TAG_BUFFER_MANAGEMENT).ok().is_some_and(|e| {
                 e.ty == CAM_META_BYTE && e.count >= 1 && e.data[0] == BUFFER_MANAGEMENT_SESSION_CONFIGURABLE
+            })
+        };
+        // Reject lossy/colliding standalone identities for this new route; the old inventory's
+        // short camera IDs and order remain unchanged. Never look up a different provider for a match.
+        let discover_groups = property(c"ro.product.model").starts_with("SM-S948") && {
+            let mut seen = std::collections::HashSet::new();
+            names.names.iter().take(names.count).all(|buf| {
+                CStr::from_bytes_until_nul(buf)
+                    .ok()
+                    .and_then(|s| s.to_str().ok())
+                    .map(camera_id)
+                    .is_some_and(|id| logical_topology::representable_id(id) && seen.insert(id))
             })
         };
         let mut out = Vec::new();
@@ -2873,6 +3035,9 @@ impl Backend for HalBackend {
                 self.session_configurable.push(c.id.clone());
             }
             if c.logical {
+                if discover_groups {
+                    self.logical_groups.add_parent(&c, &meta);
+                }
                 let phys = CamInfo::physical_ids(&meta[..]);
                 if !phys.is_empty() {
                     self.parent_caps.push((c.id.clone(), ControlCaps::from_cam_info(&c, 0, 0), c.to_wire().equiv35_mm));
@@ -2894,14 +3059,20 @@ impl Backend for HalBackend {
                 cam_log!("hal: logical camera {parent} has {} physical cameras", phys_ids.len());
             }
             for phys_id in phys_ids {
-                if out.len() >= limit {
-                    break;
-                }
                 let known = out.iter().find(|c| c.id == phys_id);
-                // Some providers expose the parent ID as one of its own members. Only
-                // getPhysicalCameraCharacteristics may independently identify that sensor.
-                let duplicate_logical = self.probe_only && known.is_some_and(|c| c.logical);
-                if known.is_some() && !duplicate_logical {
+                // A standalone member has its own characteristics; preserve the parent edge rather
+                // than skipping it along with the duplicate role. For hidden members shared between
+                // parents, query each parent's physical metadata rather than using the first match.
+                let mut need_edge = self.logical_groups.has_edge(&parent, &phys_id);
+                if need_edge {
+                    if let Some(member) = known.filter(|c| !c.logical && c.parent.is_empty()) {
+                        self.logical_groups.observe(&parent, member);
+                        need_edge = false;
+                    }
+                }
+                let insert_legacy = out.len() < limit && known.is_none();
+                let duplicate_logical = self.probe_only && out.len() < limit && known.is_some_and(|c| c.logical);
+                if !insert_legacy && !duplicate_logical && !need_edge {
                     continue;
                 }
                 let meta = call(device, DEVICE_GET_PHYSICAL_CHARACTERISTICS, "getPhysicalCameraCharacteristics", |p| {
@@ -2911,12 +3082,18 @@ impl Backend for HalBackend {
                 let Some(meta) = meta else { continue };
                 let mut c = CamInfo::named(&phys_id, &parent);
                 c.read(&meta[..]);
+                if need_edge {
+                    self.logical_groups.observe(&parent, &c);
+                }
                 if duplicate_logical {
                     if let Some((_, _, optics)) =
                         self.probe_members.iter_mut().find(|(p, id, _)| p == &parent && id == &phys_id)
                     {
                         *optics = probe::Optics::of(&c);
                     }
+                    continue;
+                }
+                if !insert_legacy {
                     continue;
                 }
                 if let Some(calibration) = raw::Calibration::parse(&meta) {
@@ -2941,29 +3118,49 @@ impl Backend for HalBackend {
         }
         if self.logical_tele3_only {
             crate::meta::assign_roles(&mut out);
-            let target = crate::meta::logical_tele3_probe(&out).map_err(|reason| {
+            // Start from the same calibrated group as live 4K30, not from
+            // an assumed globally unique ID. In particular, a member listed
+            // by itself may have no legacy CamInfo.parent even though it is
+            // explicitly included in this logical parent's physical ID list.
+            let group_target = out
+                .iter()
+                .find(|c| c.role == crate::proto::Role::Wide)
+                .and_then(|wide| self.logical_groups.candidate(wide, 3840, 2160, 30))
+                .and_then(|(parent, members)| {
+                    let mut tele = members.iter().filter(|(_, role)| *role == crate::proto::Role::Tele3);
+                    let (id, _) = tele.next()?;
+                    if tele.next().is_some() {
+                        return None;
+                    }
+                    let optics = self.logical_groups.member_optics(&parent.id, id)?;
+                    Some(crate::meta::logical_tele3_group_target(&parent, id, optics))
+                });
+            // Keep the original strict bound-member discovery when that is
+            // the only available topology. Either path opens the logical
+            // parent and audits the actual active member for each frame.
+            let target = group_target.unwrap_or_else(|| {
+                let target = crate::meta::logical_tele3_probe(&out)?;
+                let parent = out.iter().find(|c| c.id == target.parent && c.parent.is_empty());
+                let member = out.iter().find(|c| c.id == target.member && c.parent == target.parent);
+                if !parent.is_some_and(|p| {
+                    matches!(probe::route(p, false, &self.probe_members), Some(probe::Route::Logical(id)) if id != target.member)
+                }) || !member.is_some_and(|m| {
+                    self.probe_members.iter().filter(|(p, id, optics)| {
+                        p == &target.parent && id == &target.member && optics.is_some_and(|o| o.matches(m))
+                    }).count() == 1
+                }) {
+                    return Err("missing independently calibrated parent/member evidence");
+                }
+                Ok(target)
+            }).map_err(|reason| {
                 cam_log!("probe-tele3-logical: {reason}");
                 libc::ENOTSUP
             })?;
-            let parent = out.iter().find(|c| c.id == target.parent && c.parent.is_empty());
-            let member = out.iter().find(|c| c.id == target.member && c.parent == target.parent);
-            // The parent must have a calibrated wide reference member distinct
-            // from Tele3; the target must be in its advertised physical ID list.
-            if !parent.is_some_and(|p| {
-                matches!(probe::route(p, false, &self.probe_members), Some(probe::Route::Logical(id)) if id != target.member)
-            }) || !member.is_some_and(|m| {
-                self.probe_members.iter().filter(|(p, id, optics)| {
-                    p == &target.parent && id == &target.member && optics.is_some_and(|o| o.matches(m))
-                }).count() == 1
-            }) {
-                cam_log!("probe-tele3-logical: missing independently calibrated parent/member evidence");
-                return Err(libc::ENOTSUP);
-            }
-            if self.logical_tele3_target.as_ref().is_some_and(|old| old != &target) {
+            let slot = self.logical_tele3_target.as_ref().ok_or(libc::ENODEV)?;
+            if slot.get_or_init(|| target.clone()) != &target {
                 cam_log!("probe-tele3-logical: target changed during inventory refresh");
                 return Err(libc::ENODEV);
             }
-            self.logical_tele3_target = Some(target);
         }
         Ok(out)
     }
@@ -2977,6 +3174,19 @@ impl Backend for HalBackend {
         fps_hi: i32,
         sink: Arc<dyn FrameSink>,
     ) -> Result<(), i32> {
+        let logical_start = self.pending_group.is_some();
+        if let Some(group) = &self.pending_group {
+            if !self.fixed_video
+                || self.still_wanted.is_some()
+                || self.raw_wanted
+                || camera.id != group.parent.id
+                || !camera.parent.is_empty()
+                || !camera.logical
+                || (width, height, fps_lo, fps_hi) != (3840, 2160, 30, 30)
+            {
+                return Err(libc::ENOTSUP);
+            }
+        }
         if self.logical_tele3_only
             && (!self.probe_only
                 || !self.fixed_video
@@ -2984,8 +3194,7 @@ impl Backend for HalBackend {
                 || self.still_wanted.is_some()
                 || self.raw_wanted
                 || !self
-                    .logical_tele3_target
-                    .as_ref()
+                    .diagnostic_target()
                     .is_some_and(|t| camera.id == t.parent && camera.parent.is_empty() && camera.logical))
         {
             cam_log!("probe-tele3-logical: attempted non-diagnostic route or capture");
@@ -3024,7 +3233,7 @@ impl Backend for HalBackend {
                             && StreamBinding::new(&property(c"ro.product.model"), &camera.id, camera.role)
                                 .expected_member()
                                 .is_some();
-                        let route = if let Some(target) = this.logical_tele3_target.as_ref() {
+                        let route = if let Some(target) = this.diagnostic_target() {
                             probe::Route::Logical(target.member.clone())
                         } else {
                             probe::route(camera, binding, &this.probe_members)
@@ -3035,6 +3244,9 @@ impl Backend for HalBackend {
                         None
                     };
                     st.physical_trace = ActivePhysicalTrace::new();
+                    st.logical_frames =
+                        this.pending_group.as_ref().map(|g| logical_frames::FrameRoles::new(g.members.clone()));
+                    st.last_reported_role = None;
                     st.lock_err_logged = false;
                     st.flushed = 0;
                     st.results_said = 0;
@@ -3048,7 +3260,7 @@ impl Backend for HalBackend {
                 }
                 this.open(camera, device, [fps_lo, fps_hi]).map_err(StartOpenErr::Open)
             },
-            |e| matches!(e, StartOpenErr::Open(o) if o.dead),
+            |e| !logical_start && matches!(e, StartOpenErr::Open(o) if o.dead),
             |this| {
                 stream().sink = None;
                 this.teardown();
@@ -3059,6 +3271,10 @@ impl Backend for HalBackend {
             Err(StartOpenErr::NoDevice) => return Err(libc::ENODEV),
             Err(StartOpenErr::Open(OpenErr { step: "", .. })) => {
                 stream().sink = None;
+                stream().logical_frames = None;
+                if logical_start {
+                    return Err(libc::EBUSY);
+                }
                 let (n, wait) = self.backoff.fail(std::time::Instant::now());
                 cam_log!("hal: camera {}: open refused ({n} in a row, backoff {} ms)", camera.id, wait.as_millis());
                 flush_stderr();
@@ -3108,7 +3324,7 @@ impl Backend for HalBackend {
         } else {
             libc::EIO
         };
-        if err != libc::EOPNOTSUPP {
+        if err != libc::EOPNOTSUPP && !logical_start {
             let (n, wait) = self.backoff.fail(std::time::Instant::now());
             cam_log!(
                 "hal: camera {}: start failed ({n} in a row; next retry allowed after {} ms)",
@@ -3293,6 +3509,15 @@ impl Backend for HalBackend {
 
     fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
         let mut st = stream();
+        let requested_logical_zoom = match control {
+            CameraControl::ZoomRatio(z) if st.logical_frames.is_some() => {
+                if !z.is_finite() || !st.caps.zoom_range.is_some_and(|(lo, hi)| z >= lo && z <= hi) {
+                    return Err(libc::ERANGE);
+                }
+                Some(z)
+            }
+            _ => None,
+        };
         let mut updated = st.controls;
         st.caps.apply_control(&mut updated, control);
         if updated == st.controls && !matches!(control, CameraControl::AfTrigger(_) | CameraControl::Reset) {
@@ -3306,6 +3531,10 @@ impl Backend for HalBackend {
             if let Some(patched) =
                 build_control_settings_with_caps(&st.base_settings, &effective, st.torch_level, &st.caps, force_idle)
             {
+                if requested_logical_zoom.is_some_and(|z| !probe::logical_zoom_exact(&patched, z, st.caps.active_array))
+                {
+                    return Err(libc::EINVAL);
+                }
                 st.controls = updated;
                 st.locked = locked;
                 st.pending_af_idle_reset = updated.af_trigger != 0;

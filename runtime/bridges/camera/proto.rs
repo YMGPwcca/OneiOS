@@ -205,6 +205,14 @@ pub struct OcFrame {
 }
 
 impl OcFrame {
+    /// Physical member actually reported in the logical result for this preview frame, not
+    /// the lens requested by the UI. Leaves `role` (session/transport identity) unchanged.
+    pub fn logical_active_role(&self) -> Option<u32> {
+        let role = (self.reserved[1] >> 12) & 0xf;
+        (self.still_tag() == 0 && matches!(role, OC_ROLE_WIDE | OC_ROLE_ULTRAWIDE | OC_ROLE_TELE3 | OC_ROLE_TELE5))
+            .then_some(role)
+    }
+
     /// Still capture request tag stored in `reserved[0]` (`0` for preview frames, non-zero for stills).
     /// Keeps `OcFrame`'s 64-byte C wire layout (`drivers/camera/oneios_camera_proto.h`) unchanged.
     pub fn still_tag(&self) -> u32 {
@@ -317,6 +325,19 @@ const _: () = assert!(std::mem::size_of::<OneiosCameraCommand>() == 24, "the com
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logical_feedback_never_impersonates_session_or_still_role() {
+        for bits in 0..16 {
+            let mut frame =
+                OcFrame { role: OC_ROLE_WIDE, reserved: [0, 0xff00_0fff | (bits << 12)], ..Default::default() };
+            let actual = frame.logical_active_role();
+            assert_eq!(actual, matches!(bits, 1 | 3 | 4 | 5).then_some(bits));
+            assert_eq!(frame.role, OC_ROLE_WIDE);
+            frame.set_still_tag(9);
+            assert_eq!(frame.logical_active_role(), None);
+        }
+    }
 
     #[test]
     fn roles() {

@@ -1,5 +1,29 @@
 # runtime/bridges/camera: the Galaxy S24 Ultra's cameras for iOS
 
+**S26 Ultra logical rear Video experiment (host-tested only).** The first
+negotiated lane is 3840×2160 at 30 fps, not UHD60. It discovers the provider's
+logical parent/member graph without relying on numeric camera IDs and
+requires all four calibrated rear optics, a normal YUV stream at the exact
+size/rate, standard zoom/crop request keys and active-member result metadata.
+The legacy physical-role inventory and nonmatching modes are unchanged.
+The helper and host negotiate the lane separately from physical video modes;
+the guest must agree before handing continuous zoom to the HAL. An explicit
+start failure selects the existing physical path before guest acknowledgement.
+The transport frame role remains the session's Wide anchor; actual physical
+role is separate, derived from the matching HAL frame result. Camera selection
+by the HAL may differ from the requested zoom, especially in poor light.
+
+Stage the camera helper, xnuhost and ISP provider from the same build. This
+experiment needs a handset check of one continuous Video run at 0.6×, 1×,
+3× and 5× and back, checking frame-bound physical identity, uninterrupted
+session generation and actual video PTS. A successful configuration or a
+UI zoom label alone does not prove a lens switch or delivered frame cadence.
+A separate opt-in Tele3 UHD60 probe may test a settings-aware exact HAL
+stream configuration when the ordinary minimum duration is too slow.
+It still requires contiguous real returned buffers and sensor timestamps
+at the requested cadence and does not promote the normal UHD60 mode from
+a vendor metadata row, a fixed AE range or a successful settings query alone.
+
 **Native Photo and Video changes ([Galaxy S26 Ultra #468](https://github.com/akshaynexus/OneiOS/issues/468), host-tested only).**
 The 24C69 report shows a 1440x1080 rear preview followed by a stream flush.
 No fixed-rate rear video start reached the HAL. On SM-S948 the wide camera uses

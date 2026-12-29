@@ -459,12 +459,16 @@ pub struct CamInfo {
 pub(crate) struct LogicalTele3Probe {
     pub parent: String,
     pub member: String,
+    /// Requested app-wide zoom stop; not evidence the HAL actually selected this member.
     pub zoom: f32,
+    pub optical_ratio: f32,
+    /// This exact normal YUV tuple is not guaranteed at 60 fps by its duration.
+    /// A positive settings-aware HAL query must precede any probe of such a tuple.
+    pub requires_session_query: bool,
 }
 
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn logical_tele3_probe(cameras: &[CamInfo]) -> Result<LogicalTele3Probe, &'static str> {
-    use crate::backend_hal::{TAG_CONTROL_ZOOM_RATIO, TAG_SCALER_CROP_REGION};
     let mut teles = cameras.iter().filter(|c| c.role == Role::Tele3);
     let tele = teles.next().ok_or("no Tele3 role in native inventory")?;
     if teles.next().is_some()
@@ -486,47 +490,74 @@ pub(crate) fn logical_tele3_probe(cameras: &[CamInfo]) -> Result<LogicalTele3Pro
     {
         return Err("Tele3 parent is not an unambiguous rear logical wide camera");
     }
+    if [tele.physical_w, tele.physical_h].iter().any(|v| !v.is_finite() || *v <= 0.) {
+        return Err("missing calibrated member sensor geometry");
+    }
+    logical_tele3_group_target(parent, &tele.id, (tele.focal_mm, tele.equiv35))
+}
+
+/// The caller has resolved this exact member as Tele3 in this parent's provider topology.
+/// In contrast to a bound-stream ID, a member may also be independently listed.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn logical_tele3_group_target(
+    parent: &CamInfo,
+    member: &str,
+    (member_focal, member_equiv): (f32, f32),
+) -> Result<LogicalTele3Probe, &'static str> {
+    use crate::backend_hal::{TAG_CONTROL_ZOOM_RATIO, TAG_SCALER_CROP_REGION};
+    if !parent.logical
+        || parent.facing != OC_FACING_BACK
+        || parent.natural_role() != Role::Wide
+        || parent.id.is_empty()
+        || !parent.parent.is_empty()
+        || member.is_empty()
+        || member == parent.id
+    {
+        return Err("invalid logical parent or Tele3 member");
+    }
     if !parent.normal_fixed_request(3840, 2160, 60)
         || !parent.modes.outputs.contains(&(FORMAT_YUV_420_888, 3840, 2160))
         || [CAM_TAG_AE_TARGET_FPS_RANGE, TAG_CONTROL_ZOOM_RATIO, TAG_SCALER_CROP_REGION]
             .iter()
             .any(|&key| parent.modes.has_request_key(key) != Some(true))
     {
-        return Err("parent lacks exact normal CPU YUV UHD60 or required request keys");
+        return Err("parent lacks exact normal YUV output, fixed FPS range or required request keys");
     }
-    // The field of view, not the raw focal-length ratio (sensor sizes may
-    // differ), determines the starting optical zoom. Never guess/clamp.
-    if [
-        tele.focal_mm,
-        tele.equiv35,
-        tele.physical_w,
-        tele.physical_h,
-        parent.focal_mm,
-        parent.equiv35,
-        parent.physical_w,
-        parent.physical_h,
-    ]
-    .iter()
-    .any(|v| !v.is_finite() || *v <= 0.)
+    // Validate the nominated physical member using field of view, not raw focal
+    // lengths (sensor sizes can differ). Calibration is not the requested UI stop.
+    if [member_focal, member_equiv, parent.focal_mm, parent.equiv35, parent.physical_w, parent.physical_h]
+        .iter()
+        .any(|v| !v.is_finite() || *v <= 0.)
     {
         return Err("missing calibrated parent/member optics");
     }
-    let zoom = tele.equiv35 / parent.equiv35;
+    let optical_ratio = member_equiv / parent.equiv35;
+    // This command diagnoses the Tele3 button. Using e.g. 2.89x from the
+    // optics here would send a different request from tapping 3x in Camera.
+    const TELE3_UI_STOP: f32 = 3.0;
     let (lo, hi) = parent.zoom_range.ok_or("parent zoom-ratio range missing")?;
     if !lo.is_finite()
         || !hi.is_finite()
         || lo <= 0.
         || hi < lo
-        || !zoom.is_finite()
-        || zoom <= 1.
-        || zoom < lo
-        || zoom > hi
+        || !(TELE3_UI_STOP * 0.8..=TELE3_UI_STOP * 1.2).contains(&optical_ratio)
+        || !(lo..=hi).contains(&TELE3_UI_STOP)
         || parent.active_array[2] <= 0
         || parent.active_array[3] <= 0
     {
-        return Err("optical zoom or active array outside advertised parent controls");
+        return Err("uncalibrated Tele3, unavailable 3x zoom stop or invalid parent active array");
     }
-    Ok(LogicalTele3Probe { parent: parent.id.clone(), member: tele.id.clone(), zoom })
+    let mut durations =
+        parent.modes.video_modes.iter().filter(|&&(w, h, _)| (w, h) == (3840, 2160)).map(|&(_, _, ns)| ns);
+    let first = durations.next();
+    let advertised = first.is_some_and(|ns| (1..=16_666_667).contains(&ns) && durations.all(|other| other == ns));
+    Ok(LogicalTele3Probe {
+        parent: parent.id.clone(),
+        member: member.to_owned(),
+        zoom: TELE3_UI_STOP,
+        optical_ratio,
+        requires_session_query: !advertised,
+    })
 }
 
 fn short(text: &str) -> String {
@@ -814,7 +845,7 @@ impl CamInfo {
     }
 
     /// The S24 Ultra's rear lenses are 13, 24, 67 and 111 mm equivalent. The limits sit between them.
-    fn natural_role(&self) -> Role {
+    pub(crate) fn natural_role(&self) -> Role {
         match self.facing {
             OC_FACING_FRONT => return Role::Front,
             OC_FACING_BACK => {}
@@ -1088,6 +1119,36 @@ pub(crate) mod tests {
             ..CamInfo::default()
         };
         [parent, member]
+    }
+
+    #[test]
+    fn logical_member_needs_settings_query_for_slow_missing_or_conflicting_uhd_duration() {
+        let [mut parent, tele] = logical_tele3_fixture();
+        let group = |p: &CamInfo| logical_tele3_group_target(p, &tele.id, (tele.focal_mm, tele.equiv35)).unwrap();
+        assert!(group(&parent).requires_session_query);
+        parent.modes.video_modes = vec![(3840, 2160, 33_333_333), (1920, 1080, 16_666_667)];
+        assert!(group(&parent).requires_session_query);
+        parent.modes.video_modes.push((3840, 2160, 16_666_667));
+        assert!(group(&parent).requires_session_query);
+        parent.modes.video_modes = vec![(3840, 2160, 16_666_667)];
+        assert!(!group(&parent).requires_session_query);
+        // No PRIVATE row, high-speed table or fixed AE range can repair a missing CPU YUV stream.
+        parent.modes.outputs = vec![(FORMAT_IMPLEMENTATION_DEFINED, 3840, 2160)];
+        assert!(logical_tele3_group_target(&parent, &tele.id, (tele.focal_mm, tele.equiv35)).is_err());
+    }
+
+    #[test]
+    fn logical_tele3_probe_uses_app_zoom_not_the_ratio_of_optical_fields_of_view() {
+        let [mut parent, mut tele] = logical_tele3_fixture();
+        tele.equiv35 = parent.equiv35 * 2.89;
+        let target = logical_tele3_group_target(&parent, &tele.id, (tele.focal_mm, tele.equiv35)).unwrap();
+        assert_eq!(target.zoom, 3.0);
+        assert!((target.optical_ratio - 2.89).abs() < 0.001);
+        parent.zoom_range = Some((1., 2.99)); // optics fit, requested 3x doesn't.
+        assert!(logical_tele3_group_target(&parent, &tele.id, (tele.focal_mm, tele.equiv35)).is_err());
+        parent.zoom_range = Some((1., 100.));
+        tele.equiv35 = parent.equiv35 * 2.; // A 2x crop is not a Tele3 calibration.
+        assert!(logical_tele3_group_target(&parent, &tele.id, (tele.focal_mm, tele.equiv35)).is_err());
     }
 
     #[test]

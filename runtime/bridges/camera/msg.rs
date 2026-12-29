@@ -32,6 +32,9 @@ pub enum Kind {
     Still = 9,
     /// helper -> xnuhost: a still frame is in the ring's still lane; seq = its sequence, a = tag
     StillFrame = 10,
+    /// Optional helper -> host capability before Cameras. A separate message so old peers ignore it;
+    /// status = LGV1, a/b/c = exact width/height/fps, d = calibrated rear role mask.
+    LogicalVideo = 11,
 }
 
 impl Kind {
@@ -47,6 +50,7 @@ impl Kind {
             Kind::Control,
             Kind::Still,
             Kind::StillFrame,
+            Kind::LogicalVideo,
         ]
         .into_iter()
         .find(|k| *k as u32 == kind)
@@ -505,6 +509,38 @@ pub const START_FLAG_RAW_STILL: u64 = 1;
 pub const START_FLAG_FIXED_FPS: u64 = 2;
 /// Profiled Video: single exact YUV stream, RECORD template and ordered reads.
 pub const START_FLAG_EXACT_VIDEO: u64 = 4;
+/// Opt into one unbound rear logical capture, never a legacy physical fallback.
+pub const START_FLAG_LOGICAL_VIDEO: u64 = 8;
+pub const LOGICAL_VIDEO_CAP_V1: u32 = u32::from_le_bytes(*b"LGV1");
+/// The first negotiated lane is UHD30 only; do not infer UHD60 from an AE range.
+pub const LOGICAL_VIDEO_MODE: (u32, u32, u32) = (3840, 2160, 30);
+pub const LOGICAL_VIDEO_REAR_ROLES: u8 = (1 << crate::proto::OC_ROLE_WIDE)
+    | (1 << crate::proto::OC_ROLE_ULTRAWIDE)
+    | (1 << crate::proto::OC_ROLE_TELE3)
+    | (1 << crate::proto::OC_ROLE_TELE5);
+
+/// Only a complete four-member calibrated group qualifies. The advertisement is
+/// a requestability contract, not a measurement of delivered frame cadence.
+pub fn logical_video_capability(roles: u32) -> Option<Msg> {
+    if roles != u32::from(LOGICAL_VIDEO_REAR_ROLES) {
+        return None;
+    }
+    let (a, b, c) = LOGICAL_VIDEO_MODE;
+    Some(Msg { status: LOGICAL_VIDEO_CAP_V1, a, b, c, d: roles, ..Msg::new(Kind::LogicalVideo) })
+}
+
+pub fn logical_video_roles(message: &Msg) -> u8 {
+    if message.kind == Kind::LogicalVideo as u32
+        && message.status == LOGICAL_VIDEO_CAP_V1
+        && (message.a, message.b, message.c) == LOGICAL_VIDEO_MODE
+        && message.d == u32::from(LOGICAL_VIDEO_REAR_ROLES)
+        && message.seq == 0
+    {
+        LOGICAL_VIDEO_REAR_ROLES
+    } else {
+        0
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

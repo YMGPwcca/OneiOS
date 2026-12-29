@@ -154,6 +154,8 @@ pub const DEVICE_SET_TORCH_MODE: u32 = 6;
 pub const DEVICE_TURN_ON_TORCH_STRENGTH: u32 = 7;
 /// `ICameraDevice::getTorchStrengthLevel() -> int`.
 pub const DEVICE_GET_TORCH_STRENGTH: u32 = 8;
+/// ICameraDevice AIDL v3: isStreamCombinationWithSettingsSupported(StreamConfiguration).
+pub const DEVICE_STREAM_COMBINATION_WITH_SETTINGS: u32 = 10;
 pub const SESSION_CLOSE: u32 = 0;
 pub const SESSION_CONFIGURE_STREAMS: u32 = 1;
 pub const SESSION_DEFAULT_SETTINGS: u32 = 2;
@@ -367,8 +369,12 @@ pub trait Parcel {
     fn read_i32(&mut self) -> Option<i32>;
     fn read_i64(&mut self) -> Option<i64>;
     fn read_bool(&mut self) -> Option<bool>;
-    /// A string of at most 256 bytes; a null string is "".
-    fn read_string(&mut self) -> Option<String>;
+    /// Outer None is a failed read. A present null field is Some(None), not an empty String.
+    fn read_nullable_string(&mut self) -> Option<Option<String>>;
+    /// Historical behavior for ordinary binder fields: a null string is "".
+    fn read_string(&mut self) -> Option<String> {
+        self.read_nullable_string().map(Option::unwrap_or_default)
+    }
     fn read_bytes(&mut self) -> Option<Vec<u8>>;
     /// A file descriptor (ours to close), -1 for none.
     fn read_fd(&mut self) -> Option<i32>;
@@ -704,6 +710,13 @@ fn write_request_outputs(p: &mut impl Parcel, frame: u32, settings: &[u8], outpu
     put_end(p, s);
 }
 
+/// ICameraDeviceSession::processCaptureRequest returns the number of successfully
+/// accepted requests after the Binder status. We always send a single request.
+#[cfg(any(target_os = "android", test))]
+fn accepted_single_request(reply: &mut impl Parcel) -> bool {
+    reply.read_i32() == Some(1)
+}
+
 /// processCaptureRequest's arguments: one CaptureRequest of `frame` with its settings (empty = as the request
 /// before) and one output buffer, and no caches to remove.
 pub fn write_request(p: &mut impl Parcel, frame: u32, settings: &[u8], buffer: RequestBuffer<'_>) {
@@ -1024,12 +1037,18 @@ fn read_one_hal_stream(p: &mut impl Parcel, expected_member: Option<&str>) -> Op
     let mut s =
         HalStream { format: p.read_i32()?, producer: p.read_i64()?, consumer: p.read_i64()?, ..Default::default() };
     s.max_buffers = p.read_i32()?;
-    let mut conflicting_member = false;
+    // Some("") is the new positively unbound route. A legacy reply omitting the
+    // field cannot prove it. None still preserves old helper compatibility.
+    let mut conflicting_member = expected_member == Some("");
     let rest = (|| {
         (p.position() < end).then_some(())?;
         p.read_i32()?; // overrideDataSpace
         (p.position() < end).then_some(())?;
-        let member = p.read_string()?; // HalStream.physicalCameraId
+        let member = p.read_nullable_string()?; // HalStream.physicalCameraId
+        if expected_member == Some("") && member.is_none() {
+            return None; // A null/missing field is not an explicit empty (unbound) camera ID.
+        }
+        let member = member.unwrap_or_default();
         (p.position() <= end).then_some(())?;
         // No echo is not contrary evidence. Never accept an affirmative *different*
         // member for a physical selection, including on the separate still output.
@@ -1054,12 +1073,19 @@ pub fn read_hal_streams(p: &mut impl Parcel) -> Option<Vec<(i32, HalStream)>> {
 
 fn read_hal_streams_for(p: &mut impl Parcel, expected_member: Option<&str>) -> Option<Vec<(i32, HalStream)>> {
     let count = p.read_i32()?;
-    if !(1..=4).contains(&count) {
+    // The negotiated logical group and its probe configure one preview output (id 0).
+    // Do not accept hidden, duplicate or differently bound streams as evidence for that tuple.
+    let logical_preview = expected_member == Some("");
+    if !(1..=4).contains(&count) || (logical_preview && count != 1) {
         return None;
     }
     let mut out = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        out.push(read_one_hal_stream(p, expected_member)?);
+        let row = read_one_hal_stream(p, expected_member)?;
+        if logical_preview && row.0 != 0 {
+            return None;
+        }
+        out.push(row);
     }
     Some(out)
 }
@@ -1283,7 +1309,7 @@ pub const TAG_CONTROL_AF_STATE: u32 = 0x0001_0020; // byte
 pub const TAG_CONTROL_ZOOM_RATIO: u32 = 0x0001_002f; // float
 /// `ANDROID_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID`: the physical lens a logical camera's frame came from (a NUL-ended
 /// byte string such as "2").
-pub const TAG_LOGICAL_ACTIVE_PHYSICAL_ID: u32 = 0x001a_0001;
+pub const TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID: u32 = 0x001a_0002;
 pub const TAG_FLASH_MODE: u32 = 0x0004_0002; // byte (0=OFF, 1=SINGLE, 2=TORCH)
 pub const TAG_LENS_FOCUS_DISTANCE: u32 = 0x0008_0003; // float (diopters)
 pub const TAG_LENS_STATE: u32 = 0x0008_0009; // byte (0=STATIONARY, 1=MOVING)
@@ -1291,10 +1317,8 @@ pub const TAG_SCALER_CROP_REGION: u32 = 0x000d_0000; // int32[4] ([x, y, width, 
 pub const TAG_SENSOR_EXPOSURE_TIME: u32 = 0x000e_0000; // int64 (nanoseconds)
 pub const TAG_SENSOR_SENSITIVITY: u32 = 0x000e_0002; // int32 (ISO)
 
-// AOSP system/media/camera: LOGICAL_MULTI_CAMERA_START + 2 (a single UTF-8 C string).
-// This identifies the logical output's primary physical camera, NOT a pinned physical output.
 #[cfg(any(target_os = "android", test))]
-const TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID: u32 = 0x001a_0002;
+mod logical_frames;
 
 #[cfg(any(target_os = "android", test))]
 struct ActivePhysicalTrace {
@@ -1897,8 +1921,6 @@ pub struct ResultAe {
     pub exposure_ns: i64,
     pub iso: i32,
     pub zoom_ratio: f32,
-    /// The physical lens the HAL says made the latest frame of a logical camera (its numeric id), when it says.
-    pub active_physical: Option<u32>,
     pub ae_state: u8,
     pub af_state: u8,
     /// Partial results can deliver AF and AE separately. A new timestamp
@@ -1920,7 +1942,6 @@ impl ResultAe {
             exposure_ns: 0,
             iso: 0,
             zoom_ratio: 0.0,
-            active_physical: None,
             ae_state: 0,
             af_state: 0,
             ae_state_frame: None,
@@ -2060,21 +2081,6 @@ impl ResultAe {
                 if z.is_finite() && z > 0.0 {
                     self.zoom_ratio = z;
                     self.frame = frame;
-                }
-            }
-        }
-        if let Ok(e) = find(meta, TAG_LOGICAL_ACTIVE_PHYSICAL_ID) {
-            if e.ty == CAM_META_BYTE && e.count >= 1 {
-                let digits: Vec<u8> = e.data.iter().copied().take_while(|b| b.is_ascii_digit()).collect();
-                let id = std::str::from_utf8(&digits).ok().and_then(|t| t.parse::<u32>().ok());
-                if id.is_some() && id != self.active_physical {
-                    crate::cam_log!(
-                        "active physical lens {} -> {} at zoom ratio {:.3} (frame {frame})",
-                        self.active_physical.map_or_else(|| "none".to_string(), |v| v.to_string()),
-                        id.unwrap_or(0),
-                        self.zoom_ratio
-                    );
-                    self.active_physical = id;
                 }
             }
         }
@@ -2290,6 +2296,9 @@ pub(crate) mod hidl_sensor;
 pub use ffi::{restore_cameraserver, sensor_stand_in_main, HalBackend};
 
 #[cfg(any(target_os = "android", test))]
+mod logical_topology;
+
+#[cfg(any(target_os = "android", test))]
 mod probe;
 #[cfg(any(target_os = "android", test))]
 mod shutter_join;
@@ -2309,6 +2318,17 @@ pub(crate) mod ffi;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_processed_request_acknowledges_a_single_logical_submission() {
+        let mut p = Fake::default();
+        assert!(!accepted_single_request(&mut p)); // success status alone has no return value
+        for count in [0, -1, 2, 1] {
+            let mut p = Fake::default();
+            p.write_i32(count);
+            assert_eq!(accepted_single_request(p.rewind()), count == 1);
+        }
+    }
 
     #[test]
     fn preview_retry_only_matches_explicit_hal_configuration_refusal() {
@@ -2349,20 +2369,33 @@ pub(crate) mod tests {
 
     #[test]
     fn member_bound_reply_rejects_conflicting_preview_or_still_ids() {
-        fn reply(ids: [&str; 2], wrap: bool) -> Fake {
+        #[derive(Clone, Copy)]
+        enum Echo<'a> {
+            Absent,
+            Null,
+            Id(&'a str),
+        }
+        use Echo::{Absent, Id, Null};
+        fn reply(rows: &[(i32, Echo<'_>)], wrap: bool) -> Fake {
             let mut p = Fake::default();
             let span = wrap.then(|| put_begin(&mut p));
-            p.write_i32(2);
-            for (stream, id) in [0, STILL_STREAM].into_iter().zip(ids) {
+            p.write_i32(rows.len() as i32);
+            for &(stream, id) in rows {
                 let span = put_begin(&mut p);
                 p.write_i32(stream);
                 p.write_i32(FORMAT_YCBCR_420_888);
                 p.write_i64(0);
                 p.write_i64(0);
                 p.write_i32(3);
-                p.write_i32(DATASPACE_JFIF);
-                p.write_string(id);
-                p.write_bool(false);
+                if !matches!(id, Absent) {
+                    p.write_i32(DATASPACE_JFIF);
+                    match id {
+                        Id(s) => p.write_string(s),
+                        Null => p.write_i32(-1),
+                        Absent => unreachable!(),
+                    }
+                    p.write_bool(false);
+                }
                 put_end(&mut p, span);
             }
             if let Some(span) = span {
@@ -2371,15 +2404,32 @@ pub(crate) mod tests {
             p
         }
         for wrap in [false, true] {
-            for (ids, ok) in [(["52", "52"], true), (["", "52"], true), (["58", "52"], false), (["52", "58"], false)] {
-                let mut p = reply(ids, wrap);
-                let parse = |p: &mut Fake, expected: Option<&str>| {
-                    if wrap {
-                        read_configure_streams_ret_for(p.rewind(), expected)
-                    } else {
-                        read_hal_streams_for(p.rewind(), expected)
-                    }
-                };
+            let parse = |p: &mut Fake, expected: Option<&str>| {
+                if wrap {
+                    read_configure_streams_ret_for(p.rewind(), expected)
+                } else {
+                    read_hal_streams_for(p.rewind(), expected)
+                }
+            };
+            for (rows, ok) in [
+                (vec![(0, Id(""))], true),
+                (vec![(0, Id("52"))], false),
+                (vec![(0, Absent)], false),
+                (vec![(0, Null)], false),
+                (vec![(1, Id(""))], false),
+                (vec![(0, Id("")), (0, Id(""))], false),
+            ] {
+                assert_eq!(parse(&mut reply(&rows, wrap), Some("")).is_some(), ok);
+            }
+            assert!(parse(&mut reply(&[(0, Null)], wrap), None).is_some()); // Legacy behavior.
+            for (ids, ok) in [
+                (["", ""], true),
+                (["52", "52"], true),
+                (["", "52"], true),
+                (["58", "52"], false),
+                (["52", "58"], false),
+            ] {
+                let mut p = reply(&[(0, Id(ids[0])), (STILL_STREAM, Id(ids[1]))], wrap);
                 let checked = parse(&mut p, Some("52"));
                 assert_eq!(checked.is_some(), ok);
                 if let Some(rows) = checked {
@@ -2387,6 +2437,7 @@ pub(crate) mod tests {
                     assert_eq!(rows[1].1.member_confirmed, ids[1] == "52");
                 }
                 assert!(parse(&mut p, None).is_some());
+                assert!(parse(&mut p, Some("")).is_none()); // Not the requested one-output logical tuple.
             }
         }
     }
@@ -2470,15 +2521,15 @@ pub(crate) mod tests {
         fn read_bool(&mut self) -> Option<bool> {
             self.read_i32().map(|v| v != 0)
         }
-        fn read_string(&mut self) -> Option<String> {
+        fn read_nullable_string(&mut self) -> Option<Option<String>> {
             let n = self.read_i32()?;
             if n < 0 {
-                return Some(String::new());
+                return Some(None);
             }
             if n > 256 {
                 return None;
             }
-            self.take(n as usize).map(|b| String::from_utf8_lossy(b).into_owned())
+            self.take(n as usize).map(|b| Some(String::from_utf8_lossy(b).into_owned()))
         }
         fn read_bytes(&mut self) -> Option<Vec<u8>> {
             let n = usize::try_from(self.read_i32()?).ok()?;

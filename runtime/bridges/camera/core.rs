@@ -48,6 +48,43 @@ pub trait FrameSink: Send + Sync {
     fn error(&self, errno: i32);
 }
 
+/// One provider-owned unbound parent and its calibrated members. The parent carries the
+/// exact recording tuple. A physical member need not advertise that tuple as a *bound* stream.
+#[derive(Clone)]
+pub struct LogicalVideoGroup {
+    pub parent: CamInfo,
+    pub members: Vec<(String, Role)>,
+}
+
+impl LogicalVideoGroup {
+    fn valid_mask(&self) -> Option<u8> {
+        if self.parent.role != Role::Wide
+            || !self.parent.logical
+            || self.parent.facing != OC_FACING_BACK
+            || self.parent.id.is_empty()
+            || !self.parent.parent.is_empty()
+            || self.members.len() != 4
+        {
+            return None;
+        }
+        let mut bits = 0;
+        for (i, (id, r)) in self.members.iter().enumerate() {
+            if !matches!(r, Role::Wide | Role::Ultrawide | Role::Tele3 | Role::Tele5)
+                || id.is_empty()
+                || id.len() >= 128
+                || id.contains('\0')
+                || *id == self.parent.id
+                || self.members[..i].iter().any(|(old, _)| old == id)
+                || bits & (1 << *r as u8) != 0
+            {
+                return None;
+            }
+            bits |= 1 << *r as u8;
+        }
+        Some(bits)
+    }
+}
+
 /// A way to the cameras (`cam_backend`).
 pub trait Backend: Send {
     fn name(&self) -> &'static str;
@@ -61,6 +98,12 @@ pub trait Backend: Send {
             Some(err) => Err(err),
         }
     }
+    /// Returns an independently verified logical route, never a physical device substituted by role.
+    fn logical_video_group(&self, _listed: &CamInfo, _w: i32, _h: i32, _fps: i32) -> Option<LogicalVideoGroup> {
+        None
+    }
+    /// Selects the explicitly requested logical lane for this call to start only.
+    fn arm_logical_group(&mut self, _group: Option<LogicalVideoGroup>) {}
     /// Opens `camera` and streams `width` x `height` at `fps_lo`-`fps_hi` into `sink`.
     /// A failed start must leave no active capture. EOPNOTSUPP means the stream
     /// configuration was refused and one smaller, same-lens mode can be tried.
@@ -249,6 +292,22 @@ impl Backend for FallbackBackend {
             self.use_secondary = false;
         }
         Ok(listed.clone())
+    }
+
+    fn logical_video_group(&self, listed: &CamInfo, w: i32, h: i32, fps: i32) -> Option<LogicalVideoGroup> {
+        if self.use_secondary {
+            self.secondary.logical_video_group(listed, w, h, fps)
+        } else {
+            self.primary.logical_video_group(listed, w, h, fps)
+        }
+    }
+
+    fn arm_logical_group(&mut self, group: Option<LogicalVideoGroup>) {
+        if self.use_secondary {
+            self.secondary.arm_logical_group(group);
+        } else {
+            self.primary.arm_logical_group(group);
+        }
     }
 
     fn start(
@@ -818,6 +877,37 @@ impl Core {
         require_fixed_fps: bool,
     ) -> Result<(), i32> {
         self.start_capture(index, width, height, fps, still, raw, require_fixed_fps, false)
+    }
+
+    fn negotiated_logical_group(&self, index: usize, w: i32, h: i32, fps: i32) -> Option<LogicalVideoGroup> {
+        let listed = self.cameras.get(index)?;
+        // The logical 30 FPS handoff is independent of proving 60 FPS. No new modes are advertised.
+        if listed.role != Role::Wide || (w, h, fps) != (3840, 2160, 30) {
+            return None;
+        }
+        let group = self.backend.logical_video_group(listed, w, h, fps)?;
+        group.valid_mask()?;
+        group.parent.normal_fixed_request(w, h, fps).then_some(group)
+    }
+
+    pub fn logical_video_roles(&self, index: usize, w: i32, h: i32, fps: i32) -> u8 {
+        self.negotiated_logical_group(index, w, h, fps).and_then(|g| g.valid_mask()).unwrap_or(0)
+    }
+
+    /// An explicit capability-negotiated recording request. Do not call the physical
+    /// fallback inside this operation: success is specifically an unbound parent stream.
+    pub fn start_logical_video(&mut self, index: usize, w: i32, h: i32, fps: i32) -> Result<(), i32> {
+        let group = self.negotiated_logical_group(index, w, h, fps).ok_or(libc::ENOTSUP)?;
+        if self.running {
+            self.stop();
+        }
+        self.backend.set_fixed_video(true);
+        self.backend.set_raw_still(false);
+        let parent = group.parent.clone();
+        self.backend.arm_logical_group(Some(group));
+        let result = self.open_camera(parent, w, h, fps, None, true, true);
+        self.backend.arm_logical_group(None);
+        result
     }
 
     pub fn start_fixed_video(&mut self, index: usize, width: i32, height: i32, fps: i32) -> Result<(), i32> {
@@ -1598,6 +1688,96 @@ mod tests {
         assert_eq!(core.torch_level(), 1000);
         assert_eq!(core.set_torch(0, 0), Ok(()));
         assert_eq!(core.torch_level(), 0);
+    }
+
+    #[test]
+    fn logical_exact_start_and_live_zoom_stay_on_one_parent_or_fail_closed() {
+        #[derive(Default)]
+        struct Observer {
+            opens: Vec<String>,
+            zooms: Vec<f32>,
+            stops: usize,
+            reject: bool,
+        }
+        struct GroupBackend(Arc<Mutex<Observer>>, Option<LogicalVideoGroup>);
+        impl Backend for GroupBackend {
+            fn name(&self) -> &'static str {
+                "fixture"
+            }
+            fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+                TestBackend::default().list(max)
+            }
+            fn logical_video_group(&self, camera: &CamInfo, _w: i32, _h: i32, _fps: i32) -> Option<LogicalVideoGroup> {
+                let parent = CamInfo { id: "logical-rear".into(), logical: true, ..camera.clone() };
+                Some(LogicalVideoGroup {
+                    parent,
+                    members: vec![
+                        ("w".into(), Role::Wide),
+                        ("u".into(), Role::Ultrawide),
+                        ("t".into(), Role::Tele3),
+                        ("s".into(), Role::Tele5),
+                    ],
+                })
+            }
+            fn arm_logical_group(&mut self, group: Option<LogicalVideoGroup>) {
+                self.1 = group;
+            }
+            fn start(
+                &mut self,
+                c: &CamInfo,
+                _w: i32,
+                _h: i32,
+                _lo: i32,
+                _hi: i32,
+                _sink: Arc<dyn FrameSink>,
+            ) -> Result<(), i32> {
+                assert_eq!(self.1.is_some(), c.id == "logical-rear");
+                let mut s = self.0.lock().unwrap();
+                s.opens.push(c.id.clone());
+                if s.reject && self.1.is_some() {
+                    Err(libc::EOPNOTSUPP)
+                } else {
+                    Ok(())
+                }
+            }
+            fn stop(&mut self) {
+                self.0.lock().unwrap().stops += 1;
+            }
+            fn set_control(&mut self, c: CameraControl) -> Result<(), i32> {
+                if let CameraControl::ZoomRatio(z) = c {
+                    self.0.lock().unwrap().zooms.push(z);
+                }
+                Ok(())
+            }
+        }
+        let obs = Arc::new(Mutex::new(Observer::default()));
+        let backend = FallbackBackend::new(Box::new(GroupBackend(obs.clone(), None)), Box::new(TestBackend::default()));
+        let mut core = Core::with_backend(Box::new(backend), None, None).unwrap();
+        core.list().unwrap();
+        let wide = core.by_role(Role::Wide as u32).unwrap();
+        let front = core.by_role(Role::Front as u32).unwrap();
+        assert_eq!(core.logical_video_roles(wide, 3840, 2160, 30), 0x3a);
+        assert_eq!(core.logical_video_roles(wide, 3840, 2160, 60), 0);
+        assert_eq!(core.logical_video_roles(front, 3840, 2160, 30), 0);
+        core.start_logical_video(wide, 3840, 2160, 30).unwrap();
+        for z in [0.6, 1., 2.0, 3.0, 5.0, 2.7] {
+            core.set_control(CameraControl::ZoomRatio(z)).unwrap();
+        }
+        assert_eq!(core.start_logical_video(front, 3840, 2160, 30), Err(libc::ENOTSUP));
+        {
+            let s = obs.lock().unwrap();
+            assert_eq!(s.opens, ["logical-rear"]);
+            assert_eq!(s.zooms, [0.6, 1., 2., 3., 5., 2.7]);
+            assert_eq!(s.stops, 0);
+        }
+        core.stop();
+        obs.lock().unwrap().reject = true;
+        assert_eq!(core.start_logical_video(wide, 3840, 2160, 30), Err(libc::EOPNOTSUPP));
+        assert!(!core.running());
+        assert_eq!(obs.lock().unwrap().opens, ["logical-rear", "logical-rear"]);
+        // The caller explicitly requests the legacy physical fallback; no group was left armed.
+        core.start_fixed_video(wide, 3840, 2160, 30).unwrap();
+        assert_eq!(obs.lock().unwrap().opens.last().unwrap(), &core.cameras()[wide].id);
     }
 
     #[test]

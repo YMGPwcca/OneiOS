@@ -161,3 +161,32 @@ static uint8_t oneios_choose_zoom_role(const struct OneIOSZoomInventory *routes,
   if (smallest && (!mode || !routes->hasModeTable || (routes->modes[smallest] & mode))) return smallest;
   return 0;
 }
+
+// Logical group v1: exact negotiated unbound UHD30 Video only. The mask is
+// topology, NOT a claim which lens served this zoom nor a per-lens mode table.
+enum { OneIOSLogicalRequest = 9, OneIOSLogicalReady = 7,
+       OneIOSLogicalRearRoles = (1u << ONEIOS_ROLE_WIDE) | (1u << ONEIOS_ROLE_ULTRAWIDE) |
+                                (1u << ONEIOS_ROLE_TELE3) | (1u << ONEIOS_ROLE_TELE5) };
+static inline size_t oneios_logical_offer(uint8_t *opts, size_t n, size_t cap, bool eligible) {
+  if (eligible && n > 1 && n < cap && opts[0] == 4 && opts[n-1] == 6) {
+    opts[n-1] = OneIOSLogicalRequest; opts[n++] = 6;
+  }
+  return n;
+}
+
+static inline bool oneios_logical_ack_valid(const uint8_t ack[2], bool offered, bool active) {
+  return offered && !active && ack[0] == OneIOSLogicalRearRoles && (oneios_role_bit(ack[1]) & ack[0]);
+}
+
+static inline uint32_t oneios_logical_milli(float display) {
+  if (!isfinite(display) || display < .59999f || display > 100.f) return 0;
+  return (uint32_t)lroundf(fminf(5.f, display) * 1000.f);
+}
+
+static inline bool oneios_logical_zoom_allowed(const struct OneIOSZoomInventory *routes,
+                                        uint8_t members, uint8_t negotiated, float display) {
+  if (negotiated != OneIOSLogicalRearRoles || !oneios_logical_milli(display)) return false;
+  // The stock group contract is for its complete rear set, not a dual-only
+  // group that happens to reuse Back's socket. Do not cross group namespaces.
+  return (routes->present & members & negotiated) == OneIOSLogicalRearRoles;
+}

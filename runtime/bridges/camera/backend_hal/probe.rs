@@ -6,7 +6,7 @@ use crate::meta::CamInfo;
 /// patch does not produce exactly the standard settings we need.
 pub(super) fn logical_zoom_settings(base: &[u8], zoom: f32, array: [i32; 4]) -> Option<Vec<u8>> {
     use super::{patch_camera_metadata, MetaOverride, TAG_CONTROL_ZOOM_RATIO, TAG_SCALER_CROP_REGION};
-    if !zoom.is_finite() || zoom <= 1. || array[2] <= 0 || array[3] <= 0 {
+    if !zoom.is_finite() || zoom <= 0. || array[2] <= 0 || array[3] <= 0 {
         return None;
     }
     let patched = patch_camera_metadata(
@@ -27,6 +27,19 @@ pub(super) fn logical_zoom_exact(settings: &[u8], zoom: f32, array: [i32; 4]) ->
         && crop.ty == CAM_META_INT32
         && crop.count == 4
         && (0..4).all(|i| crop.i32_at(i) == array[i])
+}
+
+/// Only the exact tuple that will be configured may be used in an affirmative
+/// settings-aware query. In particular, querying with an empty metadata blob
+/// is not a query for 60 fps, even if later capture requests set the FPS.
+pub(super) fn settings_query_tuple(spec: &super::StreamConfigSpec<'_>, format: i32) -> bool {
+    use crate::meta::{find, CAM_META_INT32, CAM_TAG_AE_TARGET_FPS_RANGE};
+    (spec.width, spec.height) == (3840, 2160)
+        && spec.physical_camera_id.is_empty()
+        && spec.still.is_none()
+        && format == super::FORMAT_YCBCR_420_888
+        && find(spec.session_params, CAM_TAG_AE_TARGET_FPS_RANGE)
+            .is_ok_and(|e| e.ty == CAM_META_INT32 && e.count == 2 && e.i32_at(0) == 60 && e.i32_at(1) == 60)
 }
 
 /// Known physical members of this logical camera, from its own ID list, with independent
@@ -205,6 +218,38 @@ mod tests {
         assert_eq!(route(&bound, true, &members), Some(Route::Bound));
     }
     #[test]
+    fn settings_query_cannot_represent_a_slow_or_unqualified_capture_as_uhd60() {
+        use super::super::{StreamConfigSpec, FORMAT_YCBCR_420_888};
+        use crate::meta::CAM_TAG_AE_TARGET_FPS_RANGE;
+        let base = Builder::new().i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &[60, 60]).finish();
+        let variable = Builder::new().i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &[30, 60]).finish();
+        let mut s = StreamConfigSpec {
+            width: 3840,
+            height: 2160,
+            physical_camera_id: "",
+            dataspace: 0,
+            session_params: &base,
+            stream_config_counter: 1,
+            still: None,
+        };
+        assert!(settings_query_tuple(&s, FORMAT_YCBCR_420_888));
+        assert!(!settings_query_tuple(&s, crate::meta::FORMAT_IMPLEMENTATION_DEFINED));
+        s.session_params = &variable;
+        assert!(!settings_query_tuple(&s, FORMAT_YCBCR_420_888));
+        s.session_params = &[];
+        assert!(!settings_query_tuple(&s, FORMAT_YCBCR_420_888));
+        s.session_params = &base;
+        s.physical_camera_id = "telephoto";
+        assert!(!settings_query_tuple(&s, FORMAT_YCBCR_420_888));
+        s.physical_camera_id = "";
+        s.still = Some((1920, 1080));
+        assert!(!settings_query_tuple(&s, FORMAT_YCBCR_420_888));
+        s.still = None;
+        s.width = 1920;
+        assert!(!settings_query_tuple(&s, FORMAT_YCBCR_420_888));
+    }
+
+    #[test]
     fn logical_zoom_patch_is_exact_and_has_no_digital_crop_fallback() {
         use super::super::{TAG_CONTROL_ZOOM_RATIO, TAG_SCALER_CROP_REGION};
         use crate::meta::find;
@@ -216,6 +261,9 @@ mod tests {
         let patched = logical_zoom_settings(&base, 2.95, full).unwrap();
         assert_eq!(find(&patched, TAG_CONTROL_ZOOM_RATIO).unwrap().f32_at(0), 2.95);
         assert_eq!(find(&patched, TAG_SCALER_CROP_REGION).unwrap().i32_at(2), 4000);
+        for zoom in [0.6, 1., 2., 3., 5.] {
+            assert!(logical_zoom_exact(&logical_zoom_settings(&base, zoom, full).unwrap(), zoom, full));
+        }
         assert!(logical_zoom_settings(&base, f32::NAN, full).is_none());
         assert!(logical_zoom_settings(&base, 3.0, [0; 4]).is_none());
         assert!(logical_zoom_settings(&[], 3.0, full).is_none());

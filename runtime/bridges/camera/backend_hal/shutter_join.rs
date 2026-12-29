@@ -10,6 +10,7 @@ struct Buffer<T> {
     frame: u32,
     payload: T,
     until: Instant,
+    metadata_until: Instant,
     stamp: Option<u64>,
 }
 
@@ -34,7 +35,13 @@ impl<T> ShutterJoin<T> {
             return Err(payload);
         }
         let stamp = self.stamps[frame as usize % STAMPS].filter(|(f, _)| *f == frame).map(|(_, t)| t);
-        self.pending.push_back(Buffer { frame, payload, until: now + WAIT, stamp });
+        self.pending.push_back(Buffer {
+            frame,
+            payload,
+            until: now + WAIT,
+            metadata_until: now + Duration::from_millis(8),
+            stamp,
+        });
         Ok(())
     }
 
@@ -48,9 +55,19 @@ impl<T> ShutterJoin<T> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn poll(&mut self, now: Instant) -> Poll<T> {
+        self.poll_with_evidence(now, |_| true)
+    }
+
+    // Never wait an entire frame period for an optional result. Pixels with valid SHUTTER
+    // timestamps remain usable even if this HAL omits or delays its physical member ID.
+    pub(super) fn poll_with_evidence(&mut self, now: Instant, evidence: impl FnOnce(u32) -> bool) -> Poll<T> {
         let Some(front) = self.pending.front() else { return Poll::Wait(None) };
         if let Some(stamp) = front.stamp {
+            if !evidence(front.frame) && now < front.metadata_until {
+                return Poll::Wait(Some(front.metadata_until - now));
+            }
             return Poll::Ready(self.pending.pop_front().unwrap().payload, stamp);
         }
         if now >= front.until {
@@ -110,6 +127,20 @@ mod tests {
         j.shutter(19, 1_000);
         assert!(matches!(j.poll(now), Poll::Ready(19, 1_000)));
         assert!(matches!(j.poll(now), Poll::Ready(20, 2_000)));
+    }
+    #[test]
+    fn delayed_optional_evidence_is_bounded_and_not_an_invented_shutter() {
+        let now = Instant::now();
+        let mut j = ShutterJoin::new();
+        j.submit(7, 'a', now).unwrap();
+        j.shutter(7, 204);
+        assert!(matches!(j.poll_with_evidence(now,|_|false),Poll::Wait(Some(d)) if d==Duration::from_millis(8)));
+        assert!(matches!(j.poll_with_evidence(now + Duration::from_millis(8), |_| false), Poll::Ready('a', 204)));
+        j.submit(8, 'b', now).unwrap();
+        j.shutter(8, 240);
+        assert!(matches!(j.poll_with_evidence(now, |f| f == 8), Poll::Ready('b', 240)));
+        j.submit(9, 'c', now).unwrap();
+        assert!(matches!(j.poll_with_evidence(now + WAIT, |_| true), Poll::Expired('c')));
     }
     #[test]
     fn bounded_flush_releases_every_token_and_forgets_stamps_before_frame_zero_reuse() {

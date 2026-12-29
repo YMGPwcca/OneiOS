@@ -78,7 +78,7 @@ impl Ended {
     }
 }
 
-fn send_state(channel: BorrowedFd<'_>, core: &Core, status: i32) {
+fn send_state(channel: BorrowedFd<'_>, core: &Core, status: i32) -> bool {
     let still_packed = core.still_size().map_or(0, |(w, h)| msg::pack_dims(w as u32, h as u32));
     // FVM1: upper half carries the last sequence *before* this stream. The host
     // discards old in-flight publications even when restarting the very same role.
@@ -93,7 +93,7 @@ fn send_state(channel: BorrowedFd<'_>, core: &Core, status: i32) {
         seq: (start_floor << 32) | u64::from(still_packed),
         ..Msg::new(Kind::State)
     };
-    let _ = msg::send(channel, &state, &[], None);
+    msg::send(channel, &state, &[], None).is_ok()
 }
 
 /// The helper's main: its exit code.
@@ -211,6 +211,13 @@ pub fn main() -> i32 {
         .collect();
     let payload: Vec<u8> = list.iter().flat_map(|c| c.as_bytes().to_vec()).collect();
     let steps = core.default_torch_camera().map_or(0, |i| core.cameras()[i].flash_max_level.max(1) as u32);
+    // Send the optional extension BEFORE Cameras, which releases the host's list wait.
+    let (w, h, fps) = msg::LOGICAL_VIDEO_MODE;
+    if let Some(capability) = core.by_role(Role::Wide as u32).and_then(|i| {
+        msg::logical_video_capability(u32::from(core.logical_video_roles(i, w as i32, h as i32, fps as i32)))
+    }) {
+        let _ = msg::send(channel, &capability, &[], None);
+    }
     let _ = msg::send(
         channel,
         &Msg {
@@ -224,6 +231,7 @@ pub fn main() -> i32 {
         None,
     );
 
+    let mut logical_active = false;
     while !QUIT.load(Ordering::Relaxed) {
         let mut wait = [
             libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
@@ -234,6 +242,7 @@ pub fn main() -> i32 {
         let poll_errno = xh_core::sys::errno();
         let error = ended.take();
         if error != 0 && core.running() {
+            logical_active = false;
             core.stop();
             send_state(channel, &core, error);
         }
@@ -261,7 +270,29 @@ pub fn main() -> i32 {
                 let fixed = message.seq & msg::START_FLAG_FIXED_FPS != 0;
                 let raw = message.seq & msg::START_FLAG_RAW_STILL != 0;
                 let exact = message.seq & msg::START_FLAG_EXACT_VIDEO != 0;
+                let logical = message.seq & msg::START_FLAG_LOGICAL_VIDEO != 0;
                 let rc = match core.by_role(message.a) {
+                    Some(_)
+                        if logical
+                            && (message.seq
+                                != (msg::START_FLAG_LOGICAL_VIDEO
+                                    | msg::START_FLAG_EXACT_VIDEO
+                                    | msg::START_FLAG_FIXED_FPS)
+                                || message.status != 0
+                                || message.a != Role::Wide as u32
+                                || (message.b, message.c, message.d) != msg::LOGICAL_VIDEO_MODE) =>
+                    {
+                        Err(libc::EINVAL)
+                    }
+                    Some(i) if logical => {
+                        let (w, h, fps) = (message.b as i32, message.c as i32, message.d as i32);
+                        if u32::from(core.logical_video_roles(i, w, h, fps)) == u32::from(msg::LOGICAL_VIDEO_REAR_ROLES)
+                        {
+                            core.start_logical_video(i, w, h, fps)
+                        } else {
+                            Err(libc::ENOTSUP)
+                        }
+                    }
                     Some(_) if exact && (!fixed || raw || still.is_some()) => Err(libc::EINVAL),
                     Some(i) if exact => core.start_fixed_video(i, message.b as i32, message.c as i32, message.d as i32),
                     Some(i) => core.start_with_raw_still_and_fps(
@@ -275,9 +306,11 @@ pub fn main() -> i32 {
                     ),
                     None => Err(libc::ENODEV),
                 };
+                logical_active = logical && rc.is_ok();
                 send_state(channel, &core, rc.err().unwrap_or(0));
             }
             Some(Kind::Stop) => {
+                logical_active = false;
                 core.stop();
                 send_state(channel, &core, 0);
             }
@@ -295,6 +328,16 @@ pub fn main() -> i32 {
                 if let Some(ctrl) = crate::msg::CameraControl::from_msg(&message) {
                     if let Err(e) = core.set_control(ctrl) {
                         cam_log!("control {:?}: {}", ctrl, strerror(e));
+                        if logical_active && matches!(ctrl, crate::msg::CameraControl::ZoomRatio(_)) {
+                            // A host send confirms enqueue only. Stop the logical lane if the HAL
+                            // cannot apply its global crop; the guest must not keep displaying
+                            // a new FoV on the old zoom. A full socket must not hide revocation.
+                            logical_active = false;
+                            core.stop();
+                            if !send_state(channel, &core, e) {
+                                break;
+                            }
+                        }
                     }
                 }
             }

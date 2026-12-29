@@ -145,10 +145,13 @@ static void oneios_install_transport_ports(void) {
   Class device = objc_getClass("BWFigVideoCaptureDevice");
   if (!device) return;
   @synchronized ((id)device) {
-    if (oneios_original_ports) return;
-    Method m = class_getInstanceMethod(device, sel_registerName("activePortTypes"));
-    if (!m || method_getNumberOfArguments(m) != 2 || method_getTypeEncoding(m)[0] != '@') return;
-    oneios_original_ports = (id (*)(id, SEL))method_getImplementation(m);
-    if (oneios_original_ports) method_setImplementation(m, (IMP)oneios_transport_ports);
+    if (!oneios_original_ports) {
+      Method m = class_getInstanceMethod(device, sel_registerName("activePortTypes"));
+      if (!m || method_getNumberOfArguments(m) != 2 || method_getTypeEncoding(m)[0] != '@') return;
+      oneios_original_ports = (id (*)(id, SEL))method_getImplementation(m);
+      if (oneios_original_ports) method_setImplementation(m, (IMP)oneios_transport_ports);
+    }
+    if (oneios_original_ports && oneios_original_master && oneios_original_stream_base && oneios_original_stream_base_after_gdc)
+      __atomic_store_n(&g_oneios_logical_mux_ready, true, __ATOMIC_RELEASE);
   }
 }

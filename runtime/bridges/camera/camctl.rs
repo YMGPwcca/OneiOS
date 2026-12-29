@@ -769,6 +769,8 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
     let (n, e) = (Arc::clone(&notes), Arc::clone(&notes));
     // A measurement must never implicitly switch backends or take over Android services.
     let logical_probe = o.command == "probe-tele3-logical";
+    #[cfg(target_os = "android")]
+    let logical_target = Arc::new(std::sync::OnceLock::new());
     if logical_probe && !cfg!(target_os = "android") {
         eprintln!("probe-tele3-logical: Android S26 Ultra HAL only");
         return 1;
@@ -777,7 +779,7 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
         #[cfg(target_os = "android")]
         {
             crate::backend_hal::HalBackend::default()
-                .for_logical_tele3_probe()
+                .for_logical_tele3_probe(Arc::clone(&logical_target))
                 .map(|b| Box::new(b) as Box<dyn crate::core::Backend>)
         }
         #[cfg(not(target_os = "android"))]
@@ -814,7 +816,7 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
     }
     if logical_probe {
         #[cfg(target_os = "android")]
-        return run_logical_tele3_probe(&mut core, &notes, picture);
+        return run_logical_tele3_probe(&mut core, &notes, picture, logical_target.get());
         #[cfg(not(target_os = "android"))]
         return 1;
     }
@@ -960,9 +962,14 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
 /// A separate, non-promoting result. The normal probe-video branch is never
 /// reached by this command and no measured-inventory row can be produced here.
 #[cfg(target_os = "android")]
-fn run_logical_tele3_probe(core: &mut Core, notes: &Notes, picture: &mut [u8]) -> i32 {
-    let result = (|| -> Result<(crate::meta::LogicalTele3Probe, Vec<u64>), String> {
-        let target = crate::meta::logical_tele3_probe(core.cameras())?;
+fn run_logical_tele3_probe(
+    core: &mut Core,
+    notes: &Notes,
+    picture: &mut [u8],
+    target: Option<&crate::meta::LogicalTele3Probe>,
+) -> i32 {
+    let result = (|| -> Result<(&crate::meta::LogicalTele3Probe, Vec<u64>), String> {
+        let target = target.ok_or("logical topology did not resolve an exact parent/member target")?;
         let index = core
             .cameras()
             .iter()
@@ -971,8 +978,8 @@ fn run_logical_tele3_probe(core: &mut Core, notes: &Notes, picture: &mut [u8]) -
         let camera = core.cameras()[index].clone();
         let reader = core.ring_fd().and_then(RingReader::attach).map_err(|e| e.to_string())?;
         // No physical camera binding here: we intentionally open the logical
-        // parent's exact advertised YUV mode. Its format and role are retained.
-        eprintln!("probe-tele3-logical: opening parent={:?} target_active_member={:?} optical_zoom_ratio={:.4} (not pinned; measured ratio only)", target.parent, target.member, target.zoom);
+        // parent's YUV output with the same 3x logical zoom the app would send.
+        eprintln!("probe-tele3-logical: opening parent={:?} target_active_member={:?} requested_ui_zoom={:.4} calibrated_optical_ratio={:.4} (not pinned; verifying actual member)", target.parent, target.member, target.zoom, target.optical_ratio);
         core.start_fixed_video(index, 3840, 2160, 60).map_err(|e| strerror(e).to_string())?;
         if core.backend_name() != "hal"
             || core.camera() != Some(&camera)
