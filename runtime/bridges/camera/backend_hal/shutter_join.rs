@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT
+//! Camera HAL AIDL allows a result buffer before its SHUTTER. Join in returned-buffer order;
+//! do not manufacture an exposure time or pass a later frame around a pending predecessor.
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_millis(250);
+const STAMPS: usize = 64;
+struct Buffer<T> {
+    frame: u32,
+    payload: T,
+    until: Instant,
+    stamp: Option<u64>,
+}
+
+pub(super) struct ShutterJoin<T> {
+    // At most one payload per physical gralloc slot. No frame bytes are copied into the queue.
+    pending: VecDeque<Buffer<T>>,
+    stamps: [Option<(u32, u64)>; STAMPS],
+}
+
+pub(super) enum Poll<T> {
+    Ready(T, u64),
+    Expired(T),
+    Wait(Option<Duration>),
+}
+impl<T> ShutterJoin<T> {
+    pub(super) const fn new() -> Self {
+        Self { pending: VecDeque::new(), stamps: [None; STAMPS] }
+    }
+
+    pub(super) fn submit(&mut self, frame: u32, payload: T, now: Instant) -> Result<(), T> {
+        if self.pending.len() >= super::MAX_BUFFERS {
+            return Err(payload);
+        }
+        let stamp = self.stamps[frame as usize % STAMPS].filter(|(f, _)| *f == frame).map(|(_, t)| t);
+        self.pending.push_back(Buffer { frame, payload, until: now + WAIT, stamp });
+        Ok(())
+    }
+
+    pub(super) fn shutter(&mut self, frame: u32, timestamp: u64) {
+        if timestamp == 0 {
+            return;
+        }
+        self.stamps[frame as usize % STAMPS] = Some((frame, timestamp));
+        if let Some(b) = self.pending.iter_mut().find(|b| b.frame == frame) {
+            b.stamp = Some(timestamp);
+        }
+    }
+
+    pub(super) fn poll(&mut self, now: Instant) -> Poll<T> {
+        let Some(front) = self.pending.front() else { return Poll::Wait(None) };
+        if let Some(stamp) = front.stamp {
+            return Poll::Ready(self.pending.pop_front().unwrap().payload, stamp);
+        }
+        if now >= front.until {
+            return Poll::Expired(self.pending.pop_front().unwrap().payload);
+        }
+        Poll::Wait(Some(front.until - now))
+    }
+
+    pub(super) fn reset(&mut self) -> impl Iterator<Item = T> + '_ {
+        self.stamps.fill(None);
+        self.pending.drain(..).map(|b| b.payload)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn either_callback_order_delivers_once_with_real_sensor_time() {
+        let now = Instant::now();
+        for result_first in [true, false] {
+            let mut j = ShutterJoin::new();
+            if result_first {
+                j.submit(0, "pixels", now).unwrap();
+                assert!(matches!(j.poll(now), Poll::Wait(Some(_))));
+                j.shutter(0, 0);
+                assert!(matches!(j.poll(now), Poll::Wait(Some(_))));
+                j.shutter(0, 42);
+            } else {
+                j.shutter(0, 42);
+                j.submit(0, "pixels", now).unwrap();
+            }
+            assert!(matches!(j.poll(now), Poll::Ready("pixels", 42)));
+            assert!(matches!(j.poll(now), Poll::Wait(None)));
+        }
+    }
+    #[test]
+    fn no_reorder_while_earlier_stamp_is_missing_and_deadline_frees_slot() {
+        let now = Instant::now();
+        let mut j = ShutterJoin::new();
+        j.submit(1, 'a', now).unwrap();
+        j.submit(2, 'b', now).unwrap();
+        j.shutter(2, 24);
+        assert!(matches!(j.poll(now), Poll::Wait(Some(d)) if d == WAIT));
+        assert!(matches!(j.poll(now + WAIT), Poll::Expired('a')));
+        assert!(matches!(j.poll(now + WAIT), Poll::Ready('b', 24)));
+        j.shutter(1, 12);
+        assert!(matches!(j.poll(now), Poll::Wait(None)));
+    }
+    #[test]
+    fn normal_out_of_order_notifications_keep_result_order() {
+        let now = Instant::now();
+        let mut j = ShutterJoin::new();
+        j.submit(19, 19, now).unwrap();
+        j.submit(20, 20, now).unwrap();
+        j.shutter(20, 2_000);
+        j.shutter(19, 1_000);
+        assert!(matches!(j.poll(now), Poll::Ready(19, 1_000)));
+        assert!(matches!(j.poll(now), Poll::Ready(20, 2_000)));
+    }
+    #[test]
+    fn bounded_flush_releases_every_token_and_forgets_stamps_before_frame_zero_reuse() {
+        let now = Instant::now();
+        let mut j = ShutterJoin::new();
+        j.shutter(0, 999);
+        for i in 0..super::super::MAX_BUFFERS as u32 {
+            j.submit(i, i, now).unwrap();
+        }
+        assert_eq!(j.submit(202, 202, now), Err(202));
+        assert_eq!(j.reset().collect::<Vec<_>>(), (0..super::super::MAX_BUFFERS as u32).collect::<Vec<_>>());
+        j.submit(0, 7, now).unwrap();
+        assert!(matches!(j.poll(now), Poll::Wait(Some(_))));
+        j.shutter(0, 420);
+        assert!(matches!(j.poll(now), Poll::Ready(7, 420)));
+    }
+}

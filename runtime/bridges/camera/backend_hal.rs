@@ -2291,6 +2291,8 @@ pub use ffi::{restore_cameraserver, sensor_stand_in_main, HalBackend};
 
 #[cfg(any(target_os = "android", test))]
 mod probe;
+#[cfg(any(target_os = "android", test))]
+mod shutter_join;
 
 #[cfg(not(target_os = "android"))]
 pub fn restore_cameraserver() {}

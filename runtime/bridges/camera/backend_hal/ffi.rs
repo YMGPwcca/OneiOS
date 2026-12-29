@@ -405,6 +405,9 @@ struct Stream {
     ctrl_feedback_from: Option<u32>,
     next_frame: u32,
     fixed_video: bool,
+    /// Direct fixed-movie buffers awaiting their real SHUTTER (no extra pixel storage).
+    video_join: shutter_join::ShutterJoin<CopyJob>,
+    video_stamp_drops: u64,
     /// the shutter's time of each frame (frame % 64)
     stamps: [(u32, u64); 64],
     sink: Option<Arc<dyn FrameSink>>,
@@ -521,6 +524,8 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     ctrl_feedback_from: None,
     next_frame: 0,
     fixed_video: false,
+    video_join: shutter_join::ShutterJoin::new(),
+    video_stamp_drops: 0,
     stamps: [(u32::MAX, u64::MAX); 64],
     sink: None,
 });
@@ -560,6 +565,51 @@ struct CopyJob {
     sink: Option<Arc<dyn FrameSink>>,
     time: u64,
     still: Option<(i32, u32)>,
+}
+
+// A returned preview buffer remains held in its original pool slot until paired, expired, or stopped.
+fn release_uncopied(buffers: &mut [Buffer], job: CopyJob) {
+    if let Some(b) = buffers.get_mut(job.index) {
+        if b.buffer as usize == job.buffer {
+            b.state.held = false;
+        }
+    }
+}
+
+fn discard_join(st: &mut Stream) {
+    let Stream { video_join, buffers, .. } = st;
+    for job in video_join.reset() {
+        release_uncopied(buffers, job);
+    }
+}
+
+// The only fixed-video publisher: preserve stream result order, never block a binder callback waiting for
+// its matching SHUTTER, and never manufacture a timestamp. The timeout runs even if callbacks cease.
+fn deliver_fixed_video() {
+    use shutter_join::Poll;
+    let mut st = stream();
+    while st.running {
+        match st.video_join.poll(std::time::Instant::now()) {
+            Poll::Ready(mut job, stamp) => {
+                st.copying += 1;
+                job.time = stamp;
+                drop(st);
+                copy_out(job);
+                st = stream();
+            }
+            Poll::Expired(job) => {
+                st.video_stamp_drops += 1;
+                release_uncopied(&mut st.buffers, job);
+                WAKE.notify_all();
+            }
+            Poll::Wait(Some(left)) => {
+                st = WAKE.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
+            }
+            Poll::Wait(None) => {
+                st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
 }
 
 fn still_thread_on() -> bool {
@@ -780,13 +830,12 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
     let b = &st.buffers[index];
     if r.picture && st.running && b.state.held {
         let stamp = st.stamps[(r.frame % 64) as usize];
-        let time = if stamp.0 == r.frame && stamp.1 != 0 {
+        let fixed = st.fixed_video && !is_still;
+        let time = if fixed {
+            0 // Unpublished: only deliver_fixed_video can set a real sensor PTS on this lane.
+        } else if stamp.0 == r.frame && stamp.1 != 0 {
             stamp.1
-        } else if st.fixed_video && !is_still {
-            0
-        }
-        // core rejects & counts missing sensor PTS for video
-        else {
+        } else {
             crate::util::monotonic_ns()
         };
         let buffer = b.buffer as usize;
@@ -801,9 +850,17 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
         });
         // Keep `held = true` and bump `copying` so neither submit()/CALLBACK_REQUEST_BUFFERS nor teardown()
         // reuses or releases this AHardwareBuffer until the copy + unlock finishes.
+        let job = CopyJob { buffer, index, width, height, sink, time, still: still_req, feedback, raw };
+        if fixed {
+            if let Err(job) = st.video_join.submit(r.frame, job, std::time::Instant::now()) {
+                st.video_stamp_drops += 1;
+                release_uncopied(&mut st.buffers, job);
+            }
+            WAKE.notify_all();
+            return;
+        }
         st.copying += 1;
         drop(st);
-        let job = CopyJob { buffer, index, width, height, sink, time, still: still_req, feedback, raw };
         if still_req.is_some() {
             dispatch_still_copy(job);
         } else {
@@ -935,6 +992,10 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
                     Notify::Shutter { frame, time } => {
                         let mut st = stream();
                         st.stamps[(frame % 64) as usize] = (frame, time);
+                        if st.running && st.fixed_video {
+                            st.video_join.shutter(frame, time);
+                            WAKE.notify_all();
+                        }
                         if let Some(probe) = st.probe.as_mut() {
                             probe.shutter(frame, time);
                         }
@@ -1855,6 +1916,7 @@ pub struct HalBackend {
     /// Bounded exponential backoff on consecutive non-`EOPNOTSUPP` start failures.
     backoff: StartBackoff,
     submitter: Option<JoinHandle<()>>,
+    video_publisher: Option<JoinHandle<()>>,
     /// Camera id currently holding an AIDL torch lock (so Drop always turns it OFF cleanly).
     torch_device_id: Option<String>,
     /// Sysfs fallback path if used (so Drop always restores it to 0 cleanly).
@@ -2077,6 +2139,10 @@ impl HalBackend {
         st.result_queue = None;
         st.probe = None;
         st.physical_id.clear();
+        discard_join(&mut st);
+        if st.video_stamp_drops != 0 {
+            cam_log!("hal: fixed video: {} returned buffers without a usable shutter", st.video_stamp_drops);
+        }
         while st.copying > 0 {
             st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
         }
@@ -2976,6 +3042,8 @@ impl Backend for HalBackend {
                     st.stills = StillPlan::new();
                     st.sink = Some(Arc::clone(&sink));
                     st.fixed_video = this.fixed_video;
+                    discard_join(&mut st);
+                    st.video_stamp_drops = 0;
                     st.stamps = [(u32::MAX, u64::MAX); 64];
                 }
                 this.open(camera, device, [fps_lo, fps_hi]).map_err(StartOpenErr::Open)
@@ -3002,16 +3070,31 @@ impl Backend for HalBackend {
                     let mut st = stream();
                     (st.running, st.submitting) = (true, true);
                 }
-                match std::thread::Builder::new().name("camera-hal".into()).spawn(submit) {
+                let publishers = if self.fixed_video {
+                    std::thread::Builder::new().name("camera-hal-video".into()).spawn(deliver_fixed_video).map(Some)
+                } else {
+                    Ok(None)
+                };
+                let started = publishers.and_then(|publisher| {
+                    self.video_publisher = publisher;
+                    std::thread::Builder::new().name("camera-hal".into()).spawn(submit)
+                });
+                match started {
                     Ok(t) => {
                         self.backoff.reset();
                         self.submitter = Some(t);
                         return Ok(());
                     }
                     Err(_) => {
-                        let mut st = stream();
-                        (st.running, st.submitting) = (false, false);
-                        "the request thread"
+                        {
+                            let mut st = stream();
+                            (st.running, st.submitting) = (false, false);
+                            WAKE.notify_all();
+                        }
+                        if let Some(t) = self.video_publisher.take() {
+                            let _ = t.join();
+                        }
+                        "the camera worker thread"
                     }
                 }
             }
@@ -3041,12 +3124,17 @@ impl Backend for HalBackend {
         let was = {
             let mut st = stream();
             let was = st.running;
-            (st.running, st.submitting) = (false, false); // from here no frame is handed on
+            (st.running, st.submitting) = (false, false);
+            // No queued payload survives the stop. The publisher is joined before flush/close releases buffers.
+            discard_join(&mut st);
             WAKE.notify_all();
             was
         };
         if !was {
             return;
+        }
+        if let Some(t) = self.video_publisher.take() {
+            let _ = t.join();
         }
         if let Some(t) = self.submitter.take() {
             let _ = t.join();
