@@ -556,6 +556,34 @@ static void test_standby_uhd_graph_config_is_not_physical_capability(void) {
   assert(!oneios_can_configure_movie_tuple(&s.zoomInventory,s.role,s.physicalRole,uhd,s.standbyVideoModes,false,false));
   s.zoomInventory.hasModeTable=false;
   assert(!oneios_can_open_movie_tuple(&s.zoomInventory,s.role,uhd,s.standbyVideoModes));
+  // A PRIVATE graph-only 2160p60 must now have an AV row so
+  // CMCapture can resolve it through the triple constituents, while the
+  // guest still refuses an unqualified standalone physical Start.
+  NSMutableDictionary *privateAV = [devices mutableCopy];
+  privateAV[@"2160p60"] = @{@"CaptureStreamFormat":@"2160p60",@"Width":@3840,@"Height":@2160,
+      @"MinFrameRate":@60,@"MaxFrameRate":@60,@"MaxFrameRateOverride":@60};
+  assert(oneios_private_backing_row_ok(@"2160p60",formats[@"2160p60"],privateAV,presets));
+  NSMutableDictionary *withPhysicalPreset=[presets mutableCopy];
+  withPhysicalPreset[@"AVCaptureSessionPreset2160p60"]=@{@"DeviceFormat":@"2160p60"};
+  assert(!oneios_private_backing_row_ok(@"2160p60",formats[@"2160p60"],privateAV,withPhysicalPreset));
+  [withPhysicalPreset release];
+  privateAV[@"Alias"]=privateAV[@"2160p60"];
+  assert(!oneios_private_backing_row_ok(@"2160p60",formats[@"2160p60"],privateAV,presets));
+  [privateAV removeObjectForKey:@"Alias"];
+  NSDictionary *right=privateAV[@"2160p60"];
+  privateAV[@"2160p60"]=@{@"CaptureStreamFormat":@"2160p60"};
+  assert(!oneios_private_backing_row_ok(@"2160p60",formats[@"2160p60"],privateAV,presets));
+  privateAV[@"2160p60"]=right;
+  uint16_t privateStandby=0;
+  NSSet *privateNames=nil;
+  uint16_t uhd60=oneios_video_tuple(3840,2160,60);
+  NSArray *privateFormats=oneios_supported_formats(formats,privateAV,presets,4000,3000,true,
+      &privateNames,NULL,NULL,NULL,declarations,&privateStandby,uhd60);
+  assert(privateStandby==ONEIOS_STANDBY_UHD_MASK &&
+      [privateNames containsObject:@"2160p60"] && privateFormats.count==5);
+  s.zoomInventory.hasModeTable=true;
+  assert(!oneios_can_open_movie_tuple(&s.zoomInventory,ONEIOS_ROLE_TELE3,uhd60,privateStandby));
+  [privateNames release]; [privateAV release];
   uint16_t invalid=0xffff;
   NSSet *videoNames=nil;
   NSArray *bad=oneios_supported_formats(formats,devices,presets,4000,3000,true,&videoNames,NULL,NULL,NULL,

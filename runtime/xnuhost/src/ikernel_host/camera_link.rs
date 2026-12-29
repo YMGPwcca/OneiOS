@@ -194,6 +194,9 @@ impl ControlStreamParser {
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() || out.len() >= 64 {
+                if self.native_start.as_ref().is_some_and(|start| start.private) {
+                    loge!("ikernel: camera: incomplete PRIVATE startup options (deadline or command bound)");
+                }
                 return false;
             }
             let mut fds = [
@@ -206,6 +209,9 @@ impl ControlStreamParser {
                 continue;
             }
             if rc <= 0 || fds[1].revents != 0 || fds[0].revents & libc::POLLIN == 0 {
+                if self.native_start.as_ref().is_some_and(|start| start.private) && fds[1].revents == 0 {
+                    loge!("ikernel: camera: PRIVATE startup tuple timed out or peer closed before OPTIONS_READY");
+                }
                 return false;
             }
         }
@@ -260,7 +266,12 @@ impl ControlStreamParser {
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 );
             }
-            if n == 0 || self.feed(&buf[..n as usize], out).is_err() {
+            if n == 0 {
+                return false;
+            }
+            if self.feed(&buf[..n as usize], out).is_err() {
+                // Never log packet contents or apply a prefix of an invalid startup/control packet.
+                loge!("ikernel: camera: malformed startup/control packet; closing peer");
                 return false;
             }
             remaining -= n as usize;
@@ -272,11 +283,17 @@ impl ControlStreamParser {
         for &b in bytes {
             if let Some((remaining, value)) = self.group_zoom_digits.take() {
                 if !(GROUP_DIGIT_BASE..=15).contains(&b) {
+                    if self.native_start.as_ref().is_some_and(|start| start.private) {
+                        loge!("ikernel: camera: malformed PRIVATE initial zoom encoding");
+                    }
                     return Err(());
                 }
                 let value = (value << 2) | u32::from(b - GROUP_DIGIT_BASE);
                 if remaining == 1 {
                     if !(600..=5000).contains(&value) {
+                        if self.native_start.as_ref().is_some_and(|start| start.private) {
+                            loge!("ikernel: camera: PRIVATE initial zoom outside supported range");
+                        }
                         return Err(());
                     }
                     self.native_start.as_mut().ok_or(())?.initial_group_zoom = Some(value);
@@ -300,6 +317,9 @@ impl ControlStreamParser {
                     } else if matches!(b, CMD_LOGICAL_GROUP | CMD_LOGICAL_GROUP_AT | CMD_PRIVATE_GROUP_AT) {
                         if let Some(start) = &mut self.native_start {
                             if start.logical {
+                                if start.private || b == CMD_PRIVATE_GROUP_AT {
+                                    loge!("ikernel: camera: duplicate PRIVATE/logical startup option");
+                                }
                                 return Err(());
                             }
                             start.logical = true;
@@ -307,6 +327,9 @@ impl ControlStreamParser {
                             if matches!(b, CMD_LOGICAL_GROUP_AT | CMD_PRIVATE_GROUP_AT) {
                                 self.group_zoom_digits = Some((GROUP_ZOOM_DIGITS, 0));
                             }
+                        } else if b == CMD_PRIVATE_GROUP_AT {
+                            loge!("ikernel: camera: PRIVATE group option outside profiled startup");
+                            return Err(());
                         }
                     } else if b == shared_nv12::REQUEST {
                         self.shared_opt_in = true;
@@ -314,14 +337,23 @@ impl ControlStreamParser {
                         self.shared_dynamic = true;
                     } else if b == CMD_OPTIONS_READY {
                         if let Some(start) = self.native_start.take() {
-                            if (start.fps.is_some() && start.size.is_none())
-                                || (start.private
-                                    && (start.initial_group_zoom.is_none()
-                                        || !start.feedback
-                                        || start.raw
-                                        || start.fps.is_none()
-                                        || start.size.is_none()))
+                            if start.private
+                                && (start.initial_group_zoom.is_none()
+                                    || !start.feedback
+                                    || start.raw
+                                    || start.fps.is_none()
+                                    || start.size.is_none())
                             {
+                                // RAW capability was mistakenly sent with the previously composed
+                                // experimental guest packet; it is not allowed on this video lane.
+                                loge!(
+                                    "ikernel: camera: rejected PRIVATE startup raw={} feedback={} zoom={} size={} fps={} (no HAL start)",
+                                    start.raw, start.feedback, start.initial_group_zoom.is_some(),
+                                    start.size.is_some(), start.fps.is_some()
+                                );
+                                return Err(());
+                            }
+                            if start.fps.is_some() && start.size.is_none() {
                                 return Err(());
                             }
                             self.fixed_movie = start.fps.is_some();
@@ -2327,6 +2359,9 @@ fn stream_peer(
     let mut parser = ControlStreamParser::default();
     let mut initial_cmds = Vec::new();
     if !parser.initial_batch(peer.as_raw_fd(), stop.as_raw_fd(), opened, &mut initial_cmds) {
+        // A guest may close during a genuine switch. Detailed protocol rejection is
+        // logged by the parser; this identifies a connection which never issued Start.
+        logi!("ikernel: camera: mode {} closed before a complete startup request", mode);
         return;
     }
     let Some(mut requested_role) = mode_role(mode) else { return };
@@ -2416,7 +2451,17 @@ fn stream_peer(
         loge!("ikernel: camera: PRIVATE requires guest shared NV12 dynamic request");
         return;
     }
-    if pending_group == 0 && (request_private || !physical_ok) {
+    if request_private && pending_group == 0 {
+        loge!(
+            "ikernel: camera: rejected PRIVATE route role {} exact {}x{}@{:?} (LPV1/role/profile eligibility)",
+            requested_role,
+            req_w,
+            req_h,
+            requested_fps
+        );
+        return;
+    }
+    if pending_group == 0 && !physical_ok {
         loge!(
             "ikernel: camera: role {} does not advertise requested video {}x{}@{:?}",
             requested_role,
@@ -2447,14 +2492,16 @@ fn stream_peer(
         camera_preview_request(is_s26, raw_still, requested_fps.native_geometry(role), req_w, req_h);
     let preview_fps = requested_fps.fps().unwrap_or_else(|| camera_preview_fps(is_s26, raw_still, role));
     logi!(
-        "ikernel: camera: mode {} -> starting role {} {}x{}@{} still={:?} (helper pid {})",
+        "ikernel: camera: mode {} -> starting role {} {}x{}@{} still={:?} (helper pid {}, logical={} private={})",
         mode,
         role,
         preview_w,
         preview_h,
         preview_fps,
         still_req,
-        session.camera.pid()
+        session.camera.pid(),
+        pending_group != 0,
+        request_private
     );
     // Prime the requested HAL zoom *before the first capture*, not with a
     // later control following the first visible buffer. Known only for LGV2;
@@ -6103,6 +6150,14 @@ mod tests {
         let mut incomplete = wire.clone();
         incomplete.push(CMD_OPTIONS_READY);
         assert!(ControlStreamParser::default().feed(&incomplete, &mut Vec::new()).is_err());
+        // The regressed guest's ordinary helper appended RAW even when opting into PRIVATE.
+        // Keep this invalid: do not salvage a malformed request as another camera lane.
+        let mut with_raw = wire.clone();
+        with_raw.extend([CMD_RAW_STILL, CMD_FEEDBACK, shared_nv12::DYNAMIC_REQUEST, CMD_OPTIONS_READY]);
+        let mut commands = Vec::new();
+        assert!(ControlStreamParser::default().feed(&with_raw, &mut commands).is_err());
+        assert!(commands.is_empty());
+        assert!(ControlStreamParser::default().feed(&[CMD_PRIVATE_GROUP_AT], &mut commands).is_err());
         wire.extend([CMD_FEEDBACK, CMD_OPTIONS_READY]);
         let mut actual = Vec::new();
         // Fragmented input cannot expose a physical prefix; only complete option11 becomes a private start.

@@ -6,7 +6,8 @@ static bool oneios_use_profiled_start(bool hasInventory, bool separateVideo, boo
   return hasInventory && (separateVideo || namedVideo);
 }
 
-static size_t oneios_initial_options(uint8_t out[32], bool v2, uint8_t role, const int wire[3]) {
+static size_t oneios_initial_options_with_raw(uint8_t out[32], bool v2, uint8_t role,
+                                              const int wire[3], bool raw) {
   size_t n = 0;
   if (v2) out[n++] = 4; // Native lens-local zoom; begin options
   if (wire[0] > 0 && wire[1] > 0) {
@@ -19,10 +20,16 @@ static size_t oneios_initial_options(uint8_t out[32], bool v2, uint8_t role, con
     uint32_t fps = (uint32_t)wire[2];
     memcpy(out+n, &fps, 4); n += 4;
   }
-  out[n++] = 3; out[n++] = 2; // sensor RAW stills and preview feedback
+  if (raw) out[n++] = 3; // independent sensor RAW still lane (not PRIVATE)
+  out[n++] = 2; // preview feedback, required even for PRIVATE
   if (v2 || (role != ONEIOS_ROLE_FRONT && role != ONEIOS_ROLE_WIDE)) {
     out[n++] = ONEIOS_OP_SELECT_ROLE; out[n++] = 1; out[n++] = role;
   }
   if (v2) out[n++] = 6; // options complete
   return n;
+}
+
+
+static size_t oneios_initial_options(uint8_t out[32], bool v2, uint8_t role, const int wire[3]) {
+  return oneios_initial_options_with_raw(out, v2, role, wire, true);
 }

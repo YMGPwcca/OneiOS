@@ -229,6 +229,9 @@ pub fn main() -> i32 {
             }
         }
     }
+    if std::env::var_os("ONEIOS_CAMERA_PRIVATE_VIDEO").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        cam_log!("LPV1 static eligible PRIVATE mode mask={private_modes:#05x} (not measured capture)");
+    }
     if let Some(capability) = msg::private_video_capability(private_modes) {
         let _ = msg::send(channel, &capability, &[], None);
     }

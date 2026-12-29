@@ -64,6 +64,32 @@ static bool oneios_valid_dedicated_video_row(id name, id row) {
       [name isEqual:[NSString stringWithFormat:@"%dp%d", h, (int)rate]];
 }
 
+// A graph-only physical backing row may be present in the AV format
+// dictionary, but must not be selectable through a physical device preset.
+// Require canonical name, exact sensor tuple and no alias to the same stream.
+static bool oneios_private_backing_row_ok(id name,id stream,id formats,id presets) {
+  if (![formats isKindOfClass:[NSDictionary class]] ||
+      ![presets isKindOfClass:[NSDictionary class]] ||
+      ![name isKindOfClass:[NSString class]]) return false;
+  id row=formats[name];
+  if (![row isKindOfClass:[NSDictionary class]] || ![row[@"CaptureStreamFormat"] isEqual:name]) return false;
+  int width=[stream[@"SensorWidth"] intValue],height=[stream[@"SensorHeight"] intValue],fps=[stream[@"MaxFrameRate"] intValue];
+  NSArray *keys=@[@"Width",@"Height",@"MinFrameRate",@"MaxFrameRate",@"MaxFrameRateOverride"];
+  int expected[]={width,height,fps,fps,fps};
+  for(unsigned i=0;i<5;++i) {
+    id value=row[keys[i]];
+    if (![value isKindOfClass:[NSNumber class]] || [value doubleValue]!=expected[i]) return false;
+  }
+  for(id key in formats) {
+    id candidate=formats[key];
+    if (![key isEqual:name] && [candidate isKindOfClass:[NSDictionary class]] &&
+        [candidate[@"CaptureStreamFormat"] isEqual:name]) return false;
+  }
+  for(id preset in [presets allValues])
+    if ([preset isKindOfClass:[NSDictionary class]] && [preset[@"DeviceFormat"] isEqual:name]) return false;
+  return true;
+}
+
 static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *deviceFormats, NSDictionary *presets,
                                          int stillWidth, int stillHeight, bool separateVideo, NSSet **outVideoNames,
                                          int *outFallbackWidth, int *outFallbackHeight, int *outFallbackFps,
@@ -124,7 +150,14 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
     uint16_t standbyModes = 0;
     for (id name in standbyDeclarations) {
       uint16_t tuple = [name isKindOfClass:[NSString class]] ? oneios_valid_standby_row(name,formats[name],privateModes) : 0;
-      if (!tuple || (standbyModes & tuple) || [photoNames containsObject:name] || [videoNames containsObject:name]) {
+      // CMCapture resolves triple modes against each constituent's AV
+      // device format as well as its Fig stream. Only explicit PRIVATE graph
+      // rows may overlap the AV declaration and standby marker. They still
+      // lack independent physical evidence in iDroidVideoModesByRole.
+      bool declaredPrivate = (tuple & privateModes) != 0 &&
+          oneios_private_backing_row_ok(name,formats[name],deviceFormats,presets);
+      if (!tuple || (standbyModes & tuple) || [photoNames containsObject:name] ||
+          ([videoNames containsObject:name] && !declaredPrivate)) {
         [standbyNames removeAllObjects];
         standbyModes = 0;
         break;

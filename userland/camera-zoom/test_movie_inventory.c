@@ -19,6 +19,12 @@ static void put(MovieValue v,const char*k,MovieValue x) {
     assert(v->n<16);v->keys[v->n]=k;v->values[v->n++]=x;
 }
 static void add(MovieValue v,MovieValue x){assert(v->t==LIST&&v->n<16);v->values[v->n++]=x;}
+static void removeKey(MovieValue v,const char *k){
+    assert(v&&v->t==MAP);
+    for(int i=0;i<v->n;i++)if(!strcmp(v->keys[i],k)){
+        --v->n; v->keys[i]=v->keys[v->n]; v->values[i]=v->values[v->n];return;
+    }
+}
 static MovieValue mvGet(MovieValue v,const char*k){if(v&&v->t==MAP)for(int i=0;i<v->n;i++)if(!strcmp(k,v->keys[i]))return v->values[i];return NULL;}
 static MovieValue mvAt(MovieValue v,int i){return v->values[i];}
 static int mvMapCount(MovieValue v){return v&&v->t==MAP?v->n:-1;}
@@ -78,6 +84,15 @@ static void supportUHD60(MovieValue p,unsigned index){
     for(unsigned r=1;r<=5;r++)if(req[index]&(1u<<r))add(mvGet(row(p,index,r),"formats"),str("2160p60"));
 }
 static void supportFront(MovieValue p){ supportUHD60(p,6); }
+static void privateBackingUHD60(MovieValue p,unsigned index,bool triple) {
+    supportUHD60(p,index);
+    for(unsigned r=1;r<=5;r++)if(req[index]&(1u<<r))mvGet(row(p,index,r),"formats")->n--;
+    if(!triple){
+        MovieValue ms=mvGet(dev(p,index),"MultiStream");
+        removeKey(mvGet(ms,"AVCaptureSessionPresets"),"AVCaptureSessionPreset2160p60");
+        MovieValue standby=val(LIST);add(standby,str("2160p60"));put(dev(p,index),"iDroidStandbyVideoModes",standby);
+    }
+}
 static MovieValue uhd30(MovieValue d){
     MovieValue m=mvGet(d,"MultiStream"),f=val(MAP),s=val(MAP),p=val(MAP);
     put(mvGet(m,"AVCaptureDeviceFormats"),"2160p30",f);put(mvGet(m,"FigCaptureStreamFormats"),"2160p30",s);
@@ -106,8 +121,23 @@ int main(void){
     for(unsigned i=0;i<3;i++)put(dev(p,i),key,exact);
     put(dev(p,5),key,exact);
     assert(!readPrivateTripleUHD60(p)); // marker alone is not a mode
-    supportUHD60(p,5);
+    privateBackingUHD60(p,5,true);
+    assert(!readPrivateTripleUHD60(p)); // virtual AV row without underlying AV formats is the regression
+    for(unsigned i=0;i<3;i++)privateBackingUHD60(p,i,false);
     assert(readPrivateTripleUHD60(p));
+    assert(readMovieInventory(p).back==MovieAbsent); // graph rows are not native physical capability
+    MovieValue telems=mvGet(dev(p,2),"MultiStream"),telefmts=mvGet(telems,"AVCaptureDeviceFormats");
+    MovieValue backing=mvGet(telefmts,"2160p60");
+    removeKey(telefmts,"2160p60");assert(!readPrivateTripleUHD60(p)); // original shape-only failure
+    put(telefmts,"2160p60",backing);assert(readPrivateTripleUHD60(p));
+    MovieValue telepresets=mvGet(telems,"AVCaptureSessionPresets");
+    MovieValue aliasPreset=val(MAP);put(aliasPreset,"DeviceFormat",str("2160p60"));
+    put(telepresets,"AVCaptureSessionPresetHigh",aliasPreset);assert(!readPrivateTripleUHD60(p));
+    removeKey(telepresets,"AVCaptureSessionPresetHigh");assert(readPrivateTripleUHD60(p));
+    // A real native wide mode may coexist with graph-only Ultra/Tele rows.
+    removeKey(dev(p,0),"iDroidStandbyVideoModes");supportUHD60(p,0);
+    assert(readPrivateTripleUHD60(p));
+    assert(!mvGet(telepresets,"AVCaptureSessionPreset2160p60"));
     MovieValue mismatched=val(LIST);add(mismatched,str("1080p30"));
     put(dev(p,1),key,mismatched);assert(!readPrivateTripleUHD60(p));
     put(dev(p,1),key,exact);assert(readPrivateTripleUHD60(p));

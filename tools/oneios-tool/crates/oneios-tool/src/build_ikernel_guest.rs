@@ -532,6 +532,7 @@ static size_t oneios_record_pool_sample_bytes(CVPixelBufferRef pixel) {
             "  return oneios_send_ctrl(fd, op, &v, 4);\n",
             "}\n",
             include_str!("../../../../../userland/camera-zoom/startup_options.inc"),
+            include_str!("../../../../../userland/camera-zoom/private_startup_options.inc"),
             "static bool oneios_positive_u32(id value, uint32_t *out) {\n",
             "  if (![value isKindOfClass:[NSNumber class]]) return false;\n",
             "  double number = [(NSNumber *)value doubleValue];\n",
@@ -2235,7 +2236,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  bool strict = oneios_use_profiled_start(state->zoomInventory.hasModeTable, state->separateVideoTransport, state->videoFormatNames.count != 0);\n",
             "  oneios_requested_modes_locked(state, wire, strict);\n",
             "  uint8_t opts[40];\n",
-            "  size_t n = oneios_initial_options(opts, strict, state->role, wire);\n",
+
             "  // Only offer logical zoom when this whole group and the guest single-crop\n",
             "  // hooks exist. An old host skips the option and receives legacy controls only.\n",
             "  state->logicalRoles = 0; state->logicalMilli = 0; state->privateArenaReady=false; state->privateSnapshotPending=0;\n",
@@ -2245,26 +2246,28 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  float initialDisplay = state->requestedDisplay > 0 ? state->requestedDisplay : oneios_display_base(&state->zoomInventory, state->role);\n",
             "  state->offeredLogicalMilli = oneios_logical_milli(initialDisplay);\n",
             "  bool requirePrivate = oneios_private_group_mode(state, state->zoomGroupMask, state->zoomVideoMode);\n",
-            "  size_t beforeGroup = n;\n",
-            "  if (requirePrivate) n=oneios_private_logical_offer(opts,n,sizeof(opts),offerGroup,state->offeredLogicalMilli);\n",
-            "  else n=oneios_logical_offer_zoom(opts,n,sizeof(opts),offerGroup,state->offeredLogicalMilli);\n",
-            "  state->logicalRequested = n != beforeGroup;\n",
-            "  state->privateLogicalRequested = requirePrivate && state->logicalRequested;\n",
-            "  if (requirePrivate && !state->privateLogicalRequested) {\n",
-            "    state->formatRestartPending=false; state->hasStillOutput=false;\n",
-            "    pthread_mutex_unlock(&state->lock); shutdown(fd, SHUT_RDWR); close(control); close(fd); return -12784;\n",
-            "  }\n",
-            "  size_t legacySize = n;\n",
-            "  // The option changes only frame transport, never the requested lens, tuple or still lane.\n",
-            "  if (state->zoomInventory.hasModeTable || state->separateVideoTransport) {\n",
-            "    bool legacyUHD = !requirePrivate && strict && state->separateVideoTransport && !state->front &&\n",
-            "      state->role == ONEIOS_ROLE_WIDE && state->physicalRole == ONEIOS_ROLE_WIDE &&\n",
-            "      wire[0] == 3840 && wire[1] == 2160 && wire[2] == 60;\n",
-            "    n = oneios_request_shared(opts, n, sizeof(opts), strict, legacyUHD);\n",
-            "  }\n",
-            "  if (requirePrivate && n == legacySize) {\n",
-            "    state->formatRestartPending=false; state->hasStillOutput=false;\n",
-            "    pthread_mutex_unlock(&state->lock); shutdown(fd, SHUT_RDWR); close(control); close(fd); return -12784;\n",
+            "  size_t n = 0;\n",
+            "  state->logicalRequested = state->privateLogicalRequested = state->sharedOfferRequested = false;\n",
+            "  if (requirePrivate) {\n",
+            "    n = oneios_private_startup_options(opts, sizeof(opts), offerGroup, state->role, wire, state->offeredLogicalMilli);\n",
+            "    if (!n) {\n",
+            "      state->formatRestartPending=false; state->hasStillOutput=false;\n",
+            "      pthread_mutex_unlock(&state->lock); shutdown(fd, SHUT_RDWR); close(control); close(fd); return -12784;\n",
+            "    }\n",
+            "    state->logicalRequested = state->privateLogicalRequested = state->sharedOfferRequested = true;\n",
+            "  } else {\n",
+            "    n = oneios_initial_options(opts, strict, state->role, wire);\n",
+            "    size_t beforeGroup = n;\n",
+            "    n = oneios_logical_offer_zoom(opts,n,sizeof(opts),offerGroup,state->offeredLogicalMilli);\n",
+            "    state->logicalRequested = n != beforeGroup;\n",
+            "    size_t legacySize = n;\n",
+            "    if (state->zoomInventory.hasModeTable || state->separateVideoTransport) {\n",
+            "      bool legacyUHD = strict && state->separateVideoTransport && !state->front &&\n",
+            "        state->role == ONEIOS_ROLE_WIDE && state->physicalRole == ONEIOS_ROLE_WIDE &&\n",
+            "        wire[0] == 3840 && wire[1] == 2160 && wire[2] == 60;\n",
+            "      n = oneios_request_shared(opts, n, sizeof(opts), strict, legacyUHD);\n",
+            "    }\n",
+            "    state->sharedOfferRequested = n != legacySize;\n",
             "  }\n",
             "  ssize_t written;\n",
             "  do { written = send(fd, opts, n, MSG_DONTWAIT); } while (written < 0 && errno == EINTR);\n",
@@ -2277,7 +2280,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  }\n",
             "  state->formatRestartPending = false;\n",
             "  state->wireWidth = wire[0]; state->wireHeight = wire[1]; state->wireFPS = wire[2];\n",
-            "  state->sharedOfferRequested = n != legacySize;\n",
+            "  if (requirePrivate) os_log(OS_LOG_DEFAULT, \"oneios-camera-private-video-v1 requested role=%{public}u size=%{public}dx%{public}d fps=%{public}d zoom-milli=%{public}u raw=0 feedback=1 shared=1\", state->role,wire[0],wire[1],wire[2],state->offeredLogicalMilli);\n",
             "  // A group can change primary while open() is outside the lock. Commit its latest role here.\n",
             "  state->feedbackRole = 0;\n",
             "  state->previewFeedback = 0;\n",
@@ -7116,6 +7119,18 @@ int main(void) {
   assert(!oneios_valid_movie_tuple(oneios_video_tuple(3840,2160,100)));
   assert(oneios_reuse_transport(true,4,true,1920,1080,24,1920,1080,24));
   assert(!oneios_reuse_transport(true,4,true,1920,1080,24,3840,2160,24));
+  // Compare the entire production PRIVATE request to its exact packet.
+  // RAW (3) is omitted, while feedback (2), role, LPV option11, seven
+  // base4 zoom digits, shared dynamic option7 and commit6 are present.
+  uint8_t privatePacket[40] = {0};
+  const uint8_t privateExpected[] = {4,0x22,8,128,7,0,0,56,4,0,0,0x25,4,60,0,0,0,
+      2,0x10,1,1,11,12,12,15,15,14,14,12,7,6};
+  assert(oneios_private_startup_options(privatePacket,sizeof(privatePacket),true,ONEIOS_ROLE_WIDE,(int[]){1920,1080,60},1000)==sizeof(privateExpected));
+  assert(!memcmp(privatePacket,privateExpected,sizeof(privateExpected)));
+  assert(!oneios_private_startup_options(privatePacket,sizeof(privatePacket),true,ONEIOS_ROLE_FRONT,(int[]){1920,1080,60},1000));
+  assert(!oneios_private_startup_options(privatePacket,sizeof(privatePacket),true,ONEIOS_ROLE_WIDE,(int[]){1920,1080,24},1000));
+  assert(!oneios_private_startup_options(privatePacket,sizeof(privatePacket),true,ONEIOS_ROLE_WIDE,(int[]){1920,1080,0},1000));
+  assert(!oneios_private_startup_options(privatePacket,sizeof(privatePacket),false,ONEIOS_ROLE_WIDE,(int[]){1920,1080,60},1000));
   // Still capture requests preview dimensions, not a fixed video-only session.
   assert(oneios_initial_options(buf, true, ONEIOS_ROLE_WIDE, (int[]){1920,1080,0}) == 17);
   assert(buf[11] == 3 && buf[12] == 2 && buf[15] == ONEIOS_ROLE_WIDE && buf[16] == 6);
@@ -7694,7 +7709,8 @@ int main(void) {
             "if (activation && [requested indexOfObjectIdenticalTo:selected] == NSNotFound)",
             "oneios_initial_options(opts, strict, state->role, wire)",
             "memcpy(&state->previewFeedback, record + 1, 4);",
-            "out[n++] = 3; out[n++] = 2;",
+            "if (raw) out[n++] = 3;",
+            "oneios_private_startup_options(opts, sizeof(opts), offerGroup, state->role, wire, state->offeredLogicalMilli)",
             "oneios_system_render(mosaic, sensorMetadata, pixel)",
             "oneios_dng_header(sensor, sensorMetadata, sensorSize[0], sensorSize[1])",
             "(int16_t)(feedback >> 16) / 1000.0",

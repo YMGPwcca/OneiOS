@@ -480,6 +480,57 @@ fn private_video_mask(value: &PlistValue) -> Option<u8> {
     }
     (mask != 0).then_some(mask)
 }
+
+// CMCapture resolves the virtual format on its physical AVCaptureDevice and
+// Fig streams. A Fig shape alone is insufficient: the 24C69 regression
+// selected 1080p30 on all three constituents after asking for Triple UHD60.
+// This checks their matching *graph* records, not physical transport support.
+fn private_graph_row(ms: &Dictionary, mode: &str, w: i64, h: i64, fps: u32, selectable: bool) -> bool {
+    let Some(format) = ms
+        .get("AVCaptureDeviceFormats")
+        .and_then(PlistValue::as_dictionary)
+        .and_then(|f| f.get(mode))
+        .and_then(PlistValue::as_dictionary)
+    else {
+        return false;
+    };
+    let Some(stream) = ms
+        .get("FigCaptureStreamFormats")
+        .and_then(PlistValue::as_dictionary)
+        .and_then(|f| f.get(mode))
+        .and_then(PlistValue::as_dictionary)
+    else {
+        return false;
+    };
+    let Some(presets) = ms.get("AVCaptureSessionPresets").and_then(PlistValue::as_dictionary) else { return false };
+    let preset_key = format!("AVCaptureSessionPreset{mode}");
+    let exact =
+        |row: &Dictionary, key: &str, value: i64| row.get(key).and_then(PlistValue::as_signed_integer) == Some(value);
+    let fps = i64::from(fps);
+    format.get("CaptureStreamFormat").and_then(PlistValue::as_string) == Some(mode)
+        && exact(format, "Width", w)
+        && exact(format, "Height", h)
+        && exact(format, "MinFrameRate", fps)
+        && exact(format, "MaxFrameRate", fps)
+        && exact(format, "MaxFrameRateOverride", fps)
+        && exact(stream, "SensorWidth", w)
+        && exact(stream, "SensorHeight", h)
+        && exact(stream, "MaxFrameRate", fps)
+        && if selectable {
+            presets.get(&preset_key).and_then(PlistValue::as_dictionary).is_some_and(|preset| {
+                preset.get("DeviceFormat").and_then(PlistValue::as_string) == Some(mode)
+                    && exact(preset, "MinFrameRate", fps)
+                    && exact(preset, "MaxFrameRate", fps)
+            })
+        } else {
+            // Graph-only backing is not a selectable standalone preset, even
+            // through an alias such as High or the generic 4K preset.
+            !presets.contains_key(&preset_key)
+                && !presets.values().any(|p| {
+                    p.as_dictionary().and_then(|d| d.get("DeviceFormat")).and_then(PlistValue::as_string) == Some(mode)
+                })
+        }
+}
 const S26U_MOVIE_30_60_ONLY: &str = "iDroidNormalMovie30And60Only";
 
 fn is_group_uhd_video((w, h, fps): VideoConfiguration) -> bool {
@@ -1129,6 +1180,13 @@ pub fn s26_movie_profile_has_retired_options(source: &[u8]) -> Result<bool> {
 /// including an explicit named preset for every published HD/UHD format.
 pub fn s26_movie_profile_current(source: &[u8]) -> bool {
     let Ok(profile) = unmarshal(source) else { return false };
+    let private_enabled = profile.as_dictionary().is_some_and(|d| d.contains_key(CAMERA_PRIVATE_VIDEO_KEY));
+    // An installed pre-fix shape-only PRIVATE profile must be regenerated.
+    // No exemption is allowed unless all group+constituent backing rows and
+    // standby markers have passed the exact profile validator.
+    if private_enabled && !s26_private_movie_profile_allowed(source, true) {
+        return false;
+    }
     if profile.as_dictionary().and_then(|d| d.get(S26U_MOVIE_PAL_SUPPORTED)).and_then(PlistValue::as_boolean)
         != Some(false)
         || profile.as_dictionary().and_then(|d| d.get(S26U_MOVIE_30_60_ONLY)).and_then(PlistValue::as_boolean)
@@ -1185,7 +1243,16 @@ pub fn s26_movie_profile_current(source: &[u8]) -> bool {
             }
             // 720p still serves lower-level callers. For Camera.app HD/4K,
             // insist on the exact named preset in addition to the format.
-            if h != 720 {
+            let graph_only = private_enabled
+                && d.get(CAMERA_PRIVATE_VIDEO_KEY).and_then(private_video_mask).is_some_and(|mask| {
+                    PRIVATE_VIDEO_TUPLES.iter().enumerate().any(|(i, &(width, height, fps))| {
+                        mask & (1 << i) != 0 && video_format_name(width, height, fps) == *name
+                    })
+                })
+                && d.get("iDroidStandbyVideoModes")
+                    .and_then(PlistValue::as_array)
+                    .is_some_and(|modes| modes.iter().any(|m| m.as_string() == Some(name)));
+            if h != 720 && !graph_only {
                 let Some(preset) =
                     presets.get(&format!("AVCaptureSessionPreset{name}")).and_then(PlistValue::as_dictionary)
                 else {
@@ -1262,26 +1329,8 @@ pub fn s26_private_movie_profile_allowed(source: &[u8], enabled: bool) -> bool {
                 continue;
             }
             let mode = video_format_name(w, h, fps);
-            let Some(stream) = ms
-                .get("FigCaptureStreamFormats")
-                .and_then(PlistValue::as_dictionary)
-                .and_then(|fmts| fmts.get(&mode))
-                .and_then(PlistValue::as_dictionary)
-            else {
-                return false;
-            };
-            if stream.get("SensorWidth").and_then(PlistValue::as_signed_integer) != Some(w)
-                || stream.get("SensorHeight").and_then(PlistValue::as_signed_integer) != Some(h)
-                || stream.get("MaxFrameRate").and_then(PlistValue::as_signed_integer) != Some(i64::from(fps))
-            {
-                return false;
-            }
-            let selectable = ms
-                .get("AVCaptureDeviceFormats")
-                .and_then(PlistValue::as_dictionary)
-                .is_some_and(|f| f.contains_key(&mode));
             if index == 3 {
-                if !selectable {
+                if !private_graph_row(ms, &mode, w, h, fps, true) {
                     return false;
                 }
             } else {
@@ -1301,11 +1350,14 @@ pub fn s26_private_movie_profile_allowed(source: &[u8], enabled: bool) -> bool {
                         .and_then(PlistValue::as_array)
                         .is_some_and(|modes| modes.iter().any(|m| m.as_string() == Some(mode.as_str())))
                 });
-                let dormant = d
+                let dormant_count = d
                     .get("iDroidStandbyVideoModes")
                     .and_then(PlistValue::as_array)
-                    .is_some_and(|modes| modes.iter().any(|m| m.as_string() == Some(mode.as_str())));
-                if selectable != native || dormant == selectable {
+                    .map_or(0, |modes| modes.iter().filter(|m| m.as_string() == Some(mode.as_str())).count());
+                // Native role evidence is unchanged. A graph format may also
+                // be present for a dormant member, but only with its explicit
+                // group-only marker and mandatory logical route handshake.
+                if dormant_count != usize::from(!native) || !private_graph_row(ms, &mode, w, h, fps, native) {
                     return false;
                 }
             }
@@ -1386,7 +1438,8 @@ pub fn configure_camera_profile_with_private_video(
     });
     // A physical Fig stream must have a matching named sensor mode for every
     // participating group, even when it cannot actively deliver that tuple.
-    // Track such shape-only UHD entries separately from actual device formats.
+    // Keep the dormant marker independent of AV graph geometry and native
+    // device transport. Ordinary standby-only modes still use Fig shapes.
     let mut standby_modes: HashMap<&str, Vec<VideoConfiguration>> = HashMap::new();
     if standby_video {
         for d in &devices {
@@ -1441,7 +1494,8 @@ pub fn configure_camera_profile_with_private_video(
                              auto_focus: bool,
                              has_video_inventory: bool,
                              available_video: Vec<VideoConfiguration>,
-                             standby_shapes: &[VideoConfiguration]|
+                             standby_shapes: &[VideoConfiguration],
+                             private_backing: &[VideoConfiguration]|
      -> PlistValue {
         let mut presets = existing_presets.cloned().unwrap_or_default();
         if presets.is_empty() {
@@ -1541,7 +1595,7 @@ pub fn configure_camera_profile_with_private_video(
         formats.insert("Common".into(), dict([]));
         formats.insert(format.clone(), make_format_dict(lens.width, lens.height, &photo_stream_name, 30));
         if has_video_inventory {
-            for &(width, height, fps) in &available_video {
+            for &(width, height, fps) in available_video.iter().chain(private_backing) {
                 let name = video_format_name(width, height, fps);
                 let mut format = make_format_dict(width, height, &name, fps).into_dictionary().unwrap();
                 // The dedicated exact-video HAL session has no separate still output.
@@ -1767,6 +1821,7 @@ pub fn configure_camera_profile_with_private_video(
                     has_video_inventory,
                     available_video,
                     &[],
+                    &[],
                 ),
             );
             photo::describe_processed_still(&mut device, bounded_s26);
@@ -1808,9 +1863,9 @@ pub fn configure_camera_profile_with_private_video(
         device.insert("iDroidPortType".into(), s(port_type));
         device.insert("iDroidCameraRole".into(), int(role_id));
         if private_video != 0 && PRIVATE_REAR_DEVICES[..3].contains(&name.as_str()) {
-            // This physical port only owns the group's socket. Its native
-            // modes and AV presets remain unaffected; a dormant geometry row
-            // may configure it later, and Open must require logical ACK.
+            // This physical port may own the group's socket. Its role table
+            // still describes only native modes; actual start of a graph-only
+            // tuple requires the group's explicit PRIVATE ACK.
             device.insert(CAMERA_PRIVATE_VIDEO_KEY.into(), private_video_declaration(private_video));
         }
         device.insert("iDroidVideoModesByRole".into(), video_roles(&[name.as_str()], lenses, s26_ultra));
@@ -1843,6 +1898,17 @@ pub fn configure_camera_profile_with_private_video(
         let has_af = controls.auto;
         let sensor = if name.starts_with("Back ") { lenses.get("Back Camera").unwrap_or(lens) } else { lens };
         let (has_video_inventory, available_video) = physical_camera_video_modes(&name, lens, s26_ultra);
+        let private_backing = if private_video != 0 && PRIVATE_REAR_DEVICES[..3].contains(&name.as_str()) {
+            // A synchronized Triple group needs the exact AV format and preset
+            // on its virtual device, and matching underlying AV formats on all
+            // constituents, not just dormant Fig sensor shapes.
+            // Do NOT modify iDroidVideoModesByRole or clear standby markers:
+            // these format-only backing rows do not enable a physical preset
+            // or native capture, even when the member is the socket owner.
+            private_modes.iter().copied().filter(|m| !available_video.contains(m)).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let standby_shapes = standby_modes.get(name.as_str()).map(Vec::as_slice).unwrap_or_default();
         if !standby_shapes.is_empty() {
             device.insert(
@@ -1863,6 +1929,7 @@ pub fn configure_camera_profile_with_private_video(
                 has_video_inventory,
                 available_video,
                 standby_shapes,
+                &private_backing,
             ),
         );
         if let Some(mm) = lens.minimum_focus_distance_mm {
@@ -3304,10 +3371,10 @@ mod tests {
             assert_eq!(d["iDroidVideoModesByRole"], before["iDroidVideoModesByRole"]);
         }
 
-        // The explicitly enabled PRIVATE experiment adds only the triple graph,
-        // with dormant Fig geometry on every unqualified constituent (including
-        // the Wide socket owner). Physical inventory and Photo/other presets
-        // must be byte-equivalent to the ordinary profile.
+        // The explicit PRIVATE graph needs matching AV+Fig formats on every
+        // constituent. Only role evidence authorizes native physical capture;
+        // dormant graph rows must preserve their marker and not leak into other
+        // virtual cameras, front, or the Photo contract.
         let private_bytes = configure_camera_profile_with_private_video(
             &source,
             &lenses,
@@ -3327,9 +3394,23 @@ mod tests {
             let a = after["MultiStream"].as_dictionary().unwrap();
             let b = before["MultiStream"].as_dictionary().unwrap();
             assert_eq!(after["iDroidVideoModesByRole"], before["iDroidVideoModesByRole"]);
-            if name == "Back Triple Camera" {
-                assert!(a["AVCaptureDeviceFormats"].as_dictionary().unwrap().contains_key("2160p60"));
+            if PRIVATE_REAR_DEVICES.contains(&name) {
+                for &(w, h, fps) in &PRIVATE_VIDEO_TUPLES {
+                    let mode = video_format_name(w, h, fps);
+                    let native = name == "Back Triple Camera"
+                        || b["AVCaptureDeviceFormats"].as_dictionary().unwrap().contains_key(&mode);
+                    assert!(private_graph_row(a, &mode, w, h, fps, native), "{name}: {mode}");
+                }
                 assert_eq!(private_video_mask(&after[CAMERA_PRIVATE_VIDEO_KEY]), Some(15));
+                if name != "Back Triple Camera" {
+                    assert_eq!(a["AVCaptureSessionPresets"], b["AVCaptureSessionPresets"]);
+                }
+                for key in ["AVCaptureSessionPresetPhoto"] {
+                    assert_eq!(
+                        a["AVCaptureSessionPresets"].as_dictionary().unwrap()[key],
+                        b["AVCaptureSessionPresets"].as_dictionary().unwrap()[key]
+                    );
+                }
             } else {
                 assert_eq!(a["AVCaptureDeviceFormats"], b["AVCaptureDeviceFormats"]);
                 assert_eq!(a["AVCaptureSessionPresets"], b["AVCaptureSessionPresets"]);
@@ -3371,10 +3452,44 @@ mod tests {
         assert!(!formats.contains_key("2160p60"));
         let wide = device(&partial, "Back Camera");
         assert!(wide["iDroidStandbyVideoModes"].as_array().unwrap().contains(&s("1080p60")));
-        assert!(!wide["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"]
-            .as_dictionary()
+        assert!(private_graph_row(wide["MultiStream"].as_dictionary().unwrap(), "1080p60", 1920, 1080, 60, false));
+        assert!(!wide["iDroidVideoModesByRole"].as_dictionary().unwrap()["1"].as_dictionary().unwrap()["formats"]
+            .as_array()
             .unwrap()
-            .contains_key("1080p60"));
+            .contains(&s("1080p60")));
+        // No constituent may retain merely the previous shape-only contract.
+        // Failing one exact AV row, one preset, or the standby marker invalidates
+        // the active profile and forces regeneration on the next preparation.
+        for key in ["AVCaptureDeviceFormats", "AVCaptureSessionPresets", "iDroidStandbyVideoModes"] {
+            let mut stale = experimental.clone();
+            let devices =
+                stale.as_dictionary_mut().unwrap().get_mut("AVCaptureDevices").unwrap().as_array_mut().unwrap();
+            let dev = devices
+                .iter_mut()
+                .filter_map(PlistValue::as_dictionary_mut)
+                .find(|d| d["uniqueName"].as_string() == Some("Back Camera"))
+                .unwrap();
+            if key == "iDroidStandbyVideoModes" {
+                dev.remove(key);
+            } else {
+                let rows = dev
+                    .get_mut("MultiStream")
+                    .unwrap()
+                    .as_dictionary_mut()
+                    .unwrap()
+                    .get_mut(key)
+                    .unwrap()
+                    .as_dictionary_mut()
+                    .unwrap();
+                if key == "AVCaptureSessionPresets" {
+                    // Even an alias must not make a backing-only mode selectable.
+                    rows.insert("AVCaptureSessionPresetHigh".into(), dict([("DeviceFormat", s("2160p60"))]));
+                } else {
+                    rows.remove("2160p60");
+                }
+            }
+            assert!(!s26_private_movie_profile_allowed(&marshal_binary(&stale).unwrap(), true), "{key}");
+        }
         let unsupported = configure_camera_profile_with_private_video(
             &source,
             &lenses,
@@ -3421,6 +3536,30 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&s("2160p60")));
+        let mixed = configure_camera_profile_with_private_video(
+            &source,
+            &lenses,
+            "SM-S948B",
+            CameraMicrophone::Disabled,
+            true,
+            0b1000,
+        )
+        .unwrap();
+        assert!(s26_private_movie_profile_allowed(&mixed, true));
+        let mixed = unmarshal(&mixed).unwrap();
+        let wide = device(&mixed, "Back Camera");
+        assert!(private_graph_row(wide["MultiStream"].as_dictionary().unwrap(), "2160p60", 3840, 2160, 60, true));
+        assert!(wide["iDroidVideoModesByRole"].as_dictionary().unwrap()["1"].as_dictionary().unwrap()["formats"]
+            .as_array()
+            .unwrap()
+            .contains(&s("2160p60")));
+        assert!(!wide
+            .get("iDroidStandbyVideoModes")
+            .and_then(PlistValue::as_array)
+            .is_some_and(|modes| modes.contains(&s("2160p60"))));
+        let tele = device(&mixed, "Back Telephoto Camera");
+        assert!(private_graph_row(tele["MultiStream"].as_dictionary().unwrap(), "2160p60", 3840, 2160, 60, false));
+        assert!(tele["iDroidStandbyVideoModes"].as_array().unwrap().contains(&s("2160p60")));
         lenses.get_mut("Back Camera").unwrap().measured_video_modes[0].missed_frames = 1;
         let failed = unmarshal(&generate(&source, &lenses, "SM-S948B", true)).unwrap();
         assert!(!device(&failed, "Back Triple Camera")["MultiStream"].as_dictionary().unwrap()

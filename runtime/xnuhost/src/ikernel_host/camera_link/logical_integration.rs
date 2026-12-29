@@ -145,27 +145,28 @@ mod logical_integration {
                 &payload,
                 None,
             );
-            let mut wire = guest.bytes(&[
-                "open",
-                if offer { "1" } else { "0" },
-                &w.to_string(),
-                &h.to_string(),
-                &fps.to_string(),
-                &route.role.to_string(),
-                &route.milli.to_string(),
-            ]);
-            if matches!(capability, Capability::Private(_)) && offer {
-                // Use the exact negotiated option while retaining existing native camera selector.
-                // No legacy inline-first-frame slot is allowed.
-                wire = vec![MODE_BACK, CMD_NATIVE_LENS_ZOOM, CMD_PRIVATE_GROUP_AT];
-                for k in (0..GROUP_ZOOM_DIGITS).rev() {
-                    wire.push(GROUP_DIGIT_BASE + ((route.milli >> (k * 2)) & 3) as u8);
-                }
-                push_ext(&mut wire, OP_SELECT_ROLE, &[route.role as u8]);
-                push_ext(&mut wire, OP_SET_SIZE, &[w.to_le_bytes(), h.to_le_bytes()].concat());
-                push_ext(&mut wire, OP_SET_FPS, &fps.to_le_bytes());
-                wire.extend([CMD_FEEDBACK, shared_nv12::DYNAMIC_REQUEST, CMD_OPTIONS_READY]);
-            }
+            // PRIVATE must exercise production C composition: the previously hand-built Rust
+            // packet omitted the conflicting RAW flag in the real guest startup sequence.
+            let mut wire = if matches!(capability, Capability::Private(_)) && offer {
+                guest.bytes(&[
+                    "private",
+                    &w.to_string(),
+                    &h.to_string(),
+                    &fps.to_string(),
+                    &route.role.to_string(),
+                    &route.milli.to_string(),
+                ])
+            } else {
+                guest.bytes(&[
+                    "open",
+                    if offer { "1" } else { "0" },
+                    &w.to_string(),
+                    &h.to_string(),
+                    &fps.to_string(),
+                    &route.role.to_string(),
+                    &route.milli.to_string(),
+                ])
+            };
             if queued_lens_zoom {
                 // CMCapture can replay a lens-relative crop immediately after startup.
                 wire.extend_from_slice(&[OP_ZOOM, 4]);
@@ -392,6 +393,62 @@ mod logical_integration {
         front.header();
         front.preview(Some(OC_ROLE_FRONT as u8));
         front.close();
+    }
+
+    #[test]
+    fn real_guest_private_options_are_atomic_and_omit_raw() {
+        let guest = Guest::compile();
+        for (w, h, fps) in [(1920u32, 1080u32, 30u32), (1920, 1080, 60), (3840, 2160, 30), (3840, 2160, 60)] {
+            for (role, milli) in
+                [(OC_ROLE_ULTRAWIDE, 600u32), (OC_ROLE_WIDE, 1000), (OC_ROLE_TELE3, 3000), (OC_ROLE_TELE5, 5000)]
+            {
+                let wire = guest.bytes(&[
+                    "private",
+                    &w.to_string(),
+                    &h.to_string(),
+                    &fps.to_string(),
+                    &role.to_string(),
+                    &milli.to_string(),
+                ]);
+                assert_eq!(wire.first(), Some(&MODE_BACK));
+                assert_eq!(wire.last(), Some(&CMD_OPTIONS_READY));
+                let mut parser = ControlStreamParser::default();
+                let mut commands = Vec::new();
+                for &b in &wire[1..wire.len() - 1] {
+                    parser.feed(&[b], &mut commands).unwrap();
+                    assert!(commands.is_empty(), "no prefix may issue a camera start");
+                }
+                parser.feed(&[CMD_OPTIONS_READY], &mut commands).unwrap();
+                assert!(parser.shared_dynamic);
+                assert!(!parser.shared_opt_in);
+                assert_eq!(
+                    commands,
+                    [GuestCommand::NativeStart(NativeStart {
+                        role: Some(role),
+                        size: Some((w, h)),
+                        fps: Some(fps),
+                        raw: false,
+                        feedback: true,
+                        logical: true,
+                        private: true,
+                        initial_group_zoom: Some(milli),
+                    })]
+                );
+                // The C fixture reproduces the formerly shipped composition, with its RAW
+                // capability still present when PRIVATE and shared transport are appended.
+                let bad = guest.bytes(&[
+                    "private-raw",
+                    &w.to_string(),
+                    &h.to_string(),
+                    &fps.to_string(),
+                    &role.to_string(),
+                    &milli.to_string(),
+                ]);
+                commands.clear();
+                assert!(ControlStreamParser::default().feed(&bad[1..], &mut commands).is_err());
+                assert!(commands.is_empty());
+            }
+        }
     }
 
     #[test]

@@ -151,6 +151,7 @@ impl Shared {
                     let rear_roles = state.cameras.iter().fold(0u8, |mask, camera| {
                         mask | (1u8.checked_shl(camera.role).unwrap_or(0) & msg::LOGICAL_VIDEO_REAR_ROLES)
                     });
+                    let offered_private_modes = state.private_video_modes;
                     if state.fixed_video_map.is_none() || rear_roles != msg::LOGICAL_VIDEO_REAR_ROLES {
                         state.logical_video_modes = 0;
                         state.logical_video_v2_modes = 0;
@@ -158,8 +159,12 @@ impl Shared {
                     }
                     state.listed = true;
                     state.torch_steps = message.b;
+                    let admitted_private_modes = state.private_video_modes;
                     self.changed.notify_all();
                     drop(state);
+                    if offered_private_modes != 0 {
+                        logi!("camera: LPV1 static offered={offered_private_modes:#05x} admitted={admitted_private_modes:#05x} (not measured capture)");
+                    }
                     logi!("camera: the helper has {count} cameras");
                 }
                 Some(Kind::State) => {
