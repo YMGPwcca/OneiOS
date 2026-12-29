@@ -2396,6 +2396,8 @@ impl PrivateTransportStats {
     }
 }
 
+// The eighth argument is a test-only injection; production retains seven arguments.
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 fn stream_peer(
     peer: OwnedFd,
     incoming: &mut Incoming,

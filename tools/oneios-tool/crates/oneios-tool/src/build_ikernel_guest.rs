@@ -1449,10 +1449,12 @@ static size_t oneios_record_pool_sample_bytes(CVPixelBufferRef pixel) {
             "    if (state->control && state->hasStillOutput) {",
             "    if (state->control && state->hasStillOutput && (!state->privateLogicalRequested || (state->privateArenaReady && state->privateSnapshotPending==0))) {",
             "PRIVATE snapshot readiness")?;
-        out = replace_once(&out,
+        out = replace_once(
+            &out,
             "      if (n == 1) err = 0;",
             "      if (n == 1) { err = 0; if (state->privateLogicalRequested) ++state->privateSnapshotPending; }",
-            "PRIVATE explicit snapshot credit")?;
+            "PRIVATE explicit snapshot credit",
+        )?;
         // Tag 2 is already the compact OneiOS AF/AE record. Asking for a
         // second layout here would desynchronize the frame stream.
         out = replace_once(
@@ -6577,10 +6579,14 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert!(patched_provider.contains("oneios_shared_unmap(&arena)"));
         assert!(patched_provider.contains("privateRequested && shared && !tag &&"));
         assert!(patched_provider.contains("state->zoomVideoMode==oneios_video_tuple(3840,2160,60)"));
-        assert!(patched_provider.contains("oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD60)"));
-        assert!(patched_provider.contains("outputs.count == OneIOSGuestPrivatePairMax && realtimeBound == OneIOSGuestPrivatePairMax"));
+        assert!(patched_provider
+            .contains("oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD60)"));
+        assert!(patched_provider
+            .contains("outputs.count == OneIOSGuestPrivatePairMax && realtimeBound == OneIOSGuestPrivatePairMax"));
         let prepare = patched_provider.find("pending[pendingCount].pixel = pixel;").unwrap();
-        let release = patched_provider.find("oneios_send_ctrl(fd, OneIOSSharedRelease, descriptor, OneIOSSharedLeaseBytes)").unwrap();
+        let release = patched_provider
+            .find("oneios_send_ctrl(fd, OneIOSSharedRelease, descriptor, OneIOSSharedLeaseBytes)")
+            .unwrap();
         let deferred = patched_provider.find("bool current = released && oneios_can_emit_revision(").unwrap();
         let callback = patched_provider.find("pending[i].emit(pixel, pendingPTS);").unwrap();
         let cleanup = patched_provider[callback..].find("CVPixelBufferRelease(pixel);").unwrap() + callback;

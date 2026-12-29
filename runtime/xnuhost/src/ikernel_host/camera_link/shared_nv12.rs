@@ -80,6 +80,8 @@ impl Arena {
         let fd = writer.as_raw_fd();
         // Verify the read-only reopening refers to the same inode before it can be passed.
         let proc_path = CString::new(format!("/proc/self/fd/{fd}")).unwrap();
+        // SAFETY: fd is a live, owned memfd; bytes is bounded above. proc_path is
+        // NUL-terminated, and a successful open returns a new fd we uniquely own.
         let readonly = unsafe {
             if libc::ftruncate(fd, bytes as libc::off_t) != 0 {
                 return Err(io::Error::last_os_error());
@@ -90,6 +92,8 @@ impl Arena {
             }
             OwnedFd::from_raw_fd(ro)
         };
+        // SAFETY: both descriptors are live. stat is a C struct valid at zero, and
+        // fstat writes into its correctly sized, aligned storage before fields are read.
         let valid = unsafe {
             let mut a: libc::stat = std::mem::zeroed();
             let mut b: libc::stat = std::mem::zeroed();
@@ -112,22 +116,27 @@ impl Arena {
             return Err(io::Error::last_os_error());
         }
         let Some(base) = NonNull::new(at.cast::<u8>()) else {
+            // SAFETY: mmap succeeded, so even a mapping at address zero is ours to unmap.
             unsafe { libc::munmap(at, bytes) };
-            return Err(io::Error::new(io::ErrorKind::Other, "camera v2 mmap returned NULL"));
+            return Err(io::Error::other("camera v2 mmap returned NULL"));
         };
+        // SAFETY: both fds are live; fcntl F_ADD_SEALS takes an integer mask, and
+        // F_GET_SEALS requires no third argument. The mapping remains owned by us.
         let sealed = unsafe {
             libc::fcntl(fd, libc::F_ADD_SEALS, SEALS) == 0
                 && required_seals_present(libc::fcntl(readonly.as_raw_fd(), libc::F_GET_SEALS))
         };
         if !sealed {
+            // SAFETY: at and bytes describe the live mapping; no peer has received it.
             unsafe { libc::munmap(at, bytes) };
             return Err(io::Error::new(io::ErrorKind::Unsupported, "camera v2 fixed read-only arena unavailable"));
         }
         static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
         let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
         if epoch == 0 {
+            // SAFETY: at and bytes describe the owned mapping, not yet published to a peer.
             unsafe { libc::munmap(at, bytes) };
-            return Err(io::Error::new(io::ErrorKind::Other, "camera v2 epoch exhausted"));
+            return Err(io::Error::other("camera v2 epoch exhausted"));
         }
         Ok(Self {
             base,
@@ -341,22 +350,33 @@ mod tests {
         assert!(!rx.truncated);
         assert_eq!(rx.fds.len(), 1);
         let fd = rx.fds[0].as_raw_fd();
+        // SAFETY: rx.fds owns this live descriptor; F_GETFL requires no third argument.
         assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE, libc::O_RDONLY);
+        // SAFETY: the same live descriptor supports F_GET_SEALS with no third argument.
         assert!(required_seals_present(unsafe { libc::fcntl(fd, libc::F_GET_SEALS) }));
         let bytes = UHD_SLOT_BYTES * SLOTS;
+        // SAFETY: bytes is the verified arena size; the test asks the kernel to reject
+        // a writable mapping of a read-only fd and never dereferences this result.
         let write = unsafe { libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_WRITE, libc::MAP_SHARED, fd, 0) };
         assert_eq!(write, libc::MAP_FAILED);
+        // SAFETY: the fd is live and backs bytes of arena storage; mmap reports
+        // failure separately and the test owns any resulting read-only mapping.
         let read = unsafe { libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
         assert_ne!(read, libc::MAP_FAILED);
         a.confirm(a.epoch).unwrap();
         a.writable(2).unwrap()[0] = 99;
         let token = a.publish(2, 100, &mut Vec::new()).unwrap();
+        // SAFETY: the read-only mapping succeeded, slot 2 is in bounds, and no
+        // writer can alter its published bytes until the corresponding lease is released.
         assert_eq!(unsafe { *read.cast::<u8>().add(UHD_SLOT_BYTES * 2) }, 99);
         let mut next = Arena::create(UHD_SLOT_BYTES).unwrap();
         next.confirm(next.epoch).unwrap();
         assert!(next.release(token).is_err());
         drop(a);
+        // SAFETY: the guest mapping stays live after dropping the host mapping;
+        // the new arena is a distinct inode and cannot overwrite the old slot.
         assert_eq!(unsafe { *read.cast::<u8>().add(UHD_SLOT_BYTES * 2) }, 99);
+        // SAFETY: this is our entire live mapping; it has no further readers.
         unsafe { libc::munmap(read, bytes) };
     }
 }

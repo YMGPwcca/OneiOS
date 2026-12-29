@@ -118,16 +118,16 @@ mod tests {
         assert_eq!(n, 3);
         assert_eq!(rx.len(), LIMIT);
         assert_eq!(rx[LIMIT - 4..], [0x5a, 0xc4, 0xc4, 0xc4]);
-        // SAFETY: full buffer never calls the fixture.
         assert_eq!(
+            // SAFETY: full buffer never calls the fixture.
             unsafe { receive_with(&mut rx, |_, _| panic!("read outside protocol bound")) }.unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
         assert_eq!(rx.len(), LIMIT);
         rx.clear();
         // Dispatch may retain capacity; a fresh valid packet can reuse it.
-        // SAFETY: all 3 reported bytes initialized.
         assert_eq!(
+            // SAFETY: the fixture writes exactly the reported 3 bytes within the provided capacity.
             unsafe {
                 receive_with(&mut rx, |dst, _| {
                     std::ptr::copy_nonoverlapping(b"new".as_ptr(), dst, 3);
