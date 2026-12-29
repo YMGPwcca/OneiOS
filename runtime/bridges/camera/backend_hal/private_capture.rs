@@ -3,9 +3,10 @@
 //! The unbound logical rear group is resolved from this provider's calibrated physical edges.
 //! The standalone front never borrows one of those edges. No camera app identity or vendor op mode.
 use super::*;
+use crate::core::PackedWrite;
 use crate::proto::Role;
 use private_video::{Allocation, SplitMode, PREVIEW_STREAM, RECORD_STREAM};
-use split_tracker::Tracker;
+use split_tracker::{LivePts, PtsDecision, Tracker};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -131,8 +132,9 @@ impl StageTiming {
 pub(super) struct Split {
     tracker: Tracker,
     live: bool,
+    direct_packed: bool,
     progress: Option<Arc<AtomicUsize>>,
-    last_published_pts: u64,
+    pts: LivePts,
     managed: [bool; 2],
     max_buffers: [i32; 2],
     gpu_ready: bool,
@@ -146,15 +148,19 @@ pub(super) struct Split {
     preview_timing: StageTiming,
     readback_timing: StageTiming,
     publish_timing: StageTiming,
+    submit_timing: StageTiming,
+    room_wait_timing: StageTiming,
+    direct_ring_reads: u32,
     accepted_requests: u32,
 }
 impl Split {
     pub(super) fn log_timings(&self) {
         // Durations are CPU-observed stage elapsed times, not isolated sensor or GPU counters.
         // A successful whole-session standalone diagnostic still verifies every preview sample.
-        cam_log!("hal: PRIVATE stages live={} accepted={} preview_sampled={} preview_released_unread={} record_read={} preview_lock_read_unlock_calls_avg_max_us={:?} gpu_readback_calls_avg_max_us={:?} sink_publish_calls_avg_max_us={:?}",
+        cam_log!("hal: PRIVATE stages live={} accepted={} preview_sampled={} preview_released_unread={} record_read={} direct_ring_reads={} stale_sensor_pts={} preview_lock_read_unlock_calls_avg_max_us={:?} gpu_readback_calls_avg_max_us={:?} sink_publish_calls_avg_max_us={:?} submit_rpc_calls_avg_max_us={:?} room_wait_calls_avg_max_us={:?}",
             self.live, self.accepted_requests, self.preview_reads, self.preview_released_unread,
-            self.record_reads, self.preview_timing.summary(), self.readback_timing.summary(), self.publish_timing.summary());
+            self.record_reads, self.direct_ring_reads, self.pts.rejected(), self.preview_timing.summary(),
+            self.readback_timing.summary(), self.publish_timing.summary(), self.submit_timing.summary(), self.room_wait_timing.summary());
     }
 }
 impl HalBackend {
@@ -350,8 +356,9 @@ impl HalBackend {
         st.split = Some(Split {
             tracker,
             live: self.private_live.is_some(),
+            direct_packed: self.private_live.is_some() && mode.record_size() == (3840, 2160) && mode.fps() == 60,
             progress: None,
-            last_published_pts: 0,
+            pts: LivePts::default(),
             managed,
             max_buffers: [ret.preview.max_buffers, ret.record.max_buffers],
             gpu_ready: false,
@@ -365,6 +372,9 @@ impl HalBackend {
             preview_timing: StageTiming::default(),
             readback_timing: StageTiming::default(),
             publish_timing: StageTiming::default(),
+            submit_timing: StageTiming::default(),
+            room_wait_timing: StageTiming::default(),
+            direct_ring_reads: 0,
             accepted_requests: 0,
         });
         cam_log!("hal: PRIVATE config device={:?} device_v={version} session_v={session_version} configure_v2={v2} size={:?} fps={} preview(id=0 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) record(id=2 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) managed={managed:?} exact_query=true unbound=true both_targets_every_request=true",camera.id,mode.record_size(),mode.fps(),preview.format,preview.usage,ret.preview_dataspace,ret.preview.max_buffers,preview.pool_len,record.format,record.usage,ret.record_dataspace,ret.record.max_buffers,record.pool_len);
@@ -761,6 +771,23 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
     WAKE.notify_all();
 }
 
+fn complete_readback(st: &mut Stream, job: &CopyJob, stamp: u64, bytes: usize) -> Result<(), &'static str> {
+    let s = st.split.as_mut().ok_or("PRIVATE split state absent")?;
+    if !s.tracker.read(job.frame, RECORD_STREAM, job.index, stamp) {
+        return Err("record returned without its matching lease or PTS");
+    }
+    if s.live && !s.pts.commit(stamp) {
+        return Err("PRIVATE live sensor timestamp changed while reading");
+    }
+    s.record_reads = s.record_reads.saturating_add(1);
+    if s.record_reads <= 8 {
+        cam_log!("hal: PRIVATE readback frame={} sensor_time={stamp} bytes={bytes}", job.frame);
+    }
+    st.buffers[job.index].state.held = false;
+    WAKE.notify_all();
+    Ok(())
+}
+
 pub(super) fn publish() {
     let (w, h, ds) = {
         let st = stream();
@@ -790,85 +817,162 @@ pub(super) fn publish() {
         let next =
             video_join.poll_with_evidence(Instant::now(), |f| logical_frames.as_ref().is_none_or(|l| l.reported(f)));
         match next {
-            shutter_join::Poll::Ready(mut job, stamp) => {
+            shutter_join::Poll::Ready(job, stamp) => {
+                let s = st.split.as_mut().unwrap();
+                if s.live {
+                    let decision = s.pts.inspect(stamp);
+                    if decision != PtsDecision::Accept {
+                        let previous = s.pts.last();
+                        let streak = s.pts.streak();
+                        if !s.tracker.discard_stale_record(job.frame, job.index) {
+                            return fail(st, "invalid stale PRIVATE record lease", libc::EPROTO);
+                        }
+                        // The callback already verified its real returned buffer and release fence.
+                        // No GPU read or synthetic timestamp; free precisely this unused record.
+                        st.buffers[job.index].state.held = false;
+                        WAKE.notify_all();
+                        cam_log!("hal: PRIVATE stale sensor timestamp frame={} sensor_time={stamp} previous={previous} consecutive={streak}", job.frame);
+                        if decision == PtsDecision::Fail {
+                            return fail(st, "persistent non-monotonic PRIVATE sensor timestamp", libc::EPROTO);
+                        }
+                        continue;
+                    }
+                }
+                // Target only the known hot UHD live route. Standalone diagnostics and HD
+                // retain the original scratch/read/copy path, never writing a diagnostic sink
+                // directly. An unsupported sink must not call the packed producer.
+                let direct = s.direct_packed;
                 st.copying += 1;
                 drop(st);
-                let start = Instant::now();
-                // SAFETY: returned, ready fence signalled and tracker holds the AHB until GPU readback
-                // finishes. No CPU lock/map of PRIVATE. On GPU error don't recycle anything.
-                let ok = unsafe { reader.read_nv12(job.buffer as *mut AHardwareBuffer, &mut bytes) };
-                let elapsed = start.elapsed();
+                let mut actual = None;
+                let mut gpu_elapsed = None;
+                let mut complete = false;
+                let mut why = "PRIVATE sink rejected direct frame";
+                let mut produce = |out: &mut [u8], hold_until_commit: bool| {
+                    if gpu_elapsed.is_some() {
+                        why = "PRIVATE sink invoked producer more than once";
+                        return Err(libc::EPROTO);
+                    }
+                    let start = Instant::now();
+                    // SAFETY: the result fence completed and the tracker keeps the AHB
+                    // exclusively consumer-owned until this synchronous readback completes.
+                    // The destination is a caller-owned packed slice, valid for this call.
+                    let read = unsafe { reader.read_nv12(job.buffer as *mut AHardwareBuffer, out) };
+                    let elapsed = start.elapsed();
+                    gpu_elapsed = Some(elapsed);
+                    let mut st = stream();
+                    if let Some(s) = st.split.as_mut() {
+                        s.readback_timing.record(elapsed);
+                    }
+                    if let Err(err) = read {
+                        why = "failed to import/read negotiated PRIVATE AHB";
+                        cam_log!(
+                            "hal: PRIVATE GPU failure frame={} id={} sensor_time={stamp}",
+                            job.frame,
+                            job.index + 1
+                        );
+                        return Err(err);
+                    }
+                    if !st.running || st.split.as_ref().is_none_or(|s| s.failed) {
+                        return Err(libc::ECANCELED);
+                    }
+                    if !st.split.as_ref().unwrap().tracker.can_read(job.frame, RECORD_STREAM, job.index, stamp) {
+                        why = "record returned without its matching lease or PTS";
+                        return Err(libc::EPROTO);
+                    }
+                    actual = st.logical_frames.as_ref().and_then(|l| l.role(job.frame));
+                    let mut feedback = job.feedback;
+                    if let Some(role) = actual {
+                        feedback |= (role as u32) << 12;
+                        if Some(role) != st.last_reported_role {
+                            st.last_reported_role = Some(role);
+                            cam_log!("hal: PRIVATE logical member returned frame={} sensor_ns={stamp} parent={:?} actual_role={role:?}", job.frame, st.active_id);
+                        }
+                    }
+                    if !hold_until_commit {
+                        // Older sinks stage into CPU memory and never alias the HAL buffer;
+                        // preserve their original release-before-sink behavior.
+                        if let Err(reason) = complete_readback(&mut st, &job, stamp, out.len()) {
+                            why = reason;
+                            return Err(libc::EPROTO);
+                        }
+                    }
+                    // On the direct route the AHB remains exclusively held until the
+                    // ring writer commits the exact pixels and header (or fails/tears down).
+                    complete = true;
+                    Ok(feedback)
+                };
+                let write_started = Instant::now();
+                let direct_result = if direct {
+                    job.sink.as_ref().map_or(Ok(PackedWrite::Unsupported), |sink| {
+                        sink.write_packed_nv12((w, h), stamp, &mut |out| produce(out, true))
+                    })
+                } else {
+                    Ok(PackedWrite::Unsupported)
+                };
+                let was_direct = matches!(direct_result, Ok(PackedWrite::Committed));
+                let direct_elapsed = write_started.elapsed();
+                let (outcome, publish_elapsed) = match direct_result {
+                    Ok(PackedWrite::Committed) => {
+                        (Ok(true), direct_elapsed.saturating_sub(gpu_elapsed.unwrap_or_default()))
+                    }
+                    Ok(PackedWrite::Unsupported) => match produce(&mut bytes, false) {
+                        Ok(feedback) => {
+                            let (y, uv) = bytes.split_at(w * h);
+                            let img = Yuv {
+                                y,
+                                cb: &uv[..uv.len() - 1],
+                                cr: &uv[1..],
+                                y_stride: w,
+                                c_stride: w,
+                                c_step: 2,
+                                width: w,
+                                height: h,
+                            };
+                            let start = Instant::now();
+                            if let Some(sink) = job.sink.as_ref() {
+                                sink.frame_with_feedback(&img, stamp, feedback);
+                            }
+                            (Ok(job.sink.is_some()), start.elapsed())
+                        }
+                        Err(err) => (Err(err), Duration::ZERO),
+                    },
+                    Err(err) => (Err(err), Duration::ZERO),
+                };
                 st = stream();
                 st.copying -= 1;
-                if let Some(split) = st.split.as_mut() {
-                    split.readback_timing.record(elapsed);
-                }
                 WAKE.notify_all();
-                if let Err(err) = ok {
-                    cam_log!("hal: PRIVATE GPU failure frame={} id={} sensor_time={stamp}", job.frame, job.index + 1);
-                    return fail(st, "failed to import/read negotiated PRIVATE AHB", err);
-                }
-                if !st.running {
+                if !st.running || st.split.as_ref().is_none_or(|s| s.failed) {
                     return;
                 }
-                if !st
-                    .split
-                    .as_mut()
-                    .is_some_and(|s| !s.failed && s.tracker.read(job.frame, RECORD_STREAM, job.index, stamp))
-                {
-                    return fail(st, "record returned without its matching lease or PTS", libc::EPROTO);
-                }
-                let actual = st.logical_frames.as_ref().and_then(|l| l.role(job.frame));
-                if let Some(role) = actual {
-                    job.feedback |= (role as u32) << 12;
-                    if Some(role) != st.last_reported_role {
-                        st.last_reported_role = Some(role);
-                        cam_log!("hal: PRIVATE logical member returned frame={} sensor_ns={stamp} parent={:?} actual_role={role:?}", job.frame, st.active_id);
-                    }
-                }
-                let s = st.split.as_mut().unwrap();
-                if s.live && (stamp == 0 || stamp <= s.last_published_pts) {
-                    return fail(st, "PRIVATE live non-monotonic sensor timestamp", libc::EPROTO);
-                }
-                s.last_published_pts = stamp;
-                s.record_reads = s.record_reads.saturating_add(1);
-                if s.record_reads <= 8 {
-                    cam_log!("hal: PRIVATE readback frame={} sensor_time={} bytes={}", job.frame, stamp, bytes.len());
-                }
-                st.buffers[job.index].state.held = false;
-                WAKE.notify_all();
-                drop(st);
-                if let Some(sink) = job.sink {
-                    let (y, uv) = bytes.split_at(w * h);
-                    let img = Yuv {
-                        y,
-                        cb: &uv[..uv.len() - 1],
-                        cr: &uv[1..],
-                        y_stride: w,
-                        c_stride: w,
-                        c_step: 2,
-                        width: w,
-                        height: h,
-                    };
-                    let start = Instant::now();
-                    sink.frame_with_feedback(&img, stamp, job.feedback);
-                    let elapsed = start.elapsed();
-                    st = stream();
-                    if let Some(split) = st.split.as_mut() {
-                        split.publish_timing.record(elapsed);
-                    }
-                    if st.running {
-                        let s = st.split.as_mut().unwrap();
-                        if s.live && !s.tracker.published(job.frame, stamp, actual.is_some()) {
-                            return fail(st, "PRIVATE live sink publication lost frame identity", libc::EPROTO);
+                match outcome {
+                    Err(err) => return fail(st, why, err),
+                    Ok(published) => {
+                        if !complete {
+                            return fail(st, "PRIVATE sink did not complete the record readback", libc::EPROTO);
                         }
-                        if let Some(progress) = &s.progress {
-                            progress.fetch_add(1, Ordering::Relaxed);
+                        if was_direct {
+                            if let Err(reason) = complete_readback(&mut st, &job, stamp, len) {
+                                return fail(st, reason, libc::EPROTO);
+                            }
+                        }
+                        let s = st.split.as_mut().unwrap();
+                        if was_direct {
+                            s.direct_ring_reads = s.direct_ring_reads.saturating_add(1);
+                        }
+                        if published {
+                            // Direct producer elapsed excludes GL readback; includes ring
+                            // reservation, real member lookup, ownership and publication.
+                            s.publish_timing.record(publish_elapsed);
+                            if s.live && !s.tracker.published(job.frame, stamp, actual.is_some()) {
+                                return fail(st, "PRIVATE live sink publication lost frame identity", libc::EPROTO);
+                            }
+                            if let Some(progress) = &s.progress {
+                                progress.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         WAKE.notify_all();
                     }
-                } else {
-                    st = stream();
                 }
             }
             shutter_join::Poll::Expired(_) => {
@@ -910,7 +1014,11 @@ pub(super) fn submit_split() {
         let pos = streams.map(|stream| st.buffers.iter().position(|b| b.state.stream == stream && !b.state.held));
         if !s.tracker.room() || (0..2).any(|i| !managed[i] && pos[i].is_none()) {
             // Diagnostic caller has an independent process wall deadline including firmware hangs.
+            let start = Instant::now();
             st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
+            if let Some(s) = st.split.as_mut() {
+                s.room_wait_timing.record(start.elapsed());
+            }
             continue;
         }
         let Some(next) = frame.checked_add(1) else { return fail(st, "request sequence exhausted", libc::EOVERFLOW) };
@@ -964,10 +1072,15 @@ pub(super) fn submit_split() {
         }
         let session = st.session;
         drop(st);
+        let start = Instant::now();
         let reply = call(session, SESSION_PROCESS_REQUEST, "PRIVATE capture request", |p| {
             private_video::write_request(p, frame, &settings, Some(request(&loans[0])), request(&loans[1]))
         });
+        let elapsed = start.elapsed();
         st = stream();
+        if let Some(s) = st.split.as_mut() {
+            s.submit_timing.record(elapsed);
+        }
         if !reply.is_some_and(|r| accepted_single_request(&mut AParcelRef(r.0 .0))) {
             cam_log!("hal: PRIVATE submit rejected frame={frame} targets={streams:?}");
             return fail(st, "HAL did not accept exactly one PRIVATE request", libc::EIO);

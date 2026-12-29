@@ -18,6 +18,56 @@ struct Pending {
     frame: u32,
     mask: u8,
 }
+/// Live sensor timestamps must remain strictly increasing. A single delayed or
+/// duplicated sample may be dropped, but a persistent reset must fail closed.
+#[derive(Default)]
+pub(super) struct LivePts {
+    last: u64,
+    consecutive_rejected: u32,
+    rejected: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PtsDecision {
+    Accept,
+    Drop,
+    Fail,
+}
+impl LivePts {
+    pub fn inspect(&mut self, stamp: u64) -> PtsDecision {
+        if stamp > self.last {
+            return PtsDecision::Accept;
+        }
+        self.consecutive_rejected = self.consecutive_rejected.saturating_add(1);
+        self.rejected = self.rejected.saturating_add(1);
+        // One complete local in-flight window of bad timestamps is enough:
+        // do not let a provider clock reset indefinitely starve live Camera.app.
+        if self.consecutive_rejected >= 8 {
+            PtsDecision::Fail
+        } else {
+            PtsDecision::Drop
+        }
+    }
+
+    pub fn commit(&mut self, stamp: u64) -> bool {
+        if stamp <= self.last {
+            return false;
+        }
+        self.last = stamp;
+        self.consecutive_rejected = 0;
+        true
+    }
+    pub fn last(&self) -> u64 {
+        self.last
+    }
+    pub fn rejected(&self) -> u64 {
+        self.rejected
+    }
+    pub fn streak(&self) -> u32 {
+        self.consecutive_rejected
+    }
+}
+
 pub(super) struct Tracker {
     preview_count: usize,
     slots: Vec<Owner>,
@@ -95,14 +145,18 @@ impl Tracker {
         self.slots[index] = Owner::Reading(frame);
         true
     }
+    pub fn can_read(&self, frame: u32, stream: i32, index: usize, time: u64) -> bool {
+        self.tag(index) == Some(stream)
+            && self.slots[index] == Owner::Reading(frame)
+            && self.recent[frame as usize % 256].frame == Some(frame)
+            && (stream != 2 || time != 0)
+    }
+
     pub fn read(&mut self, frame: u32, stream: i32, index: usize, time: u64) -> bool {
-        if self.tag(index) != Some(stream) || self.slots[index] != Owner::Reading(frame) {
+        if !self.can_read(frame, stream, index, time) {
             return false;
         }
         let slot = &mut self.recent[frame as usize % 256];
-        if slot.frame != Some(frame) || (stream == 2 && time == 0) {
-            return false;
-        }
         if stream == 0 {
             slot.preview = true;
         } else {
@@ -117,6 +171,19 @@ impl Tracker {
     /// Do not mark these as sampled: dedicated diagnostics and first-frame proof use real reads.
     pub fn release_live_preview(&mut self, frame: u32, index: usize) -> bool {
         if !self.live_start_proven || self.tag(index) != Some(0) || self.slots[index] != Owner::Reading(frame) {
+            return false;
+        }
+        if self.recent[frame as usize % 256].frame != Some(frame) {
+            return false;
+        }
+        self.slots[index] = Owner::Idle;
+        true
+    }
+
+    /// Drop a successful, fence-ready returned record with a stale PTS without
+    /// mapping, publishing, or marking it as read evidence. Caller is live-only.
+    pub fn discard_stale_record(&mut self, frame: u32, index: usize) -> bool {
+        if self.tag(index) != Some(2) || self.slots[index] != Owner::Reading(frame) {
             return false;
         }
         if self.recent[frame as usize % 256].frame != Some(frame) {
@@ -190,6 +257,49 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_pts_drops_reordered_and_duplicate_stamps_but_never_rewrites_them() {
+        let mut pts = LivePts::default();
+        assert_eq!(pts.inspect(100), PtsDecision::Accept);
+        assert!(pts.commit(100));
+        for stale in [90, 100, 0] {
+            assert_eq!(pts.inspect(stale), PtsDecision::Drop);
+            assert_eq!(pts.last(), 100);
+            assert!(!pts.commit(stale));
+        }
+        assert_eq!(pts.rejected(), 3);
+        assert_eq!(pts.inspect(110), PtsDecision::Accept);
+        assert!(pts.commit(110));
+        assert_eq!(pts.streak(), 0);
+        // Persistent reset fails rather than producing empty or fabricated output.
+        for _ in 0..7 {
+            assert_eq!(pts.inspect(1), PtsDecision::Drop);
+        }
+        assert_eq!(pts.inspect(2), PtsDecision::Fail);
+        assert_eq!(pts.last(), 110);
+    }
+
+    #[test]
+    fn stale_record_is_recycled_without_read_evidence_or_wrong_slot_release() {
+        let mut t = Tracker::new(1, 1, 60).unwrap();
+        assert!(t.issue(1));
+        assert!(t.loan(0, 0, None));
+        assert!(t.loan(1, 2, None));
+        assert!(!t.discard_stale_record(1, 1)); // HAL still owns
+        assert!(t.returned(1, 2, 1));
+        assert!(t.returned(1, 0, 0));
+        assert!(!t.discard_stale_record(0, 1)); // wrong frame
+        assert!(!t.discard_stale_record(1, 0)); // wrong stream
+        assert!(t.read(1, 0, 0, 0));
+        assert!(t.discard_stale_record(1, 1));
+        assert!(t.idle(1));
+        assert!(!t.discard_stale_record(1, 1));
+        assert!(!t.published(1, 100, true));
+        assert_eq!(t.first_live_frame(), None);
+        assert!(t.issue(2));
+        assert!(t.loan(1, 2, None)); // same slot can carry a later real frame
+    }
+
     #[test]
     fn no_reuse_or_double_release_with_independent_callbacks() {
         let mut t = Tracker::new(1, 1, 60).unwrap();

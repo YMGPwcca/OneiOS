@@ -156,12 +156,55 @@ impl Coding {
 /// The device's worker's wake-up, which a session calls when a coded unit (or a drain's end) is ready for its poll.
 pub type Wakeup = std::sync::Arc<dyn Fn() + Send + Sync>;
 
+/// Session-local aggregate: number of completed observations, mean and maximum wall-clock µs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StageTiming {
+    calls: u64,
+    total_ns: u64,
+    max_ns: u64,
+}
+
+impl StageTiming {
+    pub fn note(&mut self, elapsed: std::time::Duration) {
+        let ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        self.calls = self.calls.saturating_add(1);
+        self.total_ns = self.total_ns.saturating_add(ns);
+        self.max_ns = self.max_ns.max(ns);
+    }
+
+    pub fn summary(self) -> [u64; 3] {
+        [self.calls, self.total_ns.checked_div(self.calls).unwrap_or(0) / 1000, self.max_ns / 1000]
+    }
+}
+
+/// Exact native UHD60 NV12 measurements only; not a claim of Camera.app identity or supported cadence.
+pub fn uhd60_nv12_timing(input: u32, width: u32, height: u32, config: &EncoderConfig) -> bool {
+    input == MEDIA_PIXFMT_NV12
+        && width == 3840
+        && height == 2160
+        && config.fps == 60
+        && !matches!(config.gop_frames, Some(AIRPLAY_SCREEN_GOP | AIRPLAY_DISPLAY_AVC_GOP))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InputStageTiming {
+    pub dequeue: StageTiming,
+    pub copy: StageTiming,
+    pub queue: StageTiming,
+    pub dequeue_busy: u64,
+}
+
 /// One encoder session on a backend (`br_enc_session`). Dropping it closes it.
 pub trait Session: Send {
     /// Feeds one frame, tightly packed in the session's input format (NV12: w*h luma + w*h/2 chroma; P010: the same
     /// with two bytes a sample); pts in microseconds; `force_key` asks for an IDR. The backend copies what it needs:
     /// the caller may reuse the buffer at once. An errno on failure.
     fn feed(&mut self, frame: &[u8], pts_us: i64, force_key: bool) -> Result<(), i32>;
+    /// Diagnostic only: the helper scopes this to a native negotiated UHD60 NV12 session.
+    fn enable_input_timing(&mut self) {}
+    fn input_timing(&self) -> Option<InputStageTiming> {
+        None
+    }
     /// Asks the backend to finish every frame fed so far (end of stream).
     fn drain(&mut self) -> Result<(), i32>;
     /// One coded access unit, Annex-B (start codes), into `buf`, or an errno.
@@ -298,6 +341,29 @@ pub fn p010_to_nv12(p010: &[u8], nv12: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn uhd60_telemetry_gate_and_exact_aggregate() {
+        use super::*;
+        use std::time::Duration;
+        let mut config = EncoderConfig { fps: 60, ..Default::default() };
+        assert!(uhd60_nv12_timing(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
+        assert!(!uhd60_nv12_timing(MEDIA_PIXFMT_NV12, 1920, 1080, &config));
+        assert!(!uhd60_nv12_timing(MEDIA_PIXFMT_P010, 3840, 2160, &config));
+        config.gop_frames = Some(AIRPLAY_SCREEN_GOP);
+        assert!(!uhd60_nv12_timing(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
+        config.gop_frames = Some(AIRPLAY_DISPLAY_AVC_GOP);
+        assert!(!uhd60_nv12_timing(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
+        config.gop_frames = Some(60);
+        config.fps = 30;
+        assert!(!uhd60_nv12_timing(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
+
+        let mut timing = StageTiming::default();
+        assert_eq!(timing.summary(), [0; 3]);
+        timing.note(Duration::from_micros(500));
+        timing.note(Duration::from_micros(1500));
+        assert_eq!(timing.summary(), [2, 1000, 1500]);
+    }
+
     use super::*;
 
     #[test]

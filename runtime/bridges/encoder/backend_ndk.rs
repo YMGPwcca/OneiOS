@@ -26,7 +26,7 @@
 //!
 //! The session's logic ([`CodecSession`], [`Layout`]) is over a [`Codec`]: MediaCodec on Android (`ffi`), a fake in the
 //! host tests.
-use crate::backend::{BitrateMode, Coding, EncoderConfig, Polled, Session};
+use crate::backend::{BitrateMode, Coding, EncoderConfig, InputStageTiming, Polled, Session};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// MediaCodecInfo.EncoderCapabilities bitrate modes (`KEY_BITRATE_MODE`).
@@ -536,6 +536,7 @@ pub struct CodecSession<C: Codec> {
     eos_queued: bool,
     /// the codec was given an end of stream: it takes no frame until it is flushed
     ended: bool,
+    input_timing: Option<InputStageTiming>,
 }
 
 /// The encoders flushed after a drain to code again, this process (the helper's 60 s line).
@@ -543,7 +544,15 @@ pub static RESTARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 impl<C: Codec> CodecSession<C> {
     pub fn new(codec: C, layout: Layout, coding: Coding) -> CodecSession<C> {
-        CodecSession { codec, layout, coding, pending_headers: None, eos_queued: false, ended: false }
+        CodecSession {
+            codec,
+            layout,
+            coding,
+            pending_headers: None,
+            eos_queued: false,
+            ended: false,
+            input_timing: None,
+        }
     }
 
     /// A codec past its end of stream flushed before its next frame or drain (2026-12-11, zm110). CMCapture keeps one
@@ -574,14 +583,23 @@ impl<C: Codec> Session for CodecSession<C> {
         // the first frame after a drain is a key frame: the movie that starts there opens with one
         let force_key = force_key || self.ended;
         self.restart()?;
+        let start = self.input_timing.as_ref().map(|_| std::time::Instant::now());
         let ix = self.codec.dequeue_input(10_000);
+        if let Some((timing, start)) = self.input_timing.as_mut().zip(start) {
+            timing.dequeue.note(start.elapsed());
+            timing.dequeue_busy = timing.dequeue_busy.saturating_add(u64::from(ix < 0));
+        }
         if ix < 0 {
             return Err(libc::EAGAIN);
         }
         let ix = ix as usize;
         let size = self.layout.buffer_bytes();
         let layout = self.layout;
+        let start = self.input_timing.as_ref().map(|_| std::time::Instant::now());
         let placed = self.codec.input_buffer(ix).is_some_and(|input| layout.place(frame, input));
+        if let Some((timing, start)) = self.input_timing.as_mut().zip(start) {
+            timing.copy.note(start.elapsed());
+        }
         if !placed {
             self.codec.queue_input(ix, 0, 0, 0);
             return Err(libc::EINVAL);
@@ -589,11 +607,24 @@ impl<C: Codec> Session for CodecSession<C> {
         if force_key {
             let _ = self.codec.request_sync();
         }
-        if self.codec.queue_input(ix, size, pts_us as u64, 0) {
+        let start = self.input_timing.as_ref().map(|_| std::time::Instant::now());
+        let queued = self.codec.queue_input(ix, size, pts_us as u64, 0);
+        if let Some((timing, start)) = self.input_timing.as_mut().zip(start) {
+            timing.queue.note(start.elapsed());
+        }
+        if queued {
             Ok(())
         } else {
             Err(libc::EIO)
         }
+    }
+
+    fn enable_input_timing(&mut self) {
+        self.input_timing = Some(InputStageTiming::default());
+    }
+
+    fn input_timing(&self) -> Option<InputStageTiming> {
+        self.input_timing
     }
 
     fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), i32> {
@@ -1499,6 +1530,25 @@ mod tests {
         assert!(info.contains("stride=4096 slice_height=2176"));
         let ordinary = CodecSession::new(Fake::default(), layout, Coding::Eight);
         assert_eq!(ordinary.open_info(), None);
+    }
+
+    #[test]
+    fn input_timing_observes_only_enabled_attempts_and_keeps_busy_distinct() {
+        let mut s =
+            CodecSession::new(Fake { cap: 16, ..Default::default() }, Layout::new(1, 1, 2, 2, 2, 2), Coding::Eight);
+        assert_eq!(s.feed(&NV12_2X2, 1, false), Ok(()));
+        assert!(s.input_timing().is_none());
+        s.enable_input_timing();
+        s.codec.busy = true;
+        assert_eq!(s.feed(&NV12_2X2, 2, false), Err(libc::EAGAIN));
+        s.codec.busy = false;
+        assert_eq!(s.feed(&NV12_2X2, 2, false), Ok(()));
+        let t = s.input_timing().unwrap();
+        assert_eq!(t.dequeue_busy, 1);
+        assert_eq!(t.dequeue.summary()[0], 2);
+        assert_eq!(t.copy.summary()[0], 1);
+        assert_eq!(t.queue.summary()[0], 1);
+        assert_eq!(s.codec.queued.len(), 2);
     }
 
     #[test]

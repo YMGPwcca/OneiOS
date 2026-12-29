@@ -162,6 +162,9 @@ pub struct RingWriter {
     map: Mapping,
     /// the place to fill next
     next: u32,
+    /// A failed direct write partially overwrote this slot. Leave its seqlock odd until
+    /// the same physical slot is successfully replaced (no sequence/slot gap).
+    aborted_preview: Option<u32>,
     /// the still lane's place to fill next (0..still_slots)
     next_still: u32,
 }
@@ -209,7 +212,7 @@ impl RingWriter {
         map.u32_at(OFF_SLOT_BYTES).store(slot_bytes, Ordering::Relaxed);
         map.u32_at(OFF_STILL_SLOTS).store(still_slots, Ordering::Relaxed);
         map.u32_at(OFF_STILL_SLOT_BYTES).store(still_slot_bytes, Ordering::Relaxed);
-        Ok(RingWriter { map, next: 0, next_still: 0 })
+        Ok(RingWriter { map, next: 0, aborted_preview: None, next_still: 0 })
     }
 
     /// The ring's descriptor (passed to xnuhost, or duplicated for a reader of one's own).
@@ -237,9 +240,32 @@ impl RingWriter {
     pub fn begin(&mut self) -> u32 {
         let at = self.next;
         self.next = (at + 1) % self.map.slots;
-        self.map.lock(at).fetch_add(1, Ordering::Acquire); // odd: being written
+        if self.aborted_preview.take() == Some(at) {
+            // An aborted write already holds this slot odd. The partially overwritten
+            // previous pixels must remain invisible until commit supplies a fresh header.
+            debug_assert_eq!(self.map.lock(at).load(Ordering::Relaxed) & 1, 1);
+        } else {
+            self.map.lock(at).fetch_add(1, Ordering::Acquire); // odd: being written
+        }
         fence(Ordering::Release); // the lock before any byte of the picture
         at
+    }
+
+    /// Reserve the next preview for a fallible producer (e.g. synchronous GL readback).
+    /// The guard never publishes or advances the logical sequence on failure/panic.
+    pub(crate) fn reserve_preview(&mut self) -> PreviewReservation<'_> {
+        let slot = self.begin();
+        PreviewReservation { ring: self, slot, committed: false }
+    }
+
+    fn abort_preview(&mut self, slot: u32) {
+        debug_assert_eq!(self.next, (slot + 1) % self.map.slots);
+        debug_assert_eq!(self.map.lock(slot).load(Ordering::Relaxed) & 1, 1);
+        // Keep the old/partial picture inaccessible even to an ordered reader of
+        // the previous sequence. Next time overwrite this same slot, preserving
+        // the mapping of sequential frame numbers to physical ring slots.
+        self.next = slot;
+        self.aborted_preview = Some(slot);
     }
 
     /// Starts writing the next place in the still lane (`None` when `still_slots == 0`).
@@ -278,6 +304,30 @@ impl RingWriter {
         unsafe { std::ptr::write_volatile(self.map.frame_ptr(slot), *frame) };
         self.map.lock(slot).fetch_add(1, Ordering::Release); // even: whole
         self.map.still_latest().store(frame.sequence << 8 | u64::from(slot), Ordering::SeqCst);
+    }
+}
+
+/// Holds the sole writer borrow until successful commit or abort. No reference to
+/// the writable pixels can survive the end of the reservation.
+pub(crate) struct PreviewReservation<'a> {
+    ring: &'a mut RingWriter,
+    slot: u32,
+    committed: bool,
+}
+impl PreviewReservation<'_> {
+    pub(crate) fn pixels(&mut self) -> &mut [u8] {
+        self.ring.picture(self.slot)
+    }
+    pub(crate) fn commit(mut self, frame: &OcFrame) {
+        self.ring.commit(self.slot, frame);
+        self.committed = true;
+    }
+}
+impl Drop for PreviewReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.ring.abort_preview(self.slot);
+        }
     }
 }
 
@@ -685,6 +735,56 @@ mod tests {
             assert_eq!((last, f.sequence, buf[0]), (seq, seq, seq as u8));
         }
         assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut buf), Err(ReadError::Again));
+    }
+
+    #[test]
+    fn aborted_direct_preview_preserves_sequence_mapping_and_hides_partial_pixels() {
+        let mut w = RingWriter::create(4, 4096).unwrap();
+        let r = reader_of(&w);
+        for seq in 1..=4 {
+            put_frame(&mut w, seq, 128);
+        }
+        {
+            let mut reservation = w.reserve_preview();
+            reservation.pixels()[..17].fill(0xee);
+            // A concurrent reader cannot return the old header with newly written bytes.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let (mut last, mut f, mut buf) = (0, OcFrame::default(), [0; 128]);
+                        assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut buf), Err(ReadError::Again));
+                        assert_eq!(last, 0);
+                        assert_eq!(r.read(&mut last, &mut f, &mut buf), Ok(()));
+                        assert_eq!((last, buf[0], buf[127]), (4, 4, 4));
+                    })
+                    .join()
+                    .unwrap();
+            });
+            // Drop the partially written slot without commit.
+        }
+        assert_eq!(r.newest(), 4);
+        let (mut last, mut f, mut buf) = (0, OcFrame::default(), [0; 128]);
+        assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut buf), Err(ReadError::Again));
+        assert_eq!(last, 0);
+        // A subsequent ordinary preview (e.g. after stop/restart) repairs exactly
+        // the aborted slot, then the fixed recording reader sees retained order.
+        put_frame(&mut w, 5, 128);
+        for seq in 2..=5 {
+            assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut buf), Ok(()));
+            assert_eq!((last, f.sequence, buf[0], buf[127]), (seq, seq, seq as u8, seq as u8));
+        }
+        // Repeated aborted direct writes and wrap don't consume slots or sequences.
+        for seq in 6..=10 {
+            for _ in 0..2 {
+                let mut reservation = w.reserve_preview();
+                reservation.pixels()[..5].fill(0xfe);
+            }
+            let mut reservation = w.reserve_preview();
+            reservation.pixels()[..128].fill(seq as u8);
+            reservation.commit(&header(seq, 128));
+            assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut buf), Ok(()));
+            assert_eq!((last, f.sequence, buf[0], buf[127]), (seq, seq, seq as u8, seq as u8));
+        }
     }
 
     #[test]

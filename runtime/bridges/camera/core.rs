@@ -21,12 +21,34 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
+/// Optional direct packed producer path. Unsupported sinks must not invoke the producer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackedWrite {
+    Unsupported,
+    Committed,
+}
+
+/// The producer synchronously fills the exact packed NV12 slice and returns this
+/// frame's correlated control/member feedback. Failure must never publish pixels.
+pub type PackedProducer<'a> = dyn FnMut(&mut [u8]) -> Result<u32, i32> + 'a;
+
 /// Where a back end's pictures go: the core's stream.
 pub trait FrameSink: Send + Sync {
     /// One picture of the stream and the sensor's time for it (a back end's thread).
     fn frame(&self, picture: &Yuv<'_>, timestamp_ns: u64);
     fn frame_with_feedback(&self, picture: &Yuv<'_>, timestamp_ns: u64, _feedback: u32) {
         self.frame(picture, timestamp_ns);
+    }
+    /// Allow a backend which already produces packed NV12 to write the next ring
+    /// slot directly. Only the normal fixed-video Core sink implements this; test/diagnostic
+    /// sinks keep their staging-buffer path.
+    fn write_packed_nv12(
+        &self,
+        _size: (usize, usize),
+        _timestamp_ns: u64,
+        _produce: &mut PackedProducer<'_>,
+    ) -> Result<PackedWrite, i32> {
+        Ok(PackedWrite::Unsupported)
     }
     /// One full-resolution still capture picture from the dedicated still output stream, tagged with `tag`.
     fn still(&self, _picture: &Yuv<'_>, _timestamp_ns: u64, _bias_milli: i32, _tag: u32) {}
@@ -634,6 +656,67 @@ impl FrameSink for Stream {
         if let Some(note) = &self.on_frame {
             note(sequence);
         }
+    }
+
+    fn write_packed_nv12(
+        &self,
+        (w, h): (usize, usize),
+        timestamp_ns: u64,
+        produce: &mut PackedProducer<'_>,
+    ) -> Result<PackedWrite, i32> {
+        let (sequence, first) = {
+            let mut s = self.lock();
+            if !s.running {
+                return Err(libc::ECANCELED);
+            }
+            if s.fixed_geometry != Some((w, h)) || timestamp_ns == 0 || timestamp_ns <= s.last_ns {
+                s.video_rejected += 1;
+                return Err(libc::EPROTO);
+            }
+            if w == 0 || h == 0 || w & 1 != 0 || h & 1 != 0 {
+                return Err(libc::EINVAL);
+            }
+            let bytes = w.checked_mul(h).and_then(|n| n.checked_mul(3)).map(|n| n / 2).ok_or(libc::EOVERFLOW)?;
+            if bytes > s.ring.slot_bytes() as usize {
+                return Err(libc::EMSGSIZE);
+            }
+            let sequence = s.sequence.checked_add(1).ok_or(libc::EOVERFLOW)?;
+            let mut frame = OcFrame {
+                magic: OC_FRAME_MAGIC,
+                sequence,
+                timestamp_ns,
+                width: w as u32,
+                height: h as u32,
+                stride: w as u32,
+                format: OC_FMT_NV12,
+                bytes: bytes as u32,
+                role: s.role as u32,
+                orientation: s.orientation,
+                fps: s.fps,
+                ..Default::default()
+            };
+            // Hold the Core stream mutex through the synchronous producer, so neither
+            // stop/restart nor another writer can publish into this reservation.
+            let mut reservation = s.ring.reserve_preview();
+            frame.reserved[1] = produce(&mut reservation.pixels()[..bytes])?;
+            reservation.commit(&frame);
+            s.sequence = sequence;
+            s.frames += 1;
+            let first = s.frames == 1;
+            if first {
+                s.first_ns = timestamp_ns;
+            }
+            s.last_ns = timestamp_ns;
+            (sequence, first)
+        };
+        if first && self.backend != "test" {
+            cam_log!("{}: first frame {w}x{h} (seq {sequence}, ts={timestamp_ns})", self.backend);
+            let _ = io::Write::flush(&mut io::stderr());
+        }
+        if let Some(note) = &self.on_frame {
+            note(sequence);
+        }
+        Ok(PackedWrite::Committed)
     }
 
     fn still(&self, picture: &Yuv<'_>, timestamp_ns: u64, bias_milli: i32, tag: u32) {
@@ -1701,6 +1784,63 @@ mod tests {
         core.stream.frame(&picture, 300);
         let s = core.stream.lock();
         assert_eq!((s.frames, s.video_rejected, s.first_ns, s.last_ns), (2, 3, 100, 300));
+    }
+
+    #[test]
+    fn packed_producer_commits_only_successful_current_fixed_frames() {
+        let notes = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&notes);
+        let core =
+            Core::new(Some("test"), Some(Box::new(move |seq| observed.store(seq, Ordering::Release))), None).unwrap();
+        let reader = RingReader::attach(core.ring_fd().unwrap()).unwrap();
+        let sink = &core.stream;
+        {
+            let mut s = sink.lock();
+            s.running = true;
+            s.fixed_geometry = Some((4, 2));
+        }
+        let mut calls = 0;
+        assert_eq!(
+            sink.write_packed_nv12((4, 2), 0, &mut |_| {
+                calls += 1;
+                Ok(0)
+            }),
+            Err(libc::EPROTO)
+        );
+        assert_eq!(
+            sink.write_packed_nv12((2, 2), 10, &mut |_| {
+                calls += 1;
+                Ok(0)
+            }),
+            Err(libc::EPROTO)
+        );
+        assert_eq!(calls, 0);
+        assert_eq!(
+            sink.write_packed_nv12((4, 2), 11, &mut |dst| {
+                assert_eq!(dst.len(), 12);
+                dst[..3].fill(99);
+                Err(libc::EIO)
+            }),
+            Err(libc::EIO)
+        );
+        assert_eq!((reader.newest(), notes.load(Ordering::Acquire)), (0, 0));
+        // No sequence was consumed by the partial write.
+        let expected = [0, 1, 2, 3, 4, 5, 6, 7, 17, 235, 18, 234];
+        assert_eq!(
+            sink.write_packed_nv12((4, 2), 12, &mut |dst| {
+                dst.copy_from_slice(&expected);
+                Ok(0xc000)
+            }),
+            Ok(PackedWrite::Committed)
+        );
+        assert_eq!((reader.newest(), notes.load(Ordering::Acquire)), (1, 1));
+        let (mut last, mut frame, mut out) = (0, OcFrame::default(), [0; 12]);
+        reader.read_next_for_role(&mut last, None, &mut frame, &mut out).unwrap();
+        assert_eq!((last, frame.timestamp_ns, frame.reserved[1], out), (1, 12, 0xc000, expected));
+        assert_eq!(sink.write_packed_nv12((4, 2), 12, &mut |_| panic!("duplicate PTS read")), Err(libc::EPROTO));
+        sink.lock().running = false;
+        assert_eq!(sink.write_packed_nv12((4, 2), 13, &mut |_| panic!("stopped read")), Err(libc::ECANCELED));
+        assert_eq!((reader.newest(), notes.load(Ordering::Acquire)), (1, 1));
     }
 
     #[test]

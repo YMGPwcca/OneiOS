@@ -304,6 +304,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             include_str!("../../../../../userland/ikernel-camera/movie_rates.inc"),
             "\n",
             include_str!("../../../../../userland/ikernel-camera/recording_pool_startup.inc"),
+            include_str!("../../../../../userland/ikernel-camera/private_primary_pool.inc"),
             include_str!("../../../../../userland/ikernel-camera/recording_state.inc"),
             include_str!("../../../../../userland/ikernel-camera/shared_transport.inc"),
             "#define ONEIOS_GUEST_DELIVERY_COREVIDEO 1\n",
@@ -476,6 +477,38 @@ static size_t oneios_record_pool_sample_bytes(CVPixelBufferRef pixel) {
   size_t bytes = IOSurfaceGetAllocSize(surface);
   if (!bytes || bytes > OneIOSPoolSampleBytes) return 0;
   return bytes;
+}
+// A negotiated logical PRIVATE group is owned by the physical wide master;
+// active optical member may change without changing that graph's primary pool.
+static bool oneios_private_primary_recording_locked(const struct StreamState *state,
+    uint64_t session,uint64_t revision,uint64_t sequence) {
+  return state->session==session && state->outputRevision==revision &&
+      state->control && state->pumping && !state->opening && !state->standbyPort &&
+      !state->formatRestartPending && !state->front && state->physicalRole==ONEIOS_ROLE_WIDE &&
+      state->privateLogicalRequested && state->privateArenaReady &&
+      state->logicalRoles==OneIOSLogicalRearRoles && state->wireWidth==3840 &&
+      state->wireHeight==2160 && state->wireFPS==60 &&
+      oneios_recording_current(&state->recordingObserved,true,session,revision)==OneIOSRecordingActive &&
+      state->recordingObserved.sequence==sequence;
+}
+static unsigned oneios_private_primary_minimum(CVPixelBufferPoolRef pool) {
+  if (!pool) return 0;
+  CFDictionaryRef attrs=CVPixelBufferPoolGetAttributes(pool);
+  if (!attrs || CFGetTypeID(attrs)!=CFDictionaryGetTypeID()) return 0;
+  CFTypeRef value=CFDictionaryGetValue(attrs,kCVPixelBufferPoolMinimumBufferCountKey);
+  int64_t minimum=0;
+  if (!value || CFGetTypeID(value)!=CFNumberGetTypeID() ||
+      CFNumberIsFloatType((CFNumberRef)value) ||
+      !CFNumberGetValue((CFNumberRef)value,kCFNumberSInt64Type,&minimum) ||
+      minimum<=0 || minimum>UINT_MAX) return 0;
+  return (unsigned)minimum;
+}
+static size_t oneios_private_primary_sample_bytes(CVPixelBufferRef pixel) {
+  if (!oneios_processed_nv12_output(pixel) ||
+      CVPixelBufferGetWidthOfPlane(pixel,0)!=3840 ||
+      CVPixelBufferGetHeightOfPlane(pixel,0)!=2160) return 0;
+  IOSurfaceRef surface=CVPixelBufferGetIOSurface(pixel);
+  return surface ? IOSurfaceGetAllocSize(surface) : 0;
 }
 "#,
             "static int stop_stream(CFTypeRef stream);\n",
@@ -1748,6 +1781,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    size_t measuredBacking = 0;\n",
             "    NSUInteger realtimeBound = 0;\n",
             "    uint64_t startupRetries = 0, startupRecovered = 0, startupRejectedBacking = 0, startupRejectedEpoch = 0;\n",
+            "    struct OneIOSPrivatePrimaryPool privatePrimaryPool = {0};\n",
+            "    uint64_t privatePrimaryAttempts=0, privatePrimaryRecovered=0, privatePrimaryDenied=0, privatePrimaryStale=0;\n",
             "    uint64_t pumpStarted = torch_now_ns();\n",
             "    uint64_t received[2] = {0}, unbound[2] = {0};\n",
             "    struct { uint64_t attempted, admitted, pool, threshold, conversion, stale, firstPressureMs; } frameStats[3] = {0};\n",
@@ -1891,6 +1926,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "                                  session, frameOutputRevision, oneios_record_pool_now());\n",
             "      const bool timePrivateUHD60 = privateRequested && shared && !tag &&\n",
             "          frameWidth==3840 && frameHeight==2160 && state->zoomVideoMode==oneios_video_tuple(3840,2160,60);\n",
+            "      const uint64_t privateRecordingSequence = state->recordingObserved.sequence;\n",
+            "      const bool privateRecording = timePrivateUHD60 && privateAck && oneios_private_primary_recording_locked(state,session,frameOutputRevision,privateRecordingSequence);\n",
             "      uint32_t feedback = state->previewFeedback;\n",
             "      int frameFocusPosition = (feedback & 0x100) ? (int)(feedback & 255) :\n",
             "          (state->hasFocusPosition ? (int)lroundf(state->focusPosition * 255.0f) : -1);\n",
@@ -1913,7 +1950,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
       // A configured StillImage may coexist with the two realtime outputs.
       // The tag filter below excludes it before allocating or deferring a callback.
       bool splitLease = timePrivateUHD60 && realtimeBound == OneIOSGuestPrivatePairMax;
-      struct { CVPixelBufferRef pixel; FrameHandler emit; unsigned stats; bool first; } pending[OneIOSGuestPrivatePairMax] = {0};
+      struct { CVPixelBufferRef pixel; FrameHandler emit; unsigned stats; bool first;
+               uint64_t privateRetrySequence; } pending[OneIOSGuestPrivatePairMax] = {0};
       unsigned pendingCount = 0;
       CMTime pendingPTS = kCMTimeInvalid;
 "#,
@@ -1958,7 +1996,54 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "          CVReturn allocation = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(\n",
             "                  NULL, pool, still ? NULL : (CFDictionaryRef)captureLimits, &pixel);\n",
             "          if (timePrivateUHD60) oneios_guest_timing_note(&perfAlloc[stats], allocationStart, torch_now_ns());\n",
-            r#"          // Observe the actual allocated surface, including its aligned stride and plane size.
+            r#"          bool privatePrimary = timePrivateUHD60 && stats==0 && [output[@"OneIOSOutputName"] isEqualToString:@"PrimaryScaler"];
+          unsigned privateDeclared=privatePrimary ? oneios_private_primary_minimum(pool) : 0;
+          uint64_t privateRetrySequence=0;
+          if (privatePrimary && !allocation && pixel)
+            oneios_private_primary_observe(&privatePrimaryPool,(uintptr_t)pool,frameOutputRevision,
+                privateDeclared,oneios_private_primary_sample_bytes(pixel));
+          // A typed live Record edge and the actual native minimum authorize a
+          // single retry, never a global/auxiliary pool bump.
+          if (privatePrimary && privateRecording && allocation==kCVReturnWouldExceedAllocationThreshold && !pixel) {
+            pthread_mutex_lock(&state->lock);
+            bool recording=oneios_private_primary_recording_locked(state,session,frameOutputRevision,privateRecordingSequence);
+            unsigned limit=oneios_private_primary_retry(&privatePrimaryPool,recording,true,
+                (uintptr_t)pool,frameOutputRevision,privateDeclared);
+            pthread_mutex_unlock(&state->lock);
+            if (!limit) {
+              if (++privatePrimaryDenied==1)
+                os_log(OS_LOG_DEFAULT,"oneios-private-primary-pool: denied declared=%{public}u measured_bytes=%{public}zu valid=%{public}d",
+                    privateDeclared,privatePrimaryPool.bytes,privatePrimaryPool.valid);
+            } else {
+              ++privatePrimaryAttempts;
+              if (privatePrimaryAttempts==1)
+                os_log(OS_LOG_DEFAULT,"oneios-private-primary-pool: retry declared=%{public}u measured_bytes=%{public}zu limit=%{public}u extra_budget=%{public}u",
+                    privateDeclared,privatePrimaryPool.bytes,limit,OneIOSPrivatePrimaryBudget);
+              NSDictionary *retryAttributes=@{(id)kCVPixelBufferPoolAllocationThresholdKey:@(limit)};
+              uint64_t retryStarted=torch_now_ns();
+              allocation=CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL,pool,(CFDictionaryRef)retryAttributes,&pixel);
+              if (timePrivateUHD60) oneios_guest_timing_note(&perfAlloc[stats],retryStarted,torch_now_ns());
+              if (!allocation && pixel) {
+                size_t bytes=oneios_private_primary_sample_bytes(pixel);
+                unsigned declared=oneios_private_primary_minimum(pool);
+                pthread_mutex_lock(&state->lock);
+                bool recording=oneios_private_primary_recording_locked(state,session,frameOutputRevision,privateRecordingSequence);
+                bool accepted=oneios_private_primary_accept(&privatePrimaryPool,recording,(uintptr_t)pool,
+                    frameOutputRevision,declared,bytes);
+                pthread_mutex_unlock(&state->lock);
+                if (!accepted) {
+                  oneios_private_primary_observe(&privatePrimaryPool,(uintptr_t)pool,frameOutputRevision,declared,bytes);
+                  CVPixelBufferRelease(pixel);pixel=NULL;
+                  allocation=kCVReturnWouldExceedAllocationThreshold;
+                  ++privatePrimaryStale;
+                } else {
+                  privateRetrySequence=privateRecordingSequence;
+                  ++privatePrimaryRecovered;
+                }
+              }
+            }
+          }
+          // Observe the actual allocated surface, including its aligned stride and plane size.
           // A revision change discards this pool observation. No extension for auxiliary or still outputs.
           bool pressureCandidate = startupPoolCandidate && tag == 0 && stats == 0 && realtimeBound == 1 &&
                                    frameWidth == 1920 && frameHeight == 1080;
@@ -2117,8 +2202,10 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "          if (current && retryEpoch) current = oneios_pool_startup_accept(&state->recordPoolStartup, retryEpoch,\n",
             "              oneios_record_pool_eligible_locked(state), session, frameOutputRevision,\n",
             "              oneios_record_pool_now(), (uintptr_t)pool, measuredBacking);\n",
+            "          bool privateRetryCurrent = !privateRetrySequence || (current && oneios_private_primary_recording_locked(state,session,frameOutputRevision,privateRetrySequence));\n",
             "          pthread_mutex_unlock(&state->lock);\n",
-            "          if (!current) { if (retryEpoch) ++startupRejectedEpoch; ++frameStats[stats].stale; CVPixelBufferRelease(pixel); break; }\n",
+            "          if (!current) { if (retryEpoch) ++startupRejectedEpoch; if (privateRetrySequence) ++privatePrimaryStale; ++frameStats[stats].stale; CVPixelBufferRelease(pixel); break; }\n",
+            "          if (!privateRetryCurrent) { ++privatePrimaryStale; ++frameStats[stats].stale; CVPixelBufferRelease(pixel); continue; }\n",
             r#"          if (splitLease) {
             // Capacity is fixed by the two realtime entries in the retained snapshot.
             // The tag filter excluded StillImage before allocation.
@@ -2132,6 +2219,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             pending[pendingCount].emit = emit;
             pending[pendingCount].stats = stats;
             pending[pendingCount].first = output == outputs.firstObject;
+            pending[pendingCount].privateRetrySequence = privateRetrySequence;
             ++pendingCount;
             continue;
           }
@@ -2197,6 +2285,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
           pthread_mutex_lock(&state->lock);
           bool current = released && oneios_can_emit_revision(state->session, session, state->control,
                                                                state->outputRevision, frameOutputRevision);
+          if (current && pending[i].privateRetrySequence)
+            current=oneios_private_primary_recording_locked(state,session,frameOutputRevision,pending[i].privateRetrySequence);
           pthread_mutex_unlock(&state->lock);
           CVPixelBufferRef pixel = pending[i].pixel;
           unsigned stats = pending[i].stats;
@@ -2206,7 +2296,10 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             pending[i].emit(pixel, pendingPTS);
             oneios_guest_timing_note(&perfEmit[stats], emitStarted, torch_now_ns());
             if (pending[i].first) ++count;
-          } else ++frameStats[stats].stale;
+          } else {
+            if (pending[i].privateRetrySequence) ++privatePrimaryStale;
+            ++frameStats[stats].stale;
+          }
           CVPixelBufferRelease(pixel);
         } }
         pthread_mutex_lock(&state->lock);
@@ -2254,6 +2347,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    }\n",
             "    os_log(OS_LOG_DEFAULT, \"oneios-frame: final received_video=%{public}llu received_still=%{public}llu unbound_video=%{public}llu unbound_still=%{public}llu\", (unsigned long long)received[0], (unsigned long long)received[1], (unsigned long long)unbound[0], (unsigned long long)unbound[1]);\n",
             "    if (startupRetries) os_log(OS_LOG_DEFAULT, \"oneios-record-pool: final retries=%{public}llu recovered_allocations=%{public}llu rejected_backing=%{public}llu rejected_epoch=%{public}llu\", (unsigned long long)startupRetries, (unsigned long long)startupRecovered, (unsigned long long)startupRejectedBacking, (unsigned long long)startupRejectedEpoch);\n",
+            "    if (privatePrimaryAttempts || privatePrimaryDenied) os_log(OS_LOG_DEFAULT, \"oneios-private-primary-pool: final retries=%{public}llu recovered_allocations=%{public}llu denied=%{public}llu rejected_stale=%{public}llu\", (unsigned long long)privatePrimaryAttempts, (unsigned long long)privatePrimaryRecovered, (unsigned long long)privatePrimaryDenied, (unsigned long long)privatePrimaryStale);\n",
             "    if (sharedRequested) os_log(OS_LOG_DEFAULT, \"oneios-camera-shared: final start_role=%{public}u wire=%{public}ux%{public}u v1_preview=%{public}llu v2_preview=%{public}llu released=%{public}llu\", startRole, (unsigned)sizes[0].width, (unsigned)sizes[0].height, (unsigned long long)legacyPreviewReceived, (unsigned long long)sharedReceived, (unsigned long long)sharedReleased);\n",
             "    if (arena.epoch) shutdown(fd, SHUT_RDWR); // revoke unreleased leases on every exit\n",
             "    oneios_shared_unmap(&arena);\n",
@@ -6622,7 +6716,14 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         let callback = patched_provider.find("pending[i].emit(pixel, pendingPTS);").unwrap();
         let cleanup = patched_provider[callback..].find("CVPixelBufferRelease(pixel);").unwrap() + callback;
         assert!(prepare < release && release < deferred && deferred < callback && callback < cleanup);
-        assert!(patched_provider.contains("else ++frameStats[stats].stale;"));
+        assert!(patched_provider.contains("if (pending[i].privateRetrySequence) ++privatePrimaryStale;"));
+        assert!(patched_provider.contains("kCVPixelBufferPoolMinimumBufferCountKey"));
+        assert!(patched_provider.contains("CFNumberIsFloatType((CFNumberRef)value)"));
+        assert!(patched_provider.contains("IOSurfaceGetAllocSize(surface)"));
+        assert!(patched_provider.contains(
+            "privatePrimary && privateRecording && allocation==kCVReturnWouldExceedAllocationThreshold && !pixel"
+        ));
+        assert!(patched_provider.contains("oneios_private_primary_recording_locked(state,session,frameOutputRevision,pending[i].privateRetrySequence)"));
         assert!(patched_provider.contains("oneios-camera-delivery: final"));
 
         assert!(patched_provider.contains("state->outputRevision == frameOutputRevision"));

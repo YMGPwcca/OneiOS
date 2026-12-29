@@ -1,8 +1,74 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <assert.h>
 #include "recording_pool_startup.inc"
+#include "private_primary_pool.inc"
+
+static void test_private_primary(void) {
+  const uintptr_t pool=123;
+  const uint64_t revision=24;
+  const size_t uhd=3840u*2160u*3u/2u;
+  struct OneIOSPrivatePrimaryPool p={0};
+  assert(!oneios_private_primary_retry(&p,true,true,pool,revision,11)); // no measured backing
+  oneios_private_primary_observe(&p,pool,revision,11,uhd);
+  assert(!oneios_private_primary_retry(&p,false,true,pool,revision,11)); // only typed current Record
+  assert(!oneios_private_primary_retry(&p,true,false,pool,revision,11)); // no non-threshold retry
+  assert(!oneios_private_primary_retry(&p,true,true,pool+1,revision,11));
+  assert(!oneios_private_primary_retry(&p,true,true,pool,revision+1,11));
+  assert(!oneios_private_primary_retry(&p,true,true,pool,revision,12));
+  unsigned limit=oneios_private_primary_retry(&p,true,true,pool,revision,11);
+  assert(limit==11);
+  assert(p.bytes>=uhd && p.bytes%OneIOSPoolAlignment==0);
+  assert((limit-OneIOSPoolBase)*p.bytes<=OneIOSPrivatePrimaryBudget);
+  assert(p.grantedPool==pool && p.grantedRevision==revision);
+  assert(oneios_private_primary_accept(&p,true,pool,revision,11,uhd));
+  assert(!oneios_private_primary_accept(&p,false,pool,revision,11,uhd)); // Stop raced allocation
+  assert(!oneios_private_primary_accept(&p,true,pool,revision+1,11,uhd));
+  assert(!oneios_private_primary_accept(&p,true,pool,revision,12,uhd));
+  assert(!oneios_private_primary_accept(&p,true,pool,revision,11,uhd+OneIOSPoolAlignment));
+  // New graph must not grow a second extra pool in the same pump.
+  oneios_private_primary_observe(&p,pool+1,revision+1,11,uhd);
+  assert(!oneios_private_primary_retry(&p,true,true,pool+1,revision+1,11));
+  assert(!oneios_private_primary_accept(&p,true,pool,revision,11,uhd));
+
+  // Unstable geometry/declared minimum invalidates this revision permanently.
+  p=(struct OneIOSPrivatePrimaryPool){0};
+  oneios_private_primary_observe(&p,pool,revision,11,uhd);
+  oneios_private_primary_observe(&p,pool,revision,11,uhd+OneIOSPoolAlignment);
+  assert(p.poisoned&&!p.valid);
+  oneios_private_primary_observe(&p,pool,revision,11,uhd);
+  assert(!oneios_private_primary_retry(&p,true,true,pool,revision,11));
+  oneios_private_primary_observe(&p,pool,revision+1,11,uhd);
+  assert(oneios_private_primary_retry(&p,true,true,pool,revision+1,11)==11);
+
+  p=(struct OneIOSPrivatePrimaryPool){0};
+  oneios_private_primary_observe(&p,pool,revision,11,0);
+  assert(!oneios_private_primary_retry(&p,true,true,pool,revision,11));
+  assert(!oneios_private_primary_backing(uhd-1));
+  assert(!oneios_private_primary_backing(OneIOSPrivatePrimaryMaxBacking+1));
+  assert(!oneios_private_primary_backing(SIZE_MAX));
+  p=(struct OneIOSPrivatePrimaryPool){0};
+  oneios_private_primary_observe(&p,pool,revision,11,OneIOSPrivatePrimaryMaxBacking);
+  assert(oneios_private_primary_retry(&p,true,true,pool,revision,11)==OneIOSPoolBase+4);
+
+  // Enumerate all reasonable declared minima/backings; maximum is always
+  // bounded by actual aligned-byte budget and native minimum.
+  for(unsigned declared=1;declared<=30;++declared) {
+    for(size_t bytes=uhd;bytes<=OneIOSPrivatePrimaryMaxBacking;bytes+=OneIOSPoolAlignment) {
+      p=(struct OneIOSPrivatePrimaryPool){0};
+      oneios_private_primary_observe(&p,pool,revision,declared,bytes);
+      limit=oneios_private_primary_retry(&p,true,true,pool,revision,declared);
+      if(declared<=OneIOSPoolBase) assert(!limit);
+      else {
+        assert(limit>OneIOSPoolBase && limit<=declared && limit<=OneIOSPrivatePrimaryCap);
+        assert((limit-OneIOSPoolBase)*p.bytes<=OneIOSPrivatePrimaryBudget);
+        assert(oneios_private_primary_accept(&p,true,pool,revision,declared,bytes));
+      }
+    }
+  }
+}
 
 int main(void) {
+  test_private_primary();
   assert(oneios_pool_startup_contract(true, true, true, false, true));
   assert(!oneios_pool_startup_contract(false, true, true, false, true)); // non-S26U
   assert(!oneios_pool_startup_contract(true, false, true, false, true));

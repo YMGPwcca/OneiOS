@@ -71,7 +71,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use oneencoder::backend::{Backend, BitrateMode, EncoderConfig, Refusal, Session};
+use oneencoder::backend::{uhd60_nv12_timing, Backend, BitrateMode, EncoderConfig, Refusal, Session, StageTiming};
 use oneencoder::backend_helper::HelperBackend;
 use oneencoder::backend_stub::StubBackend;
 use oneencoder::decoder::{CapLayout, DecEvent, DecodeBackend, DecodeSink, Decoder, PoolMem, StubDecodeBackend};
@@ -654,6 +654,13 @@ struct Sess {
     us_max: u32,
 }
 
+#[derive(Default)]
+struct Uhd60IngressTiming {
+    packet_receive: StageTiming,
+    backend_feed: StageTiming,
+    feed_failures: u64,
+}
+
 struct EncSess {
     conn: u64,
     encoder: Box<dyn Session>,
@@ -668,11 +675,16 @@ struct EncSess {
     sync_requests: u32,
     bitrate_changes: u32,
     draining: bool,
+    uhd60_timing: Option<Uhd60IngressTiming>,
 }
 
 struct Conn {
     fd: OwnedFd,
     rx: Vec<u8>,
+    /// First observed receive chunk of an incomplete wire packet. Only collected on a
+    /// connection with a negotiated native UHD60 session; no guest timestamps are inferred.
+    rx_started: Option<Instant>,
+    uhd60_sessions: u32,
     tx: VecDeque<u8>,
     hello: bool,
     /// Per-client isolated sparse memfd; guest receives only an `O_RDONLY` fd to this pool.
@@ -1123,6 +1135,8 @@ impl Loop {
                 Conn {
                     fd,
                     rx: Vec::new(),
+                    rx_started: None,
+                    uhd60_sessions: 0,
                     tx: VecDeque::new(),
                     hello: false,
                     pool: None,
@@ -1143,10 +1157,30 @@ impl Loop {
             // Move the Vec ownership, not its pixels, so message() may
             // mutate the connection/session tables or close this client.
             let mut rx = std::mem::take(&mut c.rx);
-            if !dispatch_rx(&mut rx, |h, payload| self.message(id, h, payload) && self.conns.contains_key(&id)) {
+            let received_at = (c.uhd60_sessions != 0).then(Instant::now);
+            let mut started = c.rx_started.take().or(received_at);
+            if !dispatch_rx(&mut rx, |h, payload| {
+                if h.kind == MSG_ENC_FEED {
+                    if let Some((timing, (start, end))) = self
+                        .enc_sessions
+                        .get_mut(&h.session)
+                        .filter(|s| s.conn == id)
+                        .and_then(|s| s.uhd60_timing.as_mut())
+                        .zip(started.zip(received_at))
+                    {
+                        timing.packet_receive.note(end.saturating_duration_since(start));
+                    }
+                }
+                // All complete messages in this received chunk (and any remaining
+                // suffix) were already available by its read completion time.
+                started = received_at;
+                self.message(id, h, payload) && self.conns.contains_key(&id)
+            }) {
                 return false;
             }
             let Some(c) = self.conns.get_mut(&id) else { return false };
+            c.rx_started =
+                if !rx.is_empty() && c.uhd60_sessions != 0 { started.or_else(|| Some(Instant::now())) } else { None };
             c.rx = rx;
         }
     }
@@ -1278,7 +1312,13 @@ impl Loop {
                     s.fed += 1;
                     s.sync_requests += u32::from(force_key);
                     self.counters.encode_fed.fetch_add(1, Ordering::Relaxed);
-                    if s.encoder.feed(&p[12..], pts_us, force_key).is_err() {
+                    let start = s.uhd60_timing.as_ref().map(|_| Instant::now());
+                    let fed = s.encoder.feed(&p[12..], pts_us, force_key);
+                    if let Some((timing, start)) = s.uhd60_timing.as_mut().zip(start) {
+                        timing.backend_feed.note(start.elapsed());
+                        timing.feed_failures = timing.feed_failures.saturating_add(u64::from(fed.is_err()));
+                    }
+                    if fed.is_err() {
                         self.send(id, &message(MSG_ENC_ERROR, h.session, &ERR_ENCODER_FAILED.to_le_bytes()));
                     } else {
                         self.poll_encoder(h.session);
@@ -1424,6 +1464,12 @@ impl Loop {
             cfg.fps,
             cfg.gop_frames
         );
+        let timed = uhd60_nv12_timing(req.input_fourcc, req.width, req.height, &cfg);
+        if timed {
+            if let Some(c) = self.conns.get_mut(&conn) {
+                c.uhd60_sessions += 1;
+            }
+        }
         self.enc_sessions.insert(
             session,
             EncSess {
@@ -1440,6 +1486,7 @@ impl Loop {
                 sync_requests: 0,
                 bitrate_changes: 0,
                 draining: false,
+                uhd60_timing: timed.then(Uhd60IngressTiming::default),
             },
         );
         (session, 0, coding)
@@ -1569,6 +1616,15 @@ impl Loop {
             return;
         }
         let Some(s) = self.enc_sessions.remove(&session) else { return };
+        if let Some(t) = &s.uhd60_timing {
+            if let Some(c) = self.conns.get_mut(&s.conn) {
+                c.uhd60_sessions = c.uhd60_sessions.saturating_sub(1);
+            }
+            logi!(
+                "codec: native UHD60 session {session} stages calls_avg_max_us packet_receive_observed={:?} backend_feed_send={:?} backend_feed_failures={}",
+                t.packet_receive.summary(), t.backend_feed.summary(), t.feed_failures
+            );
+        }
         drop(s.encoder);
         let elapsed_ms = s.started.elapsed().as_millis().max(1) as u64;
         let avg_fps_tenths = u64::from(s.coded).saturating_mul(10_000) / elapsed_ms;

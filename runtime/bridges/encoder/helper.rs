@@ -27,7 +27,7 @@
 //! (ENC_MSG_POOL: the RAM's memfd by SCM_RIGHTS), which the helper maps; a decoder session (DEC_MSG_OPEN) is MediaCodec
 //! in asynchronous mode on Android ([`crate::decode_ndk`]; the stand-in on a host), which writes each picture straight
 //! into a CAPTURE buffer the device gave it (DEC_MSG_CAPTURE) and says it (DEC_MSG_FRAME) from MediaCodec's own thread.
-use crate::backend::{Backend, Polled, Session};
+use crate::backend::{uhd60_nv12_timing, Backend, Polled, Session, StageTiming};
 use crate::backend_stub::StubBackend;
 use crate::decoder::{DecEvent, DecodeBackend, DecodeSink, Decoder, PoolMem, StubDecodeBackend};
 use crate::link::*;
@@ -570,6 +570,32 @@ fn media_services_text(present: u32, checked: u32) -> String {
     format!("media services: {}", parts.join(", "))
 }
 
+#[derive(Default)]
+struct Uhd60FeedTiming {
+    raw_payload_read: StageTiming,
+    feed_and_poll: StageTiming,
+    failed: u64,
+}
+
+struct EncoderSlot {
+    id: u32,
+    enc: Box<dyn Session>,
+    waiting: u64,
+    terminal_errors: bool,
+    timing: Option<Uhd60FeedTiming>,
+}
+
+fn report_uhd60_feed(link: &Link, id: u32, enc: &dyn Session, timing: Option<&Uhd60FeedTiming>) {
+    let Some(t) = timing else { return };
+    let (dequeue, copy, queue, busy) = enc.input_timing().map_or(([0; 3], [0; 3], [0; 3], 0), |n| {
+        (n.dequeue.summary(), n.copy.summary(), n.queue.summary(), n.dequeue_busy)
+    });
+    say(link, false, &format!(
+        "native UHD60 helper session {id} stages calls_avg_max_us payload_read={:?} feed_and_poll={:?} dequeue={:?} input_copy={:?} queue={:?} dequeue_busy={busy} feed_failures={}",
+        t.raw_payload_read.summary(), t.feed_and_poll.summary(), dequeue, copy, queue, t.failed
+    ));
+}
+
 /// The helper's main: its exit code.
 pub fn main() -> i32 {
     // SAFETY: plain prctl(2): this process gets SIGTERM when xnuhost ends.
@@ -585,8 +611,7 @@ pub fn main() -> i32 {
     #[cfg(target_os = "android")]
     let threads = (!stub_wanted()).then(binder_threads);
     let backend = backend();
-    // each session: its id, its codec, its frames fed and not yet coded
-    let mut sessions: Vec<(u32, Box<dyn Session>, u64, bool)> = Vec::with_capacity(HELPER_SESSIONS);
+    let mut sessions: Vec<EncoderSlot> = Vec::with_capacity(HELPER_SESSIONS);
     let mut coded = vec![0u8; CODED_CAP];
     let mut payload = Vec::new();
     // The media services MediaCodec's open may wait for (issue #551), asked once (never waits): in the HELLO for
@@ -619,13 +644,13 @@ pub fn main() -> i32 {
     }
     let mut wait_ms = OUT_WAIT_MS[0];
     loop {
-        if sessions.iter().any(|s| s.2 > 0) && !message_within(reader.as_raw_fd(), wait_ms) {
+        if sessions.iter().any(|s| s.waiting > 0) && !message_within(reader.as_raw_fd(), wait_ms) {
             let mut out = 0;
             // Failure retires only its own helper session. The driver's
             // outstanding input buffers get terminal errors via ENC_MSG_ERROR.
             let mut i = 0;
             while i < sessions.len() {
-                let (id, enc, waiting, terminal_errors) = &mut sessions[i];
+                let EncoderSlot { id, enc, waiting, terminal_errors, timing } = &mut sessions[i];
                 if *waiting > 0 {
                     match after_feed(&link, *id, enc.as_mut(), &mut coded, *terminal_errors) {
                         Ok(sent) => {
@@ -634,6 +659,7 @@ pub fn main() -> i32 {
                         }
                         Err(err) => {
                             encoder_failed(&link, *id, err);
+                            report_uhd60_feed(&link, *id, enc.as_ref(), timing.as_ref());
                             drop(sessions.swap_remove(i));
                             continue;
                         }
@@ -646,11 +672,17 @@ pub fn main() -> i32 {
         }
         wait_ms = OUT_WAIT_MS[0];
         let Ok(m) = EncMsg::receive(&mut reader) else { break };
+        let slot = sessions.iter().position(|s| s.id == m.session);
+        // Includes buffer preparation and the blocking second socket's raw payload read.
+        let payload_started =
+            slot.filter(|&i| m.type_ == ENC_MSG_FEED && sessions[i].timing.is_some()).map(|_| Instant::now());
         payload.resize(m.len as usize, 0);
         if reader.read_exact(&mut payload).is_err() {
             break;
         }
-        let slot = sessions.iter().position(|(id, _, _, _)| *id == m.session);
+        if let Some((timing, start)) = slot.and_then(|i| sessions[i].timing.as_mut()).zip(payload_started) {
+            timing.raw_payload_read.note(start.elapsed());
+        }
         let decoder = decoders.iter().position(|(id, _)| *id == m.session);
         match (m.type_, slot) {
             (ENC_MSG_OPEN, _) => {
@@ -669,8 +701,19 @@ pub fn main() -> i32 {
                 }
                 let (ok, coding) = enc.as_ref().map_or((false, 0), |e| (true, e.coding() as u32));
                 let info = enc.as_ref().and_then(|enc| enc.open_info());
-                if let Some(enc) = enc {
-                    sessions.push((m.session, enc, 0, m.pts == ENC_OPEN_TERMINAL_ERRORS));
+                if let Some(mut enc) = enc {
+                    let native = m.pts == ENC_OPEN_TERMINAL_ERRORS;
+                    let timed = native && uhd60_nv12_timing(input, m.b, m.c, &config);
+                    if timed {
+                        enc.enable_input_timing();
+                    }
+                    sessions.push(EncoderSlot {
+                        id: m.session,
+                        enc,
+                        waiting: 0,
+                        terminal_errors: native,
+                        timing: timed.then(Uhd60FeedTiming::default),
+                    });
                 }
                 send(&link, EncMsg { a: u32::from(ok), b: coding, ..EncMsg::new(ENC_MSG_OPEN_REPLY, m.session) }, &[]);
                 // The OPEN reply is not held behind the diagnostic write.
@@ -683,12 +726,17 @@ pub fn main() -> i32 {
                 }
             }
             (ENC_MSG_FEED, Some(i)) => {
-                let (_, enc, waiting, terminal_errors) = &mut sessions[i];
+                let EncoderSlot { enc, waiting, terminal_errors, timing, .. } = &mut sessions[i];
                 let restarts = crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
                 if *terminal_errors {
+                    let started = timing.as_ref().map(|_| Instant::now());
                     let fed = feed_and_poll(enc.as_mut(), &payload, m.pts, m.a & 1 != 0, |enc| {
                         after_feed(&link, m.session, enc, &mut coded, true)
                     });
+                    if let Some((timing, start)) = timing.as_mut().zip(started) {
+                        timing.feed_and_poll.note(start.elapsed());
+                        timing.failed = timing.failed.saturating_add(u64::from(fed.is_err()));
+                    }
                     if crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed) != restarts {
                         let how = if fed.is_ok() { "coding again from a key frame" } else { "its first frame refused" };
                         say(&link, false, &format!("session {}: flushed after its drain, {how}", m.session));
@@ -697,6 +745,7 @@ pub fn main() -> i32 {
                         Ok(sent) => *waiting = (*waiting + 1).saturating_sub(sent),
                         Err(err) => {
                             encoder_failed(&link, m.session, err);
+                            report_uhd60_feed(&link, m.session, enc.as_ref(), timing.as_ref());
                             drop(sessions.swap_remove(i));
                         }
                     }
@@ -711,11 +760,11 @@ pub fn main() -> i32 {
                 }
             }
             (ENC_MSG_SET_BITRATE, Some(i)) => {
-                let enc = &mut sessions[i].1;
+                let enc = &mut sessions[i].enc;
                 let _ = enc.set_bitrate(m.a);
             }
             (ENC_MSG_DRAIN, Some(i)) => {
-                let (_, enc, waiting, terminal_errors) = &mut sessions[i];
+                let EncoderSlot { enc, waiting, terminal_errors, timing, .. } = &mut sessions[i];
                 if *terminal_errors {
                     let deadline = Instant::now() + Duration::from_secs(2);
                     let result =
@@ -725,6 +774,7 @@ pub fn main() -> i32 {
                         Ok(()) => *waiting = 0,
                         Err(err) => {
                             encoder_failed(&link, m.session, err);
+                            report_uhd60_feed(&link, m.session, enc.as_ref(), timing.as_ref());
                             drop(sessions.swap_remove(i));
                         }
                     }
@@ -734,7 +784,11 @@ pub fn main() -> i32 {
                     *waiting = 0;
                 }
             }
-            (ENC_MSG_CLOSE, Some(i)) => drop(sessions.swap_remove(i)),
+            (ENC_MSG_CLOSE, Some(i)) => {
+                let EncoderSlot { id, enc, timing, .. } = sessions.swap_remove(i);
+                report_uhd60_feed(&link, id, enc.as_ref(), timing.as_ref());
+                drop(enc);
+            }
             // the decoder (2026-11-24)
             (DEC_MSG_OPEN, _) => {
                 let what = format!("a decoder of {} {}x{}", crate::proto::codec_name(m.a), m.b, m.c);
