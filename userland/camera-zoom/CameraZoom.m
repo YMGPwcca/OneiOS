@@ -58,6 +58,7 @@ static BOOL explicitDisplayProfile;
 static BOOL legacyCalibratedProfile;
 static BOOL profileDisablesFraming;
 static BOOL profileDisablesMoviePAL;
+static BOOL profileNormalMovie3060;
 enum ZoomUIProfile { ZoomUIUnknown, ZoomUILegacy, ZoomUIProfiled };
 static enum ZoomUIProfile uiProfile;
 static struct OneIOSPhotoZoomPoints profilePoints;
@@ -176,6 +177,8 @@ static void readProfileZoomPoints(void)
     profileMovieMaxFPS[0] = readMovieSDRUHDMaxFPS(profile,0);
     profileMovieMaxFPS[1] = readMovieSDRUHDMaxFPS(profile,6);
     profileDisablesMoviePAL = profile[@"iDroidMoviePALSupported"] == (__bridge id)kCFBooleanFalse;
+    profileNormalMovie3060 = profileDisablesMoviePAL &&
+        profile[@"iDroidNormalMovie30And60Only"] == (__bridge id)kCFBooleanTrue;
     id devices = profile[@"AVCaptureDevices"];
     if (![devices isKindOfClass:NSArray.class]) return;
     // The old framing workaround changes process-wide getters. Retain it only on
@@ -430,6 +433,9 @@ static void noteMovieModeVeto(unsigned slot) {
     static const char *const labels[] = {"virtual-4k120","back-4k120","back-4k-max","front-4k-max","physical-4k120"};
     NSLog(@"oneios-camera-movie-modes-v1: first adjusted query=%s",labels[slot]);
 }
+static void noteNormalMovieVeto(const char *family) {
+    NSLog(@"oneios-camera-normal-movie-rates-v1: first queried family=%s",family);
+}
 #include "movie_modes.inc"
 
 
@@ -632,7 +638,12 @@ static void installCameraZoomFactory(void)
 
     unsigned movieVeto=installMovieUHDGetters(profileMovieUHD60);
     if (movieVeto) NSLog(@"oneios-camera-ui: UHD60 capability veto installed mask=%u",movieVeto);
-    unsigned modes=installMovieModes(profileMovieUHD120,profileMovieMaxFPS);
+    // UHD120 is an explicit picker exclusion under the normal-only policy,
+    // even when other lenses have not supplied complete UHD evidence.
+    struct MovieSides hfr=profileNormalMovie3060 ? (struct MovieSides){MovieAbsent,MovieAbsent} : profileMovieUHD120;
+    unsigned modes=installMovieModes(hfr,profileMovieMaxFPS);
+    unsigned normal=installNormalMovieRates(profileNormalMovie3060);
+    if (normal) NSLog(@"oneios-camera-normal-movie-rates-v1: deferred Pro movie choices mask=%u",normal);
     if (modes) NSLog(@"oneios-camera-movie-modes-v1: installed mask=%u",modes);
     if (installMoviePALGetters(profileDisablesMoviePAL))
         NSLog(@"oneios-camera-ui: native-only movie picker; PAL getters installed");

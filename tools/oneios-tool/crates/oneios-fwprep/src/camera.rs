@@ -265,7 +265,9 @@ const VIDEO_TARGETS: &[(i64, i64)] = &[(1280, 720), (1920, 1080), (3840, 2160)];
 const VIDEO_RATES: &[u32] = &[24, 30, 60, 120];
 // An unqualified preset is not an opt-in to HFR. Prefer normal playback cadence.
 const PRESET_RATE_ORDER: &[u32] = &[30, 24, 60, 120];
-const S26_VIDEO_RATES: &[u32] = &[24, 30, 60];
+// Ordinary S26 Ultra Video. Pro Video rates remain in the raw inventory but must not
+// become selectable in this session, even after a credible HAL measurement.
+const S26_VIDEO_RATES: &[u32] = &[30, 60];
 
 impl MeasuredVideoMode {
     pub(crate) fn is_credible(&self) -> bool {
@@ -387,7 +389,7 @@ fn supported_video_modes(lens: &CameraLens, s26_ultra: bool) -> Vec<VideoConfigu
                 // A bounded, verified HAL probe may override an understated duration on
                 // this exact route/resolution, never add an absent stream or AE range.
                 // Retain the old acceptance behavior outside S26U only for legacy evidence.
-                // S26U publishes only the supported normal movie rates 24/30/60;
+                // S26U publishes only the supported normal movie rates 30/60;
                 // evidence for HFR remains separate from this profile.
                 if !s26_ultra && probe.cadence_policy == MeasuredCadencePolicy::Strict {
                     return probe.is_credible();
@@ -447,9 +449,10 @@ pub const CAMERA_STANDBY_VIDEO_MARKER: &str = "oneios-camera-standby-video-v1";
 pub const CAMERA_FHD25_ALIAS_KEY: &str = "iDroidFHD25Alias";
 /// Process-local CameraUI policy, not a persistent com.apple.camera preference.
 const S26U_MOVIE_PAL_SUPPORTED: &str = "iDroidMoviePALSupported";
+const S26U_MOVIE_30_60_ONLY: &str = "iDroidNormalMovie30And60Only";
 
 fn is_group_uhd_video((w, h, fps): VideoConfiguration) -> bool {
-    (w, h) == (3840, 2160) && matches!(fps, 24 | 30 | 60)
+    (w, h) == (3840, 2160) && S26_VIDEO_RATES.contains(&fps)
 }
 
 fn virtual_camera_video_modes(
@@ -1097,6 +1100,8 @@ pub fn s26_movie_profile_current(source: &[u8]) -> bool {
     let Ok(profile) = unmarshal(source) else { return false };
     if profile.as_dictionary().and_then(|d| d.get(S26U_MOVIE_PAL_SUPPORTED)).and_then(PlistValue::as_boolean)
         != Some(false)
+        || profile.as_dictionary().and_then(|d| d.get(S26U_MOVIE_30_60_ONLY)).and_then(PlistValue::as_boolean)
+            != Some(true)
         || has_retired_movie_value(&profile)
     {
         return false;
@@ -1300,7 +1305,7 @@ pub fn configure_camera_profile_with_standby_video(
                 }
             }
             if s26_ultra {
-                // Stock firmware may omit FHD24's named preset even when the HAL
+                // Stock firmware can omit a named preset even when the HAL
                 // supports the actual tuple; publish exact HD/UHD named presets
                 // without substituting a rate or another resolution.
                 for &(width, height, fps) in &available_video {
@@ -1696,8 +1701,10 @@ pub fn configure_camera_profile_with_standby_video(
     // publishes no PAL presets. Only the S26 Ultra native-rate policy opts out.
     if s26_ultra {
         profile.insert(S26U_MOVIE_PAL_SUPPORTED.into(), b(false));
+        profile.insert(S26U_MOVIE_30_60_ONLY.into(), b(true));
     } else {
         profile.remove(S26U_MOVIE_PAL_SUPPORTED);
+        profile.remove(S26U_MOVIE_30_60_ONLY);
     }
     // Trim the firmware's large initial camera memory pools and turn off Apple-ISP/Neural/Prewarm
     // effects (Portrait blur/lighting, SmartStyle/TextureStyle, SemanticRendering, SoftISP, DeepFusion,
@@ -2477,7 +2484,7 @@ mod tests {
     }
 
     #[test]
-    fn video_inventory_maps_all_twelve_normal_modes_to_distinct_fig_streams() {
+    fn s26_normal_movie_inventory_publishes_only_ordinary_fig_streams() {
         let source = marshal_binary(&dict([(
             "AVCaptureDevices",
             PlistValue::Array(vec![dict([("uniqueName", s("Back Camera"))])]),
@@ -2891,7 +2898,7 @@ mod tests {
                 let formats = multi["AVCaptureDeviceFormats"].as_dictionary().unwrap();
                 let fig = multi["FigCaptureStreamFormats"].as_dictionary().unwrap();
                 let deny = model == "SM-S948B" && name.starts_with("Back ");
-                for rate in [24, 30, 60] {
+                for &rate in if model == "SM-S948B" { &[30, 60][..] } else { &[24, 30, 60][..] } {
                     for resolution in ["720p", "1080p"] {
                         let mode = format!("{resolution}{rate}");
                         let format = formats[&mode].as_dictionary().unwrap();
@@ -2961,8 +2968,8 @@ mod tests {
             five: Box::new(CameraLens {
                 width: 4000,
                 height: 3000,
-                video_modes: vec![VideoMode { width: 1280, height: 720, min_frame_duration_ns: 41_666_667 }],
-                fps_ranges: vec![FpsRange { min: 24, max: 24 }],
+                video_modes: vec![VideoMode { width: 1280, height: 720, min_frame_duration_ns: 33_333_334 }],
+                fps_ranges: vec![FpsRange { min: 24, max: 24 }, FpsRange { min: 30, max: 30 }],
                 ..Default::default()
             }),
         };
@@ -2991,17 +2998,18 @@ mod tests {
         let tele = tele_device["MultiStream"].as_dictionary().unwrap();
         let dual_multistream = dual["MultiStream"].as_dictionary().unwrap();
 
-        let common = "720p24";
+        let common = "720p30";
         for multistream in [wide, tele, dual_multistream] {
             let formats = multistream["AVCaptureDeviceFormats"].as_dictionary().unwrap();
             let fig = multistream["FigCaptureStreamFormats"].as_dictionary().unwrap();
+            assert!(!formats.contains_key("720p24"));
             assert!(formats.contains_key(common));
             let video = formats[common].as_dictionary().unwrap();
             assert_eq!(video["CaptureStreamFormat"], s(common));
             let stream = fig[common].as_dictionary().unwrap();
             assert_eq!(stream["SensorWidth"], int(1280));
             assert_eq!(stream["SensorHeight"], int(720));
-            assert_eq!(stream["MaxFrameRate"], int(24));
+            assert_eq!(stream["MaxFrameRate"], int(30));
         }
         let wide_formats = wide["AVCaptureDeviceFormats"].as_dictionary().unwrap();
         assert!(wide_formats.contains_key("1080p30"));
@@ -3012,7 +3020,7 @@ mod tests {
             assert!(!formats.contains_key("2160p60"), "{name} must not claim 4K absent on the 5x route");
         }
         let tele_formats = tele["AVCaptureDeviceFormats"].as_dictionary().unwrap();
-        assert_eq!(tele_formats.len(), 3); // Common, photo, and the shared 720p24 mode.
+        assert_eq!(tele_formats.len(), 3); // Common, photo, and the shared normal 720p30 mode.
         let dual_presets = dual_multistream["AVCaptureSessionPresets"].as_dictionary().unwrap();
         assert_eq!(dual_presets["AVCaptureSessionPresetHigh"].as_dictionary().unwrap()["DeviceFormat"], s(common));
     }
@@ -3083,7 +3091,7 @@ mod tests {
             assert_eq!(current["iDroidVideoModesByRole"], old["iDroidVideoModesByRole"], "{physical}");
             let fmt = ms["FigCaptureStreamFormats"].as_dictionary().unwrap();
             if *physical == "Back Telephoto Camera" {
-                assert_eq!(current["iDroidStandbyVideoModes"], PlistValue::Array(vec![s("2160p24"), s("2160p30")]));
+                assert_eq!(current["iDroidStandbyVideoModes"], PlistValue::Array(vec![s("2160p30")]));
                 assert_eq!(fmt["2160p30"].as_dictionary().unwrap()["MaxFrameRate"], int(30));
                 assert!(!ms["AVCaptureDeviceFormats"].as_dictionary().unwrap().contains_key("2160p30"));
                 let rows = current["iDroidVideoModesByRole"].as_dictionary().unwrap();
@@ -3098,12 +3106,11 @@ mod tests {
             let before = device(&legacy, group);
             let formats = d["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"].as_dictionary().unwrap();
             let old = before["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"].as_dictionary().unwrap();
-            for name in ["1080p24", "1080p30", "1080p60", "4000x3000"] {
+            for name in ["1080p30", "1080p60", "4000x3000"] {
                 assert_eq!(formats[name], old[name]);
             }
-            for name in ["2160p24", "2160p30"] {
-                assert!(formats.contains_key(name), "{group} {name}");
-            }
+            assert!(formats.contains_key("2160p30"), "{group}");
+            assert!(!formats.contains_key("2160p24"));
             assert!(!formats.contains_key("2160p60"));
             assert!(!formats.contains_key("2160p120"));
             assert_eq!(d["iDroidVideoModesByRole"], before["iDroidVideoModesByRole"]);
@@ -3168,7 +3175,15 @@ mod tests {
 
     #[test]
     fn s26_named_hd_uhd_modes_are_exact_and_retired_pal_options_are_removed() {
-        let names = ["Back Camera", "Back Ultra Wide Camera", "Front Camera", "Back Dual Wide Camera"];
+        let names = [
+            "Back Camera",
+            "Back Ultra Wide Camera",
+            "Back Telephoto Camera",
+            "Front Camera",
+            "Back Dual Camera",
+            "Back Dual Wide Camera",
+            "Back Triple Camera",
+        ];
         let source = marshal_binary(&dict([(
             "AVCaptureDevices",
             PlistValue::Array(
@@ -3184,6 +3199,9 @@ mod tests {
                                     "AVCaptureSessionPresets",
                                     dict([
                                         ("AVCaptureSessionPresetPhoto", dict([])),
+                                        ("AVCaptureSessionPreset1080p24", dict([])),
+                                        ("AVCaptureSessionPreset4K24", dict([])),
+                                        ("AVCaptureSessionPreset1080p120", dict([])),
                                         ("AVCaptureSessionPreset1080p25", dict([])),
                                         ("AVCaptureSessionPreset1080p100", dict([])),
                                         ("AVCaptureSessionPreset2160p120", dict([])),
@@ -3206,11 +3224,29 @@ mod tests {
             fps_ranges: [24, 25, 30, 60, 100, 120].into_iter().map(|fps| FpsRange { min: fps, max: fps }).collect(),
             ..Default::default()
         };
+        let mut tele = lens();
+        tele.telephoto = TelephotoRoute::Shared { five: Box::new(lens()) };
         let mut lenses = HashMap::from([
             ("Back Camera".to_owned(), lens()),
             ("Back Ultra Wide Camera".to_owned(), lens()),
+            ("Back Telephoto Camera".to_owned(), tele),
             ("Front Camera".to_owned(), lens()),
         ]);
+        // Even verified exact 24/120 capture must not reintroduce Pro rates through
+        // the measured-mode path. Keep that evidence available outside this policy.
+        for fps in [24, 120] {
+            let probe = MeasuredVideoMode {
+                width: 1920,
+                height: 1080,
+                fps,
+                fixed_request: true,
+                cadence_policy: MeasuredCadencePolicy::Strict,
+                missed_frames: 0,
+                frame_timestamps_ns: (1..=60).map(|i| i * (1_000_000_000 / u64::from(fps))).collect(),
+            };
+            assert!(probe.is_credible());
+            lenses.get_mut("Back Camera").unwrap().measured_video_modes.push(probe);
+        }
         let generate = |source: &[u8], lenses: &HashMap<String, CameraLens>| {
             configure_camera_profile_with_standby_video(source, lenses, "SM-S948B", CameraMicrophone::Disabled, true)
                 .unwrap()
@@ -3230,36 +3266,64 @@ mod tests {
             }
             assert!(!s26_movie_profile_current(&marshal_binary(&old).unwrap()));
         }
+        for value in [None, Some(b(false)), Some(int(1)), Some(s("true"))] {
+            let mut old = unmarshal(&out).unwrap();
+            let d = old.as_dictionary_mut().unwrap();
+            d.remove(S26U_MOVIE_30_60_ONLY);
+            if let Some(value) = value {
+                d.insert(S26U_MOVIE_30_60_ONLY.into(), value);
+            }
+            assert!(!s26_movie_profile_current(&marshal_binary(&old).unwrap()));
+        }
         // Even input copied from this S26 Ultra must not carry the policy onto
         // a base Galaxy S26 or older Ultra. Preserve their normal PAL behavior.
         for model in ["SM-S942B", "SM-S928B"] {
             let other =
                 configure_camera_profile_with_standby_video(&out, &lenses, model, CameraMicrophone::Disabled, true)
                     .unwrap();
-            assert!(!unmarshal(&other).unwrap().as_dictionary().unwrap().contains_key(S26U_MOVIE_PAL_SUPPORTED));
+            let other = unmarshal(&other).unwrap();
+            let d = other.as_dictionary().unwrap();
+            assert!(!d.contains_key(S26U_MOVIE_PAL_SUPPORTED) && !d.contains_key(S26U_MOVIE_30_60_ONLY));
+            let formats = &d["AVCaptureDevices"].as_array().unwrap()[0].as_dictionary().unwrap()["MultiStream"]
+                .as_dictionary()
+                .unwrap()["AVCaptureDeviceFormats"];
+            assert!(formats.as_dictionary().unwrap().contains_key("1080p24"));
+            assert!(formats.as_dictionary().unwrap().contains_key("1080p120"));
         }
         let parsed = unmarshal(&out).unwrap();
         assert_eq!(parsed.as_dictionary().unwrap()[S26U_MOVIE_PAL_SUPPORTED], b(false));
+        assert_eq!(parsed.as_dictionary().unwrap()[S26U_MOVIE_30_60_ONLY], b(true));
         let devices = parsed.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
+        let mut verified_roles = std::collections::BTreeSet::new();
         for device in devices {
             let device = device.as_dictionary().unwrap();
             assert!(!device.contains_key(CAMERA_FHD25_ALIAS_KEY));
+            let roles = device["iDroidVideoModesByRole"].as_dictionary().unwrap();
+            for (role, row) in roles {
+                verified_roles.insert(role.as_str());
+                let row = row.as_dictionary().unwrap()["formats"].as_array().unwrap();
+                assert!(!row.is_empty());
+                assert!(row.iter().all(|v| matches!(v.as_string().and_then(named_movie_rate), Some(30 | 60))));
+            }
             let ms = device["MultiStream"].as_dictionary().unwrap();
             let formats = ms["AVCaptureDeviceFormats"].as_dictionary().unwrap();
             let streams = ms["FigCaptureStreamFormats"].as_dictionary().unwrap();
             let presets = ms["AVCaptureSessionPresets"].as_dictionary().unwrap();
-            for (name, rate) in [("1080p24", 24), ("1080p30", 30), ("1080p60", 60), ("2160p24", 24), ("2160p30", 30)] {
+            for (name, rate) in [("1080p30", 30), ("1080p60", 60), ("2160p30", 30)] {
                 let row = presets[&format!("AVCaptureSessionPreset{name}")].as_dictionary().unwrap();
                 assert_eq!(row["DeviceFormat"], s(name));
                 assert_eq!(row["MinFrameRate"], int(rate));
                 assert_eq!(row["MaxFrameRate"], int(rate));
                 assert!(formats.contains_key(name) && streams.contains_key(name));
             }
-            for name in ["1080p25", "1080p100", "1080p120", "2160p60", "2160p100", "2160p120"] {
+            for name in
+                ["1080p24", "1080p25", "1080p100", "1080p120", "2160p24", "2160p60", "2160p100", "2160p120", "4K24"]
+            {
                 assert!(!presets.contains_key(&format!("AVCaptureSessionPreset{name}")));
                 assert!(!formats.contains_key(name) && !streams.contains_key(name));
             }
         }
+        assert_eq!(verified_roles.into_iter().collect::<Vec<_>>(), ["1", "2", "3", "4", "5"]);
         let mut corrupted = unmarshal(&out).unwrap();
         let row =
             &mut corrupted.as_dictionary_mut().unwrap().get_mut("AVCaptureDevices").unwrap().as_array_mut().unwrap()[0];
@@ -3274,12 +3338,12 @@ mod tests {
             .unwrap()
             .as_dictionary_mut()
             .unwrap();
-        let row = formats.get_mut("1080p24").unwrap().as_dictionary_mut().unwrap();
+        let row = formats.get_mut("1080p30").unwrap().as_dictionary_mut().unwrap();
         row.insert("MaxFrameRate".into(), int(25));
         assert!(!s26_movie_profile_current(&marshal_binary(&corrupted).unwrap()));
 
-        // A 24fps preset is not invented without an exact supported mode.
-        lenses.get_mut("Back Ultra Wide Camera").unwrap().fps_ranges.retain(|r| r.min != 24);
+        // A normal-picker rate is not invented without an exact supported mode.
+        lenses.get_mut("Back Ultra Wide Camera").unwrap().fps_ranges.retain(|r| r.min != 60);
         let partial = unmarshal(&generate(&source, &lenses)).unwrap();
         let devices = partial.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
         let ultra = devices
@@ -3288,7 +3352,7 @@ mod tests {
             .find(|d| d["uniqueName"].as_string() == Some("Back Ultra Wide Camera"))
             .unwrap();
         let ms = ultra["MultiStream"].as_dictionary().unwrap();
-        assert!(!ms["AVCaptureSessionPresets"].as_dictionary().unwrap().contains_key("AVCaptureSessionPreset1080p24"));
+        assert!(!ms["AVCaptureSessionPresets"].as_dictionary().unwrap().contains_key("AVCaptureSessionPreset1080p60"));
     }
 
     #[test]
@@ -3332,14 +3396,13 @@ mod tests {
             profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0].as_dictionary().unwrap();
         let multistream = device["MultiStream"].as_dictionary().unwrap();
         let formats = multistream["AVCaptureDeviceFormats"].as_dictionary().unwrap();
-        assert!(formats.contains_key("720p24"));
+        assert!(!formats.contains_key("720p24"));
         assert!(formats.contains_key("1080p30"));
         assert!(formats.contains_key("2160p60"));
         assert!(!formats.contains_key("720p30"));
-        assert!(formats.contains_key("1080p24"));
-        assert_eq!(formats["720p24"].as_dictionary().unwrap()["MaxFrameRateOverride"], int(24));
+        assert!(!formats.contains_key("1080p24"));
         let presets = multistream["AVCaptureSessionPresets"].as_dictionary().unwrap();
-        assert_eq!(presets["AVCaptureSessionPreset1280x720"].as_dictionary().unwrap()["MaxFrameRate"], int(24));
+        assert!(!presets.contains_key("AVCaptureSessionPreset1280x720"));
         assert_eq!(presets["AVCaptureSessionPreset1920x1080"].as_dictionary().unwrap()["MaxFrameRate"], int(30));
         assert_eq!(presets["AVCaptureSessionPreset3840x2160"].as_dictionary().unwrap()["MaxFrameRate"], int(30));
         assert_eq!(presets["AVCaptureSessionPresetHigh"].as_dictionary().unwrap()["DeviceFormat"], s("1080p30"));

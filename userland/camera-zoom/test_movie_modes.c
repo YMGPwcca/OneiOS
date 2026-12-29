@@ -37,7 +37,11 @@ static const char b60[]="isBack4k60VideoSupported", f60[]="isFront4k60VideoSuppo
 static const char b120[]="isBack4k120VideoSupported", backRate[]="back4kMaxFPS", frontRate[]="front4kMaxFPS";
 static BOOL yes(id r, SEL s) { (void)r;(void)s;return 1; }
 static BOOL yesDevice(id r, SEL s,int64_t d) { (void)r;(void)s;(void)d;return 1; }
+static const char d24[]="is4k24VideoSupportedForDevice:",hd24[]="is1080p24VideoSupportedForDevice:",
+    hd120[]="is1080p120VideoSupportedForDevice:",b24[]="isBack4k24VideoSupported",
+    f24[]="isFront4k24VideoSupported",bHD120[]="isBack1080p120VideoSupported";
 static BOOL device(id,SEL,int64_t);
+static BOOL ordinaryStock(id,SEL,int64_t);
 static BOOL readSide(SEL s);
 static int64_t stockRate(id r,SEL s) {
     (void)r;bool front=!strcmp(s,frontRate);
@@ -58,7 +62,10 @@ static id convert(id r,SEL s,int64_t d) {
 #define ONE(s,f) {s,"B","q",3,(IMP)f}
 static struct MethodDef cm[]={BOO(b60),BOO(f60),BOO(b120),ONE(s60,device),ONE(s120,device),
     {backRate,"q",NULL,2,(IMP)stockRate},{frontRate,"q",NULL,2,(IMP)stockRate},
-    ONE("is4k24VideoSupportedForDevice:",yesDevice),ONE("is4k30VideoSupportedForDevice:",yesDevice),
+    ONE(d24,ordinaryStock),BOO(b24),BOO(f24),
+    ONE(hd24,yesDevice),ONE(hd120,yesDevice),BOO(bHD120),
+    ONE("is4k30VideoSupportedForDevice:",yesDevice),ONE("is1080p60VideoSupportedForDevice:",yesDevice),
+    ONE("isSlowMotionSupportedForDevice:",yesDevice),
     {0}};
 static struct MethodDef cv[]={{"AVCaptureDeviceTypeForCAMCaptureDevice:","@","q",3,(IMP)convert},{0}};
 static struct ClassDef capabilities={"CAMCaptureCapabilities",owner,cm}, converter={"CAMCaptureConversions",owner,cv};
@@ -69,6 +76,10 @@ static Method lookup(Class c, SEL s) {
 static BOOL readSide(SEL s) { Method m=lookup(&capabilities,s); assert(m);return ((BOOL(*)(id,SEL))m->imp)(NULL,s); }
 static int64_t readRate(SEL s){ Method m=lookup(&capabilities,s); assert(m);return ((RateGetter)m->imp)(NULL,s); }
 static BOOL query(SEL s,int64_t d){Method m=lookup(&capabilities,s);assert(m);return ((DeviceBool)m->imp)(NULL,s,d);}
+static BOOL ordinaryStock(id r,SEL s,int64_t d) {
+    (void)r;(void)s;
+    return d != T_STOCK_NO && readSide(d==T_FRONT_WIDE?f24:b24);
+}
 static BOOL device(id r,SEL s,int64_t d) {
     (void)r;
     if (d==T_STOCK_NO) return NO;
@@ -98,6 +109,8 @@ static bool isRearUHDVirtualType(id t){return t&&!strcmp(t,"triple");}
 static bool isKnownUHDPhysicalType(id t){return t&&(!strcmp(t,"wide")||!strcmp(t,"ultra")||!strcmp(t,"tele"));}
 static void noteMovieUHDVeto(unsigned i){(void)i;}
 static void noteMovieModeVeto(unsigned i){(void)i;}
+static unsigned normalReceipts;
+static void noteNormalMovieVeto(const char *family){assert(family);++normalReceipts;}
 #include "movie_uhd60.inc"
 #include "movie_modes.inc"
 
@@ -171,8 +184,35 @@ static void malformed(void) {
     assert(!writes && query(s60,T_ULTRA) && query(s120,T_EXTERNAL));
     assert(readRate(backRate)==120 && readRate(frontRate)==120);
 }
+static void normal(void) {
+    int caps[2]={0,0};
+    assert(!installNormalMovieRates(false) && !writes);
+    assert(query(d24,T_BACK_WIDE) && query(hd120,T_ULTRA) && readSide(b24));
+    assert(installNormalMovieRates(true)==7u);
+    assert(installMovieModes(absent,caps));
+    const int64_t builtIn[]={T_VIRTUAL,T_BACK_WIDE,T_ULTRA,T_TELE,T_FRONT_WIDE};
+    for (unsigned i=0;i<sizeof(builtIn)/sizeof(builtIn[0]);i++) {
+        int64_t d=builtIn[i];
+        assert(!query(d24,d) && !query(hd24,d) && !query(hd120,d) && !query(s120,d));
+        assert(query("is4k30VideoSupportedForDevice:",d) && query("is1080p60VideoSupportedForDevice:",d));
+        assert(query(s60,d) && query("isSlowMotionSupportedForDevice:",d));
+    }
+    assert(!readSide(b24) && !readSide(f24) && !readSide(bHD120));
+    assert(normalReceipts==3);
+    assert(query(d24,T_EXTERNAL) && query(d24,T_UNKNOWN) && !query(d24,T_STOCK_NO));
+    assert(query(hd120,T_EXTERNAL));
+    unsigned n=writes; assert(!installNormalMovieRates(true) && n==writes);
+}
+static void unusableNormal(void) {
+    lookup(&capabilities,d24)->arg="i";
+    lookup(&capabilities,bHD120)->ret="q";
+    assert(installNormalMovieRates(true)==6u);
+    assert(query(d24,T_BACK_WIDE) && readSide(b24) && readSide(f24));
+    assert(!query(hd120,T_BACK_WIDE) && lookup(&capabilities,bHD120)->imp==(IMP)yes);
+    assert(!stockOnlyUHD);
+}
 int main(void) {
-    void (*cases[])(void)={known,unknown,oneSide,malformed,wrongMaxABI,wrong120ABI};
+    void (*cases[])(void)={known,unknown,oneSide,malformed,wrongMaxABI,wrong120ABI,normal,unusableNormal};
     for (size_t i=0;i<sizeof(cases)/sizeof(cases[0]);++i) {
         // A fresh adapter installation per fixture without a production reset.
         pid_t pid=fork();assert(pid>=0);

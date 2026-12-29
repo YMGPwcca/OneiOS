@@ -37,8 +37,22 @@ native zoom on a new iOS release. The ordinary camera bridge and front camera
 do not require this adapter. Older runtime packages without the new adapter
 do not gain 27.x compatibility by updating the host tool alone.
 
-**Normal Video picker (S26 Ultra only).** Publishing HD/4K presets does not
-remove CameraUI's PAL group. The v9 profile declares
+**Current S26 Ultra normal Video policy (profile v10 + adapter v27.5).**
+Offer **30 or 60 FPS only**, at the selected resolution and only if that
+lens or group actually supports it. 24 and 120 are reserved for future Pro
+Video work; they are not converted to 25, 30 or 60. The profile filters
+static and measured inventory for every role, virtual device, Fig stream,
+standby entry and named preset. Photo formats and the generic camera wire
+protocol are unchanged. The S26 Ultra-only `iDroidNormalMovie30And60Only`
+boolean also vetoes recognized, correctly typed normal-Video capability
+getters in Camera.app, including UHD24 and UHD120. The adapter leaves
+unknown/external devices and incompatible selectors alone. Changing the
+host tool alone does not install the new picker adapter; the guest stamp
+with both `s26-zoom-v10` and `camera-ui=v27.5` distinguishes the matching
+pair. This is not proof that a given firmware drew the menu or recorded 60 FPS.
+
+**PAL row (since profile v9 / adapter v27.2).** Publishing HD/4K presets does not
+remove CameraUI's PAL group. The generated profile declares
 `iDroidMoviePALSupported = false`. Only Camera.app reads the override: if the
 two exact CameraUI-owned boolean getters for supported/enabled PAL Video
 are present with the expected ABI, their effective answers are false. The
@@ -59,7 +73,7 @@ selected PAL mode on the target firmware; host tests are not a UI test.
 
 **UHD60 eligibility (v27.3 camera UI dylib; not an iOS build pin).**
 A stock Photo→Video request for 4K60 can arrive on a profile that only
-publishes UHD24/30. Camera then logged that it had no preset or device
+publishes a lower UHD rate. Camera then logged that it had no preset or device
 format, retained the Photo format, and rebuilt a failing movie graph.
 The full native trace does not identify the internal failing graph edge.
 
@@ -126,7 +140,8 @@ provider treats those numbers as bounds, not a promise to capture at the
 upper limit. A fixed 24, 30, 60 or 120 request can change to another listed
 mode only at the same resolution on the current lens. If that tuple is
 unavailable the current stream stays live; neither a local property write
-nor a 120 Hz display establishes 120 FPS capture.
+nor a 120 Hz display establishes 120 FPS capture. The current S26 Ultra
+normal profile never lists 24 or 120.
 
 ### Dedicated Video snapshot contract (S26 Ultra)
 

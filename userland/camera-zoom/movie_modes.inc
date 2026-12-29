@@ -116,3 +116,82 @@ static unsigned installMovieModes(struct MovieSides hfr120,const int maxFPS[2]) 
     }
     return installed;
 }
+
+// S26 Ultra's explicit normal-Video policy is a user choice, not a claim
+// that the HAL cannot capture Pro rates. Match named CameraUI switches only;
+// no private configuration enum, frame-rate relabeling or preference write.
+// A missing selector leaves that native path alone; the guest profile also
+// removes the exact stream/format/preset so it cannot be opened from there.
+struct NormalMovieKey { const char *device, *back, *front; };
+static const struct NormalMovieKey normalMovieKeys[] = {
+    {"is4k24VideoSupportedForDevice:","isBack4k24VideoSupported","isFront4k24VideoSupported"},
+    {"is1080p24VideoSupportedForDevice:","isBack1080p24VideoSupported","isFront1080p24VideoSupported"},
+    {"is1080p120VideoSupportedForDevice:","isBack1080p120VideoSupported","isFront1080p120VideoSupported"},
+};
+enum { NormalMovieKeys = sizeof(normalMovieKeys)/sizeof(normalMovieKeys[0]) };
+static _Atomic(UHDDeviceFn) normalMovieOrig[NormalMovieKeys];
+static _Atomic(MoviePALGetter) normalMovieSideOrig[NormalMovieKeys][2];
+static atomic_bool normalMovieObserved[NormalMovieKeys];
+static void normalMovieReceipt(unsigned i) {
+    if (!atomic_exchange_explicit(&normalMovieObserved[i],true,memory_order_relaxed))
+        noteNormalMovieVeto(normalMovieKeys[i].device);
+}
+
+static BOOL normalMoviePerDevice(unsigned i,id r,SEL s,int64_t device) {
+    UHDDeviceFn orig=atomic_load_explicit(&normalMovieOrig[i],memory_order_acquire);
+    if (stockOnlyUHD) return orig(r,s,device);
+    // Only native handset devices are in scope. Determine identity before
+    // delegating so an unknown/external query and its nested side queries
+    // still see the unmodified native answer.
+    if (uhdVetoForDevice(device,true,true)!=UHDStock) { normalMovieReceipt(i); return NO; }
+    BOOL stock=NO;
+    stockOnlyUHD=true;
+#ifdef __OBJC__
+    @try { stock=orig(r,s,device); } @finally { stockOnlyUHD=false; }
+#else
+    stock=orig(r,s,device); stockOnlyUHD=false;
+#endif
+    return stock;
+}
+static BOOL normalMovieSide(unsigned i,unsigned side,id r,SEL s) {
+    if (!stockOnlyUHD) { normalMovieReceipt(i); return NO; }
+    return atomic_load_explicit(&normalMovieSideOrig[i][side],memory_order_acquire)(r,s);
+}
+#define NORMAL_MOVIE_HOOKS(I) \
+    static BOOL normalMovieDevice##I(id r,SEL s,int64_t d){return normalMoviePerDevice(I,r,s,d);} \
+    static BOOL normalMovieBack##I(id r,SEL s){return normalMovieSide(I,0,r,s);} \
+    static BOOL normalMovieFront##I(id r,SEL s){return normalMovieSide(I,1,r,s);}
+NORMAL_MOVIE_HOOKS(0)
+NORMAL_MOVIE_HOOKS(1)
+NORMAL_MOVIE_HOOKS(2)
+#undef NORMAL_MOVIE_HOOKS
+
+// Called under installLock. Never veto a generic 24/120 getter shared with
+// Slo-mo/Photo, and never touch 30 or 60. UHD120 has its own validated family
+// above; the two installers never wrap one another.
+static unsigned installNormalMovieRates(bool enabled) {
+    if (!enabled) return 0;
+    Class cls=objc_lookUpClass("CAMCaptureCapabilities");
+    if (!cls || !prepareUHDDeviceConversion()) return 0;
+    static const UHDDeviceFn hooks[]={normalMovieDevice0,normalMovieDevice1,normalMovieDevice2};
+    static const MoviePALGetter sh[][2]={{normalMovieBack0,normalMovieFront0},
+        {normalMovieBack1,normalMovieFront1},{normalMovieBack2,normalMovieFront2}};
+    unsigned installed=0;
+    for (unsigned i=0;i<NormalMovieKeys;i++) {
+        if (!atomic_load_explicit(&normalMovieOrig[i],memory_order_acquire)) {
+            Method m=uhdOneIntegerMethod(cls,sel_registerName(normalMovieKeys[i].device),false,"B");
+            if (!m || !method_getImplementation(m) || method_getImplementation(m)==(IMP)hooks[i]) continue;
+            atomic_store_explicit(&normalMovieOrig[i],(UHDDeviceFn)method_getImplementation(m),memory_order_release);
+            method_setImplementation(m,(IMP)hooks[i]); installed|=1u<<i;
+        }
+        const char *sideNames[]={normalMovieKeys[i].back,normalMovieKeys[i].front};
+        for (unsigned side=0;side<2;side++) {
+            if (atomic_load_explicit(&normalMovieSideOrig[i][side],memory_order_acquire)) continue;
+            Method m=uhdGetterTyped(cls,sideNames[side],"B");
+            if (!m || method_getImplementation(m)==(IMP)sh[i][side]) continue;
+            atomic_store_explicit(&normalMovieSideOrig[i][side],(MoviePALGetter)method_getImplementation(m),memory_order_release);
+            method_setImplementation(m,(IMP)sh[i][side]); installed|=1u<<i;
+        }
+    }
+    return installed;
+}

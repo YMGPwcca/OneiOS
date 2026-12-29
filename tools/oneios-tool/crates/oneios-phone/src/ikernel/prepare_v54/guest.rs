@@ -18,9 +18,16 @@ use std::process::Command;
 
 const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
 // Profile generation also depends on fwprep, even when the runtime and CameraUI shim bytes are unchanged.
-const S26_ZOOM_PROFILE: &str = ":s26-zoom-v9=";
-const PREVIOUS_S26_ZOOM_PROFILES: [&str; 6] =
-    [":s26-zoom-v3=", ":s26-zoom-v4=", ":s26-zoom-v5=", ":s26-zoom-v6=", ":s26-zoom-v7=", ":s26-zoom-v8="];
+const S26_ZOOM_PROFILE: &str = ":s26-zoom-v10=";
+const PREVIOUS_S26_ZOOM_PROFILES: [&str; 7] = [
+    ":s26-zoom-v3=",
+    ":s26-zoom-v4=",
+    ":s26-zoom-v5=",
+    ":s26-zoom-v6=",
+    ":s26-zoom-v7=",
+    ":s26-zoom-v8=",
+    ":s26-zoom-v9=",
+];
 const CAMERA_PROVIDER: &str = "System/Library/MediaCapture/ISP.mediacapture";
 const CAMERA_STANDBY_PROFILE_KEY: &[u8] = b"iDroidStandbyVideoModes";
 const CAMERA_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v4";
@@ -34,6 +41,7 @@ const CAMERA_UHD60_ROLES: [&str; 5] = ["wide", "ultrawide", "tele3", "tele5", "f
 const CAMERA_FHD25_ALIAS_STAMP: &str = ":camera-fhd25-alias=v1";
 const ZOOM_V27_MARKER: &[u8] = b"oneios-camera-ui-v27-v1";
 const UHD60_VETO_MARKER: &[u8] = b"oneios-camera-uhd60-v1";
+const NORMAL_MOVIE_30_60_MARKER: &[u8] = b"oneios-camera-normal-movie-rates-v1";
 const MOVIE_MODES_MARKER: &[u8] = b"oneios-camera-movie-modes-v1";
 const MOVIE_PICKER_MARKER: &[u8] = b"oneios-camera-pal-picker-v1";
 const SYSTEM_VERSION: &str = "System/Library/CoreServices/SystemVersion.plist";
@@ -309,6 +317,7 @@ enum StagedCameraUi {
     V27MoviePicker,
     V27EvidencePicker,
     V27MovieModes,
+    V27NormalMovieRates,
 }
 
 fn staged_camera_ui(runtime: &Path, sums: &str) -> Result<StagedCameraUi> {
@@ -331,6 +340,7 @@ fn staged_camera_ui(runtime: &Path, sums: &str) -> Result<StagedCameraUi> {
         (MOVIE_PICKER_MARKER, StagedCameraUi::V27MoviePicker),
         (UHD60_VETO_MARKER, StagedCameraUi::V27EvidencePicker),
         (MOVIE_MODES_MARKER, StagedCameraUi::V27MovieModes),
+        (NORMAL_MOVIE_30_60_MARKER, StagedCameraUi::V27NormalMovieRates),
     ] {
         if !binary_has_marker(fs::File::open(&path)?, marker)? {
             break;
@@ -388,7 +398,8 @@ impl Payload {
                 StagedCameraUi::V27
                 | StagedCameraUi::V27MoviePicker
                 | StagedCameraUi::V27EvidencePicker
-                | StagedCameraUi::V27MovieModes => true,
+                | StagedCameraUi::V27MovieModes
+                | StagedCameraUi::V27NormalMovieRates => true,
             };
         // A tool-only refresh may otherwise publish standby rows against an old
         // ISP. Verify both the staged matching provider and, on profile-only
@@ -443,6 +454,7 @@ impl Payload {
             // Includes the tool's selection policy, not just the package digest: a
             // previous tool could certify the same manifest after removing the dylib.
             stamp.push_str(match (qualified, staged, camera_zoom) {
+                (true, StagedCameraUi::V27NormalMovieRates, true) => ":camera-ui=v27.5",
                 (true, StagedCameraUi::V27MovieModes, true) => ":camera-ui=v27.4",
                 (true, StagedCameraUi::V27EvidencePicker, true) => ":camera-ui=v27.3",
                 (true, StagedCameraUi::V27MoviePicker, true) => ":camera-ui=v27.2",
@@ -2325,6 +2337,11 @@ exec "$@"
         assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).is_err());
         attest_zoom(&stage, &guest);
         assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().stamp.contains(":camera-ui=v27.4"));
+        binary.extend_from_slice(NORMAL_MOVIE_30_60_MARKER);
+        member(&guest, shim, &binary);
+        assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).is_err());
+        attest_zoom(&stage, &guest);
+        assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().stamp.contains(":camera-ui=v27.5"));
         assert!(!Payload::for_root(&stage, "", "SM-S942B", "24C69", &root).unwrap().camera_zoom);
         for (platform, version) in [
             ("macOS", "27.3"),
@@ -2364,8 +2381,8 @@ exec "$@"
         assert!(selected.current(&root).unwrap());
         // All installed files and the current profile match. An older adapter
         // policy stamp alone must require the full verified shim installation.
-        for old in [":camera-ui=v27.2", ":camera-ui=v27.3"] {
-            member(&root, STAMP, selected.stamp.replace(":camera-ui=v27.4", old).as_bytes());
+        for old in [":camera-ui=v27.2", ":camera-ui=v27.3", ":camera-ui=v27.4"] {
+            member(&root, STAMP, selected.stamp.replace(":camera-ui=v27.5", old).as_bytes());
             assert!(selected.installed_guest(&root).unwrap() == InstalledGuest::Stale);
         }
         member(&root, STAMP, selected.stamp.as_bytes());
@@ -2376,7 +2393,7 @@ exec "$@"
             member(&root, STAMP, old_profile.as_bytes());
             assert!(selected.installed_guest(&root).unwrap() == InstalledGuest::Stale, "{old} needs full preparation");
         }
-        assert!(selected.stamp.contains(":s26-zoom-v9="));
+        assert!(selected.stamp.contains(":s26-zoom-v10="));
         for old in PREVIOUS_S26_ZOOM_PROFILES {
             member(&root, STAMP, selected.stamp.replace(S26_ZOOM_PROFILE, old).as_bytes());
             let state = selected.installed_guest(&root).unwrap();
