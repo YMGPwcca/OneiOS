@@ -617,12 +617,17 @@ mod tests {
                     let mut got = Vec::new();
                     match (returned, strict) {
                         (false, true) => {
-                            read_results_with_physical_strict(p.rewind(), false, &mut |_, _, _, _| {}, &mut |r| {
-                                got.push(r)
-                            })
+                            assert!(read_results_with_physical_strict(
+                                p.rewind(),
+                                false,
+                                &mut |_, _, _, _| {},
+                                &mut |r| { got.push(r) }
+                            ));
                         }
                         (false, false) => read_results(p.rewind(), &mut |r| got.push(r)),
-                        (true, true) => read_returned_strict(p.rewind(), &mut |r| got.push(r)),
+                        (true, true) => {
+                            assert!(read_returned_strict(p.rewind(), &mut |r| got.push(r)));
+                        }
                         (true, false) => read_returned(p.rewind(), &mut |r| got.push(r)),
                     }
                     assert_eq!(got.len(), 1);

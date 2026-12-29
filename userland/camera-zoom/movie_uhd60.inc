@@ -11,6 +11,7 @@ static SEL converterUHDSelector;
 static atomic_bool loggedUHD[4];
 static atomic_bool vetoRearVirtual;
 static atomic_bool vetoFrontUHD60;
+static atomic_bool enablePrivateTriple;
 // A per-device getter may delegate to the back/front getters. Preserve its
 // native answer for unclassified and external devices on this thread.
 static _Thread_local bool stockOnlyUHD;
@@ -45,9 +46,22 @@ static enum UHDRoute uhdVetoForDevice(int64_t device, bool rear, bool front) {
     return front && isKnownUHDPhysicalType(type) ? UHDPhysical : UHDStock;
 }
 
+static bool privateTripleForDevice(int64_t device) {
+    if (!atomic_load_explicit(&enablePrivateTriple,memory_order_acquire) || !convertUHDDevice)return false;
+    id type=(id)0;bool saved=stockOnlyUHD;stockOnlyUHD=true;
+#ifdef __OBJC__
+    @try { type=convertUHDDevice((id)converterUHDClass,converterUHDSelector,device); }
+    @catch (NSException *exception) { (void)exception; return false; }
+    @finally { stockOnlyUHD=saved; }
+#else
+    type=convertUHDDevice((id)converterUHDClass,converterUHDSelector,device);stockOnlyUHD=saved;
+#endif
+    return isPrivateUHDTripleType(type);
+}
 static BOOL guardedDeviceUHD(id r, SEL s, int64_t device) {
     UHDDeviceFn orig = atomic_load_explicit(&originalDeviceUHD,memory_order_acquire);
     if (stockOnlyUHD) return orig(r,s,device);
+    if (privateTripleForDevice(device)) return (BOOL)1;
     BOOL stock = NO;
     stockOnlyUHD = true;
 #ifdef __OBJC__
@@ -125,4 +139,21 @@ static unsigned installMovieUHDGetters(struct MovieSides sides) {
     if (pending[1]) atomic_store_explicit(&vetoFrontUHD60,true,memory_order_release);
     if (pending[0]) atomic_store_explicit(&vetoRearVirtual,true,memory_order_release);
     return installed;
+}
+
+
+// Existing generic installer may have hooked it to preserve front veto
+// delegation. Otherwise install only the typed generic capability, no side getter.
+static unsigned installPrivateMovieUHD60(bool enabled) {
+    if(!enabled || atomic_load_explicit(&enablePrivateTriple,memory_order_acquire))return 0;
+    if (!atomic_load_explicit(&originalDeviceUHD,memory_order_acquire)) {
+        Class cls=objc_lookUpClass("CAMCaptureCapabilities");
+        Method m=uhdOneIntegerMethod(cls,sel_registerName("is4k60VideoSupportedForDevice:"),false,"B");
+        if(!m || !method_getImplementation(m) || method_getImplementation(m)==(IMP)guardedDeviceUHD ||
+           !prepareUHDDeviceConversion())return 0;
+        atomic_store_explicit(&originalDeviceUHD,(UHDDeviceFn)method_getImplementation(m),memory_order_release);
+        method_setImplementation(m,(IMP)guardedDeviceUHD);
+    }
+    atomic_store_explicit(&enablePrivateTriple,true,memory_order_release);
+    return 1;
 }

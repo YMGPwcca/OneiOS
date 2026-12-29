@@ -1,12 +1,109 @@
 // SPDX-License-Identifier: MIT
-//! Direct Android camera HAL: explicit dual-output diagnostic only, not guest inventory.
+//! Direct Android camera HAL: explicit dual-output probe and opt-in live logical video.
 //! The unbound logical rear group is resolved from this provider's calibrated physical edges.
 //! The standalone front never borrows one of those edges. No camera app identity or vendor op mode.
 use super::*;
 use crate::proto::Role;
 use private_video::{Allocation, SplitMode, PREVIEW_STREAM, RECORD_STREAM};
 use split_tracker::Tracker;
+use std::sync::mpsc;
 use std::time::Instant;
+
+// The production path is a dedicated oneios-camera child process, not the boot/runtime process.
+// A vendor transaction or GPU driver call cannot safely be cancelled from another Rust thread. On
+// expiry terminate ONLY this opted-in helper; its fd closes, the host revokes the stream and the
+// process's buffers, binder references and EGL context are reclaimed before a future helper opens.
+pub(super) const LIVE_START_TIMEOUT: Duration = Duration::from_millis(7_500);
+pub(super) const LIVE_STOP_TIMEOUT: Duration = Duration::from_millis(1_800);
+const LIVE_FIRST_PAIR_TIMEOUT: Duration = Duration::from_secs(4);
+
+pub(super) fn terminate_live_helper() -> ! {
+    // The callers below are reached only after the dedicated-helper gate. No destructors that
+    // could acquire a lock held by an unresponsive vendor/GL thread may run on timeout.
+    // SAFETY: the arm site restricts this to the opted-in camera subprocess; _exit takes only an exit code.
+    unsafe { libc::_exit(124) }
+}
+
+pub(super) struct LiveDeadline {
+    done: Option<mpsc::Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+impl LiveDeadline {
+    pub(super) fn arm(phase: &str, limit: Duration) -> Result<Self, i32> {
+        debug_assert!(dedicated_helper());
+        cam_log!("hal: PRIVATE live phase={phase} hard_deadline_ms={}", limit.as_millis());
+        let (done, rx) = mpsc::channel::<()>();
+        let deadline = Instant::now() + limit;
+        let worker = std::thread::Builder::new()
+            .name("private-hal-deadline".into())
+            .spawn(move || {
+                if matches!(
+                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    terminate_live_helper();
+                }
+            })
+            .map_err(|_| libc::EAGAIN)?;
+        Ok(Self { done: Some(done), worker: Some(worker) })
+    }
+}
+impl Drop for LiveDeadline {
+    fn drop(&mut self) {
+        drop(self.done.take()); // disconnect wakes the deadline worker promptly
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Independent heartbeat catches a stuck GPU/vendor call after start as well. It never locks the
+/// camera state and is cancelled before stop's own hard deadline; no live watchdog survives close.
+pub(super) struct LiveProgress {
+    quit: Arc<AtomicBool>,
+    pulses: Arc<AtomicUsize>,
+    worker: Option<JoinHandle<()>>,
+}
+impl LiveProgress {
+    pub(super) fn start() -> Result<Self, i32> {
+        let quit = Arc::new(AtomicBool::new(false));
+        let pulses = Arc::new(AtomicUsize::new(0));
+        let (stop, progress) = (Arc::clone(&quit), Arc::clone(&pulses));
+        let worker = std::thread::Builder::new()
+            .name("private-hal-progress".into())
+            .spawn(move || {
+                let (mut seen, mut updated) = (0, Instant::now());
+                while !stop.load(Ordering::Acquire) {
+                    let n = progress.load(Ordering::Relaxed);
+                    if n != seen {
+                        seen = n;
+                        updated = Instant::now();
+                    }
+                    if updated.elapsed() >= Duration::from_secs(5) && !stop.load(Ordering::Acquire) {
+                        terminate_live_helper();
+                    }
+                    std::thread::park_timeout(Duration::from_millis(200));
+                }
+            })
+            .map_err(|_| libc::EAGAIN)?;
+        Ok(Self { quit, pulses, worker: Some(worker) })
+    }
+    pub(super) fn pulses(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.pulses)
+    }
+}
+impl Drop for LiveProgress {
+    fn drop(&mut self) {
+        self.quit.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+fn dedicated_helper() -> bool {
+    std::env::current_exe().ok().is_some_and(|p| p.file_name().is_some_and(|n| n == "oneios-camera"))
+}
 
 pub(super) struct Target {
     id: String,
@@ -15,6 +112,9 @@ pub(super) struct Target {
 }
 pub(super) struct Split {
     tracker: Tracker,
+    live: bool,
+    progress: Option<Arc<AtomicUsize>>,
+    last_published_pts: u64,
     managed: [bool; 2],
     max_buffers: [i32; 2],
     gpu_ready: bool,
@@ -27,6 +127,49 @@ pub(super) struct Split {
     accepted_requests: u32,
 }
 impl HalBackend {
+    pub(super) fn private_mode(&self) -> Option<SplitMode> {
+        self.private_probe.map(|(_, mode)| mode).or(self.private_live)
+    }
+    pub(super) fn private_live_enabled(&self) -> bool {
+        !self.probe_only
+            && !self.inventory_only
+            && dedicated_helper()
+            && property(c"ro.product.model").starts_with("SM-S948")
+            && std::env::var_os("ONEIOS_CAMERA_PRIVATE_VIDEO").is_some_and(|v| v == "1")
+    }
+    fn private_candidate(&self, listed: &CamInfo, w: i32, h: i32, fps: i32) -> Option<LogicalVideoGroup> {
+        let mode = SplitMode::new(w, h, fps)?;
+        let (parent, members) = self.logical_groups.candidate_where(listed, |p| mode.advertised(p))?;
+        let eligible = self.logical_groups.diagnostic_candidates(|p| mode.advertised(p));
+        // This experimental live route has no configured parent-ID override. A single actual
+        // complete eligible graph must match the Wide identity anchor; never choose by order.
+        if eligible.len() != 1 || eligible[0].0.id != parent.id {
+            return None;
+        }
+        Some(LogicalVideoGroup { parent, members, initial_zoom_milli: 1000, private_video: true })
+    }
+    /// Metadata-only capability to attempt the exact PRIVATE tuple, not measured capture/encoded proof.
+    /// Call only on the inventory backend, after enumeration of this provider's calibrated graph.
+    pub(crate) fn private_video_inventory(
+        &self,
+        listed: &CamInfo,
+        w: i32,
+        h: i32,
+        fps: i32,
+    ) -> Option<LogicalVideoGroup> {
+        (self.inventory_only && property(c"ro.product.model").starts_with("SM-S948")).then_some(())?;
+        self.private_candidate(listed, w, h, fps)
+    }
+    pub(super) fn private_live_candidate(
+        &self,
+        listed: &CamInfo,
+        w: i32,
+        h: i32,
+        fps: i32,
+    ) -> Option<LogicalVideoGroup> {
+        self.private_live_enabled().then_some(())?;
+        self.private_candidate(listed, w, h, fps)
+    }
     /// Standalone explicit probe: no cameraserver takeover, ordinary services or sensor stand-ins.
     pub(crate) fn for_private_video_probe(mut self, role: Role, width: i32, height: i32, fps: i32) -> Option<Self> {
         let mode = SplitMode::new(width, height, fps)?;
@@ -131,7 +274,7 @@ impl HalBackend {
         camera: &CamInfo,
         session_version: i32,
     ) -> Result<(), OpenErr> {
-        let mode = self.private_probe.ok_or_else(|| OpenErr::step("PRIVATE mode missing"))?.1;
+        let mode = self.private_mode().ok_or_else(|| OpenErr::step("PRIVATE mode missing"))?;
         let version = call(device, METHOD_INTERFACE_VERSION, "PRIVATE device version", |_| {})
             .and_then(|r| AParcelRef(r.0 .0).read_i32())
             .unwrap_or(0);
@@ -175,6 +318,9 @@ impl HalBackend {
         let mut st = stream();
         st.split = Some(Split {
             tracker,
+            live: self.private_live.is_some(),
+            progress: None,
+            last_published_pts: 0,
             managed,
             max_buffers: [ret.preview.max_buffers, ret.record.max_buffers],
             gpu_ready: false,
@@ -188,6 +334,29 @@ impl HalBackend {
         });
         cam_log!("hal: PRIVATE config device={:?} device_v={version} session_v={session_version} configure_v2={v2} size={:?} fps={} preview(id=0 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) record(id=2 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) managed={managed:?} exact_query=true unbound=true both_targets_every_request=true",camera.id,mode.record_size(),mode.fps(),preview.format,preview.usage,ret.preview_dataspace,ret.preview.max_buffers,preview.pool_len,record.format,record.usage,ret.record_dataspace,ret.record.max_buffers,record.pool_len);
         Ok(())
+    }
+    /// START must not acknowledge a merely accepted configuration: wait for a correlated real
+    /// record image delivered to its sink, matching preview, SHUTTER, and actual member metadata.
+    pub(super) fn await_live_start(&mut self) -> Result<(), i32> {
+        let until = Instant::now() + LIVE_FIRST_PAIR_TIMEOUT;
+        let mut st = stream();
+        loop {
+            let s = st.split.as_ref().filter(|s| s.live && !s.failed && st.running).ok_or(libc::EIO)?;
+            if let Some((frame, stamp)) = s.tracker.first_live_frame().filter(|(frame, _)| s.accepted_requests > *frame)
+            {
+                let monitor = LiveProgress::start()?;
+                st.split.as_mut().unwrap().progress = Some(monitor.pulses());
+                self.private_progress = Some(monitor);
+                cam_log!("hal: PRIVATE live first paired sink frame={frame} sensor_ns={stamp}; actual member present; experimental capture only");
+                return Ok(());
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                cam_log!("hal: PRIVATE live start failed: no matched record/preview/actual member within deadline");
+                return Err(libc::ETIMEDOUT);
+            }
+            st = WAKE.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
     }
     /// Reject both accidental lens substitution and successful capture of pixels from only one lane.
     pub(crate) fn verify_private_video(stamps: &[u64], deadline: Instant) -> Result<(u64, u64), String> {
@@ -524,7 +693,7 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
             sink: st.sink.clone(),
             time: 0,
             still: None,
-            feedback: 0,
+            feedback: st.ae.preview_feedback(&st.caps),
             raw: None,
         };
         if st.video_join.submit(r.frame, job, Instant::now()).is_err() {
@@ -559,8 +728,11 @@ pub(super) fn publish() {
     st.split.as_mut().unwrap().gpu_ready = true;
     WAKE.notify_all();
     while st.running && st.split.as_ref().is_some_and(|s| !s.failed) {
-        match st.video_join.poll_with_evidence(Instant::now(), |_| true) {
-            shutter_join::Poll::Ready(job, stamp) => {
+        let Stream { video_join, logical_frames, .. } = &mut *st;
+        let next =
+            video_join.poll_with_evidence(Instant::now(), |f| logical_frames.as_ref().is_none_or(|l| l.reported(f)));
+        match next {
+            shutter_join::Poll::Ready(mut job, stamp) => {
                 st.copying += 1;
                 drop(st);
                 // SAFETY: returned, ready fence signalled and tracker holds the AHB until GPU readback
@@ -583,12 +755,24 @@ pub(super) fn publish() {
                 {
                     return fail(st, "record returned without its matching lease or PTS", libc::EPROTO);
                 }
-                st.buffers[job.index].state.held = false;
+                let actual = st.logical_frames.as_ref().and_then(|l| l.role(job.frame));
+                if let Some(role) = actual {
+                    job.feedback |= (role as u32) << 12;
+                    if Some(role) != st.last_reported_role {
+                        st.last_reported_role = Some(role);
+                        cam_log!("hal: PRIVATE logical member returned frame={} sensor_ns={stamp} parent={:?} actual_role={role:?}", job.frame, st.active_id);
+                    }
+                }
                 let s = st.split.as_mut().unwrap();
+                if s.live && (stamp == 0 || stamp <= s.last_published_pts) {
+                    return fail(st, "PRIVATE live non-monotonic sensor timestamp", libc::EPROTO);
+                }
+                s.last_published_pts = stamp;
                 s.record_reads = s.record_reads.saturating_add(1);
                 if s.record_reads <= 8 {
                     cam_log!("hal: PRIVATE readback frame={} sensor_time={} bytes={}", job.frame, stamp, bytes.len());
                 }
+                st.buffers[job.index].state.held = false;
                 WAKE.notify_all();
                 drop(st);
                 if let Some(sink) = job.sink {
@@ -603,9 +787,21 @@ pub(super) fn publish() {
                         width: w,
                         height: h,
                     };
-                    sink.frame(&img, stamp);
+                    sink.frame_with_feedback(&img, stamp, job.feedback);
+                    st = stream();
+                    if st.running {
+                        let s = st.split.as_mut().unwrap();
+                        if s.live && !s.tracker.published(job.frame, stamp, actual.is_some()) {
+                            return fail(st, "PRIVATE live sink publication lost frame identity", libc::EPROTO);
+                        }
+                        if let Some(progress) = &s.progress {
+                            progress.fetch_add(1, Ordering::Relaxed);
+                        }
+                        WAKE.notify_all();
+                    }
+                } else {
+                    st = stream();
                 }
-                st = stream();
             }
             shutter_join::Poll::Expired(_) => {
                 return fail(st, "PRIVATE result missing matching sensor SHUTTER", libc::ETIMEDOUT)
@@ -676,6 +872,21 @@ pub(super) fn submit_split() {
         }
         st.next_frame = next;
         let settings = std::mem::take(&mut st.settings);
+        // Preserve the regular direct-HAL AF trigger edge on live recording (reset to IDLE on
+        // the immediately following capture rather than repeatedly submitting START/CANCEL).
+        if st.pending_af_idle_reset && !settings.is_empty() {
+            st.pending_af_idle_reset = false;
+            st.controls.af_trigger = 0;
+            if let Some(idle) = build_control_settings_with_caps(
+                &st.base_settings,
+                &st.effective_controls(),
+                st.torch_level,
+                &st.caps,
+                true,
+            ) {
+                st.settings = idle;
+            }
+        }
         if frame < 8 {
             if !settings.is_empty() {
                 note_meta(&st, "request-metadata", frame, None, &settings);
@@ -695,6 +906,7 @@ pub(super) fn submit_split() {
         }
         let s = st.split.as_mut().unwrap();
         s.accepted_requests = s.accepted_requests.saturating_add(1);
+        WAKE.notify_all(); // START also requires the real request's accepted count
         if frame < 8 {
             cam_log!("hal: PRIVATE submit accepted frame={frame}");
         }

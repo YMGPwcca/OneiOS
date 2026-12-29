@@ -294,6 +294,8 @@ pub struct Settings {
     pub swap_pacing: bool,
     /// ikernel-home-grid=1|0 (1): consumed by V54 guest preparation before takeover.
     pub home_grid: bool,
+    /// Explicit, experimental S26 Ultra dual-stream PRIVATE recording route (default off).
+    pub camera_private_video: bool,
     /// Preserve native island traits unless the profile selects a conventional notch.
     pub dynamic_island: bool,
     /// Use iDroid's uncompressed system-memory mode on the Mi A3 GSI.
@@ -341,6 +343,7 @@ const KEYS: &[&str] = &[
     "ikernel-swap-pacing",
     "ikernel-home-grid",
     "ikernel-camera-video-probe",
+    "ikernel-camera-private-video",
     "ikernel-camera-fhd25-alias",
     "ikernel-dynamic-island",
     "ikernel-turnip-uncompressed",
@@ -378,6 +381,7 @@ impl Default for Settings {
             features: String::new(),
             swap_pacing: true,
             home_grid: true,
+            camera_private_video: false,
             dynamic_island: true,
             turnip_uncompressed: true,
             refresh_source: RefreshSource::Kms,
@@ -435,6 +439,11 @@ fn default_root(image: &str) -> String {
 }
 
 impl Settings {
+    /// Never use host environment variables to opt in. Other devices and macOS
+    /// stay on the ordinary path even if handed a configuration from S26 Ultra.
+    pub fn private_camera_enabled(&self, model: &str, is_macos: bool) -> bool {
+        self.camera_private_video && !is_macos && model.starts_with("SM-S948")
+    }
     /// One `ikernel-*` KEY=VALUE.
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), KeyError> {
         let Some(&known) = KEYS.iter().find(|k| **k == key) else { return Err(KeyError::Unknown) };
@@ -486,6 +495,7 @@ impl Settings {
             }
             "ikernel-swap-pacing" => self.swap_pacing = parse_bool(value)?,
             "ikernel-home-grid" => self.home_grid = parse_bool(value)?,
+            "ikernel-camera-private-video" => self.camera_private_video = parse_bool(value)?,
             // The opt-in probe runs in prepare, never in xnuhost. The retired alias never enables PAL.
             "ikernel-camera-video-probe" | "ikernel-camera-fhd25-alias" => {
                 parse_bool(value)?;
@@ -563,6 +573,7 @@ impl Settings {
                 "ikernel-features" => self.features.clone_from(&lower.features),
                 "ikernel-swap-pacing" => self.swap_pacing = lower.swap_pacing,
                 "ikernel-home-grid" => self.home_grid = lower.home_grid,
+                "ikernel-camera-private-video" => self.camera_private_video = lower.camera_private_video,
                 "ikernel-camera-video-probe" | "ikernel-camera-fhd25-alias" => {} // prepare-only or retired
                 "ikernel-dynamic-island" => self.dynamic_island = lower.dynamic_island,
                 "ikernel-turnip-uncompressed" => self.turnip_uncompressed = lower.turnip_uncompressed,
@@ -1048,6 +1059,35 @@ mod tests {
         assert!(oneios_switches::check(&rule, "auto").is_err());
         assert_eq!(rejected.set(key, "auto"), Err(KeyError::Bad));
         assert_eq!(rejected, Settings::default());
+    }
+
+    #[test]
+    fn private_camera_option_is_session_scoped_and_defaults_off() {
+        let key = "ikernel-camera-private-video";
+        let rule = oneios_switches::switch(key).unwrap().rule();
+        let off = Settings::default();
+        assert!(!off.private_camera_enabled("SM-S948B", false));
+        for (value, enabled) in
+            [("0", false), ("no", false), ("false", false), ("1", true), ("yes", true), ("true", true)]
+        {
+            assert!(oneios_switches::check(&rule, value).is_ok());
+            let mut lower = Settings::default();
+            lower.set(key, value).unwrap();
+            let mut session = Settings::default();
+            session.merge_under(&lower);
+            assert_eq!(session.private_camera_enabled("SM-S948B", false), enabled);
+            for model in ["SM-S928B", "SM-S942B", "", "other"] {
+                assert!(!session.private_camera_enabled(model, false));
+            }
+            assert!(!session.private_camera_enabled("SM-S948B", true));
+            session.set(key, "0").unwrap();
+            session.merge_under(&lower);
+            assert!(!session.private_camera_enabled("SM-S948B", false), "explicit next-run off wins");
+        }
+        let mut rejected = Settings::default();
+        assert!(oneios_switches::check(&rule, "auto").is_err());
+        assert_eq!(rejected.set(key, "auto"), Err(KeyError::Bad));
+        assert_eq!(rejected, off);
     }
 
     #[test]

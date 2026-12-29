@@ -105,6 +105,7 @@ static void method_getArgumentType(Method m,unsigned i,char *b,size_t n){snprint
 static void logMoviePALQuery(unsigned i){(void)i;}
 #include "pal_picker.inc"
 static bool hasUHDVirtualTypeConstants(void){return true;}
+static bool isPrivateUHDTripleType(id type){return type&&!strcmp(type,"triple");}
 static bool isRearUHDVirtualType(id t){return t&&!strcmp(t,"triple");}
 static bool isKnownUHDPhysicalType(id t){return t&&(!strcmp(t,"wide")||!strcmp(t,"ultra")||!strcmp(t,"tele"));}
 static void noteMovieUHDVeto(unsigned i){(void)i;}
@@ -212,6 +213,7 @@ static void unusableNormal(void) {
     assert(!stockOnlyUHD);
 }
 int main(void) {
+    assert(!installPrivateMovieUHD60(false));
     void (*cases[])(void)={known,unknown,oneSide,malformed,wrongMaxABI,wrong120ABI,normal,unusableNormal};
     for (size_t i=0;i<sizeof(cases)/sizeof(cases[0]);++i) {
         // A fresh adapter installation per fixture without a production reset.

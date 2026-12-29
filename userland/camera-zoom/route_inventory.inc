@@ -165,6 +165,7 @@ static uint8_t oneios_choose_zoom_role(const struct OneIOSZoomInventory *routes,
 // Confirmed unbound logical Video at this fd's exact tuple. The rear mask is
 // topology, NOT a claim which lens served this zoom nor a per-lens mode table.
 enum { OneIOSLogicalRequest = 9, OneIOSLogicalReady = 7,
+       OneIOSPrivateLogicalRequest = 11, OneIOSPrivateLogicalReady = 8,
        OneIOSLogicalRearRoles = (1u << ONEIOS_ROLE_WIDE) | (1u << ONEIOS_ROLE_ULTRAWIDE) |
                                 (1u << ONEIOS_ROLE_TELE3) | (1u << ONEIOS_ROLE_TELE5) };
 static inline size_t oneios_logical_offer(uint8_t *opts, size_t n, size_t cap, bool eligible) {
@@ -188,6 +189,27 @@ static inline size_t oneios_logical_offer_zoom(uint8_t *opts, size_t n, size_t c
   return n;
 }
 
+// Required PRIVATE group uses an independent option and ACK. A legacy
+// logical ACK or physical frame must never satisfy this request.
+static inline size_t oneios_private_logical_offer(uint8_t *opts,size_t n,size_t cap,
+                                                  bool eligible,uint32_t milli) {
+  if (!eligible || milli < 600 || milli > 5000 || n < 2 || n > cap ||
+      cap-n < 8 || opts[0] != 4 || opts[n-1] != 6) return n;
+  opts[n-1] = OneIOSPrivateLogicalRequest;
+  for (int shift=12;shift>=0;shift-=2) opts[n++] = (uint8_t)(12u+((milli >> shift)&3u));
+  opts[n++]=6;
+  return n;
+}
+static inline bool oneios_logical_ack_matches(uint8_t tag,bool privateRequested) {
+  return tag == (privateRequested ? OneIOSPrivateLogicalReady : OneIOSLogicalReady);
+}
+
+// Explicit snapshots retain their existing tagged image lane, but a live
+// PRIVATE stream cannot accept copied preview or unsolicited/raw still data.
+static inline bool oneios_private_payload_allowed(uint8_t tag,bool shared,bool ack,
+                                                  bool arena,unsigned pending) {
+  return ack && arena && ((shared && tag==0) || (!shared && tag==1 && pending>0));
+}
 static inline bool oneios_logical_ack_valid(const uint8_t ack[2], bool offered, bool active) {
   return offered && !active && ack[0] == OneIOSLogicalRearRoles && (oneios_role_bit(ack[1]) & ack[0]);
 }

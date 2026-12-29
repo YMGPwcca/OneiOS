@@ -98,7 +98,21 @@ static void uhd24(MovieValue d){
     put(p24,"DeviceFormat",str("2160p24"));put(p24,"MinFrameRate",num(24));put(p24,"MaxFrameRate",num(24));
 }
 int main(void){
-    MovieValue p=prof();struct MovieSides s=readMovieInventory(p);assert(s.front==MovieAbsent&&s.back==MovieAbsent);
+    MovieValue p=prof();
+    assert(!readPrivateTripleUHD60(p));
+    const char *key="iDroidExperimentalPrivateLogicalVideoModes";
+    MovieValue exact=val(LIST);add(exact,str("1080p30"));add(exact,str("2160p60"));
+    put(p,"iDroidNormalMovie30And60Only",flag(true));put(p,key,exact);
+    for(unsigned i=0;i<3;i++)put(dev(p,i),key,exact);
+    put(dev(p,5),key,exact);
+    assert(!readPrivateTripleUHD60(p)); // marker alone is not a mode
+    supportUHD60(p,5);
+    assert(readPrivateTripleUHD60(p));
+    MovieValue mismatched=val(LIST);add(mismatched,str("1080p30"));
+    put(dev(p,1),key,mismatched);assert(!readPrivateTripleUHD60(p));
+    put(dev(p,1),key,exact);assert(readPrivateTripleUHD60(p));
+    put(dev(p,6),key,exact);assert(!readPrivateTripleUHD60(p));
+    p=prof();struct MovieSides s=readMovieInventory(p);assert(s.front==MovieAbsent&&s.back==MovieAbsent);
     // All five independently certified physical routes: all seven device
     // declarations agree, so UHD60 must not be vetoed or capped to 24/30.
     p=prof();for(unsigned i=0;i<7;i++)supportUHD60(p,i);

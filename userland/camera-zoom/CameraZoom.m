@@ -166,6 +166,7 @@ static bool mvHasAmbiguousUHD(id fmts) {
 }
 static struct MovieSides profileMovieUHD60, profileMovieUHD120;
 static int profileMovieMaxFPS[2];
+static bool profilePrivateTripleUHD60;
 
 static void readProfileZoomPoints(void)
 {
@@ -173,6 +174,7 @@ static void readProfileZoomPoints(void)
     if (![profile isKindOfClass:NSDictionary.class]) return;
     // Require a real plist boolean, not zero, a string or a missing key.
     profileMovieUHD60 = readMovieInventory(profile);
+    profilePrivateTripleUHD60 = readPrivateTripleUHD60(profile);
     profileMovieUHD120 = readMovie120Inventory(profile);
     profileMovieMaxFPS[0] = readMovieSDRUHDMaxFPS(profile,0);
     profileMovieMaxFPS[1] = readMovieSDRUHDMaxFPS(profile,6);
@@ -407,6 +409,9 @@ static bool hasUHDVirtualTypeConstants(void) {
     }
     return true;
 }
+static bool isPrivateUHDTripleType(id type) {
+    return [type isKindOfClass:NSString.class] && [type isEqualToString:uhdVirtualTypes[0]];
+}
 static bool isRearUHDVirtualType(id type) {
     if (![type isKindOfClass:NSString.class]) return false;
     for (unsigned i=0;i<3;++i) if ([type isEqualToString:uhdVirtualTypes[i]]) return true;
@@ -637,6 +642,8 @@ static void installCameraZoomFactory(void)
     if (atomic_flag_test_and_set_explicit(&installLock, memory_order_acquire)) return;
 
     unsigned movieVeto=installMovieUHDGetters(profileMovieUHD60);
+    unsigned privateMode=installPrivateMovieUHD60(profilePrivateTripleUHD60);
+    if (privateMode) NSLog(@"oneios-camera-ui: experimental triple UHD60 capability enabled");
     if (movieVeto) NSLog(@"oneios-camera-ui: UHD60 capability veto installed mask=%u",movieVeto);
     // UHD120 is an explicit picker exclusion under the normal-only policy,
     // even when other lenses have not supplied complete UHD evidence.

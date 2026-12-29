@@ -44,6 +44,46 @@ static bool mvExactMovieRow(MovieValue fmts,MovieValue streams,MovieValue preset
         mvInt(mvGet(p,"MinFrameRate"),rate) && mvInt(mvGet(p,"MaxFrameRate"),rate);
 }
 
+static unsigned mvPrivateModeMask(MovieValue list) {
+    static const char *const modes[]={"1080p30","1080p60","2160p30","2160p60"};
+    unsigned mask=0;int n=mvArrayCount(list);
+    if (n<1 || n>4) return 0;
+    for(int i=0;i<n;++i) {
+        unsigned j=0;while(j<4&&!mvString(mvAt(list,i),modes[j]))++j;
+        if(j==4 || (mask&(1u<<j)))return 0;
+        mask|=1u<<j;
+    }
+    return mask;
+}
+// The typed CameraUI positive is solely for the explicitly supported triple
+// graph. Root+all constituents must agree on exact modes; no side or physical
+// device is promoted and lower unsupported rates remain stock.
+static inline bool readPrivateTripleUHD60(MovieValue profile) {
+    const char *key="iDroidExperimentalPrivateLogicalVideoModes";
+    if(!mvBool(mvGet(profile,"iDroidMoviePALSupported"),false) ||
+       !mvBool(mvGet(profile,"iDroidNormalMovie30And60Only"),true)) return false;
+    unsigned modes=mvPrivateModeMask(mvGet(profile,key));
+    if(!(modes&8))return false;
+    MovieValue devices=mvGet(profile,"AVCaptureDevices");
+    int count=mvArrayCount(devices);unsigned seen=0;
+    if(count<4||count>8)return false;
+    for(int i=0;i<count;++i){
+        MovieValue dev=mvAt(devices,i);unsigned index=movieDeviceIndex(mvGet(dev,"uniqueName"));
+        MovieValue local=mvGet(dev,key);
+        if(index<=2 || index==5){
+            unsigned bit=1u<<index;
+            if((seen&bit) || mvPrivateModeMask(local)!=modes)return false;
+            seen|=bit;
+            if(index==5){
+                MovieValue ms=mvGet(dev,"MultiStream");
+                if(!mvExactMovieRow(mvGet(ms,"AVCaptureDeviceFormats"),mvGet(ms,"FigCaptureStreamFormats"),
+                    mvGet(ms,"AVCaptureSessionPresets"),"2160p60","AVCaptureSessionPreset2160p60",3840,2160,60))return false;
+            }
+        }else if(local)return false;
+    }
+    return seen==39; // Wide, Ultra, Tele and Triple only
+}
+
 static bool mvCoherentUHDAlternate(MovieValue dev, MovieValue fmts, MovieValue streams, MovieValue presets,
                                    const char *mode, const char *preset, int rate) {
     MovieValue standby = mvGet(dev,"iDroidStandbyVideoModes");

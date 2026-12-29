@@ -755,6 +755,39 @@ pub fn write_still_request(
     p.write_i32(0); // cachesToRemove: none
 }
 
+/// PRIVATE structured parcel reader; respect both the child's declared extent
+/// and the enclosing parcelable. A non-null marker other than 1 is not a
+/// valid NDK parcelable envelope.
+fn strict_begin(p: &mut impl Parcel, outer: i32) -> Option<i32> {
+    if outer.checked_sub(p.position())? < 8 || p.read_i32()? != 1 {
+        return None;
+    }
+    let start = p.position();
+    let size = p.read_i32()?;
+    let end = start.checked_add(size)?;
+    (size >= 4 && size % 4 == 0 && end <= outer).then_some(end)
+}
+
+fn strict_skip(p: &mut impl Parcel, outer: i32) -> bool {
+    strict_begin(p, outer).is_some_and(|end| p.set_position(end))
+}
+
+fn strict_metadata(p: &mut impl Parcel, outer: i32) -> Option<Vec<u8>> {
+    let end = strict_begin(p, outer)?;
+    let start = p.position();
+    if end.checked_sub(start)? < 4 {
+        return None;
+    }
+    // Byte array size in AIDL precedes its four-byte-aligned payload. Check it
+    // before the parcel allocator runs, and never consume the next field.
+    let count = p.read_i32()?;
+    if !(0..=2 << 20).contains(&count) || ((count + 3) & !3) > end - p.position() || !p.set_position(start) {
+        return None;
+    }
+    let bytes = p.read_bytes()?;
+    (bytes.len() == count as usize && p.position() <= end && p.set_position(end)).then_some(bytes)
+}
+
 /// Historical AIDL compatibility path: leave CPU-readable preview/still polling
 /// and picture-status interpretation unchanged. PRIVATE never calls this helper.
 fn wait_legacy_fence(p: &mut impl Parcel) {
@@ -781,8 +814,8 @@ fn wait_legacy_fence(p: &mut impl Parcel) {
 /// is closed on every path; EINTR cannot extend the original deadline.
 fn wait_fence(p: &mut impl Parcel, buffer_end: i32) -> bool {
     use std::os::fd::{AsFd, FromRawFd, OwnedFd};
-    let Some(end) = get_begin(p) else { return false };
-    if end > buffer_end || p.position() >= end {
+    let Some(end) = strict_begin(p, buffer_end) else { return false };
+    if p.position() >= end {
         return false;
     }
     let fd = match p.read_i32() {
@@ -823,16 +856,22 @@ fn take_stream_buffer<const STRICT: bool>(
     with_picture: bool,
     done: &mut impl FnMut(Returned),
 ) -> bool {
-    let Some(end) = get_begin(p) else { return false };
+    let Some(end) = (if STRICT { strict_begin(p, i32::MAX) } else { get_begin(p) }) else { return false };
     let mut id = 0;
     let mut stream = -1;
     let mut status = 1;
     let ok = (|| {
+        if STRICT && end - p.position() < 12 {
+            return None;
+        }
         stream = p.read_i32()?;
         id = p.read_i64()?;
-        skip_parcelable(p).then_some(())?;
+        (if STRICT { strict_skip(p, end) } else { skip_parcelable(p) }).then_some(())?;
+        if STRICT && end - p.position() < 4 {
+            return None;
+        }
         status = p.read_i32()?;
-        skip_parcelable(p).then_some(())
+        (if STRICT { strict_skip(p, end) } else { skip_parcelable(p) }).then_some(())
     })()
     .is_some();
     let fence_ready = if STRICT {
@@ -897,6 +936,43 @@ pub fn read_notify(p: &mut impl Parcel) -> Vec<Notify> {
     out
 }
 
+/// The live PRIVATE route cannot ignore a malformed notification and keep
+/// waiting for a shutter or an error that would retire its buffer lease.
+pub fn read_notify_strict(p: &mut impl Parcel) -> Option<Vec<Notify>> {
+    let count = p.read_i32()?;
+    if !(0..=128).contains(&count) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        if p.read_i32()? != 1 {
+            return None;
+        }
+        let tag = p.read_i32()?;
+        let end = strict_begin(p, i32::MAX)?;
+        if end - p.position() < 12 {
+            return None;
+        }
+        let frame = p.read_i32()?;
+        let msg = match tag {
+            0 => Notify::Error { frame, stream: p.read_i32()?, code: p.read_i32()? },
+            1 => {
+                let timestamp = p.read_i64()?;
+                if timestamp <= 0 {
+                    return None;
+                }
+                Notify::Shutter { frame: frame as u32, time: timestamp as u64 }
+            }
+            _ => return None,
+        };
+        if p.position() > end || !p.set_position(end) {
+            return None;
+        }
+        out.push(msg);
+    }
+    Some(out)
+}
+
 /// processCaptureResult(CaptureResult[]): each result's output buffers, handed to `done` in order.
 pub fn read_results(p: &mut impl Parcel, done: &mut impl FnMut(Returned)) {
     read_results_with_meta(p, false, &mut |_, _, _| {}, done);
@@ -929,20 +1005,131 @@ fn read_results_with_physical(
     on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
     done: &mut impl FnMut(Returned),
 ) {
-    read_results_policy::<false>(p, want_meta, on_meta, done);
+    read_results_legacy(p, want_meta, on_meta, done);
 }
 
-/// PRIVATE callback: any malformed, unsignalled or failed fence is reported as not ready.
+/// PRIVATE callback: a malformed result parcel must terminate the session, not
+/// silently strand a slot. Parse the bounded callback before dispatching
+/// buffers and metadata; a short child cannot manufacture evidence from its
+/// neighbour. Every explicit release fence is independently verified.
 pub fn read_results_with_physical_strict(
     p: &mut impl Parcel,
     want_meta: bool,
     on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
     done: &mut impl FnMut(Returned),
-) {
-    read_results_policy::<true>(p, want_meta, on_meta, done);
+) -> bool {
+    struct Metadata {
+        frame: u32,
+        physical: Option<String>,
+        size: i64,
+        bytes: Vec<u8>,
+    }
+    let parsed = (|| {
+        let count = p.read_i32()?;
+        if !(0..=128).contains(&count) {
+            return None;
+        }
+        let mut metadata = Vec::<Metadata>::new();
+        let mut inline_total = 0usize;
+        let mut returned = Vec::<Returned>::new();
+        for _ in 0..count {
+            let end = strict_begin(p, i32::MAX)?;
+            if end - p.position() < 12 {
+                return None;
+            }
+            let frame = p.read_i32()? as u32;
+            let fmq_size = p.read_i64()?;
+            if !(0..=2 << 20).contains(&fmq_size) {
+                return None;
+            }
+            if want_meta {
+                let bytes = strict_metadata(p, end)?;
+                inline_total = inline_total.checked_add(bytes.len())?;
+                if inline_total > 2 << 20 || metadata.len() >= 256 {
+                    return None;
+                }
+                metadata.push(Metadata { frame, physical: None, size: fmq_size, bytes });
+            } else if !strict_skip(p, end) {
+                return None;
+            }
+            if end - p.position() < 4 {
+                return None;
+            }
+            let buffers = p.read_i32()?;
+            if !(0..=2).contains(&buffers) || returned.len() + buffers as usize > 16 {
+                return None;
+            }
+            for _ in 0..buffers {
+                let start = p.position();
+                strict_begin(p, end)?;
+                if !p.set_position(start) || !take_stream_buffer::<true>(p, frame, true, &mut |r| returned.push(r)) {
+                    return None;
+                }
+            }
+            if want_meta && p.position() < end {
+                // inputBuffer, partialResult, physicalCameraMetadata.
+                // The split path has no input stream.
+                let input_end = strict_begin(p, end)?;
+                if input_end - p.position() < 12
+                    || p.read_i32() != Some(-1)
+                    || p.read_i64() != Some(0)
+                    || !p.set_position(input_end)
+                    || end - p.position() < 4
+                {
+                    return None;
+                }
+                p.read_i32()?;
+                if p.position() < end {
+                    if end - p.position() < 4 {
+                        return None;
+                    }
+                    let n = p.read_i32()?;
+                    if !(0..=crate::meta::CAM_MAX_LIST as i32).contains(&n) {
+                        return None;
+                    }
+                    for _ in 0..n {
+                        let child = strict_begin(p, end)?;
+                        if child - p.position() < 8 {
+                            return None;
+                        }
+                        let size = p.read_i64()?;
+                        if !(0..=2 << 20).contains(&size) {
+                            return None;
+                        }
+                        let id = p.read_nullable_string()??;
+                        if id.is_empty() || p.position() > child {
+                            return None;
+                        }
+                        let bytes = strict_metadata(p, child)?;
+                        inline_total = inline_total.checked_add(bytes.len())?;
+                        if inline_total > 2 << 20 || metadata.len() >= 256 || !p.set_position(child) {
+                            return None;
+                        }
+                        metadata.push(Metadata { frame, physical: Some(id), size, bytes });
+                    }
+                }
+            }
+            if p.position() > end || !p.set_position(end) {
+                return None;
+            }
+        }
+        Some((metadata, returned))
+    })();
+    let Some((metadata, returned)) = parsed else {
+        return false;
+    };
+    // FMQ records are drained in their original order, before corresponding
+    // buffer publication. No field from a broken callback can be published.
+    for m in metadata {
+        on_meta(m.frame, m.physical.as_deref(), m.size, &m.bytes);
+    }
+    for r in returned {
+        done(r);
+    }
+    true
 }
 
-fn read_results_policy<const STRICT: bool>(
+fn read_results_legacy(
     p: &mut impl Parcel,
     want_meta: bool,
     on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
@@ -964,20 +1151,11 @@ fn read_results_policy<const STRICT: bool>(
             Some((frame, p.read_i32()?))
         })();
         let Some((frame, buffers)) = head else { return };
-        if STRICT && (p.position() > end || !(0..=2).contains(&buffers)) {
-            return; // a split capture contains only its two independently named outputs
-        }
         // A physical camera's color calibration follows the buffers on the
         // wire. Apply it before handing the associated RAW image to the sink.
         let mut pending = [None; 2];
         for slot in 0..buffers.max(0) {
-            if STRICT {
-                let start = p.position();
-                if start >= end || !get_begin(p).is_some_and(|child| child <= end) || !p.set_position(start) {
-                    return; // fields of the next outer CaptureResult are not evidence for this frame
-                }
-            }
-            if !take_stream_buffer::<STRICT>(p, frame as u32, true, &mut |r| {
+            if !take_stream_buffer::<false>(p, frame as u32, true, &mut |r| {
                 if let Some(entry) = pending.get_mut(slot as usize) {
                     *entry = Some(r);
                 } else {
@@ -1028,22 +1206,33 @@ fn read_results_policy<const STRICT: bool>(
 
 /// returnStreamBuffers(StreamBuffer[]): unused buffers coming back.
 pub fn read_returned(p: &mut impl Parcel, done: &mut impl FnMut(Returned)) {
-    read_returned_policy::<false>(p, done);
-}
-
-/// PRIVATE returnStreamBuffers: even an unused buffer must not be reused before release.
-pub fn read_returned_strict(p: &mut impl Parcel, done: &mut impl FnMut(Returned)) {
-    read_returned_policy::<true>(p, done);
-}
-
-fn read_returned_policy<const STRICT: bool>(p: &mut impl Parcel, done: &mut impl FnMut(Returned)) {
     if let Some(count) = p.read_i32() {
         for _ in 0..count.max(0) {
-            if !take_stream_buffer::<STRICT>(p, 0, false, done) {
+            if !take_stream_buffer::<false>(p, 0, false, done) {
                 break;
             }
         }
     }
+}
+
+/// PRIVATE returnStreamBuffers: even an unused buffer must not be reused before release.
+pub fn read_returned_strict(p: &mut impl Parcel, done: &mut impl FnMut(Returned)) -> bool {
+    let Some(count) = p.read_i32() else {
+        return false;
+    };
+    if !(0..=16).contains(&count) {
+        return false;
+    }
+    let mut pending = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        if !take_stream_buffer::<true>(p, 0, false, &mut |r| pending.push(r)) {
+            return false;
+        }
+    }
+    for r in pending {
+        done(r);
+    }
+    true
 }
 
 /// requestStreamBuffers(BufferRequest[]): (stream, buffers wanted), at most 4.
@@ -2964,6 +3153,130 @@ pub(crate) mod tests {
         }
         assert_eq!(read_notify(p.rewind()), cases.map(|(frame, stream, code)| Notify::Error { frame, stream, code }));
         assert_eq!(p.at, p.data.len());
+    }
+
+    #[test]
+    fn strict_notify_rejects_invalid_messages_as_a_whole() {
+        for valid in [true, false] {
+            let mut p = Fake::default();
+            p.write_i32(2);
+            p.write_i32(1);
+            p.write_i32(1);
+            let s = put_begin(&mut p);
+            p.write_i32(0);
+            p.write_i64(42);
+            p.write_i64(43);
+            put_end(&mut p, s);
+            p.write_i32(1);
+            p.write_i32(0);
+            let s = put_begin(&mut p);
+            p.write_i32(1);
+            p.write_i32(2);
+            if valid {
+                p.write_i32(4);
+            }
+            put_end(&mut p, s);
+            assert_eq!(
+                read_notify_strict(p.rewind()),
+                valid.then_some(vec![
+                    Notify::Shutter { frame: 0, time: 42 },
+                    Notify::Error { frame: 1, stream: 2, code: 4 }
+                ])
+            );
+        }
+        let mut p = Fake::default();
+        p.write_i32(1);
+        p.write_i32(1);
+        p.write_i32(1);
+        let s = put_begin(&mut p);
+        p.write_i32(0);
+        p.write_i64(-1);
+        put_end(&mut p, s);
+        assert!(read_notify_strict(p.rewind()).is_none());
+    }
+
+    #[test]
+    fn strict_result_callback_keeps_fmq_order_and_rejects_cross_boundaries_atomically() {
+        fn fixture(malformed: u32) -> Fake {
+            let mut p = Fake::default();
+            p.write_i32(2);
+            for frame in 0..2 {
+                let result = put_begin(&mut p);
+                p.write_i32(frame);
+                p.write_i64(100 + frame as i64);
+                if malformed == 1 && frame == 1 {
+                    let m = put_begin(&mut p);
+                    p.write_i32(4);
+                    put_end(&mut p, m);
+                } else {
+                    put_metadata(&mut p, &[]);
+                }
+                p.write_i32(1);
+                let output = put_begin(&mut p);
+                p.write_i32(if frame == 0 { 0 } else { 2 });
+                p.write_i64(frame as i64 + 1);
+                put_handle(&mut p, None);
+                p.write_i32(0);
+                put_handle(&mut p, None);
+                put_handle(&mut p, None);
+                put_end(&mut p, output);
+                put_stream_buffer(&mut p, -1, 0, None); // no input stream
+                p.write_i32(1); // partial result index
+                p.write_i32(1);
+                let physical = put_begin(&mut p);
+                p.write_i64(20 + frame as i64);
+                p.write_string("sensor");
+                put_metadata(&mut p, &[]);
+                put_end(&mut p, physical);
+                if malformed == 2 && frame == 1 {
+                    let restore = p.position();
+                    p.set_position(physical);
+                    p.write_i32(8);
+                    p.set_position(restore);
+                }
+                put_end(&mut p, result);
+            }
+            p
+        }
+        for malformed in 0..=2 {
+            let mut p = fixture(malformed);
+            let mut order = Vec::new();
+            let mut buffers = Vec::new();
+            let ok = read_results_with_physical_strict(
+                p.rewind(),
+                true,
+                &mut |f, id, size, bytes| {
+                    assert!(bytes.is_empty());
+                    order.push((f, id.map(str::to_owned), size));
+                },
+                &mut |r| buffers.push(r),
+            );
+            assert_eq!(ok, malformed == 0);
+            if malformed == 0 {
+                assert_eq!(
+                    order,
+                    [(0, None, 100), (0, Some("sensor".into()), 20), (1, None, 101), (1, Some("sensor".into()), 21)]
+                );
+                assert_eq!(
+                    buffers.iter().map(|b| (b.frame, b.stream, b.id, b.fence_ready)).collect::<Vec<_>>(),
+                    [(0, 0, 1, true), (1, 2, 2, true)]
+                );
+            } else {
+                assert!(order.is_empty() && buffers.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn strict_unused_return_cannot_commit_a_valid_prefix_of_broken_callback() {
+        let mut p = Fake::default();
+        p.write_i32(2);
+        put_stream_buffer(&mut p, 0, 1, None);
+        p.write_i32(1);
+        p.write_i32(0); // invalid extent
+        let mut seen = Vec::new();
+        assert!(!read_returned_strict(p.rewind(), &mut |r| seen.push(r)));
+        assert!(seen.is_empty());
     }
 
     #[test]

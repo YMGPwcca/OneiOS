@@ -68,12 +68,26 @@ raw NV12 payload (about 746 MB/s at UHD60); it is **not** a zero-copy encoder
 connection or proof of sustained throughput. The separate stock-only
 `encctl camera-surface` control checks standard Android Camera2 PRIVATE
 preview + hardware HEVC encoder Surface and encoder PTS independently.
-Neither diagnostic changes the live iOS camera path. Production video,
-Photo, stills, RAW and guest MOV/audio ownership remain unchanged; do not
-promote UHD60 or claim independent preview/encode integration until physical
-capture and native iOS file/PTS validation succeed. No vendor identity or
-private stream-use-case spoof is needed by these diagnostic routes. Pro
-Video at 24 or 120 FPS (including constrained high-speed) is deferred.
+The standalone diagnostics do not change the live iOS camera path. On an
+S26 Ultra, the explicit **`ikernel-camera-private-video=1`** session switch
+opts native rear-group Video into the tested capture architecture. Preparation
+queries static eligibility for each FHD/UHD 30/60 tuple without opening a
+camera; the matching helper and guest negotiate a separate PRIVATE capability,
+start request, acknowledgement and mandatory shared V2 arena. A positive
+start requires an actual PRIVATE GPU-readback record, matching preview and
+sensor timestamp, plus real physical-member evidence. The rear logical
+session keeps zoom within one parent. The separate HD preview is audited
+on the host; the guest still renders and records from the full-resolution
+NV12 V2 stream and retains MOV/audio ownership. No inline V1 or physical
+fallback is permitted on a requested PRIVATE start. The default remains off,
+and Photo, RAW and standalone front routes are unchanged.
+
+Stock Android direct UHD60 Wide capture passed a short matched GPU/preview
+sample; neither other optical members nor native iOS MOV have been validated
+at that rate. Treat UHD60 selection as experimental, not as a measured
+all-member result. No vendor identity or private stream-use-case spoof is
+used. Pro Video at 24 or 120 FPS (including constrained high-speed) is
+deferred.
 
 **Native Photo and Video changes ([Galaxy S26 Ultra #468](https://github.com/akshaynexus/OneiOS/issues/468), host-tested only).**
 The 24C69 report shows a 1440x1080 rear preview followed by a stream flush.

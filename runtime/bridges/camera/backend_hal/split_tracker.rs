@@ -12,6 +12,7 @@ struct Evidence {
     frame: Option<u32>,
     pts: u64,
     preview: bool,
+    published_with_member: Option<bool>,
 }
 struct Pending {
     frame: u32,
@@ -108,6 +109,30 @@ impl Tracker {
         self.slots[index] = Owner::Idle;
         true
     }
+    /// Live start may acknowledge only after the same frame has reached the actual sink with
+    /// real SHUTTER and independently observed member feedback; its separate preview must also
+    /// have been successfully sampled. A preview finishing after the record is valid evidence.
+    pub fn published(&mut self, frame: u32, pts: u64, member_known: bool) -> bool {
+        let slot = &mut self.recent[frame as usize % 256];
+        if pts == 0 || slot.frame != Some(frame) || slot.pts != pts || slot.published_with_member.is_some() {
+            return false;
+        }
+        slot.published_with_member = Some(member_known);
+        true
+    }
+    pub fn first_live_frame(&self) -> Option<(u32, u64)> {
+        self.recent
+            .iter()
+            .filter_map(|e| {
+                if e.preview && e.published_with_member == Some(true) && e.pts != 0 {
+                    Some((e.frame?, e.pts))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|(frame, _)| *frame)
+    }
+
     pub fn evidence(&self, times: &[u64]) -> Result<Option<(u64, u64)>, &'static str> {
         if !(60..=120).contains(&times.len()) || times.contains(&0) {
             return Err("invalid record PTS range");
@@ -202,6 +227,57 @@ mod tests {
         assert!(!t.reading(11));
         assert!(t.issue(6));
         assert!(!t.issue(7));
+    }
+    #[test]
+    fn live_start_is_not_acknowledged_by_metadata_or_only_one_buffer() {
+        let mut t = Tracker::new(1, 1, 60).unwrap();
+        assert!(t.issue(0));
+        assert!(t.loan(0, 0, None));
+        assert!(t.loan(1, 2, None));
+        assert!(t.returned(0, 2, 1));
+        assert!(t.read(0, 2, 1, 10));
+        assert!(!t.published(1, 10, true));
+        assert!(!t.published(0, 11, true));
+        assert!(t.published(0, 10, false)); // no matching physical member in this frame
+        assert!(!t.published(0, 10, true)); // cannot retrospectively claim evidence for the same readback
+        assert!(t.returned(0, 0, 0));
+        assert!(t.read(0, 0, 0, 0));
+        assert_eq!(t.first_live_frame(), None);
+        assert!(t.issue(1));
+        assert!(t.loan(0, 0, None));
+        assert!(t.loan(1, 2, None));
+        assert!(t.returned(1, 2, 1));
+        assert!(t.read(1, 2, 1, 20));
+        assert!(t.published(1, 20, true));
+        assert_eq!(t.first_live_frame(), None); // record sink alone insufficient
+        assert!(t.returned(1, 0, 0));
+        assert_eq!(t.first_live_frame(), None); // unconsumed preview insufficient
+        assert!(t.read(1, 0, 0, 0));
+        assert_eq!(t.first_live_frame(), Some((1, 20)));
+    }
+    #[test]
+    fn live_ledger_wraps_without_reusing_a_stale_member_or_preview() {
+        let mut t = Tracker::new(2, 2, 60).unwrap();
+        let mut times = Vec::new();
+        for frame in 0..600u32 {
+            let pts = u64::from(frame) + 1;
+            times.push(pts);
+            assert!(t.issue(frame));
+            assert!(t.loan(0, 0, None));
+            assert!(t.loan(2, 2, None));
+            // Record may be returned before preview, but both must match this frame number.
+            assert!(t.returned(frame, 2, 2));
+            assert!(t.read(frame, 2, 2, pts));
+            assert!(t.published(frame, pts, matches!(frame, 0 | 512)));
+            assert!(t.returned(frame, 0, 0));
+            assert!(t.read(frame, 0, 0, 0));
+            if frame == 256 {
+                assert_eq!(t.first_live_frame(), None); // frame0 was overwritten; no actual role later yet
+                assert!(!t.published(0, 1, true));
+            }
+        }
+        assert_eq!(t.first_live_frame(), Some((512, 513)));
+        assert_eq!(t.evidence(&times[480..]), Ok(Some((120, 120))));
     }
     #[test]
     fn reject_unissued_duplicate_return_and_over_cap() {

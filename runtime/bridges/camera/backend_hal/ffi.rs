@@ -1032,7 +1032,18 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
     let mut p = AParcelRef(input.cast_mut());
     match code.wrapping_sub(FIRST_CALL_TRANSACTION) {
         CALLBACK_NOTIFY => {
-            for m in read_notify(&mut p) {
+            let strict = stream().split.is_some();
+            let notes = if strict {
+                let Some(notes) = read_notify_strict(&mut p) else {
+                    private_capture::fail(stream(), "malformed PRIVATE notify parcel", libc::EPROTO);
+                    reply_ok(out);
+                    return STATUS_OK;
+                };
+                notes
+            } else {
+                read_notify(&mut p)
+            };
+            for m in notes {
                 match m {
                     Notify::Shutter { frame, time } => {
                         let mut st = stream();
@@ -1073,7 +1084,9 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
             let strict = stream().split.is_some();
             let mut done = |r| buffer_done(stream(), r);
             if strict {
-                read_results_with_physical_strict(&mut p, true, &mut result_meta, &mut done);
+                if !read_results_with_physical_strict(&mut p, true, &mut result_meta, &mut done) {
+                    private_capture::fail(stream(), "malformed PRIVATE capture result parcel", libc::EPROTO);
+                }
             } else {
                 read_results_with_physical(&mut p, true, &mut result_meta, &mut done);
             }
@@ -1140,7 +1153,9 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
             let strict = stream().split.is_some();
             let mut done = |r| buffer_done(stream(), r);
             if strict {
-                read_returned_strict(&mut p, &mut done);
+                if !read_returned_strict(&mut p, &mut done) {
+                    private_capture::fail(stream(), "malformed PRIVATE return buffers parcel", libc::EPROTO);
+                }
             } else {
                 read_returned(&mut p, &mut done);
             }
@@ -2003,6 +2018,9 @@ pub struct HalBackend {
     private_probe: Option<(crate::proto::Role, private_video::SplitMode)>,
     private_target: Option<private_capture::Target>,
     private_stop: Option<Result<(), &'static str>>,
+    // Armed only by an explicit LPV1 group start. Never inferred from Video geometry or role.
+    private_live: Option<private_video::SplitMode>,
+    private_progress: Option<private_capture::LiveProgress>,
     ready: bool,
     inventory_only: bool,
     /// Standalone opt-in camctl audit must never take over platform services.
@@ -2261,7 +2279,8 @@ impl HalBackend {
     }
 
     fn teardown(&mut self, quarantine: bool) -> Result<(), &'static str> {
-        let private = self.private_probe.is_some();
+        let private = self.private_mode().is_some();
+        let live = self.private_live.is_some();
         let (mut flush_ok, mut close_ok) = (false, false);
         let session = std::mem::replace(&mut stream().session, null_mut());
         let configured = std::mem::replace(&mut self.streams_configured, false);
@@ -2285,11 +2304,16 @@ impl HalBackend {
             unsafe { AIBinder_decStrong(session) };
         }
         if private && (quarantine || (!session.is_null() || configured) && !close_ok) {
-            // Standalone diagnostic exits on error. Keep the bounded pool and metadata queues until
-            // then: a failed CLOSE cannot establish that the HAL has released its cached handles,
-            // and a panicking consumer cannot establish that local reads have all ended. No re-open.
+            // Neither an ambiguous CLOSE nor a panicking consumer can establish ownership ended.
+            // The opt-in live helper is persistent: poison its process rather than allow a later
+            // Photo/Video session to reuse quarantined buffers/queues. A standalone audit exits
+            // naturally; retain its resources until then. A successful CLOSE can be reused.
             std::mem::forget(self.req_queue.take());
             std::mem::forget(self.res_queue.take());
+            if live {
+                cam_log!("hal: PRIVATE live unsafe teardown; quarantining and ending camera helper");
+                private_capture::terminate_live_helper();
+            }
             return Err(if quarantine { "PRIVATE worker did not join cleanly" } else { "PRIVATE close failed" });
         }
         self.req_queue = None;
@@ -2331,6 +2355,13 @@ impl HalBackend {
         st.pending_af_idle_reset = false;
         st.locked = ResultAe::default();
         st.ctrl_feedback_from = None;
+        if live && configured && !flush_ok {
+            // CLOSE was verified, so buffers are reclaimed safely, but the persistent helper
+            // must not acknowledge a successful STOP when FLUSH failed.
+            drop(st);
+            cam_log!("hal: PRIVATE live FLUSH failed; ending helper instead of acknowledging stop");
+            private_capture::terminate_live_helper();
+        }
         if private && (!configured || !flush_ok || !close_ok || private_failed) {
             return Err(if private_failed {
                 "PRIVATE stream failed before close completed"
@@ -2717,7 +2748,7 @@ impl HalBackend {
             }
         }
         let open_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
-        if self.private_probe.is_some() {
+        if self.private_mode().is_some() {
             return self.configure_private(session, device, camera, session_version);
         }
         let session_configurable = self.session_configurable.iter().any(|id| id == open_id || id == &camera.id);
@@ -3040,7 +3071,11 @@ impl Backend for HalBackend {
             return None;
         }
         let (parent, members) = self.logical_group_candidate(listed, w, h, fps)?;
-        Some(LogicalVideoGroup { parent, members, initial_zoom_milli: 1000 })
+        Some(LogicalVideoGroup { parent, members, initial_zoom_milli: 1000, private_video: false })
+    }
+
+    fn private_logical_video_group(&self, listed: &CamInfo, w: i32, h: i32, fps: i32) -> Option<LogicalVideoGroup> {
+        self.private_live_candidate(listed, w, h, fps)
     }
 
     fn arm_logical_group(&mut self, group: Option<LogicalVideoGroup>) {
@@ -3300,6 +3335,19 @@ impl Backend for HalBackend {
             return Err(libc::ENOTSUP);
         }
         let logical_start = self.pending_group.is_some();
+        let private_requested = self.pending_group.as_ref().is_some_and(|g| g.private_video);
+        let live_mode = if private_requested {
+            if !self.private_live_enabled() || self.private_probe.is_some() || fps_lo != fps_hi {
+                return Err(libc::ENOTSUP);
+            }
+            Some(
+                private_video::SplitMode::new(width, height, fps_hi)
+                    .filter(|m| m.advertised(camera))
+                    .ok_or(libc::ENOTSUP)?,
+            )
+        } else {
+            None
+        };
         if let Some(group) = &self.pending_group {
             if !self.fixed_video
                 || self.still_wanted.is_some()
@@ -3309,7 +3357,7 @@ impl Backend for HalBackend {
                 || !camera.logical
                 || group.initial_zoom().is_none()
                 || fps_lo != fps_hi
-                || !group.parent.logical_fixed_video_request(width, height, fps_hi)
+                || !group.supports_exact_mode(width, height, fps_hi)
             {
                 return Err(libc::ENOTSUP);
             }
@@ -3338,13 +3386,19 @@ impl Backend for HalBackend {
             flush_stderr();
             return Err(libc::EAGAIN);
         }
+        let _start_deadline = if live_mode.is_some() {
+            Some(private_capture::LiveDeadline::arm("start", private_capture::LIVE_START_TIMEOUT)?)
+        } else {
+            None
+        };
         self.init()?;
+        self.private_live = live_mode;
         let open_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
         enum StartOpenErr {
             NoDevice,
             Open(OpenErr),
         }
-        let private_diagnostic = self.private_probe.is_some();
+        let private_split = self.private_mode().is_some();
         let result = retry_once_on_dead_object(
             self,
             |this| {
@@ -3392,7 +3446,7 @@ impl Backend for HalBackend {
                 }
                 this.open(camera, device, [fps_lo, fps_hi]).map_err(StartOpenErr::Open)
             },
-            |e| !logical_start && !private_diagnostic && matches!(e, StartOpenErr::Open(o) if o.dead),
+            |e| !logical_start && !private_split && matches!(e, StartOpenErr::Open(o) if o.dead),
             |this| {
                 stream().sink = None;
                 let _ = this.teardown(false);
@@ -3400,10 +3454,14 @@ impl Backend for HalBackend {
             },
         );
         let failed = match result {
-            Err(StartOpenErr::NoDevice) => return Err(libc::ENODEV),
+            Err(StartOpenErr::NoDevice) => {
+                self.private_live = None;
+                return Err(libc::ENODEV);
+            }
             Err(StartOpenErr::Open(OpenErr { step: "", .. })) => {
                 stream().sink = None;
                 stream().logical_frames = None;
+                self.private_live = None;
                 if logical_start {
                     return Err(libc::EBUSY);
                 }
@@ -3421,14 +3479,14 @@ impl Backend for HalBackend {
                 let publishers = if self.fixed_video {
                     std::thread::Builder::new()
                         .name("camera-hal-video".into())
-                        .spawn(if private_diagnostic { private_capture::publish } else { deliver_fixed_video })
+                        .spawn(if private_split { private_capture::publish } else { deliver_fixed_video })
                         .map(Some)
                 } else {
                     Ok(None)
                 };
                 let started = publishers.and_then(|publisher| {
                     self.video_publisher = publisher;
-                    std::thread::Builder::new().name("camera-hal".into()).spawn(if private_diagnostic {
+                    std::thread::Builder::new().name("camera-hal".into()).spawn(if private_split {
                         private_capture::submit_split
                     } else {
                         submit
@@ -3438,6 +3496,12 @@ impl Backend for HalBackend {
                     Ok(t) => {
                         self.backoff.reset();
                         self.submitter = Some(t);
+                        if self.private_live.is_some() {
+                            if let Err(err) = self.await_live_start() {
+                                self.stop();
+                                return Err(err);
+                            }
+                        }
                         return Ok(());
                     }
                     Err(_) => {
@@ -3458,6 +3522,7 @@ impl Backend for HalBackend {
         flush_stderr();
         stream().sink = None;
         let _ = self.teardown(false);
+        self.private_live = None;
         let err = if matches!(failed, "unsupported stream configuration" | "fixed AE target FPS range") {
             libc::EOPNOTSUPP
         } else {
@@ -3476,6 +3541,16 @@ impl Backend for HalBackend {
     }
 
     fn stop(&mut self) {
+        let _stop_deadline = if self.private_live.is_some() {
+            Some(
+                private_capture::LiveDeadline::arm("stop", private_capture::LIVE_STOP_TIMEOUT)
+                    .unwrap_or_else(|_| private_capture::terminate_live_helper()),
+            )
+        } else {
+            None
+        };
+        // Cancel the continuous watchdog only once the bounded shutdown watchdog is installed.
+        drop(self.private_progress.take());
         let was = {
             let mut st = stream();
             let was = st.running;
@@ -3488,13 +3563,18 @@ impl Backend for HalBackend {
         if !was {
             return;
         }
-        let private = self.private_probe.is_some();
+        let private = self.private_mode().is_some();
         let publisher_joined = self.video_publisher.take().is_some_and(|t| t.join().is_ok());
         let submitter_joined = self.submitter.take().is_some_and(|t| t.join().is_ok());
         stream().sink = None;
         let teardown = self.teardown(private && (!publisher_joined || !submitter_joined));
-        if private {
+        if self.private_probe.is_some() {
             self.private_stop = Some(teardown);
+        } else if private {
+            if let Err(reason) = teardown {
+                cam_log!("hal: PRIVATE live stopped after failure: {reason}");
+            }
+            self.private_live = None;
         }
         let flushed = std::mem::take(&mut stream().flushed);
         if flushed != 0 {

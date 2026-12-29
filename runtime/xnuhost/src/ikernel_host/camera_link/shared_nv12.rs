@@ -30,6 +30,15 @@ pub(super) fn slot_bytes((w, h): (u32, u32)) -> Option<usize> {
 pub(super) const SLOTS: usize = 4;
 const SEALS: libc::c_int = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | 0x0010; // F_SEAL_FUTURE_WRITE
 
+// Linux memfd_noexec policies can automatically add F_SEAL_EXEC. It prevents changes to
+// executable permissions, not our already-present camera writer mapping. Require every
+// safety seal but tolerate this additional known-compatible bit. F_SEAL_WRITE (and unknown
+// future sealing modes) is not compatible with this live writable-mapping protocol.
+fn required_seals_present(observed: libc::c_int) -> bool {
+    const F_SEAL_EXEC: libc::c_int = 0x0020;
+    observed >= 0 && observed & SEALS == SEALS && observed & !(SEALS | F_SEAL_EXEC) == 0
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Token {
     pub epoch: u64,
@@ -105,7 +114,7 @@ impl Arena {
         };
         let sealed = unsafe {
             libc::fcntl(fd, libc::F_ADD_SEALS, SEALS) == 0
-                && libc::fcntl(readonly.as_raw_fd(), libc::F_GET_SEALS) == SEALS
+                && required_seals_present(libc::fcntl(readonly.as_raw_fd(), libc::F_GET_SEALS))
         };
         if !sealed {
             unsafe { libc::munmap(at, bytes) };
@@ -296,6 +305,20 @@ mod tests {
     }
 
     #[test]
+    fn hardened_memfd_seal_is_compatible_but_missing_or_conflicting_seals_are_not() {
+        assert_eq!(SEALS, 0x17);
+        assert!(required_seals_present(0x17));
+        assert!(required_seals_present(0x37)); // F_SEAL_EXEC is orthogonal to data access.
+        for bit in [libc::F_SEAL_SEAL, libc::F_SEAL_SHRINK, libc::F_SEAL_GROW, 0x0010] {
+            assert!(!required_seals_present(SEALS & !bit));
+            assert!(!required_seals_present((SEALS | 0x20) & !bit));
+        }
+        assert!(!required_seals_present(-1)); // fcntl syscall failure is never a valid mask
+        assert!(!required_seals_present(SEALS | libc::F_SEAL_WRITE));
+        assert!(!required_seals_present(SEALS | 0x40)); // Unknown new mode: do not speculate.
+    }
+
+    #[test]
     fn descriptor_is_read_only_and_shared_with_live_writer() {
         let (host, guest) = UnixStream::pair().unwrap();
         let mut a = Arena::create(UHD_SLOT_BYTES).unwrap();
@@ -311,7 +334,7 @@ mod tests {
         assert_eq!(rx.fds.len(), 1);
         let fd = rx.fds[0].as_raw_fd();
         assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE, libc::O_RDONLY);
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GET_SEALS) }, SEALS);
+        assert!(required_seals_present(unsafe { libc::fcntl(fd, libc::F_GET_SEALS) }));
         let bytes = UHD_SLOT_BYTES * SLOTS;
         let write = unsafe { libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_WRITE, libc::MAP_SHARED, fd, 0) };
         assert_eq!(write, libc::MAP_FAILED);

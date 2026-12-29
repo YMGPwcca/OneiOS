@@ -215,20 +215,31 @@ pub fn main() -> i32 {
     // Send LGV2 first, then LGV1 (only if UHD30 qualifies), before Cameras releases the host's list wait.
     // An old host ignores LGV2 and still receives its original exact UHD30 advertisement last.
     let mut logical_modes = 0u16;
+    let mut private_modes = 0u16;
     if let Some(i) = core.by_role(Role::Wide as u32) {
         for (w, h) in crate::proto::FIXED_VIDEO_SIZES {
             for fps in crate::proto::FIXED_VIDEO_RATES {
                 if core.logical_video_roles(i, w as i32, h as i32, fps as i32) == msg::LOGICAL_VIDEO_REAR_ROLES {
                     logical_modes |= msg::logical_video_mode_bit(w, h, fps).unwrap_or(0);
                 }
+                if core.private_logical_video_roles(i, w as i32, h as i32, fps as i32) == msg::LOGICAL_VIDEO_REAR_ROLES
+                {
+                    private_modes |= msg::logical_video_mode_bit(w, h, fps).unwrap_or(0);
+                }
             }
         }
+    }
+    if let Some(capability) = msg::private_video_capability(private_modes) {
+        let _ = msg::send(channel, &capability, &[], None);
     }
     if let Some(capability) = msg::logical_video_capability_v2(logical_modes) {
         let _ = msg::send(channel, &capability, &[], None);
     }
     let (w, h, fps) = msg::LOGICAL_VIDEO_MODE;
-    if msg::logical_video_mode_bit(w, h, fps).is_some_and(|bit| logical_modes & bit != 0) {
+    let legacy_group = core
+        .by_role(Role::Wide as u32)
+        .is_some_and(|i| core.logical_video_roles(i, w as i32, h as i32, fps as i32) == msg::LOGICAL_VIDEO_REAR_ROLES);
+    if legacy_group {
         if let Some(capability) = msg::logical_video_capability(u32::from(msg::LOGICAL_VIDEO_REAR_ROLES)) {
             let _ = msg::send(channel, &capability, &[], None);
         }
@@ -286,28 +297,32 @@ pub fn main() -> i32 {
                 let raw = message.seq & msg::START_FLAG_RAW_STILL != 0;
                 let exact = message.seq & msg::START_FLAG_EXACT_VIDEO != 0;
                 let logical = message.seq & msg::START_FLAG_LOGICAL_VIDEO != 0;
+                let private = message.seq & msg::START_FLAG_PRIVATE_VIDEO != 0;
                 let rc = match core.by_role(message.a) {
+                    Some(_) if private && (!logical || !(600..=5000).contains(&message.status)) => Err(libc::EINVAL),
                     Some(_)
                         if logical
                             && (message.seq
                                 != (msg::START_FLAG_LOGICAL_VIDEO
                                     | msg::START_FLAG_EXACT_VIDEO
-                                    | msg::START_FLAG_FIXED_FPS)
+                                    | msg::START_FLAG_FIXED_FPS
+                                    | if private { msg::START_FLAG_PRIVATE_VIDEO } else { 0 })
                                 || (message.status != 0 && !(600..=5000).contains(&message.status))
                                 || message.a != Role::Wide as u32
-                                || msg::logical_video_mode_bit(message.b, message.c, message.d)
-                                    .is_none_or(|bit| logical_modes & bit == 0)) =>
+                                || msg::logical_video_mode_bit(message.b, message.c, message.d).is_none_or(
+                                    |bit| (if private { private_modes } else { logical_modes }) & bit == 0,
+                                )) =>
                     {
                         Err(libc::EINVAL)
                     }
                     Some(i) if logical => {
                         let (w, h, fps) = (message.b as i32, message.c as i32, message.d as i32);
-                        if u32::from(core.logical_video_roles(i, w, h, fps)) == u32::from(msg::LOGICAL_VIDEO_REAR_ROLES)
-                        {
-                            let zoom = if message.status == 0 { 1000 } else { message.status };
-                            core.start_logical_video_at(i, w, h, fps, zoom)
+                        if private {
+                            core.start_private_logical_video_at(i, w, h, fps, message.status)
+                        } else if message.status == 0 {
+                            core.start_logical_video(i, w, h, fps)
                         } else {
-                            Err(libc::ENOTSUP)
+                            core.start_logical_video_at(i, w, h, fps, message.status)
                         }
                     }
                     Some(_) if exact && (!fixed || raw || still.is_some()) => Err(libc::EINVAL),

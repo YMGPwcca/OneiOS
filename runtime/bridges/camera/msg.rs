@@ -512,6 +512,8 @@ pub const START_FLAG_EXACT_VIDEO: u64 = 4;
 /// Opt into one unbound rear logical capture, never a legacy physical fallback.
 /// For LGV2 logical-only Starts, status is initial zoom milli-units (600–5000); 0 is legacy 1x.
 pub const START_FLAG_LOGICAL_VIDEO: u64 = 8;
+/// Requires a separate LPV1 eligible tuple and positive initial global framing (milli-units).
+pub const START_FLAG_PRIVATE_VIDEO: u64 = 16;
 pub const LOGICAL_VIDEO_CAP_V1: u32 = u32::from_le_bytes(*b"LGV1");
 /// a = complete rear role mask, seq = eligible geometry/rate bitmap; b/c/d = 0.
 pub const LOGICAL_VIDEO_CAP_V2: u32 = u32::from_le_bytes(*b"LGV2");
@@ -552,6 +554,54 @@ pub fn logical_video_mode_bit(width: u32, height: u32, fps: u32) -> Option<u16> 
     let size = crate::proto::FIXED_VIDEO_SIZES.iter().position(|&wh| wh == (width, height))?;
     let rate = crate::proto::FIXED_VIDEO_RATES.iter().position(|&f| f == fps)?;
     Some(1 << (size * crate::proto::FIXED_VIDEO_RATES.len() + rate))
+}
+
+/// Experimental PRIVATE session capability is a disjoint marker and never augments LGV2 or the
+/// per-physical fixed-video map. Even a valid LPV1 permits an exact attempt, not all-member/FPS proof.
+pub const PRIVATE_VIDEO_CAP_V1: u32 = u32::from_le_bytes(*b"LPV1");
+const PRIVATE_VIDEO_ALL_BITS: u16 = {
+    let mut modes = 0;
+    let mut i = 0;
+    while i < crate::proto::FIXED_VIDEO_SIZES.len() {
+        let (w, h) = crate::proto::FIXED_VIDEO_SIZES[i];
+        let mut j = 0;
+        while j < crate::proto::FIXED_VIDEO_RATES.len() {
+            let fps = crate::proto::FIXED_VIDEO_RATES[j];
+            if matches!((w, h), (1920, 1080) | (3840, 2160)) && matches!(fps, 30 | 60) {
+                modes |= 1 << (i * crate::proto::FIXED_VIDEO_RATES.len() + j);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    modes
+};
+
+pub fn private_video_capability(modes: u16) -> Option<Msg> {
+    if modes == 0 || modes & !PRIVATE_VIDEO_ALL_BITS != 0 {
+        return None;
+    }
+    Some(Msg {
+        status: PRIVATE_VIDEO_CAP_V1,
+        a: u32::from(LOGICAL_VIDEO_REAR_ROLES),
+        seq: u64::from(modes),
+        ..Msg::new(Kind::LogicalVideo)
+    })
+}
+
+pub fn private_video_mode_map(message: &Msg) -> u16 {
+    if message.kind == Kind::LogicalVideo as u32
+        && message.status == PRIVATE_VIDEO_CAP_V1
+        && message.a == u32::from(LOGICAL_VIDEO_REAR_ROLES)
+        && message.b == 0
+        && message.c == 0
+        && message.d == 0
+        && message.seq & !u64::from(PRIVATE_VIDEO_ALL_BITS) == 0
+    {
+        message.seq as u16
+    } else {
+        0
+    }
 }
 
 pub fn logical_video_capability_v2(modes: u16) -> Option<Msg> {

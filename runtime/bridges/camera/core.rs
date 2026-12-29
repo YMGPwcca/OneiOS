@@ -56,9 +56,21 @@ pub struct LogicalVideoGroup {
     pub members: Vec<(String, Role)>,
     /// Global UI ratio (1000=1×), not a claim about the active sensor. Applies before first request.
     pub initial_zoom_milli: u32,
+    /// Experimental PRIVATE + YUV preview route, returned only by an explicitly enabled backend.
+    /// Indicates exact session eligibility, not proof that any member sustained the chosen cadence.
+    pub private_video: bool,
 }
 
 impl LogicalVideoGroup {
+    pub(crate) fn supports_exact_mode(&self, w: i32, h: i32, fps: i32) -> bool {
+        if self.private_video {
+            crate::backend_hal::private_video::SplitMode::new(w, h, fps)
+                .is_some_and(|mode| mode.advertised(&self.parent))
+        } else {
+            self.parent.logical_fixed_video_request(w, h, fps)
+        }
+    }
+
     pub(crate) fn initial_zoom(&self) -> Option<f32> {
         let zoom = self.initial_zoom_milli as f32 / 1000.;
         let (min, max) = self.parent.zoom_range?;
@@ -70,7 +82,7 @@ impl LogicalVideoGroup {
         .then_some(zoom)
     }
 
-    fn valid_mask(&self) -> Option<u8> {
+    pub(crate) fn valid_mask(&self) -> Option<u8> {
         if self.parent.role != Role::Wide
             || !self.parent.logical
             || self.parent.facing != OC_FACING_BACK
@@ -113,6 +125,11 @@ pub trait Backend: Send {
     }
     /// Returns an independently verified logical route, never a physical device substituted by role.
     fn logical_video_group(&self, _listed: &CamInfo, _w: i32, _h: i32, _fps: i32) -> Option<LogicalVideoGroup> {
+        None
+    }
+    /// Experimental LGV2-only logical route. Default deny: no global format map or CPU-YUV
+    /// recording predicate is sufficient to authorize opening a PRIVATE session.
+    fn private_logical_video_group(&self, _listed: &CamInfo, _w: i32, _h: i32, _fps: i32) -> Option<LogicalVideoGroup> {
         None
     }
     /// Selects the explicitly requested logical lane for this call to start only.
@@ -317,6 +334,14 @@ impl Backend for FallbackBackend {
             self.secondary.logical_video_group(listed, w, h, fps)
         } else {
             self.primary.logical_video_group(listed, w, h, fps)
+        }
+    }
+
+    fn private_logical_video_group(&self, listed: &CamInfo, w: i32, h: i32, fps: i32) -> Option<LogicalVideoGroup> {
+        if self.use_secondary {
+            self.secondary.private_logical_video_group(listed, w, h, fps)
+        } else {
+            self.primary.private_logical_video_group(listed, w, h, fps)
         }
     }
 
@@ -899,26 +924,43 @@ impl Core {
         self.start_capture(index, width, height, fps, still, raw, require_fixed_fps, false)
     }
 
-    fn negotiated_logical_group(&self, index: usize, w: i32, h: i32, fps: i32) -> Option<LogicalVideoGroup> {
+    fn negotiated_logical_group(
+        &self,
+        index: usize,
+        w: i32,
+        h: i32,
+        fps: i32,
+        private: bool,
+    ) -> Option<LogicalVideoGroup> {
         let listed = self.cameras.get(index)?;
         // The listed Wide is an identity anchor, not a requirement that each physical member
         // advertises this tuple as an independently bound output.
         if listed.role != Role::Wide {
             return None;
         }
-        let group = self.backend.logical_video_group(listed, w, h, fps)?;
+        let group = if private {
+            self.backend.private_logical_video_group(listed, w, h, fps)
+        } else {
+            self.backend.logical_video_group(listed, w, h, fps)
+        }?;
         group.valid_mask()?;
-        group.parent.logical_fixed_video_request(w, h, fps).then_some(group)
+        (group.private_video == private && group.supports_exact_mode(w, h, fps)).then_some(group)
     }
 
+    /// Original YUV-only logical route.
     pub fn logical_video_roles(&self, index: usize, w: i32, h: i32, fps: i32) -> u8 {
-        self.negotiated_logical_group(index, w, h, fps).and_then(|g| g.valid_mask()).unwrap_or(0)
+        self.negotiated_logical_group(index, w, h, fps, false).and_then(|g| g.valid_mask()).unwrap_or(0)
+    }
+
+    /// Explicit LPV1 eligible PRIVATE logical mode. This is permission to try, not measured cadence.
+    pub fn private_logical_video_roles(&self, index: usize, w: i32, h: i32, fps: i32) -> u8 {
+        self.negotiated_logical_group(index, w, h, fps, true).and_then(|g| g.valid_mask()).unwrap_or(0)
     }
 
     /// An explicit capability-negotiated recording request. Do not call the physical
     /// fallback inside this operation: success is specifically an unbound parent stream.
     pub fn start_logical_video(&mut self, index: usize, w: i32, h: i32, fps: i32) -> Result<(), i32> {
-        self.start_logical_video_at(index, w, h, fps, 1000)
+        self.start_logical_video_internal(index, w, h, fps, 1000, false)
     }
 
     pub fn start_logical_video_at(
@@ -929,7 +971,30 @@ impl Core {
         fps: i32,
         zoom_milli: u32,
     ) -> Result<(), i32> {
-        let mut group = self.negotiated_logical_group(index, w, h, fps).ok_or(libc::ENOTSUP)?;
+        self.start_logical_video_internal(index, w, h, fps, zoom_milli, false)
+    }
+
+    pub fn start_private_logical_video_at(
+        &mut self,
+        index: usize,
+        w: i32,
+        h: i32,
+        fps: i32,
+        zoom_milli: u32,
+    ) -> Result<(), i32> {
+        self.start_logical_video_internal(index, w, h, fps, zoom_milli, true)
+    }
+
+    fn start_logical_video_internal(
+        &mut self,
+        index: usize,
+        w: i32,
+        h: i32,
+        fps: i32,
+        zoom_milli: u32,
+        private: bool,
+    ) -> Result<(), i32> {
+        let mut group = self.negotiated_logical_group(index, w, h, fps, private).ok_or(libc::ENOTSUP)?;
         group.initial_zoom_milli = zoom_milli;
         // Reject before stopping an existing stream. Do not clamp, select a bound lens, or submit
         // a transient Wide (1×) request before the requested framing is applied.
@@ -940,8 +1005,9 @@ impl Core {
         self.backend.set_fixed_video(true);
         self.backend.set_raw_still(false);
         let parent = group.parent.clone();
+        let private_video = group.private_video;
         self.backend.arm_logical_group(Some(group));
-        let result = self.open_camera(parent, w, h, fps, None, true, true);
+        let result = self.open_camera(parent, w, h, fps, None, true, true, private_video);
         self.backend.arm_logical_group(None);
         if result.is_ok() {
             self.logical_video_active = true;
@@ -973,9 +1039,9 @@ impl Core {
         self.backend.set_raw_still(raw && still.is_some());
         let fps = if fps == 0 { 30 } else { fps };
         let camera = self.backend.select_for_start(self.cameras.get(index).ok_or(libc::ENODEV)?, None)?;
-        if let Err(err) = self.open_camera(camera, width, height, fps, still, require_fixed_fps, exact_video) {
+        if let Err(err) = self.open_camera(camera, width, height, fps, still, require_fixed_fps, exact_video, false) {
             let alternate = self.backend.select_for_start(&self.cameras[index], Some(err))?;
-            return self.open_camera(alternate, width, height, fps, still, require_fixed_fps, exact_video);
+            return self.open_camera(alternate, width, height, fps, still, require_fixed_fps, exact_video, false);
         }
         Ok(())
     }
@@ -990,6 +1056,7 @@ impl Core {
         still: Option<(i32, i32)>,
         require_fixed_fps: bool,
         exact_video: bool,
+        private_video: bool,
     ) -> Result<(), i32> {
         (self.camera, self.width, self.height, self.fps) = (None, 0, 0, 0);
         let (max_width, max_height) = if width > OC_MAX_WIDTH as i32 || height > OC_MAX_HEIGHT as i32 {
@@ -999,7 +1066,19 @@ impl Core {
         };
         let mode = (width, height);
         let exact_high_resolution = width > OC_MAX_WIDTH as i32;
+        // This exact PRIVATE geometry is not necessarily in the CPU YUV size list.
+        // Only the armed, explicitly admitted grouped lane may bypass that list.
+        if private_video
+            && (!exact_video
+                || still.is_some()
+                || !require_fixed_fps
+                || !crate::backend_hal::private_video::SplitMode::new(width, height, fps)
+                    .is_some_and(|mode| mode.advertised(&camera)))
+        {
+            return Err(libc::ENOTSUP);
+        }
         if exact_video
+            && !private_video
             && !camera.normal_fixed_request(width, height, fps)
             && !self.backend.probe_requires_settings_query(&camera, width, height, fps)
         {
@@ -1008,7 +1087,7 @@ impl Core {
         }
         let exact_size = exact_video || exact_high_resolution;
         let picked = if exact_size {
-            camera.sizes.contains(&mode).then_some(mode)
+            (private_video || camera.sizes.contains(&mode)).then_some(mode)
         } else {
             camera.pick_size_within(width, height, max_width as i32, max_height as i32)
         };
@@ -1754,6 +1833,8 @@ mod tests {
             stops: usize,
             reject: bool,
             initial: Vec<(i32, i32, i32, i32, u32)>,
+            private_offered: bool,
+            private_started: bool,
         }
         struct GroupBackend(Arc<Mutex<Observer>>, Option<LogicalVideoGroup>);
         impl Backend for GroupBackend {
@@ -1776,6 +1857,7 @@ mod tests {
                 Some(LogicalVideoGroup {
                     parent,
                     initial_zoom_milli: 1000,
+                    private_video: false,
                     members: vec![
                         ("w".into(), Role::Wide),
                         ("u".into(), Role::Ultrawide),
@@ -1783,6 +1865,24 @@ mod tests {
                         ("s".into(), Role::Tele5),
                     ],
                 })
+            }
+            fn private_logical_video_group(
+                &self,
+                camera: &CamInfo,
+                w: i32,
+                h: i32,
+                fps: i32,
+            ) -> Option<LogicalVideoGroup> {
+                if !self.0.lock().unwrap().private_offered {
+                    return None;
+                }
+                let mut group = self.logical_video_group(camera, w, h, fps)?;
+                group.private_video = true;
+                group.parent.sizes.retain(|&s| s != (3840, 2160));
+                group.parent.modes.outputs.retain(|&(_, w, h)| (w, h) != (3840, 2160));
+                group.parent.modes.outputs.push((crate::meta::FORMAT_IMPLEMENTATION_DEFINED, 3840, 2160));
+                group.parent.modes.session_keys.push(crate::meta::CAM_TAG_AE_TARGET_FPS_RANGE as i32);
+                Some(group)
             }
             fn arm_logical_group(&mut self, group: Option<LogicalVideoGroup>) {
                 self.1 = group;
@@ -1800,6 +1900,7 @@ mod tests {
                 let mut s = self.0.lock().unwrap();
                 if let Some(group) = &self.1 {
                     s.initial.push((w, h, lo, hi, group.initial_zoom_milli));
+                    s.private_started = group.private_video;
                 }
                 s.opens.push(c.id.clone());
                 if s.reject && self.1.is_some() {
@@ -1881,6 +1982,23 @@ mod tests {
         core.set_control(CameraControl::ZoomRatio(3.7)).unwrap();
         core.set_control(CameraControl::Reset).unwrap();
         assert_eq!(core.controls(), ControlState::default());
+        assert_eq!(core.start_private_logical_video_at(wide, 3840, 2160, 60, 1000), Err(libc::ENOTSUP));
+        obs.lock().unwrap().private_offered = true;
+        assert_eq!(core.logical_video_roles(wide, 3840, 2160, 60), 0);
+        assert_eq!(core.private_logical_video_roles(wide, 3840, 2160, 60), 0x3a);
+        assert_eq!(core.private_logical_video_roles(wide, 3840, 2160, 120), 0);
+        assert_eq!(core.private_logical_video_roles(wide, 1920, 1080, 60), 0); // not advertised PRIVATE
+        assert_eq!(core.start_logical_video_at(wide, 3840, 2160, 60, 1000), Err(libc::ENOTSUP));
+        core.start_logical_video_at(wide, 3840, 2160, 30, 3000).unwrap();
+        assert!(!obs.lock().unwrap().private_started);
+        core.start_private_logical_video_at(wide, 3840, 2160, 60, 5000).unwrap();
+        assert!(obs.lock().unwrap().private_started);
+        assert_eq!((core.width(), core.height(), core.fps()), (3840, 2160, 60));
+        obs.lock().unwrap().reject = true;
+        let attempts = obs.lock().unwrap().opens.len();
+        assert_eq!(core.start_private_logical_video_at(wide, 3840, 2160, 60, 1000), Err(libc::EOPNOTSUPP));
+        assert_eq!(obs.lock().unwrap().opens.len(), attempts + 1);
+        assert!(!core.running());
     }
 
     #[test]

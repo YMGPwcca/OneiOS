@@ -6,7 +6,7 @@ use crate::msg::{self, Kind, Msg};
 use crate::pod::Pod;
 use crate::proto::{OcCamera, OcFrame, OC_MAX_CAMERAS};
 use crate::ring::{ReadError, RingReader, CAM_RING_VERSION};
-use crate::spawn::{reap_graceful, spawn_with_fd3};
+use crate::spawn::{reap_graceful, spawn_camera_with_fd3};
 use crate::util::strerror;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -43,6 +43,7 @@ struct State {
     fixed_video_map: Option<u64>,
     logical_video_modes: u16,
     logical_video_v2_modes: u16,
+    private_video_modes: u16,
     fixed_video: bool,
     fixed_overruns: u64,
     torch_steps: u32,
@@ -134,6 +135,7 @@ impl Shared {
                     if !state.listed && got == std::mem::size_of::<Msg>() && passed.is_none() {
                         let modes = msg::logical_video_mode_map(&message);
                         state.logical_video_modes |= modes;
+                        state.private_video_modes |= msg::private_video_mode_map(&message);
                         if message.status == msg::LOGICAL_VIDEO_CAP_V2 {
                             state.logical_video_v2_modes |= modes;
                         }
@@ -152,6 +154,7 @@ impl Shared {
                     if state.fixed_video_map.is_none() || rear_roles != msg::LOGICAL_VIDEO_REAR_ROLES {
                         state.logical_video_modes = 0;
                         state.logical_video_v2_modes = 0;
+                        state.private_video_modes = 0;
                     }
                     state.listed = true;
                     state.torch_steps = message.b;
@@ -209,6 +212,7 @@ impl Shared {
         state.gone = true;
         state.logical_video_modes = 0;
         state.logical_video_v2_modes = 0;
+        state.private_video_modes = 0;
         state.listed = true;
         self.changed.notify_all();
         drop(state);
@@ -227,6 +231,10 @@ impl Camera {
     /// Starts the helper at `path` with `backend` (None = auto; `br_camera_helper`). Returns at once: the helper's
     /// camera list arrives later. None (with a log line) when it cannot be started.
     pub fn helper(path: &str, backend: Option<&str>) -> Option<Camera> {
+        Self::helper_with_private_video(path, backend, false)
+    }
+    /// A per-session option for the iKernel camera server only; never the default.
+    pub fn helper_with_private_video(path: &str, backend: Option<&str>, private_video: bool) -> Option<Camera> {
         let (ours, theirs) = match xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC) {
             Ok(pair) => pair,
             Err(e) => {
@@ -236,7 +244,7 @@ impl Camera {
         };
         // The helper's end is its descriptor 3.
         let args: Vec<&str> = std::iter::once("3").chain(backend).collect();
-        let spawned = spawn_with_fd3(path, &args, theirs.as_fd());
+        let spawned = spawn_camera_with_fd3(path, &args, theirs.as_fd(), private_video);
         drop(theirs);
         let pid = match spawned {
             Ok(pid) => pid,
@@ -270,6 +278,7 @@ impl Camera {
             fixed_video_map: None,
             logical_video_modes: 0,
             logical_video_v2_modes: 0,
+            private_video_modes: 0,
             fixed_video: false,
             fixed_overruns: 0,
             torch_steps: 0,
@@ -421,6 +430,19 @@ impl Camera {
         }
     }
 
+    /// Only an explicitly eligible PRIVATE logical session, never a physical mode capability.
+    pub fn private_logical_video_roles(&self, width: u32, height: u32, fps: u32) -> u8 {
+        let state = self.shared.lock();
+        if state.listed
+            && !state.gone
+            && msg::logical_video_mode_bit(width, height, fps).is_some_and(|bit| state.private_video_modes & bit != 0)
+        {
+            msg::LOGICAL_VIDEO_REAR_ROLES
+        } else {
+            0
+        }
+    }
+
     /// Start the wide-anchored logical video lane at the original 1x default.
     pub fn start_logical_video(&self, width: u32, height: u32, fps: u32) -> Result<(), i32> {
         self.start_logical_video_at(width, height, fps, 1000)
@@ -429,22 +451,38 @@ impl Camera {
     /// Read-only preflight: never retire a working stream based on an LGV1-only
     /// offer if the replacement requests non-neutral global framing.
     pub fn supports_logical_video_at(&self, width: u32, height: u32, fps: u32, zoom_milli: u32) -> bool {
-        self.logical_start_status(width, height, fps, zoom_milli).is_ok()
+        self.logical_start_status(width, height, fps, zoom_milli, false).is_ok()
     }
 
-    fn logical_start_status(&self, width: u32, height: u32, fps: u32, zoom_milli: u32) -> Result<u32, i32> {
+    pub fn supports_private_logical_video_at(&self, width: u32, height: u32, fps: u32, zoom_milli: u32) -> bool {
+        self.logical_start_status(width, height, fps, zoom_milli, true).is_ok()
+    }
+
+    fn logical_start_status(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        zoom_milli: u32,
+        private: bool,
+    ) -> Result<(u32, bool), i32> {
         if !(600..=5000).contains(&zoom_milli) {
             return Err(libc::EINVAL);
         }
         let bit = msg::logical_video_mode_bit(width, height, fps).ok_or(libc::ENOTSUP)?;
         let state = self.shared.lock();
-        if !state.listed || state.gone || state.logical_video_modes & bit == 0 {
+        if !state.listed || state.gone {
             return Err(libc::ENOTSUP);
         }
-        if state.logical_video_v2_modes & bit != 0 {
-            Ok(zoom_milli)
+        if private {
+            return if state.private_video_modes & bit != 0 { Ok((zoom_milli, true)) } else { Err(libc::ENOTSUP) };
+        }
+        if state.logical_video_modes & bit == 0 {
+            Err(libc::ENOTSUP)
+        } else if state.logical_video_v2_modes & bit != 0 {
+            Ok((zoom_milli, false))
         } else if zoom_milli == 1000 {
-            Ok(0)
+            Ok((0, false))
         } else {
             Err(libc::ENOTSUP)
         }
@@ -453,7 +491,18 @@ impl Camera {
     /// LGV2 can set initial global zoom before the first HAL request. LGV1 receives
     /// its original zero status at 1x only; no silent wrong framing on a legacy helper.
     pub fn start_logical_video_at(&self, width: u32, height: u32, fps: u32, zoom_milli: u32) -> Result<(), i32> {
-        let status = self.logical_start_status(width, height, fps, zoom_milli)?;
+        let status = self.logical_start_status(width, height, fps, zoom_milli, false)?;
+        self.start_capture(crate::proto::OC_ROLE_WIDE, width, height, fps, None, false, true, true, Some(status))
+    }
+
+    pub fn start_private_logical_video_at(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        zoom_milli: u32,
+    ) -> Result<(), i32> {
+        let status = self.logical_start_status(width, height, fps, zoom_milli, true)?;
         self.start_capture(crate::proto::OC_ROLE_WIDE, width, height, fps, None, false, true, true, Some(status))
     }
 
@@ -468,7 +517,7 @@ impl Camera {
         raw: bool,
         require_fixed_fps: bool,
         exact_video: bool,
-        logical_zoom: Option<u32>,
+        logical_zoom: Option<(u32, bool)>,
     ) -> Result<(), i32> {
         let gone = {
             let mut state = self.shared.lock();
@@ -486,11 +535,12 @@ impl Camera {
         }
         let still_packed = still.map_or(0, |(w, h)| msg::pack_dims(w, h));
         self.shared.send_capture_change(&Msg {
-            status: logical_zoom.unwrap_or(still_packed),
+            status: logical_zoom.map_or(still_packed, |(zoom, _)| zoom),
             seq: (u64::from(raw && still.is_some()) * msg::START_FLAG_RAW_STILL)
                 | if require_fixed_fps { msg::START_FLAG_FIXED_FPS } else { 0 }
                 | if exact_video { msg::START_FLAG_EXACT_VIDEO } else { 0 }
-                | if logical_zoom.is_some() { msg::START_FLAG_LOGICAL_VIDEO } else { 0 },
+                | if logical_zoom.is_some() { msg::START_FLAG_LOGICAL_VIDEO } else { 0 }
+                | if logical_zoom.is_some_and(|(_, private)| private) { msg::START_FLAG_PRIVATE_VIDEO } else { 0 },
             a: role,
             b: width,
             c: height,

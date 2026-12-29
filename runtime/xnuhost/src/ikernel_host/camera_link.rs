@@ -63,9 +63,12 @@ const CMD_OPTIONS_READY: u8 = 6;
 const CMD_LOGICAL_GROUP: u8 = 9;
 /// Optional initial zoom encoded entirely as ignored low bytes for older hosts.
 const CMD_LOGICAL_GROUP_AT: u8 = 10;
+/// Experimental LPV1 unbound PRIVATE session; explicit request, never implicit fallback.
+const CMD_PRIVATE_GROUP_AT: u8 = 11;
 const GROUP_DIGIT_BASE: u8 = 12; // seven base-4 digits for a 14-bit milli ratio
 const GROUP_ZOOM_DIGITS: u8 = 7;
 const TAG_LOGICAL_GROUP: u8 = 7;
+const TAG_PRIVATE_GROUP: u8 = 8;
 const OP_GROUP_ZOOM: u8 = 0x28;
 const LOGICAL_REAR_ROLES: u8 =
     (1 << OC_ROLE_WIDE) | (1 << OC_ROLE_ULTRAWIDE) | (1 << OC_ROLE_TELE3) | (1 << OC_ROLE_TELE5);
@@ -78,6 +81,7 @@ pub struct NativeStart {
     raw: bool,
     feedback: bool,
     logical: bool,
+    private: bool,
     initial_group_zoom: Option<u32>,
 }
 const START_OPTIONS_WINDOW: Duration = Duration::from_millis(40);
@@ -293,13 +297,14 @@ impl ControlStreamParser {
                         if self.native_start.replace(NativeStart::default()).is_some() {
                             return Err(());
                         }
-                    } else if matches!(b, CMD_LOGICAL_GROUP | CMD_LOGICAL_GROUP_AT) {
+                    } else if matches!(b, CMD_LOGICAL_GROUP | CMD_LOGICAL_GROUP_AT | CMD_PRIVATE_GROUP_AT) {
                         if let Some(start) = &mut self.native_start {
                             if start.logical {
                                 return Err(());
                             }
                             start.logical = true;
-                            if b == CMD_LOGICAL_GROUP_AT {
+                            start.private = b == CMD_PRIVATE_GROUP_AT;
+                            if matches!(b, CMD_LOGICAL_GROUP_AT | CMD_PRIVATE_GROUP_AT) {
                                 self.group_zoom_digits = Some((GROUP_ZOOM_DIGITS, 0));
                             }
                         }
@@ -309,7 +314,14 @@ impl ControlStreamParser {
                         self.shared_dynamic = true;
                     } else if b == CMD_OPTIONS_READY {
                         if let Some(start) = self.native_start.take() {
-                            if start.fps.is_some() && start.size.is_none() {
+                            if (start.fps.is_some() && start.size.is_none())
+                                || (start.private
+                                    && (start.initial_group_zoom.is_none()
+                                        || !start.feedback
+                                        || start.raw
+                                        || start.fps.is_none()
+                                        || start.size.is_none()))
+                            {
                                 return Err(());
                             }
                             self.fixed_movie = start.fps.is_some();
@@ -558,6 +570,7 @@ struct StreamTx {
     shared: Option<shared_nv12::Arena>,
     shared_candidate: Option<usize>,
     shared_dynamic: bool,
+    shared_required: bool,
     shared_direct: bool,
     last_shared_route: Option<(u32, u32, u32, u32, bool)>,
     offer_tag_pending: bool,
@@ -583,6 +596,7 @@ impl StreamTx {
             shared: None,
             shared_candidate: None,
             shared_dynamic: false,
+            shared_required: false,
             shared_direct: false,
             last_shared_route: None,
             offer_tag_pending: false,
@@ -658,6 +672,10 @@ impl StreamTx {
                 self.flush(fd)
             }
             Err(e) => {
+                if self.shared_required {
+                    loge!("ikernel: camera: PRIVATE requires shared NV12; allocation failed ({})", e);
+                    return Err(());
+                }
                 logi!("ikernel: camera: shared NV12 unavailable; keeping v1 ({})", e);
                 Ok(())
             }
@@ -669,6 +687,10 @@ impl StreamTx {
             return Err(());
         }
         if epoch == 0 {
+            if self.shared_required {
+                loge!("ikernel: camera: PRIVATE guest declined required shared NV12");
+                return Err(());
+            }
             // A structurally valid offer may fail to map in the guest due to OS resource availability.
             // Only accept a decline before any shared frame can have been published. Never offer again.
             if !self.shared.as_ref().is_some_and(|arena| arena.awaiting_ready()) {
@@ -743,6 +765,9 @@ impl StreamTx {
 
     fn send_preview(&mut self, fd: RawFd, frame: &OcFrame, ts_ns: u64, target: (u32, u32)) -> Result<(), ()> {
         let Some(arena) = self.shared.as_mut().filter(|arena| arena.active()) else {
+            if self.shared_required {
+                return Err(());
+            }
             return self.send_frame(fd, frame, 0, ts_ns, target);
         };
         let slot = arena.free().ok_or(())?;
@@ -773,6 +798,9 @@ impl StreamTx {
     }
 
     fn send_frame(&mut self, fd: RawFd, frame: &OcFrame, tag: u8, ts_ns: u64, target: (u32, u32)) -> Result<(), ()> {
+        if self.shared_required && tag == 0 {
+            return Err(());
+        }
         // Unknown packed/10-bit formats are not NV12. Reject before touching the socket
         // prefix (including its optics feedback) or publishing mislabeled image data.
         if !matches!(frame.format, onecamera::proto::OC_FMT_NV12 | OC_FMT_RAW16) {
@@ -1024,6 +1052,7 @@ fn can_start_video(
 
 // A trial is allowed only on the matched rear-group candidate, for this
 // particular helper version, fixed tuple and initial wide-relative framing.
+#[allow(clippy::too_many_arguments)]
 fn eligible_logical_video(
     session: &HelperSession,
     is_s26: bool,
@@ -1032,12 +1061,19 @@ fn eligible_logical_video(
     size: (u32, u32),
     fps: Option<u32>,
     zoom: Option<u32>,
+    private: bool,
 ) -> bool {
     is_s26
         && requested == actual
         && matches!(requested, OC_ROLE_WIDE | OC_ROLE_ULTRAWIDE | OC_ROLE_TELE3 | OC_ROLE_TELE5)
         && (actual == OC_ROLE_WIDE || zoom.is_some())
-        && fps.is_some_and(|rate| session.camera.supports_logical_video_at(size.0, size.1, rate, zoom.unwrap_or(1000)))
+        && fps.is_some_and(|rate| {
+            if private {
+                zoom.is_some_and(|z| session.camera.supports_private_logical_video_at(size.0, size.1, rate, z))
+            } else {
+                session.camera.supports_logical_video_at(size.0, size.1, rate, zoom.unwrap_or(1000))
+            }
+        })
 }
 
 /// The helper's frame.fps is the configured sensor rate, not measured throughput. Do not let a
@@ -1656,15 +1692,21 @@ pub struct CameraServer {
 }
 
 impl CameraServer {
-    pub fn start(path: String, helper_path: String) -> Option<Self> {
+    pub fn start(path: String, helper_path: String, private_video: bool) -> Option<Self> {
         if !std::path::Path::new(&helper_path).is_file() {
             logi!("ikernel: camera: helper {} not present (camera.sock disabled)", helper_path);
             return None;
         }
         let helper_for_log = helper_path.clone();
-        let factory: HelperFactory = Box::new(move || Camera::helper(&helper_path, None));
+        let factory: HelperFactory =
+            Box::new(move || Camera::helper_with_private_video(&helper_path, None, private_video));
         let server = Self::start_with_factory(path.clone(), factory, ServerTimeouts::default())?;
-        logi!("ikernel: camera: listening on {} (helper {})", path, helper_for_log);
+        logi!(
+            "ikernel: camera: listening on {} (helper {}, experimental PRIVATE video={})",
+            path,
+            helper_for_log,
+            u8::from(private_video)
+        );
         Some(server)
     }
 
@@ -1763,13 +1805,15 @@ impl Incoming {
                     return true;
                 }
                 let mut commands = Vec::new();
-                if ControlStreamParser::default().feed(&data[1..], &mut commands).is_ok() {
+                let mut replacement = ControlStreamParser::default();
+                if replacement.feed(&data[1..], &mut commands).is_ok() {
                     if let Some(GuestCommand::NativeStart(opt)) = commands.first() {
                         let wanted = opt.role.unwrap_or(mode_role(data[0]).unwrap());
                         if select_stream_camera(wanted, &session.cameras, true).is_some_and(|(actual, w, h, _)| {
                             let size = opt.size.unwrap_or((w, h));
-                            can_start_video(session, wanted, actual, size, opt.fps)
+                            (!opt.private && can_start_video(session, wanted, actual, size, opt.fps))
                                 || (opt.logical
+                                    && (!opt.private || replacement.shared_dynamic)
                                     && opt.feedback
                                     && eligible_logical_video(
                                         session,
@@ -1779,6 +1823,7 @@ impl Incoming {
                                         size,
                                         opt.fps,
                                         opt.initial_group_zoom,
+                                        opt.private,
                                     ))
                         }) {
                             return true;
@@ -2293,6 +2338,7 @@ fn stream_peer(
     let mut feedback = false;
     let mut native_zoom = false;
     let mut request_group = false;
+    let mut request_private = false;
     let mut initial_group_zoom = None;
     let mut after_offer = Vec::new();
     let mut raw_still = false;
@@ -2324,6 +2370,7 @@ fn stream_peer(
             GuestCommand::NativeStart(opt) => {
                 native_zoom = true;
                 request_group = opt.logical && opt.feedback;
+                request_private = opt.private;
                 initial_group_zoom = opt.initial_group_zoom;
                 requested_role = opt.role.unwrap_or(mode_role(mode).unwrap());
                 requested_size = opt.size;
@@ -2359,12 +2406,17 @@ fn stream_peer(
             (req_w, req_h),
             requested_fps.video(),
             initial_group_zoom,
+            request_private,
         ) {
         LOGICAL_REAR_ROLES
     } else {
         0
     };
-    if pending_group == 0 && !physical_ok {
+    if request_private && !parser.shared_dynamic {
+        loge!("ikernel: camera: PRIVATE requires guest shared NV12 dynamic request");
+        return;
+    }
+    if pending_group == 0 && (request_private || !physical_ok) {
         loge!(
             "ikernel: camera: role {} does not advertise requested video {}x{}@{:?}",
             requested_role,
@@ -2409,12 +2461,16 @@ fn stream_peer(
     // the link will reject non-neutral zoom on an LGV1-only helper.
     let start_milli = initial_group_zoom.unwrap_or(1000);
     let group_started = pending_group != 0
-        && session.camera.start_logical_video_at(preview_w, preview_h, preview_fps, start_milli).is_ok();
+        && if request_private {
+            session.camera.start_private_logical_video_at(preview_w, preview_h, preview_fps, start_milli).is_ok()
+        } else {
+            session.camera.start_logical_video_at(preview_w, preview_h, preview_fps, start_milli).is_ok()
+        };
     if group_started {
         role = OC_ROLE_WIDE; // stable helper ring identity, never the reported physical sensor
     } else {
         pending_group = 0;
-        if !physical_ok {
+        if request_private || !physical_ok {
             logi!(
                 "ikernel: camera: no exact physical fallback for role {} {}x{}@{}",
                 requested_role,
@@ -2464,6 +2520,7 @@ fn stream_peer(
     let mut frame = OcFrame::default();
     let mut still_frame = OcFrame::default();
     let mut tx = StreamTx::new();
+    tx.shared_required = request_private;
     tx.feedback = feedback;
     tx.raw_still = raw_still;
     let mut last_preview_ts_ns = 0u64;
@@ -2589,7 +2646,7 @@ fn stream_peer(
                     session.camera.pid()
                 );
             }
-            let retry_group = pending_group != 0 && !header_sent;
+            let retry_group = !request_private && pending_group != 0 && !header_sent;
             pending_group = 0;
             let retry = note_raw_hang(started_raw, raw_override == Some(true), &mut incoming.raw_hung) || retry_group;
             close_helper(helper, source);
@@ -2844,6 +2901,12 @@ fn stream_peer(
                         break;
                     }
                     GuestCommand::NativeStart(opt) => {
+                        // A late PRIVATE offer cannot safely retrofit an already started legacy
+                        // session, and must not deliver legacy frames under a PRIVATE contract.
+                        if opt.private {
+                            peer_closed = true;
+                            break;
+                        }
                         if header_sent {
                             tx.shared_route_changed();
                         }
@@ -3262,7 +3325,7 @@ fn stream_peer(
             // once, only if it supports this exact mode, before any ACK or pixels.
             if pending_group != 0 && !header_sent && state_seq == expected_start_seq && !session.camera.is_gone() {
                 pending_group = 0;
-                if !physical_ok {
+                if request_private || !physical_ok {
                     logi!(
                         "ikernel: camera: logical start failed, no exact physical fallback for role {}",
                         physical_role
@@ -3456,9 +3519,11 @@ fn stream_peer(
         // A slot remains pinned until its exact descriptor has been consumed.
         // Do not dequeue and lose a preview just because the peer is busy.
         if header_sent
-            && fallback_still_pending == 0
+            && (request_private || fallback_still_pending == 0)
             && tx.shared.as_ref().is_some_and(|arena| arena.active() && arena.free().is_none())
         {
+            // PRIVATE still snapshots are paired with V2 preview too: wait for a lease instead
+            // of trying an inline preview or failing the whole session when every slot is held.
             continue;
         }
         // Straight-through, tight frames can go from the ring to a leased slot
@@ -3688,13 +3753,14 @@ fn stream_peer(
                 tx.logical_roles = pending_group;
                 active_controls.apply(CameraControl::ZoomRatio(start_milli as f32 / 1000.0));
                 tx.prefix.extend_from_slice(&[
-                    TAG_LOGICAL_GROUP,
+                    if request_private { TAG_PRIVATE_GROUP } else { TAG_LOGICAL_GROUP },
                     pending_group,
                     frame.logical_active_role().unwrap() as u8,
                 ]);
                 pending_group = 0;
                 logi!(
-                    "ikernel: camera: logical group committed {}x{}@{} first actual role {:?}",
+                    "ikernel: camera: logical group committed private={} {}x{}@{} first actual role {:?}",
+                    request_private,
                     req_w,
                     req_h,
                     preview_fps,
@@ -3716,6 +3782,15 @@ fn stream_peer(
             if tx.shared_dynamic || legacy_offer {
                 tx.shared_candidate = shared_nv12::slot_bytes(header_prev_dims);
                 tx.shared_direct = direct_shared_layout(&frame, header_prev_dims);
+            }
+            if request_private {
+                // Finish dimensions + distinct group ACK first. The next separate ancillary send
+                // must begin at the arena offer tag; never make a V1 first-frame exception.
+                if tx.shared_candidate.is_none() || tx.flush(peer.as_raw_fd()).is_err() {
+                    break;
+                }
+                signal_eventfd(notify.wake_fd.as_raw_fd());
+                continue;
             }
             logi!(
                 "ikernel: camera: role {} streaming {}x{} NV12 (sensor {}°, rotate {}° -> preview {}x{}, still {}x{})",
@@ -3747,7 +3822,7 @@ fn stream_peer(
             if tag == 1 { &mut last_still_ts_ns } else { &mut last_preview_ts_ns },
         );
         let target_dims = if tag == 1 { header_still_dims } else { header_prev_dims };
-        let result = if tag == 0 && video_snapshot.is_none() {
+        let result = if tag == 0 && (video_snapshot.is_none() || request_private) {
             tx.send_preview(peer.as_raw_fd(), &frame, ts_ns, target_dims)
         } else {
             // Snapshot source in tx.raw must survive until both legacy
@@ -4986,6 +5061,7 @@ mod tests {
                 raw: true,
                 feedback: true,
                 logical: false,
+                private: false,
                 initial_group_zoom: None,
             })]
         );
@@ -5998,6 +6074,54 @@ mod tests {
             assert!(ControlStreamParser::default().feed(&wire, &mut out).is_err());
             assert!(out.is_empty());
         }
+    }
+
+    #[test]
+    fn private_preview_requires_confirmed_v2_and_refuses_v1_decline() {
+        let mut tx = StreamTx::new();
+        tx.shared_required = true;
+        let frame = OcFrame::default();
+        assert!(tx.send_preview(-1, &frame, 1, (1920, 1080)).is_err());
+        assert!(tx.send_frame(-1, &frame, 0, 1, (1920, 1080)).is_err());
+        tx.shared = Some(shared_nv12::Arena::create(shared_nv12::slot_bytes((320, 240)).unwrap()).unwrap());
+        assert!(tx.confirm_shared(0).is_err());
+        assert!(tx.shared.as_ref().unwrap().awaiting_ready());
+        tx.shared_required = false;
+        assert!(tx.confirm_shared(0).is_ok());
+        assert!(tx.shared.is_none());
+    }
+
+    #[test]
+    fn private_guest_start_is_explicit_and_requires_complete_atomic_framing() {
+        let n = 3000u32;
+        let mut wire = vec![CMD_NATIVE_LENS_ZOOM, CMD_PRIVATE_GROUP_AT];
+        for k in (0..GROUP_ZOOM_DIGITS).rev() {
+            wire.push(GROUP_DIGIT_BASE + ((n >> (k * 2)) & 3) as u8);
+        }
+        push_ext(&mut wire, OP_SET_SIZE, &[3840u32.to_le_bytes(), 2160u32.to_le_bytes()].concat());
+        push_ext(&mut wire, OP_SET_FPS, &60u32.to_le_bytes());
+        let mut incomplete = wire.clone();
+        incomplete.push(CMD_OPTIONS_READY);
+        assert!(ControlStreamParser::default().feed(&incomplete, &mut Vec::new()).is_err());
+        wire.extend([CMD_FEEDBACK, CMD_OPTIONS_READY]);
+        let mut actual = Vec::new();
+        // Fragmented input cannot expose a physical prefix; only complete option11 becomes a private start.
+        let mut p = ControlStreamParser::default();
+        for b in wire {
+            p.feed(&[b], &mut actual).unwrap();
+        }
+        assert_eq!(
+            actual,
+            [GuestCommand::NativeStart(NativeStart {
+                size: Some((3840, 2160)),
+                fps: Some(60),
+                feedback: true,
+                logical: true,
+                private: true,
+                initial_group_zoom: Some(n),
+                ..Default::default()
+            })]
+        );
     }
 
     #[test]

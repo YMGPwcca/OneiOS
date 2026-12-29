@@ -138,3 +138,50 @@ fn malformed_v2_advertisement_cannot_authorize_any_mode() {
         assert_eq!(camera.start_logical_video(1920, 1080, 60), Err(libc::ENOTSUP));
     }
 }
+
+#[test]
+fn private_capability_is_a_disjoint_explicit_non_physical_contract() {
+    let roles = msg::LOGICAL_VIDEO_REAR_ROLES;
+    let uhd60 = msg::logical_video_mode_bit(3840, 2160, 60).unwrap();
+    let uhd30 = msg::logical_video_mode_bit(3840, 2160, 30).unwrap();
+    let lgv = msg::logical_video_capability_v2(uhd30).unwrap();
+    let lpv = msg::private_video_capability(uhd30 | uhd60).unwrap();
+    assert_eq!(msg::logical_video_mode_map(&lpv), 0);
+    assert_eq!(msg::private_video_mode_map(&lgv), 0);
+    let (camera, helper) = fake_helper([lgv, lpv], roles, FIXED_VIDEO_MAP_V1);
+    assert_eq!(camera.logical_video_roles(3840, 2160, 60), 0);
+    assert_eq!(camera.private_logical_video_roles(3840, 2160, 60), roles);
+    assert_eq!(camera.supports_fixed_mode(OC_ROLE_WIDE, 3840, 2160, 60), Some(false));
+    assert_eq!(camera.start_logical_video_at(3840, 2160, 60, 1000), Err(libc::ENOTSUP));
+    assert_eq!(camera.start_private_logical_video_at(3840, 2160, 120, 1000), Err(libc::ENOTSUP));
+    assert_eq!(camera.start_private_logical_video_at(3840, 2160, 60, 0), Err(libc::EINVAL));
+    let mut wire = [0; std::mem::size_of::<Msg>()];
+    camera.start_logical_video_at(3840, 2160, 30, 600).unwrap();
+    msg::recv(helper.as_fd(), &mut wire).unwrap();
+    assert_eq!(Msg::read_from(&wire).seq & msg::START_FLAG_PRIVATE_VIDEO, 0);
+    camera.start_private_logical_video_at(3840, 2160, 60, 5000).unwrap();
+    msg::recv(helper.as_fd(), &mut wire).unwrap();
+    let m = Msg::read_from(&wire);
+    assert_eq!((m.a, m.b, m.c, m.d, m.status), (OC_ROLE_WIDE, 3840, 2160, 60, 5000));
+    assert_eq!(
+        m.seq,
+        msg::START_FLAG_LOGICAL_VIDEO
+            | msg::START_FLAG_EXACT_VIDEO
+            | msg::START_FLAG_FIXED_FPS
+            | msg::START_FLAG_PRIVATE_VIDEO
+    );
+    for invalid in [
+        msg::logical_video_mode_bit(1920, 1080, 24).unwrap(),
+        msg::logical_video_mode_bit(1920, 1080, 120).unwrap(),
+        msg::logical_video_mode_bit(1280, 720, 60).unwrap(),
+    ] {
+        assert!(msg::private_video_capability(uhd60 | invalid).is_none());
+        assert_eq!(msg::private_video_mode_map(&Msg { seq: u64::from(uhd60 | invalid), ..lpv }), 0);
+    }
+    for (cap, listed, map) in
+        [(None, roles, FIXED_VIDEO_MAP_V1), (Some(lpv), roles & !(1 << 4), FIXED_VIDEO_MAP_V1), (Some(lpv), roles, 0)]
+    {
+        let (camera, _) = fake_helper(cap, listed, map);
+        assert!(!camera.supports_private_logical_video_at(3840, 2160, 60, 1000));
+    }
+}

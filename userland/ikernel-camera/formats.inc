@@ -20,14 +20,30 @@ static BOOL oneios_stream_geometry_ok(id format) {
 static bool oneios_uhd_format_name(id name) {
   return [name isEqual:@"2160p24"] || [name isEqual:@"2160p30"] || [name isEqual:@"2160p60"];
 }
-static uint16_t oneios_valid_standby_row(id name, id row) {
-  if (!oneios_uhd_format_name(name) || !oneios_stream_geometry_ok(row) ||
-      [row[@"SensorWidth"] intValue] != 3840 || [row[@"SensorHeight"] intValue] != 2160) return 0;
-  id value = row[@"MaxFrameRate"];
-  if (![value isKindOfClass:[NSNumber class]]) return 0;
-  double rate = [value doubleValue];
-  if ((rate != 24 && rate != 30 && rate != 60) || ![name isEqual:[NSString stringWithFormat:@"2160p%d", (int)rate]]) return 0;
-  return oneios_video_tuple(3840, 2160, (int)rate);
+// Exact separate list; malformed/duplicate/legacy marker does not enable PRIVATE.
+static uint16_t oneios_private_movie_mask(id list) {
+  if (![list isKindOfClass:[NSArray class]] || [list count]<1 || [list count]>4) return 0;
+  uint16_t mask=0;
+  for(id name in list) {
+    uint16_t bit=[name isEqual:@"1080p30"]?oneios_video_tuple(1920,1080,30):
+      [name isEqual:@"1080p60"]?oneios_video_tuple(1920,1080,60):
+      [name isEqual:@"2160p30"]?oneios_video_tuple(3840,2160,30):
+      [name isEqual:@"2160p60"]?oneios_video_tuple(3840,2160,60):0;
+    if(!bit || (mask&bit))return 0;
+    mask|=bit;
+  }
+  return mask;
+}
+static uint16_t oneios_valid_standby_row(id name,id row,uint16_t privateModes) {
+  if(!oneios_stream_geometry_ok(row))return 0;
+  int w=[row[@"SensorWidth"] intValue],h=[row[@"SensorHeight"] intValue];
+  id value=row[@"MaxFrameRate"];
+  if(![value isKindOfClass:[NSNumber class]])return 0;
+  double rate=[value doubleValue];
+  if((rate!=24 && rate!=30 && rate!=60) || ![name isEqual:[NSString stringWithFormat:@"%dp%d",h,(int)rate]])return 0;
+  uint16_t bit=oneios_video_tuple(w,h,(int)rate);
+  if(!oneios_valid_movie_tuple(bit))return 0;
+  return ((bit&privateModes) || (oneios_uhd_format_name(name) && w==3840 && h==2160))?bit:0;
 }
 
 // Dedicated Video is an exact wire tuple; do not resurrect obsolete PAL
@@ -51,7 +67,7 @@ static bool oneios_valid_dedicated_video_row(id name, id row) {
 static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *deviceFormats, NSDictionary *presets,
                                          int stillWidth, int stillHeight, bool separateVideo, NSSet **outVideoNames,
                                          int *outFallbackWidth, int *outFallbackHeight, int *outFallbackFps,
-                                         id standbyDeclarations, uint16_t *outStandbyModes) {
+                                         id standbyDeclarations, uint16_t *outStandbyModes, uint16_t privateModes) {
   if (outVideoNames) *outVideoNames = nil;
   if (outStandbyModes) *outStandbyModes = 0;
   __block int fallbackWidth = stillWidth > 1920 ? 1920 : stillWidth;
@@ -103,11 +119,11 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
   // Do not confuse an unsupported secondary's graph geometry with a photo
   // sensor. The actual physical route table remains the authority for Start.
   if (separateVideo && photoStreamName && [standbyDeclarations isKindOfClass:[NSArray class]] &&
-      [standbyDeclarations count] <= 3 && outStandbyModes) {
+      [standbyDeclarations count] <= (privateModes?5:3) && outStandbyModes) {
     NSMutableSet *standbyNames = [NSMutableSet set];
     uint16_t standbyModes = 0;
     for (id name in standbyDeclarations) {
-      uint16_t tuple = [name isKindOfClass:[NSString class]] ? oneios_valid_standby_row(name, formats[name]) : 0;
+      uint16_t tuple = [name isKindOfClass:[NSString class]] ? oneios_valid_standby_row(name,formats[name],privateModes) : 0;
       if (!tuple || (standbyModes & tuple) || [photoNames containsObject:name] || [videoNames containsObject:name]) {
         [standbyNames removeAllObjects];
         standbyModes = 0;
@@ -295,6 +311,20 @@ static bool oneios_stream_busy_for_standby(const struct StreamState *state) {
 // A genuine rear-group master is the only Fig namespace allowed to try an
 // unbound stream. The parent must advertise the exact Video tuple; this is
 // permission to *ask*, not proof of the requested optic or HAL capability.
+// Explicit group-only profile mode. Never let a partial group or standalone
+// Wide use an experimental graph row as physical transport evidence.
+static bool oneios_private_group_mode(const struct StreamState *st, uint8_t members, uint16_t mode) {
+  return oneios_valid_movie_tuple(mode) && (st->privateLogicalModes&mode) && members == OneIOSLogicalRearRoles &&
+         st->physicalRole == ONEIOS_ROLE_WIDE;
+}
+// CMCapture may set a constituent's FormatIndex before publishing the
+// group mask. The Wide graph-only placeholder may be prepared while idle,
+// but neither this test nor its row authorizes a socket Start without the group.
+static bool oneios_prepare_private_master_shape(const struct StreamState *st, unsigned role,uint16_t mode) {
+  return oneios_valid_movie_tuple(mode) && (st->privateLogicalModes&mode) && st->separateVideoTransport && !st->front &&
+      st->physicalRole == role && (st->standbyVideoModes & mode) &&
+      !oneios_stream_busy_for_standby(st);
+}
 static bool oneios_group_movie_candidate(const struct StreamState *st, uint8_t members,
                                          unsigned role, uint16_t mode) {
   return __atomic_load_n(&g_oneios_logical_mux_ready, __ATOMIC_ACQUIRE) &&
@@ -302,7 +332,8 @@ static bool oneios_group_movie_candidate(const struct StreamState *st, uint8_t m
       st->physicalRole == ONEIOS_ROLE_WIDE && st->groupWideBase > 0 &&
       members == OneIOSLogicalRearRoles && (members & oneios_role_bit(role)) &&
       (st->zoomInventory.present & members) == members && st->zoomInventory.hasModeTable &&
-      oneios_valid_movie_tuple(mode) && (st->zoomInventory.modes[ONEIOS_ROLE_WIDE] & mode);
+      oneios_valid_movie_tuple(mode) && ((st->zoomInventory.modes[ONEIOS_ROLE_WIDE] & mode) ||
+      oneios_private_group_mode(st,members,mode));
 }
 
 // On a logical socket role is the fixed transport owner (Wide), not a
@@ -336,6 +367,11 @@ static bool oneios_preserve_movie_zoom_for_restart(struct StreamState *st) {
 static bool oneios_can_try_group_for_missing_physical(const struct StreamState *st, uint8_t members,
                                                       unsigned role, uint16_t mode) {
   if (!oneios_group_movie_candidate(st, members, role, mode)) return false;
+  // Unlike a speculative mode-table union, an explicit experimental
+  // profile can configure a new graph even from active normal Video. The
+  // normal FormatIndex transaction retires the old transport, and the
+  // replacement socket must receive a PRIVATE-specific ACK before pixels.
+  if (oneios_private_group_mode(st,members,mode)) return true;
   if (st->logicalRoles)
     return st->logicalRoles == members && st->control &&
         oneios_video_tuple(st->wireWidth, st->wireHeight, st->wireFPS) == mode;

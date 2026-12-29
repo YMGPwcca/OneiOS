@@ -449,6 +449,37 @@ pub const CAMERA_STANDBY_VIDEO_MARKER: &str = "oneios-camera-standby-video-v1";
 pub const CAMERA_FHD25_ALIAS_KEY: &str = "iDroidFHD25Alias";
 /// Process-local CameraUI policy, not a persistent com.apple.camera preference.
 const S26U_MOVIE_PAL_SUPPORTED: &str = "iDroidMoviePALSupported";
+pub const CAMERA_PRIVATE_VIDEO_MARKER: &str = "oneios-camera-private-video-v1";
+pub const CAMERA_PRIVATE_VIDEO_KEY: &str = "iDroidExperimentalPrivateLogicalVideoModes";
+const LEGACY_PRIVATE_VIDEO_KEY: &str = "iDroidExperimentalPrivateLogicalUHD60";
+pub const PRIVATE_VIDEO_RECEIPT_MODES: [&str; 4] = ["1920x1080@30", "1920x1080@60", "3840x2160@30", "3840x2160@60"];
+const PRIVATE_VIDEO_TUPLES: [VideoConfiguration; 4] =
+    [(1920, 1080, 30), (1920, 1080, 60), (3840, 2160, 30), (3840, 2160, 60)];
+const PRIVATE_REAR_DEVICES: [&str; 4] =
+    ["Back Camera", "Back Ultra Wide Camera", "Back Telephoto Camera", "Back Triple Camera"];
+fn private_video_declaration(mask: u8) -> PlistValue {
+    PlistValue::Array(
+        PRIVATE_VIDEO_TUPLES
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, &(w, h, fps))| s(&video_format_name(w, h, fps)))
+            .collect(),
+    )
+}
+fn private_video_mask(value: &PlistValue) -> Option<u8> {
+    let mut mask = 0;
+    for mode in value.as_array()? {
+        let i = PRIVATE_VIDEO_TUPLES
+            .iter()
+            .position(|&(w, h, fps)| mode.as_string() == Some(&video_format_name(w, h, fps)))?;
+        if mask & (1 << i) != 0 {
+            return None;
+        }
+        mask |= 1 << i;
+    }
+    (mask != 0).then_some(mask)
+}
 const S26U_MOVIE_30_60_ONLY: &str = "iDroidNormalMovie30And60Only";
 
 fn is_group_uhd_video((w, h, fps): VideoConfiguration) -> bool {
@@ -1188,6 +1219,101 @@ pub fn s26_movie_profile_current(source: &[u8]) -> bool {
     video > 0
 }
 
+/// Validate the exact group declaration in the actual active profile; no
+/// legacy boolean, malformed list, mismatched physical route or stale opt-out.
+pub fn s26_private_movie_profile_allowed(source: &[u8], enabled: bool) -> bool {
+    let Ok(profile) = unmarshal(source) else { return false };
+    let Some(dict) = profile.as_dictionary() else { return false };
+    if dict.contains_key(LEGACY_PRIVATE_VIDEO_KEY) {
+        return false;
+    }
+    let mask = match dict.get(CAMERA_PRIVATE_VIDEO_KEY) {
+        Some(v) if enabled => match private_video_mask(v) {
+            Some(m) => m,
+            None => return false,
+        },
+        Some(_) => return false,
+        None => 0,
+    };
+    let Some(devices) = dict.get("AVCaptureDevices").and_then(PlistValue::as_array) else { return false };
+    let mut seen = 0u8;
+    for device in devices {
+        let Some(d) = device.as_dictionary() else { return false };
+        if d.contains_key(LEGACY_PRIVATE_VIDEO_KEY) {
+            return false;
+        }
+        let name = d.get("uniqueName").and_then(PlistValue::as_string);
+        let scope = PRIVATE_REAR_DEVICES.iter().position(|n| name == Some(n));
+        let marker = d.get(CAMERA_PRIVATE_VIDEO_KEY);
+        if mask == 0 || scope.is_none() {
+            if marker.is_some() {
+                return false;
+            }
+            continue;
+        }
+        let index = scope.unwrap();
+        if marker.and_then(private_video_mask) != Some(mask) || seen & (1 << index) != 0 {
+            return false;
+        }
+        seen |= 1 << index;
+        let Some(ms) = d.get("MultiStream").and_then(PlistValue::as_dictionary) else { return false };
+        for (i, &(w, h, fps)) in PRIVATE_VIDEO_TUPLES.iter().enumerate() {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let mode = video_format_name(w, h, fps);
+            let Some(stream) = ms
+                .get("FigCaptureStreamFormats")
+                .and_then(PlistValue::as_dictionary)
+                .and_then(|fmts| fmts.get(&mode))
+                .and_then(PlistValue::as_dictionary)
+            else {
+                return false;
+            };
+            if stream.get("SensorWidth").and_then(PlistValue::as_signed_integer) != Some(w)
+                || stream.get("SensorHeight").and_then(PlistValue::as_signed_integer) != Some(h)
+                || stream.get("MaxFrameRate").and_then(PlistValue::as_signed_integer) != Some(i64::from(fps))
+            {
+                return false;
+            }
+            let selectable = ms
+                .get("AVCaptureDeviceFormats")
+                .and_then(PlistValue::as_dictionary)
+                .is_some_and(|f| f.contains_key(&mode));
+            if index == 3 {
+                if !selectable {
+                    return false;
+                }
+            } else {
+                let Some(roles) = d.get("iDroidVideoModesByRole").and_then(PlistValue::as_dictionary) else {
+                    return false;
+                };
+                let role_keys: &[&str] = match index {
+                    0 => &["1"],
+                    1 => &["3"],
+                    _ => &["4", "5"],
+                };
+                let native = role_keys.iter().all(|key| {
+                    roles
+                        .get(*key)
+                        .and_then(PlistValue::as_dictionary)
+                        .and_then(|row| row.get("formats"))
+                        .and_then(PlistValue::as_array)
+                        .is_some_and(|modes| modes.iter().any(|m| m.as_string() == Some(mode.as_str())))
+                });
+                let dormant = d
+                    .get("iDroidStandbyVideoModes")
+                    .and_then(PlistValue::as_array)
+                    .is_some_and(|modes| modes.iter().any(|m| m.as_string() == Some(mode.as_str())));
+                if selectable != native || dormant == selectable {
+                    return false;
+                }
+            }
+        }
+    }
+    mask == 0 || seen == 0xf
+}
+
 /// Only set `standby_video` when the installed/staged ISP provider declares
 /// CAMERA_STANDBY_VIDEO_MARKER and implements the dormant-stream contract.
 pub fn configure_camera_profile_with_standby_video(
@@ -1196,6 +1322,19 @@ pub fn configure_camera_profile_with_standby_video(
     model: &str,
     input: CameraMicrophone,
     standby_video: bool,
+) -> Result<Vec<u8>> {
+    configure_camera_profile_with_private_video(source, lenses, model, input, standby_video, 0)
+}
+
+/// Only the preparer's positive static PRIVATE capability receipt can enable this
+/// experiment. This is an unbound rear group, never evidence of a physical YUV tuple.
+pub fn configure_camera_profile_with_private_video(
+    source: &[u8],
+    lenses: &HashMap<String, CameraLens>,
+    model: &str,
+    input: CameraMicrophone,
+    standby_video: bool,
+    private_video: u8,
 ) -> Result<Vec<u8>> {
     let s26_ultra = model.starts_with("SM-S948");
     let standby_video = standby_video && s26_ultra;
@@ -1208,6 +1347,36 @@ pub fn configure_camera_profile_with_standby_video(
     let mut profile =
         unmarshal(source)?.into_dictionary().ok_or_else(|| errorf!("camera profile is not a dictionary"))?;
     let devices = profile.get("AVCaptureDevices").and_then(PlistValue::as_array).cloned().unwrap_or_default();
+    // A complete triple graph is mandatory: the guest streams and a shared tele
+    // port must represent all four rear optics. Missing topology cannot degrade
+    // the experiment into a physical-camera format.
+    let complete_rear = ["Back Camera", "Back Ultra Wide Camera", "Back Telephoto Camera", "Back Triple Camera"]
+        .into_iter()
+        .all(|name| {
+            devices.iter().any(|d| {
+                d.as_dictionary().and_then(|d| d.get("uniqueName")).and_then(PlistValue::as_string) == Some(name)
+            })
+        })
+        && ["Back Camera", "Back Ultra Wide Camera", "Back Telephoto Camera"]
+            .into_iter()
+            .all(|name| lenses.contains_key(name))
+        && matches!(
+            lenses.get("Back Telephoto Camera").map(|lens| &lens.telephoto),
+            Some(TelephotoRoute::Shared { .. })
+        );
+    let private_video =
+        if s26_ultra && standby_video && complete_rear && private_video <= 0xf { private_video } else { 0 };
+    let private_modes: Vec<_> = PRIVATE_VIDEO_TUPLES
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| private_video & (1 << i) != 0)
+        .map(|(_, m)| *m)
+        .collect();
+    profile.remove(LEGACY_PRIVATE_VIDEO_KEY);
+    profile.remove(CAMERA_PRIVATE_VIDEO_KEY);
+    if private_video != 0 {
+        profile.insert(CAMERA_PRIVATE_VIDEO_KEY.into(), private_video_declaration(private_video));
+    }
     let has_explicit_front = devices.iter().any(|entry| {
         entry.as_dictionary().and_then(|d| d.get("uniqueName")).and_then(PlistValue::as_string) == Some("Front Camera")
     });
@@ -1221,22 +1390,27 @@ pub fn configure_camera_profile_with_standby_video(
     let mut standby_modes: HashMap<&str, Vec<VideoConfiguration>> = HashMap::new();
     if standby_video {
         for d in &devices {
-            let Some(required) = d
-                .as_dictionary()
-                .and_then(|d| d.get("uniqueName"))
-                .and_then(PlistValue::as_string)
-                .and_then(virtual_camera_requirements)
-            else {
+            let Some(name) = d.as_dictionary().and_then(|d| d.get("uniqueName")).and_then(PlistValue::as_string) else {
                 continue;
             };
+            let Some(required) = virtual_camera_requirements(name) else { continue };
+
             if !required.iter().all(|req| lenses.contains_key(*req)) {
                 continue;
             }
-            let (_, group) = virtual_camera_video_modes(required, lenses, s26_ultra, standby_video);
+            let (_, mut group) = virtual_camera_video_modes(required, lenses, s26_ultra, standby_video);
+            if name == "Back Triple Camera" {
+                group.extend(private_modes.iter().copied());
+            }
             for &member in required {
                 let (_, actual) = physical_camera_video_modes(member, &lenses[member], s26_ultra);
                 let pending = standby_modes.entry(member).or_default();
-                pending.extend(group.iter().copied().filter(|m| is_group_uhd_video(*m) && !actual.contains(m)));
+                pending.extend(
+                    group
+                        .iter()
+                        .copied()
+                        .filter(|m| (is_group_uhd_video(*m) || private_modes.contains(m)) && !actual.contains(m)),
+                );
                 pending.sort_unstable();
                 pending.dedup();
             }
@@ -1494,6 +1668,8 @@ pub fn configure_camera_profile_with_standby_video(
         // Never keep a stale marker if the provider changed, the profile was
         // regenerated for another model, or a previously probed tuple is gone.
         device.remove("iDroidStandbyVideoModes");
+        device.remove(CAMERA_PRIVATE_VIDEO_KEY);
+        device.remove(LEGACY_PRIVATE_VIDEO_KEY);
         device.remove(CAMERA_FHD25_ALIAS_KEY);
         if raw_name == "Microphone" {
             if input != CameraMicrophone::Disabled {
@@ -1528,8 +1704,14 @@ pub fn configure_camera_profile_with_standby_video(
             device.insert("stillImageNoiseReductionAndFusionScheme".into(), int(0));
             let controls = control_support(required.iter().map(|name| &lenses[*name]), s26_ultra);
             let has_af = controls.auto;
-            let (has_video_inventory, available_video) =
+            let (has_video_inventory, mut available_video) =
                 virtual_camera_video_modes(required, lenses, s26_ultra, standby_video);
+            if private_video != 0 && raw_name == "Back Triple Camera" {
+                device.insert(CAMERA_PRIVATE_VIDEO_KEY.into(), private_video_declaration(private_video));
+                available_video.extend(private_modes.iter().copied());
+                available_video.sort_unstable();
+                available_video.dedup();
+            }
             if let Some(mm) = required.iter().filter_map(|name| lenses[*name].minimum_focus_distance_mm).min() {
                 device.insert("minimumFocusDistance".into(), int(mm));
             } else {
@@ -1625,6 +1807,12 @@ pub fn configure_camera_profile_with_standby_video(
         let (port_type, role_id) = lens_port_and_role(&name, five_only);
         device.insert("iDroidPortType".into(), s(port_type));
         device.insert("iDroidCameraRole".into(), int(role_id));
+        if private_video != 0 && PRIVATE_REAR_DEVICES[..3].contains(&name.as_str()) {
+            // This physical port only owns the group's socket. Its native
+            // modes and AV presets remain unaffected; a dormant geometry row
+            // may configure it later, and Open must require logical ACK.
+            device.insert(CAMERA_PRIVATE_VIDEO_KEY.into(), private_video_declaration(private_video));
+        }
         device.insert("iDroidVideoModesByRole".into(), video_roles(&[name.as_str()], lenses, s26_ultra));
         // Photo may use a 4:3 preview; a named, fixed-rate video format must start
         // its own exact 16:9 transport on the selected physical lens, including 30fps.
@@ -3115,6 +3303,99 @@ mod tests {
             assert!(!formats.contains_key("2160p120"));
             assert_eq!(d["iDroidVideoModesByRole"], before["iDroidVideoModesByRole"]);
         }
+
+        // The explicitly enabled PRIVATE experiment adds only the triple graph,
+        // with dormant Fig geometry on every unqualified constituent (including
+        // the Wide socket owner). Physical inventory and Photo/other presets
+        // must be byte-equivalent to the ordinary profile.
+        let private_bytes = configure_camera_profile_with_private_video(
+            &source,
+            &lenses,
+            "SM-S948B",
+            CameraMicrophone::Disabled,
+            true,
+            0b1111,
+        )
+        .unwrap();
+        let experimental = unmarshal(&private_bytes).unwrap();
+        assert!(s26_movie_profile_current(&private_bytes));
+        assert!(s26_private_movie_profile_allowed(&private_bytes, true));
+        assert!(!s26_private_movie_profile_allowed(&private_bytes, false));
+        for name in names {
+            let before = device(&profile, name);
+            let after = device(&experimental, name);
+            let a = after["MultiStream"].as_dictionary().unwrap();
+            let b = before["MultiStream"].as_dictionary().unwrap();
+            assert_eq!(after["iDroidVideoModesByRole"], before["iDroidVideoModesByRole"]);
+            if name == "Back Triple Camera" {
+                assert!(a["AVCaptureDeviceFormats"].as_dictionary().unwrap().contains_key("2160p60"));
+                assert_eq!(private_video_mask(&after[CAMERA_PRIVATE_VIDEO_KEY]), Some(15));
+            } else {
+                assert_eq!(a["AVCaptureDeviceFormats"], b["AVCaptureDeviceFormats"]);
+                assert_eq!(a["AVCaptureSessionPresets"], b["AVCaptureSessionPresets"]);
+            }
+            if matches!(name, "Back Camera" | "Back Ultra Wide Camera" | "Back Telephoto Camera") {
+                assert!(after["iDroidStandbyVideoModes"].as_array().unwrap().contains(&s("2160p60")));
+                assert_eq!(private_video_mask(&after[CAMERA_PRIVATE_VIDEO_KEY]), Some(15));
+            } else if name != "Back Triple Camera" {
+                assert!(!after.contains_key(CAMERA_PRIVATE_VIDEO_KEY));
+                assert_eq!(a["FigCaptureStreamFormats"], b["FigCaptureStreamFormats"]);
+            }
+        }
+        assert_eq!(generate(&private_bytes, &lenses, "SM-S948B", true), out);
+        assert!(s26_private_movie_profile_allowed(&out, false));
+        let mut partial_lenses = lenses.clone();
+        partial_lenses
+            .get_mut("Back Camera")
+            .unwrap()
+            .video_modes
+            .iter_mut()
+            .find(|m| m.width == 1920)
+            .unwrap()
+            .min_frame_duration_ns = 33_333_333;
+        let partial = configure_camera_profile_with_private_video(
+            &source,
+            &partial_lenses,
+            "SM-S948B",
+            CameraMicrophone::Disabled,
+            true,
+            0b0010,
+        )
+        .unwrap();
+        assert!(s26_private_movie_profile_allowed(&partial, true));
+        let partial = unmarshal(&partial).unwrap();
+        assert_eq!(private_video_mask(&partial.as_dictionary().unwrap()[CAMERA_PRIVATE_VIDEO_KEY]), Some(2));
+        let triple = device(&partial, "Back Triple Camera");
+        let formats = triple["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"].as_dictionary().unwrap();
+        assert!(formats.contains_key("1080p60"));
+        assert!(!formats.contains_key("2160p60"));
+        let wide = device(&partial, "Back Camera");
+        assert!(wide["iDroidStandbyVideoModes"].as_array().unwrap().contains(&s("1080p60")));
+        assert!(!wide["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"]
+            .as_dictionary()
+            .unwrap()
+            .contains_key("1080p60"));
+        let unsupported = configure_camera_profile_with_private_video(
+            &source,
+            &lenses,
+            "SM-S948B",
+            CameraMicrophone::Disabled,
+            false,
+            0b1111,
+        )
+        .unwrap();
+        assert_eq!(unsupported, legacy_bytes);
+        let incomplete = configure_camera_profile_with_private_video(
+            &source,
+            &lenses,
+            "SM-S928B",
+            CameraMicrophone::Disabled,
+            true,
+            0b1111,
+        )
+        .unwrap();
+        let incomplete = unmarshal(&incomplete).unwrap();
+        assert!(!incomplete.as_dictionary().unwrap().contains_key(CAMERA_PRIVATE_VIDEO_KEY));
 
         // Only the actual Wide probe can introduce non-common UHD60. A
         // plausible-looking sample that missed even one frame is not evidence.

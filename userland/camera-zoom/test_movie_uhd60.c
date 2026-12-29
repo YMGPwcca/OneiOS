@@ -51,6 +51,7 @@ static Method moviePALGetter(const char*name,const char*sel){Class c=objc_lookUp
  Method m=class_getInstanceMethod(c,sel);return m&&palCameraUIImage(c->image)&&!strcmp(m->ret,"B")&&m->n==2?m:NULL;}
 static bool constants=true;
 static bool hasUHDVirtualTypeConstants(void){return constants;}
+static bool isPrivateUHDTripleType(id type){return type&&!strcmp(type,"triple");}
 static bool isRearUHDVirtualType(id type){return type&&!strcmp(type,"triple");}
 static bool isKnownUHDPhysicalType(id type){return type&&!strcmp(type,"wide");}
 static void noteMovieUHDVeto(unsigned i){receipt[i]++;}
@@ -75,5 +76,10 @@ int main(void){
  assert(!f(NULL,NULL,2)&&receipt[3]==1&&f(NULL,NULL,99));unsigned n=converted;
  assert(!f(NULL,NULL,3)&&converted==n); // stock NO: never manufacture availability
  assert(!installMovieUHDGetters(no)&&writes==3&&calls>0);
+ assert(!installPrivateMovieUHD60(false));
+ assert(installPrivateMovieUHD60(true)==1 && writes==3);
+ assert(f(NULL,NULL,1) && !f(NULL,NULL,2) && f(NULL,NULL,99) && !f(NULL,NULL,3));
+ assert(!((MoviePALGetter)caps.methods[0].imp)(NULL,NULL)); // no broad back promotion
+ assert(!installPrivateMovieUHD60(true));
  return 0;
 }

@@ -64,6 +64,7 @@ mod logical_integration {
         None,
         V1,
         V2(u16),
+        Private(u16),
     }
 
     struct Session {
@@ -111,6 +112,7 @@ mod logical_integration {
                 Capability::None => {}
                 Capability::V1 => send(msg::logical_video_capability(u32::from(mask)).unwrap(), &[], None),
                 Capability::V2(bitset) => send(msg::logical_video_capability_v2(bitset).unwrap(), &[], None),
+                Capability::Private(bitset) => send(msg::private_video_capability(bitset).unwrap(), &[], None),
             }
             let mut fixed = 0;
             let list: Vec<_> = [OC_ROLE_WIDE, OC_ROLE_FRONT, OC_ROLE_ULTRAWIDE, OC_ROLE_TELE3, OC_ROLE_TELE5]
@@ -152,6 +154,18 @@ mod logical_integration {
                 &route.role.to_string(),
                 &route.milli.to_string(),
             ]);
+            if matches!(capability, Capability::Private(_)) && offer {
+                // Use the exact negotiated option while retaining existing native camera selector.
+                // No legacy inline-first-frame slot is allowed.
+                wire = vec![MODE_BACK, CMD_NATIVE_LENS_ZOOM, CMD_PRIVATE_GROUP_AT];
+                for k in (0..GROUP_ZOOM_DIGITS).rev() {
+                    wire.push(GROUP_DIGIT_BASE + ((route.milli >> (k * 2)) & 3) as u8);
+                }
+                push_ext(&mut wire, OP_SELECT_ROLE, &[route.role as u8]);
+                push_ext(&mut wire, OP_SET_SIZE, &[w.to_le_bytes(), h.to_le_bytes()].concat());
+                push_ext(&mut wire, OP_SET_FPS, &fps.to_le_bytes());
+                wire.extend([CMD_FEEDBACK, shared_nv12::DYNAMIC_REQUEST, CMD_OPTIONS_READY]);
+            }
             if queued_lens_zoom {
                 // CMCapture can replay a lens-relative crop immediately after startup.
                 wire.extend_from_slice(&[OP_ZOOM, 4]);
@@ -378,6 +392,52 @@ mod logical_integration {
         front.header();
         front.preview(Some(OC_ROLE_FRONT as u8));
         front.close();
+    }
+
+    #[test]
+    fn private_start_never_falls_back_and_shared_offer_precedes_all_pixels() {
+        let guest = Guest::compile();
+        let cap = Capability::Private(msg::logical_video_mode_bit(W, H, 60).unwrap());
+        let route = Route { role: OC_ROLE_TELE3, milli: 3000, physical: true };
+        let mut s = Session::mode(&guest, cap, true, (W, H, 60), route, false);
+        s.peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let m = s.command(Kind::Start);
+        assert_eq!((m.a, m.b, m.c, m.d, m.status), (OC_ROLE_WIDE, W, H, 60, 3000));
+        assert_eq!(
+            m.seq,
+            msg::START_FLAG_EXACT_VIDEO
+                | msg::START_FLAG_FIXED_FPS
+                | msg::START_FLAG_LOGICAL_VIDEO
+                | msg::START_FLAG_PRIVATE_VIDEO
+        );
+        s.state(0);
+        s.frame(0);
+        assert_eq!(poll_one(s.peer.as_fd(), libc::POLLIN, 100, false).unwrap(), 0);
+        s.frame(OC_ROLE_TELE3);
+        s.header();
+        assert_eq!(s.read::<3>(), [TAG_PRIVATE_GROUP, msg::LOGICAL_VIDEO_REAR_ROLES, OC_ROLE_TELE3 as u8]);
+        let mut tag = [0];
+        let rights = recv_with_fds(s.peer.as_fd(), &mut tag, 1, 0).unwrap();
+        assert_eq!(tag, [shared_nv12::OFFER], "PRIVATE must never send inline first pixels");
+        assert_eq!(rights.fds.len(), 1);
+        let offer = s.read::<16>();
+        assert_eq!(read_u32_le(&offer, 8), W * H * 3 / 2);
+        let mut reply = Vec::new();
+        push_ext(&mut reply, shared_nv12::READY, &0u64.to_le_bytes());
+        s.peer.write_all(&reply).unwrap();
+        s.command(Kind::Stop);
+        msg::send(s.helper.as_fd(), &Msg::new(Kind::State), &[], None).unwrap();
+        assert_eq!(s.peer.read(&mut [0; 1]).unwrap(), 0);
+        s.server.join().unwrap();
+
+        let mut reject = Session::mode(&guest, cap, true, (W, H, 60), route, false);
+        reject.peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let m = reject.command(Kind::Start);
+        assert_ne!(m.seq & msg::START_FLAG_PRIVATE_VIDEO, 0);
+        reject.state(libc::ENOTSUP as u32);
+        // Even though this fixture advertises a physical Tele3 4K60, there is no fallback.
+        assert_eq!(reject.peer.read(&mut [0; 1]).unwrap(), 0);
+        reject.server.join().unwrap();
     }
 
     #[test]

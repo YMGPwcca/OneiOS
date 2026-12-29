@@ -317,7 +317,7 @@ fn report(s: &Stats, f: &OcFrame, nv12: &[u8], out: &str, raw: Option<&str>, ope
     0
 }
 
-const USAGE: &str = "usage: camctl --features | camctl query-photo-logical | camctl [--all-modes (matrix only)] [--control-caps] [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [--logical-parent ID (rear probe-private-video only)] [-v | -vv] list | inventory | modes | probe-private-video | probe-video | probe-logical-matrix | probe-logical | probe-tele3-logical | capture | helper PATH-TO-oneios-camera | torch off|1..100";
+const USAGE: &str = "usage: camctl --features | camctl query-photo-logical | camctl --backend hal query-private-video | camctl [--all-modes (matrix only)] [--control-caps] [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [--logical-parent ID (rear probe-private-video only)] [-v | -vv] list | inventory | modes | probe-private-video | probe-video | probe-logical-matrix | probe-logical | probe-tele3-logical | capture | helper PATH-TO-oneios-camera | torch off|1..100";
 
 #[derive(Clone)]
 struct Options {
@@ -1116,8 +1116,53 @@ pub fn main() -> i32 {
     if args.len() == 2 && args[1] == "--features" {
         println!("oneios-camera-control-caps-v1\noneios-camera-hal-video-probe-v2");
         #[cfg(target_os = "android")]
-        println!("oneios-camera-hal-tele3-logical-probe-v1\noneios-camera-hal-logical-matrix-v1\noneios-camera-hal-photo-query-v1\noneios-camera-hal-split-private-probe-v1");
+        println!("oneios-camera-hal-tele3-logical-probe-v1\noneios-camera-hal-logical-matrix-v1\noneios-camera-hal-photo-query-v1\noneios-camera-hal-split-private-probe-v1\noneios-camera-private-video-v1");
         return 0; // query does not enumerate a camera, initialize binder, or open streams
+    }
+    if args.iter().any(|c| c == "query-private-video") {
+        if args.len() != 4 || args[1..] != ["--backend", "hal", "query-private-video"] {
+            eprintln!("usage: camctl --backend hal query-private-video");
+            return 2;
+        }
+        #[cfg(target_os = "android")]
+        {
+            use crate::core::Backend;
+            let mut backend = crate::backend_hal::HalBackend::default().for_inventory();
+            let Ok(mut cameras) = backend.list(crate::meta::CAM_MAX_LIST) else { return 1 };
+            crate::meta::assign_roles(&mut cameras);
+            let Some(wide) = cameras.iter().find(|c| c.role == Role::Wide) else { return 1 };
+            // The query is static and single-inventory. Do not combine different logical parents
+            // into one apparent capability; never convert this receipt into per-lens measured rows.
+            let mut parent = None::<String>;
+            let mut modes = Vec::new();
+            for (w, h) in [(1920, 1080), (3840, 2160)] {
+                for fps in [30, 60] {
+                    let Some(group) = backend.private_video_inventory(wide, w, h, fps) else { continue };
+                    if !group.private_video
+                        || !group.supports_exact_mode(w, h, fps)
+                        || group.valid_mask() != Some(crate::msg::LOGICAL_VIDEO_REAR_ROLES)
+                    {
+                        return 1;
+                    }
+                    if parent.get_or_insert_with(|| group.parent.id.clone()) != &group.parent.id {
+                        eprintln!("query-private-video: eligible tuples belong to different parent cameras");
+                        return 1;
+                    }
+                    modes.push((w, h, fps));
+                }
+            }
+            let Some(parent) = parent else { return 1 };
+            let parent_hex: String = parent.bytes().map(|b| format!("{b:02x}")).collect();
+            for (w, h, fps) in modes {
+                println!("oneios-camera-private-video-v1 parent_hex={parent_hex} roles=3a mode={w}x{h}@{fps} eligibility=static");
+            }
+            return 0;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            eprintln!("query-private-video: Android S26 Ultra provider required");
+            return 1;
+        }
     }
     if args.get(1).is_some_and(|c| c == "query-photo-logical") {
         if args.len() != 2 {

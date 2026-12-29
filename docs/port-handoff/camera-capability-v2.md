@@ -260,3 +260,37 @@ install alone does not establish that a new camera profile was activated.
 - `userland/camera-zoom/route_{inventory,metadata}.inc`, `userland/ikernel-camera/formats.inc`, and `tools/oneios-tool/crates/oneios-tool/src/build_ikernel_guest.rs`: guest route and selected output format.
 - `runtime/xnuhost/src/ikernel_host/camera_link.rs`: camera/helper handoff, viewfinder framing, fixed-format acceptance.
 - `runtime/bridges/camera/{meta,core,backend_hal,backend_ndk,ring}.rs`: actual Android output, session type and delivery limits.
+
+### Experimental PRIVATE rear-group Video (S26 Ultra)
+
+`ikernel-camera-private-video=1` opts into an experiment; the default is off.
+Guest preparation requires matching staged camera-provider and camctl capability
+markers and a metadata-only, no-camera-open `query-private-video` eligibility
+receipt per eligible exact tuple (1920×1080 or 3840×2160 at 30 or 60 FPS).
+All accepted receipts must describe a single calibrated complete rear logical
+group; one positive tuple cannot establish another. These receipts are not
+frame-cadence or encoder measurements.
+A missing/ineligible helper or incomplete guest triple graph leaves the normal
+30/60 profile unchanged. Switching the flag off regenerates the ordinary profile
+from the saved stock plist; it removes the separate PRIVATE marker/graph shapes.
+
+The experiment publishes only positively declared PRIVATE modes on Back Triple
+Camera; already-supported ordinary formats remain selectable unchanged. A
+typed CameraUI adapter enables the experimental 4K60 capability solely for the
+triple camera with exact profile/format/preset evidence.
+Back Camera is a socket owner, and a constituent lacking independently qualified
+YUV receives only a graph shape; neither is falsely published as a newly
+supported physical mode. Native role tables, front-camera modes, processed
+Photo, and other ordinary Video tuples stay unchanged. The guest requires the
+PRIVATE-specific logical ACK and shared arena before accepting frames; normal
+logical ACKs, copied V1 preview, partial/standalone groups, and physical fallback
+cannot satisfy the experimental request. An explicit in-flight Video snapshot
+may receive its single tagged still payload; unsolicited or RAW still data is
+rejected. The Android parent/backend is selected by current
+provider metadata rather than fixed camera IDs or iOS version offsets.
+
+Wide-only handset PRIVATE readback at around 60 FPS establishes the direction,
+not that every member or iOS video recording works. UHD60 mixed rear lenses,
+physical-member identity across zoom, actual iOS viewfinder, encoded MOV PTS,
+and stop/restart behavior still need a short handset run. The 24/120/PAL UI
+options remain excluded for normal S26 Ultra Video.
