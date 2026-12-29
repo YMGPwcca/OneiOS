@@ -307,6 +307,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             include_str!("../../../../../userland/ikernel-camera/recording_state.inc"),
             include_str!("../../../../../userland/ikernel-camera/shared_transport.inc"),
             "#define ONEIOS_GUEST_DELIVERY_COREVIDEO 1\n",
+            include_str!("../../../../../userland/ikernel-camera/private_preview_scale.inc"),
             include_str!("../../../../../userland/ikernel-camera/guest_delivery.inc"),
             "\n",
             "#define ONEIOS_OP_SELECT_ROLE 0x10u\n",
@@ -1763,7 +1764,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
     // Only PRIVATE UHD60 is instrumented; preserve ordinary movie/Photo behavior.
     struct OneIOSGuestTiming perfRead = {0}, perfAlloc[2] = {0}, perfCopy[2] = {0},
         perfEmit[2] = {0}, perfRelease = {0}, perfFrame = {0};
-    uint64_t dualPrepared = 0, splitLeases = 0;
+    uint64_t dualPrepared = 0, splitLeases = 0, areaFrames = 0, areaFallback = 0;
     while (buf && active) {
       uint64_t readStarted = privateRequested ? torch_now_ns() : 0;
       uint8_t tag = 0;
@@ -1909,7 +1910,9 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             r#"      if (timePrivateUHD60) oneios_guest_timing_note(&perfRead, readStarted, torch_now_ns());
       // Prepare both independent Fig pool buffers before returning a shared lease.
       // Callbacks remain serial on the pump; neither can see the arena mapping.
-      bool splitLease = timePrivateUHD60 && outputs.count == OneIOSGuestPrivatePairMax && realtimeBound == OneIOSGuestPrivatePairMax;
+      // A configured StillImage may coexist with the two realtime outputs.
+      // The tag filter below excludes it before allocating or deferring a callback.
+      bool splitLease = timePrivateUHD60 && realtimeBound == OneIOSGuestPrivatePairMax;
       struct { CVPixelBufferRef pixel; FrameHandler emit; unsigned stats; bool first; } pending[OneIOSGuestPrivatePairMax] = {0};
       unsigned pendingCount = 0;
       CMTime pendingPTS = kCMTimeInvalid;
@@ -2027,6 +2030,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "            continue; // A busy pool must not starve other consumers.\n",
             "          }\n",
             "          uint64_t copyStarted = timePrivateUHD60 ? torch_now_ns() : 0;\n",
+            "          bool scopedSecondary = timePrivateUHD60 && [output[@\"OneIOSOutputName\"] isEqualToString:@\"SecondaryScaler\"];\n",
+            "          bool areaFilled = false;\n",
             "          if (mosaic) {\n",
             "            uint8_t rendered = 0;\n",
             "            if (hasDNG) rendered = oneios_system_render(mosaic, sensorMetadata, pixel);\n",
@@ -2039,7 +2044,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "            pthread_mutex_unlock(&state->lock);\n",
             "            if (!rendered) { ++frameStats[stats].conversion; CVPixelBufferRelease(pixel); continue; }\n",
             "          } else if (!oneios_processed_nv12_output(pixel) ||\n",
-            "                     !(oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD60) ||\n",
+            "                     !((areaFilled=oneios_guest_fill_private_scaled_preview(pixel, payload, frameWidth, frameHeight, scopedSecondary)) ||\n",
+            "                       oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD60) ||\n",
             "                       fill_nv12(pixel, payload, frameWidth, frameHeight))) {\n",
             "            ++frameStats[stats].conversion;\n",
             "            CVPixelBufferRelease(pixel);\n",
@@ -2054,6 +2060,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "          CVBufferSetAttachment(pixel, kCVImageBufferTransferFunctionKey,\n",
             "                                kCVImageBufferTransferFunction_ITU_R_709_2,\n",
             "                                kCVAttachmentMode_ShouldPropagate);\n",
+            "          if (scopedSecondary) { if (areaFilled) ++areaFrames; else ++areaFallback; }\n",
             "          if (timePrivateUHD60) oneios_guest_timing_note(&perfCopy[stats], copyStarted, torch_now_ns());\n",
             "          // If the logical result is unknown, retain ONLY the graph's transport port;\n",
             "          // lensByRole[0] has no physical EXIF calibration. Never substitute requested role.\n",
@@ -2113,9 +2120,14 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "          pthread_mutex_unlock(&state->lock);\n",
             "          if (!current) { if (retryEpoch) ++startupRejectedEpoch; ++frameStats[stats].stale; CVPixelBufferRelease(pixel); break; }\n",
             r#"          if (splitLease) {
-            // Capacity is fixed by the immutable two-output snapshot, never a still.
+            // Capacity is fixed by the two realtime entries in the retained snapshot.
+            // The tag filter excluded StillImage before allocation.
             // Transfer this independent pixel until release and serial emit below.
             // The retained immutable outputs snapshot owns each handler block.
+            if (pendingCount >= OneIOSGuestPrivatePairMax) {
+              // A corrupt output classification must not exceed the bounded array.
+              ++frameStats[stats].stale; CVPixelBufferRelease(pixel); continue;
+            }
             pending[pendingCount].pixel = pixel;
             pending[pendingCount].emit = emit;
             pending[pendingCount].stats = stats;
@@ -2210,9 +2222,10 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
           const struct OneIOSGuestTiming *timings[] = {&perfRead,&perfAlloc[0],&perfAlloc[1],&perfCopy[0],&perfCopy[1],&perfEmit[0],&perfEmit[1],&perfRelease,&perfFrame};
           for (unsigned i=0; i<sizeof(timings)/sizeof(timings[0]); ++i) {
             const struct OneIOSGuestTiming *t=timings[i];
-            os_log(OS_LOG_DEFAULT,"oneios-camera-delivery: progress stage=%{public}s frames=%{public}llu avg_us=%{public}llu max_us=%{public}llu dual_prepared=%{public}llu split_leases=%{public}llu",
+            os_log(OS_LOG_DEFAULT,"oneios-camera-delivery: progress stage=%{public}s frames=%{public}llu avg_us=%{public}llu max_us=%{public}llu dual_prepared=%{public}llu split_leases=%{public}llu area_frames=%{public}llu area_fallback=%{public}llu",
                    labels[i],(unsigned long long)t->samples,(unsigned long long)oneios_guest_timing_avg_us(t),
-                   (unsigned long long)(t->maxNs/1000),(unsigned long long)dualPrepared,(unsigned long long)splitLeases);
+                   (unsigned long long)(t->maxNs/1000),(unsigned long long)dualPrepared,(unsigned long long)splitLeases,
+                   (unsigned long long)areaFrames,(unsigned long long)areaFallback);
           }
         }
 "#,
@@ -2228,9 +2241,10 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
           const struct OneIOSGuestTiming *timings[] = {&perfRead,&perfAlloc[0],&perfAlloc[1],&perfCopy[0],&perfCopy[1],&perfEmit[0],&perfEmit[1],&perfRelease,&perfFrame};
           for (unsigned i=0; i<sizeof(timings)/sizeof(timings[0]); ++i) {
             const struct OneIOSGuestTiming *t=timings[i];
-            os_log(OS_LOG_DEFAULT,"oneios-camera-delivery: final stage=%{public}s frames=%{public}llu avg_us=%{public}llu max_us=%{public}llu dual_prepared=%{public}llu split_leases=%{public}llu",
+            os_log(OS_LOG_DEFAULT,"oneios-camera-delivery: final stage=%{public}s frames=%{public}llu avg_us=%{public}llu max_us=%{public}llu dual_prepared=%{public}llu split_leases=%{public}llu area_frames=%{public}llu area_fallback=%{public}llu",
                    labels[i],(unsigned long long)t->samples,(unsigned long long)oneios_guest_timing_avg_us(t),
-                   (unsigned long long)(t->maxNs/1000),(unsigned long long)dualPrepared,(unsigned long long)splitLeases);
+                   (unsigned long long)(t->maxNs/1000),(unsigned long long)dualPrepared,(unsigned long long)splitLeases,
+                   (unsigned long long)areaFrames,(unsigned long long)areaFallback);
           }
         }
 "#,
@@ -2253,7 +2267,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             OSType format = CVPixelBufferGetPixelFormatType(pixel);
             bool nv12 = oneios_processed_nv12_output(pixel);
             uint16_t cropW = frameWidth, cropH = frameHeight;
-            bool filled = nv12 ? (oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD60) ||
+            bool filled = nv12 ? ((areaFilled=oneios_guest_fill_private_scaled_preview(pixel, payload, frameWidth, frameHeight, scopedSecondary)) ||
+                                  oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD60) ||
                                   fill_nv12(pixel, payload, frameWidth, frameHeight$CROP))
                                : !still && format == kCVPixelFormatType_32BGRA &&
                                  fill_bgra(pixel, payload, frameWidth, frameHeight, &scratch$CROP);
@@ -3748,6 +3763,17 @@ fn restrict_camera_sample_handlers(src: &str) -> Result<String> {
         "    if (still && !oneios_still_pool_allows_nv12((CVPixelBufferPoolRef)pool)) continue;\n    *hasStill |= still;",
         "processed still pool before shutter admission",
     )?;
+    let field = r#"@"StillImage" : @(still), @"Preview" : @(preview)"#;
+    let body = if body.contains(field) {
+        replace_once(
+            &body,
+            field,
+            r#"@"StillImage" : @(still), @"Preview" : @(preview), @"OneIOSOutputName" : name"#,
+            "camera typed output identity",
+        )?
+    } else {
+        body
+    };
     Ok(format!("{before}{ANCHOR}{body}\n}}{after}"))
 }
 
@@ -6581,8 +6607,13 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert!(patched_provider.contains("state->zoomVideoMode==oneios_video_tuple(3840,2160,60)"));
         assert!(patched_provider
             .contains("oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD60)"));
-        assert!(patched_provider
-            .contains("outputs.count == OneIOSGuestPrivatePairMax && realtimeBound == OneIOSGuestPrivatePairMax"));
+        assert!(
+            patched_provider.contains("splitLease = timePrivateUHD60 && realtimeBound == OneIOSGuestPrivatePairMax")
+        );
+        assert!(patched_provider.contains("pendingCount >= OneIOSGuestPrivatePairMax"));
+        assert!(patched_provider.contains(
+            "oneios_guest_fill_private_scaled_preview(pixel, payload, frameWidth, frameHeight, scopedSecondary)"
+        ));
         let prepare = patched_provider.find("pending[pendingCount].pixel = pixel;").unwrap();
         let release = patched_provider
             .find("oneios_send_ctrl(fd, OneIOSSharedRelease, descriptor, OneIOSSharedLeaseBytes)")
@@ -6832,6 +6863,25 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
             .arg(&exe)
             .output()
             .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let status = std::process::Command::new(&exe).status().unwrap();
+        let _ = fs::remove_file(exe);
+        assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn camera_provider_private_preview_area_scaler() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
+        let exe = std::env::temp_dir().join(format!("oneios-camera-area-{}", std::process::id()));
+        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        let mut cmd = Command::new(cc);
+        cmd.current_dir(dir).args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2"]);
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("ssse3") {
+            cmd.arg("-mssse3");
+        }
+        let output = cmd.args(["private_preview_scale_test.c", "-o"]).arg(&exe).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let status = std::process::Command::new(&exe).status().unwrap();
         let _ = fs::remove_file(exe);
@@ -7724,6 +7774,11 @@ int main(void) {
             assert_eq!(restrict_camera_sample_handlers(&mk(old)).unwrap(), expected);
         }
         assert!(restrict_camera_sample_handlers(&mk("for (NSString *name in unverified)")).is_err());
+        let named = mk("for (NSString *name in enabled)").replace(
+            "*hasStill |= still;",
+            r#"*hasStill |= still; NSDictionary *output = @{@"StillImage" : @(still), @"Preview" : @(preview)};"#,
+        );
+        assert!(restrict_camera_sample_handlers(&named).unwrap().contains(r#"@"OneIOSOutputName" : name"#));
     }
 
     #[test]
