@@ -2332,7 +2332,9 @@ impl HalBackend {
             st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
         }
         let private_failed = st.split.as_ref().is_some_and(|s| s.failed);
-        st.split = None;
+        if let Some(split) = st.split.take() {
+            split.log_timings();
+        }
         for b in st.buffers.drain(..) {
             // SAFETY: our buffer, released once.
             unsafe { AHardwareBuffer_release(b.buffer) };

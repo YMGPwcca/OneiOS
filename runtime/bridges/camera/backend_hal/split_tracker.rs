@@ -23,6 +23,7 @@ pub(super) struct Tracker {
     slots: Vec<Owner>,
     frames: Vec<Pending>,
     recent: [Evidence; 256],
+    live_start_proven: bool,
 }
 impl Tracker {
     pub fn new(preview: usize, record: usize, fps: i32) -> Option<Self> {
@@ -31,6 +32,7 @@ impl Tracker {
             slots: vec![Owner::Idle; preview + record],
             frames: Vec::with_capacity(preview + record),
             recent: [Evidence::default(); 256],
+            live_start_proven: false,
         })
     }
     /// Unreturned targets plus unfinished consumers must fit the actual pool on each lane.
@@ -109,6 +111,33 @@ impl Tracker {
         self.slots[index] = Owner::Idle;
         true
     }
+    /// A live preview is not delivered to the guest (only the recording NV12 lane is). Once
+    /// START has been proven by a *sampled* paired frame, later successful preview outputs
+    /// can be released without CPU mapping, after the caller verifies the result/release fence.
+    /// Do not mark these as sampled: dedicated diagnostics and first-frame proof use real reads.
+    pub fn release_live_preview(&mut self, frame: u32, index: usize) -> bool {
+        if !self.live_start_proven || self.tag(index) != Some(0) || self.slots[index] != Owner::Reading(frame) {
+            return false;
+        }
+        if self.recent[frame as usize % 256].frame != Some(frame) {
+            return false;
+        }
+        self.slots[index] = Owner::Idle;
+        true
+    }
+
+    pub fn preview_sample_required(&self) -> bool {
+        !self.live_start_proven
+    }
+
+    /// Explicitly finish the live START proof; only after request acceptance. This changes
+    /// preview handling for this tracker instance, not for standalone diagnostic sessions.
+    pub fn confirm_live_start(&mut self, accepted_requests: u32) -> Option<(u32, u64)> {
+        let paired = self.first_live_frame().filter(|(frame, _)| accepted_requests > *frame)?;
+        self.live_start_proven = true;
+        Some(paired)
+    }
+
     /// Live start may acknowledge only after the same frame has reached the actual sink with
     /// real SHUTTER and independently observed member feedback; its separate preview must also
     /// have been successfully sampled. A preview finishing after the record is valid evidence.
@@ -198,6 +227,8 @@ mod tests {
                 assert!(t.loan(0, 0, Some(f)));
                 assert!(t.returned(f, 0, 0));
                 if f < 126 {
+                    assert!(t.preview_sample_required());
+                    assert!(!t.release_live_preview(f, 0));
                     assert!(t.read(f, 0, 0, 0));
                 }
                 assert!(t.returned(f, 2, 2));
@@ -279,6 +310,71 @@ mod tests {
         assert_eq!(t.first_live_frame(), Some((512, 513)));
         assert_eq!(t.evidence(&times[480..]), Ok(Some((120, 120))));
     }
+    #[test]
+    fn live_preview_release_only_after_an_accepted_sampled_pair() {
+        let mut t = Tracker::new(1, 1, 60).unwrap();
+        assert!(t.preview_sample_required());
+        assert!(t.issue(0));
+        assert!(t.loan(0, 0, None));
+        assert!(t.loan(1, 2, None));
+        assert!(t.returned(0, 0, 0));
+        assert!(!t.release_live_preview(0, 0));
+        assert!(!t.idle(0));
+        assert!(t.returned(0, 2, 1));
+        assert!(t.read(0, 2, 1, 42));
+        assert!(t.published(0, 42, true));
+        assert_eq!(t.confirm_live_start(1), None); // no CPU sample yet
+        assert!(t.read(0, 0, 0, 0));
+        assert_eq!(t.confirm_live_start(0), None); // request not accepted yet
+        assert!(t.preview_sample_required());
+        assert_eq!(t.confirm_live_start(1), Some((0, 42)));
+        assert!(!t.preview_sample_required());
+
+        assert!(t.issue(1));
+        assert!(t.loan(0, 0, None));
+        assert!(t.loan(1, 2, None));
+        assert!(!t.release_live_preview(1, 0)); // still HAL-owned
+        assert!(t.returned(1, 0, 0));
+        assert!(!t.release_live_preview(0, 0)); // stale frame
+        assert!(t.returned(1, 2, 1));
+        assert!(!t.release_live_preview(1, 1)); // recording slot never released here
+        assert!(t.release_live_preview(1, 0));
+        assert!(!t.release_live_preview(1, 0)); // duplicate
+        assert!(!t.read(1, 0, 0, 0)); // never mark unread pixels as sampled
+        assert!(!t.recent[1].preview);
+        assert!(t.read(1, 2, 1, 43));
+        assert!(t.published(1, 43, true));
+    }
+
+    #[test]
+    fn long_live_stream_does_not_cpu_sample_unused_preview_or_invent_diagnostic_evidence() {
+        let mut t = Tracker::new(1, 1, 60).unwrap();
+        let (mut samples, mut released, mut record_times) = (0, 0, Vec::new());
+        for frame in 0..600u32 {
+            let pts = u64::from(frame) + 1;
+            record_times.push(pts);
+            assert!(t.issue(frame));
+            assert!(t.loan(0, 0, None));
+            assert!(t.loan(1, 2, None));
+            assert!(t.returned(frame, 2, 1));
+            assert!(t.read(frame, 2, 1, pts));
+            assert!(t.published(frame, pts, true));
+            assert!(t.returned(frame, 0, 0));
+            if t.preview_sample_required() {
+                assert!(t.read(frame, 0, 0, 0));
+                samples += 1;
+                assert_eq!(t.confirm_live_start(frame + 1), Some((frame, pts)));
+            } else {
+                assert!(t.release_live_preview(frame, 0));
+                released += 1;
+            }
+            assert!(t.idle(0));
+            assert!(t.idle(1));
+        }
+        assert_eq!((samples, released), (1, 599));
+        assert_eq!(t.evidence(&record_times[480..]), Ok(None));
+    }
+
     #[test]
     fn reject_unissued_duplicate_return_and_over_cap() {
         for args in [(0, 1, 30), (1, 9, 60), (1, 0, 60), (2, 2, 24)] {

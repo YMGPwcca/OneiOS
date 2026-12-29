@@ -19,9 +19,7 @@ use std::collections::VecDeque;
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-#[cfg(test)]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -1939,12 +1937,31 @@ struct StateNotice {
 struct StreamNotify {
     frame_ready: AtomicBool,
     still_ready: AtomicBool,
+    // Counts Frame records and actual wake writes, separately from backlog rearming.
+    private_frame_notes: AtomicU64,
+    private_frame_wakes: AtomicU64,
     // Readers must not observe an error before the sequence of its State.
     state: Mutex<StateNotice>,
     wake_fd: OwnedFd,
 }
 
 impl StreamNotify {
+    fn note_frame(&self, coalesce_private: bool) {
+        if coalesce_private {
+            self.private_frame_notes.fetch_add(1, Ordering::Relaxed);
+            // A pending notification represents the ring, not a count of samples. While
+            // the consumer is busy or all leases are held, its existing readiness is
+            // enough. The true->false consume and this swap are one atomic handoff.
+            if self.frame_ready.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            self.private_frame_wakes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.frame_ready.store(true, Ordering::Release);
+        }
+        signal_eventfd(self.wake_fd.as_raw_fd());
+    }
+
     fn record_state(&self, error: i32) {
         let mut state = self.state.lock().unwrap();
         state.seq += 1;
@@ -2303,26 +2320,80 @@ fn camera_session<'a>(helper: &'a mut Option<HelperSession>, source: &SharedCame
     helper.as_ref()
 }
 
-fn listen_camera(session: &HelperSession) -> Option<Arc<StreamNotify>> {
+fn listen_camera(session: &HelperSession, coalesce_private: bool) -> Option<Arc<StreamNotify>> {
     let Ok(wake_fd) = new_eventfd() else {
         return None;
     };
     let notify = Arc::new(StreamNotify {
         frame_ready: AtomicBool::new(false),
         still_ready: AtomicBool::new(false),
+        private_frame_notes: AtomicU64::new(0),
+        private_frame_wakes: AtomicU64::new(0),
         state: Mutex::new(StateNotice::default()),
         wake_fd,
     });
     let notify_cb = notify.clone();
     session.camera.listen(Some(Arc::new(move |ev| {
         match ev {
-            Event::Frame => notify_cb.frame_ready.store(true, Ordering::Release),
+            Event::Frame => {
+                notify_cb.note_frame(coalesce_private);
+                return; // note_frame owns the Frame wake; State and Still remain unconditional.
+            }
             Event::StillFrame(_) => notify_cb.still_ready.store(true, Ordering::Release),
             Event::State(code) => notify_cb.record_state(code),
         }
         signal_eventfd(notify_cb.wake_fd.as_raw_fd());
     })));
     Some(notify)
+}
+
+/// Per-connection transport evidence. Ring read includes copy/validation and is wall-clock,
+/// while full wait measures unread readiness blocked by the bounded arena; neither is sensor FPS.
+#[derive(Default)]
+struct PrivateTransportStats {
+    ring_read_attempts: u64,
+    ring_read_sum: Duration,
+    ring_read_max: Duration,
+    full_since: Option<Instant>,
+    full_periods: u64,
+    full_wait: Duration,
+    immediate_polls: u64,
+    local_rearms: u64,
+}
+
+impl PrivateTransportStats {
+    fn ring_read(&mut self, elapsed: Duration) {
+        self.ring_read_attempts += 1;
+        self.ring_read_sum = self.ring_read_sum.saturating_add(elapsed);
+        self.ring_read_max = self.ring_read_max.max(elapsed);
+    }
+
+    fn observe_full(&mut self, full_with_pending: bool, now: Instant) {
+        if full_with_pending {
+            if self.full_since.is_none() {
+                self.full_since = Some(now);
+                self.full_periods += 1;
+            }
+        } else if let Some(since) = self.full_since.take() {
+            self.full_wait = self.full_wait.saturating_add(now.saturating_duration_since(since));
+        }
+    }
+
+    fn report(&self, notify: &StreamNotify, arena: Option<&shared_nv12::Arena>) {
+        let (peak, released, lease_sum_us, lease_max_us) = arena.map_or((0, 0, 0, 0), |a| {
+            (a.peak_inflight, a.released, a.lease_age_sum.as_micros(), a.lease_age_max.as_micros())
+        });
+        logi!(
+            "ikernel: camera: PRIVATE transport frame_notes={} frame_wakes={} local_rearms={} immediate_polls={} ring_read_attempts={} ring_read_mean_us={} ring_read_max_us={} peak_leases={} releases={} lease_hold_mean_us={} lease_hold_max_us={} pending_full_periods={} pending_full_observed_ms={}",
+            notify.private_frame_notes.load(Ordering::Relaxed),
+            notify.private_frame_wakes.load(Ordering::Relaxed),
+            self.local_rearms,self.immediate_polls,self.ring_read_attempts,
+            self.ring_read_sum.as_micros()/u128::from(self.ring_read_attempts.max(1)),
+            self.ring_read_max.as_micros(),peak,released,
+            lease_sum_us/u128::from(released.max(1)),lease_max_us,
+            self.full_periods,self.full_wait.as_millis()
+        );
+    }
 }
 
 fn stream_peer(
@@ -2475,7 +2546,7 @@ fn stream_peer(
         return;
     }
 
-    let Some(mut notify) = listen_camera(session) else { return };
+    let Some(mut notify) = listen_camera(session, request_private) else { return };
     let mut active_rotation = sensor_to_guest_rotation(default_orientation);
     let mut zoom_factor = stream_zoom_scale(native_zoom, requested_role, role, &session.cameras);
     // A lens-relative OP_ZOOM after a rejected selector belongs to that rejected
@@ -2568,6 +2639,7 @@ fn stream_peer(
     let mut still_frame = OcFrame::default();
     let mut tx = StreamTx::new();
     tx.shared_required = request_private;
+    let mut private_transport = PrivateTransportStats::default();
     tx.feedback = feedback;
     tx.raw_still = raw_still;
     let mut last_preview_ts_ns = 0u64;
@@ -2641,6 +2713,13 @@ fn stream_peer(
 
     while !stopped.load(Ordering::Acquire) {
         let now = Instant::now();
+        if request_private {
+            private_transport.observe_full(
+                notify.frame_ready.load(Ordering::Acquire)
+                    && tx.shared.as_ref().is_some_and(|a| a.active() && a.free().is_none()),
+                now,
+            );
+        }
         let shared_remaining = tx
             .shared
             .as_ref()
@@ -2717,7 +2796,7 @@ fn stream_peer(
             if stopped.load(Ordering::Acquire) || peer_already_closed(peer.as_raw_fd()) {
                 return;
             }
-            let Some(listener) = listen_camera(session) else { return };
+            let Some(listener) = listen_camera(session, false) else { return };
             notify = listener;
             raw_allowed = false;
             started_raw = false;
@@ -2763,7 +2842,26 @@ fn stream_peer(
             }
             continue;
         }
-        let mut poll_timeout_ms = if queued_ready {
+        let private_packed_ready = request_private
+            && header_sent
+            && stream_started
+            && header_deadline.is_none()
+            && pending_header_mode.is_none()
+            && candidate_frame.is_none()
+            && previous_video.is_none()
+            && !restoring_video
+            && fallback_still_pending == 0
+            && !tx.is_busy()
+            && tx.shared_direct
+            && tx.shared.as_ref().is_some_and(|a| a.active() && a.free().is_some())
+            && notify.frame_ready.load(Ordering::Acquire);
+        if private_packed_ready {
+            private_transport.immediate_polls += 1;
+        }
+        // Poll once even for a backlog sample so Stop, handoff, peer controls and
+        // lease releases retain priority. A full arena or partial descriptor is
+        // never an immediate poll reason (avoids a busy-spin under backpressure).
+        let mut poll_timeout_ms = if queued_ready || private_packed_ready {
             0
         } else if !stream_started {
             start_deadline.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32
@@ -2835,6 +2933,7 @@ fn stream_peer(
                 && waiting_for_frame
                 && first_frame_remaining(header_deadline, Instant::now()) == Some(Duration::ZERO);
             if !queued_ready
+                && !private_packed_ready
                 && (!first_frame_due || (!notify.frame_ready.load(Ordering::Acquire) && candidate_frame.is_none()))
             {
                 continue;
@@ -3594,14 +3693,28 @@ fn stream_peer(
             if !notify.frame_ready.swap(false, Ordering::AcqRel) {
                 continue;
             }
+            let read_begin = request_private.then(Instant::now);
             let result = session.camera.frame_for_role(
                 role,
                 &mut frame,
                 tx.shared.as_mut().and_then(|arena| arena.writable(slot)).expect("unleased camera slot"),
             );
-            if requested_fps.video().is_some() && session.camera.has_pending_video() {
+            if let Some(begin) = read_begin {
+                private_transport.ring_read(begin.elapsed());
+            }
+            // A successful packed read can drain its retained backlog without a second
+            // eventfd write. A racing/torn read waits for the producer's next note,
+            // not a self-waking read loop. Layout change still wakes the slower path.
+            if requested_fps.video().is_some()
+                && (!request_private || result.is_ok())
+                && session.camera.has_pending_video()
+            {
                 notify.frame_ready.store(true, Ordering::Release);
-                signal_eventfd(notify.wake_fd.as_raw_fd());
+                if request_private && direct_shared_layout(&frame, header_prev_dims) {
+                    private_transport.local_rearms += 1;
+                } else {
+                    signal_eventfd(notify.wake_fd.as_raw_fd());
+                }
             }
             match result {
                 Err(ReadError::Again) => continue,
@@ -3881,6 +3994,10 @@ fn stream_peer(
         }
     }
 
+    if request_private {
+        private_transport.observe_full(false, Instant::now());
+        private_transport.report(&notify, tx.shared.as_ref());
+    }
     if let Some(arena) = &tx.shared {
         logi!("ikernel: camera: final shared NV12 sent={} released={}", arena.sent, arena.released);
     }
@@ -5628,11 +5745,45 @@ mod tests {
     }
 
     #[test]
+    fn private_readiness_coalesces_burst_wakes_and_rearms_after_consume() {
+        let make = || StreamNotify {
+            frame_ready: AtomicBool::new(false),
+            still_ready: AtomicBool::new(false),
+            private_frame_notes: AtomicU64::new(0),
+            private_frame_wakes: AtomicU64::new(0),
+            state: Mutex::new(StateNotice::default()),
+            wake_fd: new_eventfd().unwrap(),
+        };
+        let take_wakes = |n: &StreamNotify| {
+            let mut count = 0u64;
+            // SAFETY: read a live 8-byte counter into a live u64.
+            assert_eq!(unsafe { libc::read(n.wake_fd.as_raw_fd(), (&raw mut count).cast(), 8) }, 8);
+            count
+        };
+        let private = make();
+        let legacy = make();
+        for _ in 0..64 {
+            private.note_frame(true);
+            legacy.note_frame(false);
+        }
+        assert_eq!(take_wakes(&legacy), 64);
+        assert_eq!(take_wakes(&private), 1);
+        assert_eq!(private.private_frame_notes.load(Ordering::Relaxed), 64);
+        assert_eq!(private.private_frame_wakes.load(Ordering::Relaxed), 1);
+        assert!(private.frame_ready.swap(false, Ordering::AcqRel));
+        private.note_frame(true);
+        assert_eq!(take_wakes(&private), 1);
+        assert!(private.frame_ready.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn state_notice_keeps_error_and_ack_sequence_atomic() {
         use std::sync::Barrier;
         let notify = Arc::new(StreamNotify {
             frame_ready: AtomicBool::new(false),
             still_ready: AtomicBool::new(false),
+            private_frame_notes: AtomicU64::new(0),
+            private_frame_wakes: AtomicU64::new(0),
             state: Mutex::new(StateNotice::default()),
             wake_fd: new_eventfd().unwrap(),
         });

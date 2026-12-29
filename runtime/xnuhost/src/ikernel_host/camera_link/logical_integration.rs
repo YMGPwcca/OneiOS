@@ -498,6 +498,82 @@ mod logical_integration {
     }
 
     #[test]
+    fn private_drains_retained_backlog_after_release_and_keeps_controls_and_stop_live() {
+        let guest = Guest::compile();
+        let (w, h, fps) = (1920, 1080, 60);
+        let cap = Capability::Private(msg::logical_video_mode_bit(w, h, fps).unwrap());
+        let mut s = Session::mode(&guest, cap, true, (w, h, fps), WIDE, false);
+        s.peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_ne!(s.command(Kind::Start).seq & msg::START_FLAG_PRIVATE_VIDEO, 0);
+        s.state(0);
+        s.frame(OC_ROLE_WIDE);
+        s.header();
+        assert_eq!(s.read::<3>(), [TAG_PRIVATE_GROUP, msg::LOGICAL_VIDEO_REAR_ROLES, OC_ROLE_WIDE as u8]);
+        let mut tag = [0];
+        let mut rights = recv_with_fds(s.peer.as_fd(), &mut tag, 1, 0).unwrap();
+        assert_eq!(tag, [shared_nv12::OFFER]);
+        assert_eq!(rights.fds.len(), 1);
+        let file = std::fs::File::from(rights.fds.pop().unwrap());
+        let offer = s.read::<16>();
+        let slot_bytes = read_u32_le(&offer, 8);
+        assert_eq!(slot_bytes, w * h * 3 / 2);
+        let mut ready = Vec::new();
+        push_ext(&mut ready, shared_nv12::READY, &offer[..8]);
+        s.peer.write_all(&ready).unwrap();
+
+        let descriptor = |s: &mut Session| {
+            let mut tag = s.read::<1>();
+            if tag == [2] {
+                s.read::<5>();
+                tag = s.read::<1>();
+            }
+            assert_eq!(tag, [shared_nv12::FRAME], "never inline");
+            let body = s.read::<28>();
+            assert_eq!(&body[..8], &offer[..8]);
+            body
+        };
+        use std::os::unix::fs::FileExt;
+        let pixel = |body: &[u8]| {
+            let mut byte = [0];
+            file.read_exact_at(&mut byte, u64::from(read_u32_le(body, 16)) * u64::from(slot_bytes)).unwrap();
+            byte[0]
+        };
+        let release = |s: &mut Session, body: &[u8]| {
+            let mut bytes = Vec::new();
+            push_ext(&mut bytes, shared_nv12::RELEASE, &body[..20]);
+            s.peer.write_all(&bytes).unwrap();
+        };
+        // Fill each arena slot with its own pinned frame. No frame-replacement is allowed.
+        let mut held = Vec::new();
+        for _ in 0..shared_nv12::SLOTS {
+            s.frame(OC_ROLE_WIDE);
+            let body = descriptor(&mut s);
+            assert_eq!(pixel(&body), s.seq as u8);
+            held.push(body);
+        }
+        // Production ring retention is independent of the V2 slots. Fixture uses two ring
+        // places; publish exactly two retained frames and send no further camera events.
+        s.frame(OC_ROLE_WIDE);
+        let oldest = s.seq as u8;
+        s.frame(OC_ROLE_WIDE);
+        let newest = s.seq as u8;
+        assert_eq!(poll_one(s.peer.as_fd(), libc::POLLIN, 100, false).unwrap(), 0);
+        let mut zoom = Vec::new();
+        push_ext(&mut zoom, OP_GROUP_ZOOM, &3000u32.to_le_bytes());
+        s.peer.write_all(&zoom).unwrap();
+        assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)), Some(CameraControl::ZoomRatio(3.0)));
+        // Releasing two slots opens the producer/consumer backlog. Both retained frames
+        // must arrive in order without a new helper Frame event or fabricated duplicate.
+        release(&mut s, &held[0]);
+        release(&mut s, &held[1]);
+        let a = descriptor(&mut s);
+        let b = descriptor(&mut s);
+        assert_eq!((pixel(&a), pixel(&b)), (oldest, newest));
+        // Stop must remain responsive with every arena lease held (no hidden busy loop).
+        s.close();
+    }
+
+    #[test]
     fn lg_v2_nonwide_start_preserves_the_initial_view_and_original_physical_fallback() {
         let guest = Guest::compile();
         let mode = (1920, 1080, 60);

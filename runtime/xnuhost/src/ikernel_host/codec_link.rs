@@ -90,6 +90,9 @@ pub const HEADER_LEN: usize = 16;
 /// Maximum payload bytes per message (fits 4K NV12/P010 raw input frames and 4K IDR coded frames).
 pub const MAX_PAYLOAD: usize = 32 << 20;
 
+#[path = "codec_link/rx_buffer.rs"]
+mod rx_buffer;
+
 // Decode & handshake messages.
 pub const MSG_HELLO: u16 = 0x0001;
 pub const MSG_OPEN: u16 = 0x0002;
@@ -1130,19 +1133,13 @@ impl Loop {
     }
 
     fn read(&mut self, id: u64) -> bool {
-        let mut buf = [0u8; 64 * 1024];
         loop {
             let Some(c) = self.conns.get_mut(&id) else { return false };
-            // SAFETY: read into local stack buffer.
-            let n = unsafe { libc::read(c.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n == 0 {
-                return false;
+            match rx_buffer::receive(c.fd.as_raw_fd(), &mut c.rx) {
+                Ok(0) => return false,
+                Ok(_) => {}
+                Err(e) => return matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
             }
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                return matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted);
-            }
-            c.rx.extend_from_slice(&buf[..n as usize]);
             // Move the Vec ownership, not its pixels, so message() may
             // mutate the connection/session tables or close this client.
             let mut rx = std::mem::take(&mut c.rx);
@@ -2076,6 +2073,55 @@ mod tests {
         }));
         assert_eq!(calls, 3);
         assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn direct_socket_receive_preserves_fragmented_and_coalesced_message_order() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        let (mut send, recv) = UnixStream::pair().unwrap();
+        let first = message(MSG_ENC_FEED, 7, &[42; 48]);
+        let second = message(MSG_ENC_SET_BITRATE, 7, &123u32.to_le_bytes());
+        let third = message(MSG_ENC_DRAIN, 7, &[]);
+        let mut rx = Vec::new();
+        let read_written = |rx: &mut Vec<u8>, received: usize| {
+            let before = rx.len();
+            while rx.len() - before < received {
+                assert!(rx_buffer::receive(recv.as_raw_fd(), rx).unwrap() > 0);
+            }
+            assert_eq!(rx.len() - before, received);
+        };
+        send.write_all(&first[..7]).unwrap();
+        read_written(&mut rx, 7);
+        assert!(dispatch_rx(&mut rx, |_, _| panic!("incomplete header")));
+        let mut next = first[7..].to_vec();
+        next.extend_from_slice(&second);
+        next.extend_from_slice(&third[..5]);
+        send.write_all(&next).unwrap();
+        read_written(&mut rx, next.len());
+        let mut order = Vec::new();
+        let raw_ptr = rx.as_ptr().wrapping_add(HEADER_LEN);
+        assert!(dispatch_rx(&mut rx, |h, p| {
+            order.push((h.kind, h.session));
+            if h.kind == MSG_ENC_FEED {
+                assert_eq!(p.as_ptr(), raw_ptr);
+                assert_eq!(p, &[42; 48]);
+            } else {
+                assert_eq!(p, &123u32.to_le_bytes());
+            }
+            true
+        }));
+        assert_eq!(rx, third[..5]);
+        assert_eq!(order, [(MSG_ENC_FEED, 7), (MSG_ENC_SET_BITRATE, 7)]);
+        send.write_all(&third[5..]).unwrap();
+        read_written(&mut rx, third.len() - 5);
+        assert!(dispatch_rx(&mut rx, |h, p| {
+            assert_eq!((h.kind, h.session, p.len()), (MSG_ENC_DRAIN, 7, 0));
+            true
+        }));
+        assert!(rx.is_empty());
+        drop(send);
+        assert_eq!(rx_buffer::receive(recv.as_raw_fd(), &mut rx).unwrap(), 0);
     }
 
     #[test]

@@ -65,6 +65,9 @@ pub(super) struct Arena {
     leases: [Option<Lease>; SLOTS],
     pub sent: u64,
     pub released: u64,
+    pub peak_inflight: usize,
+    pub lease_age_sum: Duration,
+    pub lease_age_max: Duration,
 }
 
 impl Arena {
@@ -138,6 +141,9 @@ impl Arena {
             leases: [None; SLOTS],
             sent: 0,
             released: 0,
+            peak_inflight: 0,
+            lease_age_sum: Duration::ZERO,
+            lease_age_max: Duration::ZERO,
         })
     }
 
@@ -216,6 +222,7 @@ impl Arena {
         // Publish completed pixel writes before the socket can tell guest to read.
         fence(Ordering::Release);
         self.leases[slot] = Some(Lease { token, since: Instant::now(), announced: false });
+        self.peak_inflight = self.peak_inflight.max(self.leases.iter().flatten().count());
         prefix.push(FRAME);
         prefix.extend_from_slice(&token.epoch.to_le_bytes());
         prefix.extend_from_slice(&token.sequence.to_le_bytes());
@@ -237,12 +244,13 @@ impl Arena {
 
     pub fn release(&mut self, token: Token) -> Result<(), ()> {
         let slot = self.leases.get_mut(token.slot as usize).ok_or(())?;
-        if !slot.is_some_and(|lease| lease.token == token && lease.announced) {
-            return Err(());
-        }
+        let lease = slot.filter(|lease| lease.token == token && lease.announced).ok_or(())?;
+        let age = lease.since.elapsed();
         fence(Ordering::Acquire);
         *slot = None;
         self.released += 1;
+        self.lease_age_sum = self.lease_age_sum.saturating_add(age);
+        self.lease_age_max = self.lease_age_max.max(age);
         Ok(())
     }
 }

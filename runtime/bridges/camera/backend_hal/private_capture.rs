@@ -110,6 +110,24 @@ pub(super) struct Target {
     pub(super) member: Option<String>,
     pub(super) zoom: Option<f32>,
 }
+#[derive(Default)]
+struct StageTiming {
+    calls: u64,
+    total_ns: u64,
+    max_ns: u64,
+}
+impl StageTiming {
+    fn record(&mut self, elapsed: Duration) {
+        let ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        self.calls = self.calls.saturating_add(1);
+        self.total_ns = self.total_ns.saturating_add(ns);
+        self.max_ns = self.max_ns.max(ns);
+    }
+    fn summary(&self) -> [u64; 3] {
+        [self.calls, self.total_ns.checked_div(self.calls).unwrap_or(0) / 1_000, self.max_ns / 1_000]
+    }
+}
+
 pub(super) struct Split {
     tracker: Tracker,
     live: bool,
@@ -124,7 +142,20 @@ pub(super) struct Split {
     returned_buffers: u32,
     record_reads: u32,
     preview_reads: u32,
+    preview_released_unread: u32,
+    preview_timing: StageTiming,
+    readback_timing: StageTiming,
+    publish_timing: StageTiming,
     accepted_requests: u32,
+}
+impl Split {
+    pub(super) fn log_timings(&self) {
+        // Durations are CPU-observed stage elapsed times, not isolated sensor or GPU counters.
+        // A successful whole-session standalone diagnostic still verifies every preview sample.
+        cam_log!("hal: PRIVATE stages live={} accepted={} preview_sampled={} preview_released_unread={} record_read={} preview_lock_read_unlock_calls_avg_max_us={:?} gpu_readback_calls_avg_max_us={:?} sink_publish_calls_avg_max_us={:?}",
+            self.live, self.accepted_requests, self.preview_reads, self.preview_released_unread,
+            self.record_reads, self.preview_timing.summary(), self.readback_timing.summary(), self.publish_timing.summary());
+    }
 }
 impl HalBackend {
     pub(super) fn private_mode(&self) -> Option<SplitMode> {
@@ -330,6 +361,10 @@ impl HalBackend {
             returned_buffers: 0,
             record_reads: 0,
             preview_reads: 0,
+            preview_released_unread: 0,
+            preview_timing: StageTiming::default(),
+            readback_timing: StageTiming::default(),
+            publish_timing: StageTiming::default(),
             accepted_requests: 0,
         });
         cam_log!("hal: PRIVATE config device={:?} device_v={version} session_v={session_version} configure_v2={v2} size={:?} fps={} preview(id=0 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) record(id=2 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) managed={managed:?} exact_query=true unbound=true both_targets_every_request=true",camera.id,mode.record_size(),mode.fps(),preview.format,preview.usage,ret.preview_dataspace,ret.preview.max_buffers,preview.pool_len,record.format,record.usage,ret.record_dataspace,ret.record.max_buffers,record.pool_len);
@@ -345,7 +380,11 @@ impl HalBackend {
             if let Some((frame, stamp)) = s.tracker.first_live_frame().filter(|(frame, _)| s.accepted_requests > *frame)
             {
                 let monitor = LiveProgress::start()?;
-                st.split.as_mut().unwrap().progress = Some(monitor.pulses());
+                let split = st.split.as_mut().unwrap();
+                if split.tracker.confirm_live_start(split.accepted_requests) != Some((frame, stamp)) {
+                    return Err(libc::EPROTO);
+                }
+                split.progress = Some(monitor.pulses());
                 self.private_progress = Some(monitor);
                 cam_log!("hal: PRIVATE live first paired sink frame={frame} sensor_ns={stamp}; actual member present; experimental capture only");
                 return Ok(());
@@ -670,11 +709,30 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
     }
     let buffer = st.buffers[i].buffer;
     if r.stream == PREVIEW_STREAM {
+        // The result above proves an exact successful buffer return and a ready release fence.
+        // Only the GPU record lane feeds the live Camera.app socket, so after first-pair START
+        // we can safely recycle this unused YUV preview without mapping any pixels. Standalone
+        // diagnostics never confirm live START and still sample every preview buffer.
+        if !st.split.as_ref().unwrap().tracker.preview_sample_required() {
+            let split = st.split.as_mut().unwrap();
+            if !split.tracker.release_live_preview(r.frame, i) {
+                return fail(st, "invalid unsampled live preview release", libc::EPROTO);
+            }
+            split.preview_released_unread = split.preview_released_unread.saturating_add(1);
+            st.buffers[i].state.held = false;
+            WAKE.notify_all();
+            return;
+        }
         st.copying += 1;
         drop(st);
+        let start = Instant::now();
         let ok = sample_preview(buffer);
+        let elapsed = start.elapsed();
         st = stream();
         st.copying -= 1;
+        if let Some(split) = st.split.as_mut() {
+            split.preview_timing.record(elapsed);
+        }
         WAKE.notify_all();
         if !ok || !st.split.as_mut().is_some_and(|s| s.tracker.read(r.frame, r.stream, i, 0)) {
             cam_log!("hal: PRIVATE preview failure frame={} id={}", r.frame, r.id);
@@ -735,11 +793,16 @@ pub(super) fn publish() {
             shutter_join::Poll::Ready(mut job, stamp) => {
                 st.copying += 1;
                 drop(st);
+                let start = Instant::now();
                 // SAFETY: returned, ready fence signalled and tracker holds the AHB until GPU readback
                 // finishes. No CPU lock/map of PRIVATE. On GPU error don't recycle anything.
                 let ok = unsafe { reader.read_nv12(job.buffer as *mut AHardwareBuffer, &mut bytes) };
+                let elapsed = start.elapsed();
                 st = stream();
                 st.copying -= 1;
+                if let Some(split) = st.split.as_mut() {
+                    split.readback_timing.record(elapsed);
+                }
                 WAKE.notify_all();
                 if let Err(err) = ok {
                     cam_log!("hal: PRIVATE GPU failure frame={} id={} sensor_time={stamp}", job.frame, job.index + 1);
@@ -787,8 +850,13 @@ pub(super) fn publish() {
                         width: w,
                         height: h,
                     };
+                    let start = Instant::now();
                     sink.frame_with_feedback(&img, stamp, job.feedback);
+                    let elapsed = start.elapsed();
                     st = stream();
+                    if let Some(split) = st.split.as_mut() {
+                        split.publish_timing.record(elapsed);
+                    }
                     if st.running {
                         let s = st.split.as_mut().unwrap();
                         if s.live && !s.tracker.published(job.frame, stamp, actual.is_some()) {
