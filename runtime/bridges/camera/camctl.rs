@@ -317,7 +317,7 @@ fn report(s: &Stats, f: &OcFrame, nv12: &[u8], out: &str, raw: Option<&str>, ope
     0
 }
 
-const USAGE: &str = "usage: camctl --features | camctl query-photo-logical | camctl [--all-modes (matrix only)] [--control-caps] [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [-v | -vv] list | inventory | modes | probe-private-video | probe-video | probe-logical-matrix | probe-logical | probe-tele3-logical | capture | helper PATH-TO-oneios-camera | torch off|1..100";
+const USAGE: &str = "usage: camctl --features | camctl query-photo-logical | camctl [--all-modes (matrix only)] [--control-caps] [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [--logical-parent ID (rear probe-private-video only)] [-v | -vv] list | inventory | modes | probe-private-video | probe-video | probe-logical-matrix | probe-logical | probe-tele3-logical | capture | helper PATH-TO-oneios-camera | torch off|1..100";
 
 #[derive(Clone)]
 struct Options {
@@ -385,6 +385,7 @@ fn options(args: &[String]) -> Option<Options> {
         explicit_fps: false,
     };
     let mut i = 1;
+    let mut logical_parent = false;
     while i < args.len() {
         let a = args[i].as_str();
         let v = args.get(i + 1).map(String::as_str);
@@ -404,6 +405,10 @@ fn options(args: &[String]) -> Option<Options> {
             ("--camera", Some(v)) => {
                 o.explicit_camera = true;
                 o.which = v.to_owned();
+                i += 1;
+            }
+            ("--logical-parent", Some(v)) if !logical_parent && private_video::valid_parent_id(v) => {
+                logical_parent = true;
                 i += 1;
             }
             ("--size", Some(v)) if parse_size(v).is_some() => {
@@ -489,6 +494,7 @@ fn options(args: &[String]) -> Option<Options> {
         && (!o.all_modes || matrix)
         && !bad_probe
         && !bad_logical
+        && (!logical_parent || o.command == private_video::COMMAND && Role::from_name(&o.which) != Role::Front)
         && (!o.control_caps || matches!(o.command.as_str(), "inventory" | "probe-video")))
     .then_some(o)
 }

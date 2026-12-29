@@ -925,6 +925,10 @@ fn result_meta(frame: u32, physical: Option<&str>, fmq: i64, inline: &[u8]) {
             }
         }
     }
+    if st.split.is_some() && st.running && fmq != 0 && queued.is_none() && inline.is_empty() {
+        cam_log!("hal: PRIVATE result metadata queue failed frame={frame} physical={physical:?} expected_bytes={fmq}");
+        return private_capture::fail(st, "PRIVATE result metadata queue unreadable", libc::EPROTO);
+    }
     // Drain every physical record above. Only meter the selected lens.
     if physical.is_some_and(|id| id.is_empty() || id != st.physical_id) {
         return;
@@ -933,6 +937,7 @@ fn result_meta(frame: u32, physical: Option<&str>, fmq: i64, inline: &[u8]) {
     if meta.is_empty() {
         return;
     }
+    private_capture::note_meta(&st, "result-metadata", frame, physical, meta);
     if fmq == 0 && st.results_said & 2 == 0 {
         st.results_said |= 2;
         if verbose() != 0 {
@@ -1033,6 +1038,9 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
                         let mut st = stream();
                         st.stamps[(frame % 64) as usize] = (frame, time);
                         if st.running && st.fixed_video {
+                            if st.split.is_some() && frame < 8 {
+                                cam_log!("hal: PRIVATE shutter frame={frame} sensor_time={time}");
+                            }
                             st.video_join.shutter(frame, time);
                             WAKE.notify_all();
                         }
@@ -1040,13 +1048,14 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
                             probe.shutter(frame, time);
                         }
                     }
-                    Notify::Error { frame, code } => {
+                    Notify::Error { frame, stream: error_stream, code } => {
                         let mut st = stream();
                         if code != 1 && !st.running {
                             st.flushed = st.flushed.saturating_add(1);
                             continue;
                         }
                         if st.split.is_some() {
+                            cam_log!("hal: PRIVATE notify ERROR frame={frame} stream={error_stream} hal_error_code={code} (1 device, 2 request, 3 result, 4 buffer); next_frame={}", st.next_frame);
                             private_capture::fail(st, "provider notified a capture error", libc::EIO);
                             continue;
                         }
@@ -1072,9 +1081,35 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
         }
         CALLBACK_REQUEST_BUFFERS => {
             // The HAL asks for buffers itself (HAL buffer management): every free buffer of ours may go out.
-            let requests = read_buffer_requests(&mut p);
+            let st = stream();
+            let private = st.split.is_some();
             reply_ok(out);
-            let mut st = stream();
+            let requests = if private {
+                let Some(rows) = read_buffer_requests_strict(&mut p) else {
+                    if st.running {
+                        private_capture::fail(st, "malformed PRIVATE requestStreamBuffers parcel", libc::EPROTO);
+                    }
+                    let mut reply = AParcelRef(out);
+                    reply.write_i32(3); // BufferRequestStatus::FAILED_ILLEGAL_ARGUMENT
+                    reply.write_i32(0);
+                    return STATUS_OK;
+                };
+                rows
+            } else {
+                read_buffer_requests(&mut p)
+            };
+            let mut st = private_capture::await_loan_room(st, &requests);
+            if st.split.as_ref().is_some_and(|s| !s.failed)
+                && st.running
+                && !private_capture::allow_loan(&st, &requests)
+            {
+                cam_log!("hal: PRIVATE invalid managed request rows={requests:?} next_frame={}", st.next_frame);
+                private_capture::fail(st, "malformed or unscheduled stream buffer request", libc::EPROTO);
+                let mut reply = AParcelRef(out);
+                reply.write_i32(3); // BufferRequestStatus::FAILED_ILLEGAL_ARGUMENT
+                reply.write_i32(0); // no buffers granted
+                return STATUS_OK;
+            }
             let handles: Vec<Option<NativeHandle>> =
                 st.buffers.iter().map(|b| if b.state.sent { None } else { handle_of(b.buffer) }).collect();
             let running = st.running && private_capture::allow_loan(&st, &requests);
@@ -1083,7 +1118,16 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
                 return -libc::EPROTO;
             }
             let mut states: Vec<BufferState> = st.buffers.iter().map(|b| b.state).collect();
-            write_buffer_replies(&mut AParcelRef(out), &requests, running, &mut states, |i| handles[i].as_ref());
+            if private {
+                let limits = private_capture::managed_limits(&st);
+                let status =
+                    write_buffer_replies_private(&mut AParcelRef(out), &requests, running, &limits, &mut states, |i| {
+                        handles[i].as_ref()
+                    });
+                private_capture::note_loans(&mut st, &requests, &states, running, status);
+            } else {
+                write_buffer_replies(&mut AParcelRef(out), &requests, running, &mut states, |i| handles[i].as_ref());
+            }
             if !private_capture::managed_loans(&mut st, &states) {
                 private_capture::fail(st, "HAL requested a buffer still held by a consumer", libc::EPROTO);
                 return -libc::EPROTO; // never deliver an ambiguous buffer parcel as a successful callback

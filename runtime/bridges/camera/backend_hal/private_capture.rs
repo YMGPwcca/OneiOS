@@ -16,8 +16,15 @@ pub(super) struct Target {
 pub(super) struct Split {
     tracker: Tracker,
     managed: [bool; 2],
+    max_buffers: [i32; 2],
+    gpu_ready: bool,
     dataspace: i32,
     pub(super) failed: bool,
+    loan_requests: u32,
+    returned_buffers: u32,
+    record_reads: u32,
+    preview_reads: u32,
+    accepted_requests: u32,
 }
 impl HalBackend {
     /// Standalone explicit probe: no cameraserver takeover, ordinary services or sensor stand-ins.
@@ -47,12 +54,19 @@ impl HalBackend {
     pub(crate) fn private_video_member(&self) -> Option<&str> {
         self.private_target.as_ref()?.member.as_deref()
     }
-    pub(crate) fn private_video_target(&mut self, cameras: &[CamInfo]) -> Option<CamInfo> {
+    pub(crate) fn private_video_target(
+        &mut self,
+        cameras: &[CamInfo],
+        selected_parent: Option<&str>,
+    ) -> Option<CamInfo> {
         let (role, mode) = self.private_probe?;
         self.private_target = None;
         let mut list = cameras.to_vec();
         crate::meta::assign_roles(&mut list);
         let (camera, member, zoom) = if role == Role::Front {
+            if selected_parent.is_some() {
+                return None;
+            }
             let front = list.iter().find(|c| {
                 c.role == Role::Front && c.natural_role() == Role::Front && c.parent.is_empty() && mode.advertised(c)
             })?;
@@ -63,8 +77,28 @@ impl HalBackend {
             };
             (front.clone(), member, None)
         } else {
-            let wide = list.iter().find(|c| c.role == Role::Wide)?;
-            let (parent, members) = self.logical_groups.candidate_where(wide, |parent| mode.advertised(parent))?;
+            let candidates = self.logical_groups.diagnostic_candidates(|_| true);
+            let eligible = candidates.iter().filter(|(parent, _)| mode.advertised(parent)).count();
+            let enumerated = cameras
+                .iter()
+                .filter(|c| c.parent.is_empty() && c.logical && c.facing == crate::proto::OC_FACING_BACK)
+                .map(|c| &c.id)
+                .collect::<Vec<_>>();
+            cam_log!("hal: PRIVATE candidate count={} calibrated_count={} enumerated_rear_logical={enumerated:?} requested_parent={selected_parent:?} requested_role={role:?} (static metadata, not proven capture)", eligible,candidates.len());
+            for (parent, members) in &candidates {
+                cam_log!(
+                    "hal: PRIVATE candidate parent={:?} exact_static_tuple={} calibrated_members={members:?}",
+                    parent.id,
+                    mode.advertised(parent)
+                );
+            }
+            let (parent, members) = match selected_parent {
+                Some(id) => self.logical_groups.diagnostic_candidate(id, |parent| mode.advertised(parent)),
+                None => list
+                    .iter()
+                    .find(|c| c.role == Role::Wide)
+                    .and_then(|wide| self.logical_groups.candidate_where(wide, |parent| mode.advertised(parent))),
+            }?;
             let member = members.iter().find(|(_, r)| *r == role)?.0.clone();
             let zoom = match role {
                 Role::Ultrawide => 0.6,
@@ -139,8 +173,20 @@ impl HalBackend {
             .ok_or_else(|| OpenErr::step("PRIVATE buffer pool limits"))?;
         alloc_pool(preview, record)?;
         let mut st = stream();
-        st.split = Some(Split { tracker, managed, dataspace: ret.record_dataspace, failed: false });
-        cam_log!("hal: PRIVATE config device={:?} size={:?} fps={} preview(id=0 format={:#x} usage={:#x} ds={:#x} buffers={}) record(id=2 format={:#x} usage={:#x} ds={:#x} buffers={}) managed={managed:?} exact_query=true unbound=true",camera.id,mode.record_size(),mode.fps(),preview.format,preview.usage,ret.preview_dataspace,preview.pool_len,record.format,record.usage,ret.record_dataspace,record.pool_len);
+        st.split = Some(Split {
+            tracker,
+            managed,
+            max_buffers: [ret.preview.max_buffers, ret.record.max_buffers],
+            gpu_ready: false,
+            dataspace: ret.record_dataspace,
+            failed: false,
+            loan_requests: 0,
+            returned_buffers: 0,
+            record_reads: 0,
+            preview_reads: 0,
+            accepted_requests: 0,
+        });
+        cam_log!("hal: PRIVATE config device={:?} device_v={version} session_v={session_version} configure_v2={v2} size={:?} fps={} preview(id=0 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) record(id=2 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) managed={managed:?} exact_query=true unbound=true both_targets_every_request=true",camera.id,mode.record_size(),mode.fps(),preview.format,preview.usage,ret.preview_dataspace,ret.preview.max_buffers,preview.pool_len,record.format,record.usage,ret.record_dataspace,ret.record.max_buffers,record.pool_len);
         Ok(())
     }
     /// Reject both accidental lens substitution and successful capture of pixels from only one lane.
@@ -226,7 +272,9 @@ pub(super) fn fail(mut st: MutexGuard<'_, Stream>, why: &'static str, err: i32) 
     st.split.as_mut().unwrap().failed = true;
     st.submitting = false;
     WAKE.notify_all();
-    cam_log!("hal: PRIVATE probe aborted: {why} ({err}); slots held until flush/close");
+    // Raw notify context is logged at the callback (HAL codes are not POSIX errno).
+    let split = st.split.as_ref().unwrap();
+    cam_log!("hal: PRIVATE probe aborted: {why} ({err}); next_frame={} accepted={} loans={} returned={} preview_reads={} record_reads={} pool={:?}; slots held until flush/close", st.next_frame, split.accepted_requests, split.loan_requests, split.returned_buffers, split.preview_reads, split.record_reads, pool_counts(&st));
     stream_error(st, err.saturating_abs().max(1));
 }
 
@@ -236,7 +284,10 @@ pub(super) fn allow_loan(st: &Stream, req: &[(i32, i32)]) -> bool {
     let Some(s) = st.split.as_ref() else { return true };
     !s.failed
         && !req.is_empty()
-        && req.iter().all(|&(stream, n)| {
+        && req.iter().enumerate().all(|(i, &(stream, n))| {
+            if req[..i].iter().any(|&(prior, _)| prior == stream) {
+                return false; // one BufferRequest row per configured stream
+            }
             n > 0
                 && match stream {
                     PREVIEW_STREAM => s.managed[0],
@@ -245,6 +296,118 @@ pub(super) fn allow_loan(st: &Stream, req: &[(i32, i32)]) -> bool {
                 }
         })
 }
+/// [pool length, free, consumer-owned] for preview and record, without exposing handles/FDs.
+pub(super) fn pool_counts(st: &Stream) -> [[usize; 3]; 2] {
+    let mut rows = [[0; 3]; 2];
+    for (index, b) in st.buffers.iter().enumerate() {
+        let lane = match b.state.stream {
+            PREVIEW_STREAM => 0,
+            RECORD_STREAM => 1,
+            _ => continue,
+        };
+        rows[lane][0] += 1;
+        rows[lane][1] += usize::from(!b.state.held);
+        rows[lane][2] += usize::from(st.split.as_ref().is_some_and(|s| s.tracker.reading(index)));
+    }
+    rows
+}
+
+/// Managed AIDL quotas use outstanding HAL loans only; returned but CPU/GPU-owned slots are
+/// unavailable locally but do not count against the provider's negotiated maxBuffers.
+pub(super) fn managed_limits(st: &Stream) -> Vec<(i32, i32, i32)> {
+    let Some(s) = st.split.as_ref() else { return Vec::new() };
+    let counts = pool_counts(st);
+    [PREVIEW_STREAM, RECORD_STREAM]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, id)| {
+            let [len, free, reading] = counts[i];
+            s.managed[i].then_some((id, s.max_buffers[i], len.saturating_sub(free + reading) as i32))
+        })
+        .collect()
+}
+
+/// A transient shortage caused only by returned buffers held by our independent readers can recover.
+/// A record slot may still await a SHUTTER callback, so wait only a short absolute time, release the
+/// stream lock during the wait, and never wait for HAL-owned slots. The standalone probe retains
+/// its independent 20s process watchdog on synchronous vendor IPC/GL calls.
+pub(super) fn await_loan_room(mut st: MutexGuard<'static, Stream>, req: &[(i32, i32)]) -> MutexGuard<'static, Stream> {
+    if st.split.is_none() {
+        return st;
+    }
+    let deadline = Instant::now() + Duration::from_millis(30);
+    while st.running && allow_loan(&st, req) {
+        let counts = pool_counts(&st);
+        let mut waiting = false;
+        for &(stream, n) in req {
+            let i = usize::from(stream == RECORD_STREAM);
+            let [len, free, reading] = counts[i];
+            let n = n as usize; // allow_loan already validated the request
+            let hal_max = st.split.as_ref().unwrap().max_buffers[i] as usize;
+            if n > free && n <= free + reading && n <= hal_max.saturating_sub(len.saturating_sub(free + reading)) {
+                waiting = true;
+            }
+        }
+        let time = deadline.saturating_duration_since(Instant::now());
+        if !waiting || time.is_zero() {
+            break;
+        }
+        st = WAKE.wait_timeout(st, time).unwrap_or_else(PoisonError::into_inner).0;
+    }
+    st
+}
+
+/// First eight requests and any response shortage are enough to locate prefetch errors without a flood.
+pub(super) fn note_loans(st: &mut Stream, req: &[(i32, i32)], states: &[BufferState], running: bool, status: i32) {
+    let Some(s) = st.split.as_mut() else { return };
+    s.loan_requests = s.loan_requests.saturating_add(1);
+    let seq = s.loan_requests;
+    let given = req
+        .iter()
+        .map(|&(id, _)| {
+            let count = st
+                .buffers
+                .iter()
+                .zip(states)
+                .filter(|(before, after)| before.state.stream == id && !before.state.held && after.held)
+                .count();
+            (id, count)
+        })
+        .collect::<Vec<_>>();
+    let complete = running && req.iter().zip(&given).all(|(&(_, n), &(_, count))| n > 0 && n as usize == count);
+    if seq <= 8 || (!complete && st.running) {
+        cam_log!("hal: PRIVATE loan seq={seq} request={req:?} granted={given:?} complete={complete} aidl_status={status} request_active={running} next_frame={} pool_len_free_reading={:?}", st.next_frame, pool_counts(st));
+    }
+}
+
+pub(super) fn note_meta(st: &Stream, stage: &str, frame: u32, physical: Option<&str>, bytes: &[u8]) {
+    if st.split.is_none() || frame >= 8 || physical.is_some() {
+        return;
+    }
+    // Selected scalar standard keys only. Do not print template contents or arbitrary vendor metadata.
+    let active = meta_find(bytes, TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+        .ok()
+        .filter(|e| e.ty == CAM_META_BYTE && (2..=32).contains(&e.count))
+        .and_then(|e| std::ffi::CStr::from_bytes_with_nul(e.data).ok()?.to_str().ok());
+    let zoom = meta_find(bytes, TAG_CONTROL_ZOOM_RATIO)
+        .ok()
+        .filter(|e| e.ty == crate::meta::CAM_META_FLOAT && e.count == 1)
+        .map(|e| e.f32_at(0));
+    let fps = meta_find(bytes, CAM_TAG_AE_TARGET_FPS_RANGE)
+        .ok()
+        .filter(|e| e.ty == crate::meta::CAM_META_INT32 && e.count == 2)
+        .map(|e| [e.i32_at(0), e.i32_at(1)]);
+    let crop = meta_find(bytes, TAG_SCALER_CROP_REGION)
+        .ok()
+        .filter(|e| e.ty == crate::meta::CAM_META_INT32 && e.count == 4)
+        .map(|e| std::array::from_fn::<_, 4, _>(|i| e.i32_at(i)));
+    let intent = meta_find(bytes, TAG_CONTROL_CAPTURE_INTENT)
+        .ok()
+        .filter(|e| e.ty == CAM_META_BYTE && e.count == 1)
+        .map(|e| e.data[0]);
+    cam_log!("hal: PRIVATE {stage} frame={frame} bytes={} active_member={active:?} zoom={zoom:?} ae_fps={fps:?} crop={crop:?} intent={intent:?}", bytes.len());
+}
+
 /// Validate before serializing any buffer handle: an inconsistent ledger must not return
 /// a successful binder transaction containing a handle currently sampled by GL.
 pub(super) fn valid_pool(st: &Stream, handles: &[Option<NativeHandle>]) -> bool {
@@ -303,10 +466,25 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
     if !st.running || st.split.as_ref().is_none_or(|s| s.failed) {
         return;
     }
+    let s = st.split.as_mut().unwrap();
+    s.returned_buffers = s.returned_buffers.saturating_add(1);
+    if s.returned_buffers <= 16 || !r.fence_ready || (r.result && !r.picture) {
+        cam_log!(
+            "hal: PRIVATE buffer returned frame={} stream={} id={} result={} picture={} fence_ready={}",
+            r.frame,
+            r.stream,
+            r.id,
+            r.result,
+            r.picture,
+            r.fence_ready
+        );
+    }
     let Some(i) = usize::try_from(r.id).ok().and_then(|n| n.checked_sub(1)).filter(|&n| n < st.buffers.len()) else {
+        cam_log!("hal: PRIVATE invalid returned buffer {r:?}");
         return fail(st, "invalid buffer ID", libc::EPROTO);
     };
     if !r.fence_ready || !st.buffers[i].state.held || st.buffers[i].state.stream != r.stream {
+        cam_log!("hal: PRIVATE invalid returned lease {r:?}");
         return fail(st, "unsignalled release fence or invalid stream lease", libc::EPROTO);
     }
     if !r.result {
@@ -318,6 +496,7 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
         return;
     }
     if !r.picture || !st.split.as_mut().unwrap().tracker.returned(r.frame, r.stream, i) {
+        cam_log!("hal: PRIVATE failed returned output {r:?}");
         return fail(st, "failed, duplicate or unissued output", libc::EPROTO);
     }
     let buffer = st.buffers[i].buffer;
@@ -329,9 +508,12 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
         st.copying -= 1;
         WAKE.notify_all();
         if !ok || !st.split.as_mut().is_some_and(|s| s.tracker.read(r.frame, r.stream, i, 0)) {
+            cam_log!("hal: PRIVATE preview failure frame={} id={}", r.frame, r.id);
             return fail(st, "independent YUV preview read failed", libc::EIO);
         }
         st.buffers[i].state.held = false;
+        let s = st.split.as_mut().unwrap();
+        s.preview_reads = s.preview_reads.saturating_add(1);
     } else {
         let job = CopyJob {
             frame: r.frame,
@@ -363,6 +545,7 @@ pub(super) fn publish() {
         Err(err) => return fail(stream(), "unable to create PRIVATE GPU reader for negotiated dataspace", err),
     };
     // One bounded CPU staging buffer, never a map of the PRIVATE camera buffer.
+    cam_log!("hal: PRIVATE GPU reader initialized size={w}x{h} dataspace={ds:#x}");
     let len = w * h * 3 / 2;
     let mut bytes = Vec::new();
     if bytes.try_reserve_exact(len).is_err() {
@@ -370,6 +553,11 @@ pub(super) fn publish() {
     }
     bytes.resize(len, 0u8);
     let mut st = stream();
+    if !st.running || st.split.as_ref().is_none_or(|s| s.failed) {
+        return;
+    }
+    st.split.as_mut().unwrap().gpu_ready = true;
+    WAKE.notify_all();
     while st.running && st.split.as_ref().is_some_and(|s| !s.failed) {
         match st.video_join.poll_with_evidence(Instant::now(), |_| true) {
             shutter_join::Poll::Ready(job, stamp) => {
@@ -382,6 +570,7 @@ pub(super) fn publish() {
                 st.copying -= 1;
                 WAKE.notify_all();
                 if let Err(err) = ok {
+                    cam_log!("hal: PRIVATE GPU failure frame={} id={} sensor_time={stamp}", job.frame, job.index + 1);
                     return fail(st, "failed to import/read negotiated PRIVATE AHB", err);
                 }
                 if !st.running {
@@ -395,6 +584,11 @@ pub(super) fn publish() {
                     return fail(st, "record returned without its matching lease or PTS", libc::EPROTO);
                 }
                 st.buffers[job.index].state.held = false;
+                let s = st.split.as_mut().unwrap();
+                s.record_reads = s.record_reads.saturating_add(1);
+                if s.record_reads <= 8 {
+                    cam_log!("hal: PRIVATE readback frame={} sensor_time={} bytes={}", job.frame, stamp, bytes.len());
+                }
                 WAKE.notify_all();
                 drop(st);
                 if let Some(sink) = job.sink {
@@ -441,12 +635,16 @@ pub(super) fn submit_split() {
         if s.failed {
             return;
         }
-        let preview = s.tracker.wants_preview(frame);
+        // Context/shader construction and scratch allocation can be expensive. Do not put any
+        // frame in flight until the only record consumer is initialized successfully.
+        if !s.gpu_ready {
+            st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        }
         let managed = s.managed;
         let streams = [PREVIEW_STREAM, RECORD_STREAM];
-        let wanted = [preview, true];
         let pos = streams.map(|stream| st.buffers.iter().position(|b| b.state.stream == stream && !b.state.held));
-        if !s.tracker.room(frame) || (0..2).any(|i| wanted[i] && !managed[i] && pos[i].is_none()) {
+        if !s.tracker.room() || (0..2).any(|i| !managed[i] && pos[i].is_none()) {
             // Diagnostic caller has an independent process wall deadline including firmware hangs.
             st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
             continue;
@@ -457,7 +655,7 @@ pub(super) fn submit_split() {
             return fail(st, "invalid issued frame", libc::EPROTO);
         }
         for i in 0..2 {
-            if !wanted[i] || managed[i] {
+            if managed[i] {
                 continue;
             }
             let idx = pos[i].unwrap();
@@ -478,14 +676,27 @@ pub(super) fn submit_split() {
         }
         st.next_frame = next;
         let settings = std::mem::take(&mut st.settings);
+        if frame < 8 {
+            if !settings.is_empty() {
+                note_meta(&st, "request-metadata", frame, None, &settings);
+            }
+            let ids = loans.each_ref().map(|loan| loan.as_ref().map_or(0, |l| l.idx + 1));
+            cam_log!("hal: PRIVATE submit frame={frame} targets={streams:?} buffered_ids={ids:?} settings_bytes={} pool={:?}", settings.len(), pool_counts(&st));
+        }
         let session = st.session;
         drop(st);
         let reply = call(session, SESSION_PROCESS_REQUEST, "PRIVATE capture request", |p| {
-            private_video::write_request(p, frame, &settings, preview.then(|| request(&loans[0])), request(&loans[1]))
+            private_video::write_request(p, frame, &settings, Some(request(&loans[0])), request(&loans[1]))
         });
         st = stream();
         if !reply.is_some_and(|r| accepted_single_request(&mut AParcelRef(r.0 .0))) {
+            cam_log!("hal: PRIVATE submit rejected frame={frame} targets={streams:?}");
             return fail(st, "HAL did not accept exactly one PRIVATE request", libc::EIO);
+        }
+        let s = st.split.as_mut().unwrap();
+        s.accepted_requests = s.accepted_requests.saturating_add(1);
+        if frame < 8 {
+            cam_log!("hal: PRIVATE submit accepted frame={frame}");
         }
     }
 }

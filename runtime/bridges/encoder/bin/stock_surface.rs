@@ -4,7 +4,7 @@ use std::ffi::CString;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Config {
-    id: CString,
+    id: Option<CString>,
     width: i32,
     height: i32,
     rate: i32,
@@ -41,16 +41,24 @@ fn parse(args: &[String]) -> Option<Config> {
         Some(s) => Some(label(s)?),
         None => None,
     };
-    Some(Config { id: label(&args[0])?, width, height, rate, zoom_milli, expected })
+    Some(Config { id: Some(label(&args[0])?), width, height, rate, zoom_milli, expected })
 }
 
 pub(super) fn dispatch() -> Option<i32> {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some("camera-surface") {
-        return None;
+    match args.next().as_deref() {
+        Some("camera-inventory") => {
+            if args.next().is_some() {
+                eprintln!("usage: encctl camera-inventory");
+                return Some(2);
+            }
+            return Some(run(&Config { id: None, width: 1920, height: 1080, rate: 30, zoom_milli: 0, expected: None }));
+        }
+        Some("camera-surface") => {}
+        _ => return None,
     }
     let Some(cfg) = parse(&args.collect::<Vec<_>>()) else {
-        eprintln!("usage: encctl camera-surface CAMERA_ID 1080p|2160p 30|60 [ZOOM_MILLI [EXPECTED_PHYSICAL_ID]]");
+        eprintln!("usage: encctl camera-surface auto|CAMERA_ID 1080p|2160p 30|60 [ZOOM_MILLI [EXPECTED_PHYSICAL_ID]]");
         return Some(2);
     };
     Some(run(&cfg))
@@ -73,7 +81,7 @@ fn run(cfg: &Config) -> i32 {
     // copy any retained ID. Dimensions, rates, lengths and zoom are validated.
     unsafe {
         oneios_stock_surface_probe(
-            cfg.id.as_ptr(),
+            cfg.id.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
             cfg.width,
             cfg.height,
             cfg.rate,
@@ -108,6 +116,8 @@ mod tests {
             }
         }
         assert!(p("rear 720p 60").is_none());
+        let auto = p("auto 2160p 60 1000").unwrap();
+        assert_eq!(auto.id.unwrap().to_bytes(), b"auto");
     }
     #[cfg(all(unix, not(target_os = "android")))]
     #[test]

@@ -17,7 +17,10 @@ pub const VIDEO_ENCODER: i64 = 1 << 16;
 const PROTECTED_CONTENT: u64 = 1 << 14;
 const CPU_READ_WRITE_MASK: u64 = 0xff;
 const STREAM_USE_CASE_PREVIEW: i64 = 1;
-const MAX_LOCAL_BUFFERS: usize = 4;
+// Diagnostic only: eight local buffers per lane, independent HAL limits, and
+// the GPU import cache retains at most eight RECORD allocations. A HAL can
+// negotiate a much larger upper bound, which is not an allocation mandate.
+const MAX_LOCAL_BUFFERS: usize = 8;
 
 // An empty or truncated byte array is not a device template. Use integer capacities
 // from the standard camera_metadata_t header (not the size of a Rust structure).
@@ -445,7 +448,7 @@ mod tests {
                 assert_eq!((r.preview_dataspace, r.record_dataspace), (DATASPACE_JFIF, 0x104));
                 let [a, b] = cfg.allocations(&r).unwrap();
                 assert_eq!((a.width, a.height, a.format, a.usage, a.pool_len), (1920, 1080, 0x23, 0x20003, 2));
-                assert_eq!((b.width, b.height, b.format, b.usage, b.pool_len), (3840, 2160, 0x71110099, 0x20100, 4));
+                assert_eq!((b.width, b.height, b.format, b.usage, b.pool_len), (3840, 2160, 0x71110099, 0x20100, 8));
                 assert!(r.record.hal_buffers);
                 r.record.format = 0;
                 assert!(cfg.allocations(&r).is_none());
@@ -485,6 +488,24 @@ mod tests {
             assert!(cfg.allocations(&bad).is_none(), "case {i}");
         }
     }
+    #[test]
+    fn allocation_never_exceeds_actual_per_stream_max_or_diagnostic_pool_cap() {
+        let cfg = config();
+        let mut r = read_reply(reply(true, [0, 2], Some("")).rewind(), true).unwrap();
+        for (preview_max, record_max, preview_len, record_len) in
+            [(1, 2, 1, 2), (7, 5, 7, 5), (8, 8, 8, 8), (44, 48, 8, 8), (i32::MAX, i32::MAX, 8, 8)]
+        {
+            r.preview.max_buffers = preview_max;
+            r.record.max_buffers = record_max;
+            let [p, rec] = cfg.allocations(&r).unwrap();
+            assert_eq!((p.pool_len, rec.pool_len), (preview_len, record_len));
+            // Keep the actual negotiation available to diagnostics; the local cap is separate.
+            assert_eq!((r.preview.max_buffers, r.record.max_buffers), (preview_max, record_max));
+        }
+        r.record.max_buffers = 0;
+        assert!(cfg.allocations(&r).is_none());
+    }
+
     #[test]
     fn process_capture_requests_target_distinct_outputs_and_hal_returned_fence_is_required() {
         for preview in [false, true] {

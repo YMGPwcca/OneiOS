@@ -45,8 +45,16 @@ pairs without opening a camera. See the Photo diagnostics below.
 opens at most one direct-provider NORMAL session, with an independent FHD
 YUV preview and an exact FHD/UHD PRIVATE recording output. Replace the role
 or tuple only with an explicit requested normal-mode sample; no matrix is
-run. The probe requires an exact settings-aware query, the HAL's negotiated
-per-stream formats, usage and dataspace, bounded ownership, ready fences,
+run. An optional `--logical-parent ID` selects an exact rear group only if
+the current provider enumerates it and its own calibrated members and mode
+eligibility agree. IDs from the Android Camera2 namespace are not presumed
+to be openable by the direct provider. The diagnostic lists the current
+candidate groups and never retries a hidden or rejected parent. Both output
+buffers are targeted on every capture request; successful buffer delivery
+does not assert distinct preview content at the recording frame rate.
+The probe requires an exact settings-aware query, the HAL's negotiated
+per-stream formats, usage, dataspace and buffer maxima, strictly bounded
+local ownership, ready fences,
 actual preview buffers and GPU-imported recording buffers joined to SHUTTER
 and (for the logical back camera) active physical ID. It times out after
 20 seconds, does not save frames or update inventory, and does not silently

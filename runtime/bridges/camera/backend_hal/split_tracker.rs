@@ -19,41 +19,36 @@ struct Pending {
 }
 pub(super) struct Tracker {
     preview_count: usize,
-    fps: i32,
     slots: Vec<Owner>,
     frames: Vec<Pending>,
     recent: [Evidence; 256],
 }
 impl Tracker {
     pub fn new(preview: usize, record: usize, fps: i32) -> Option<Self> {
-        (matches!(fps, 30 | 60) && (1..=4).contains(&preview) && (1..=4).contains(&record)).then(|| Self {
+        (matches!(fps, 30 | 60) && (1..=8).contains(&preview) && (1..=8).contains(&record)).then(|| Self {
             preview_count: preview,
-            fps,
             slots: vec![Owner::Idle; preview + record],
             frames: Vec::with_capacity(preview + record),
             recent: [Evidence::default(); 256],
         })
     }
-    pub fn wants_preview(&self, frame: u32) -> bool {
-        self.fps == 30 || frame.is_multiple_of(2)
-    }
     /// Unreturned targets plus unfinished consumers must fit the actual pool on each lane.
-    /// HAL prefetch loans without a frame don't represent more captures. A one-buffer preview
-    /// need not serialize a record-only request, and a GPU read still occupies a record slot.
-    pub fn room(&self, frame: u32) -> bool {
+    /// Submit the unchanged pair of outputs on every request, and retain buffers until their
+    /// CPU/GPU reader has finished. HAL prefetch loans do not themselves represent extra captures.
+    pub fn room(&self) -> bool {
         let (preview, record) = self.slots.split_at(self.preview_count);
         let room = |bit: u8, slots: &[Owner]| {
             self.frames.iter().filter(|p| p.mask & bit != 0).count()
                 + slots.iter().filter(|o| matches!(o, Owner::Reading(_))).count()
                 < slots.len()
         };
-        room(2, record) && (!self.wants_preview(frame) || room(1, preview))
+        room(2, record) && room(1, preview)
     }
     pub fn issue(&mut self, frame: u32) -> bool {
-        if !self.room(frame) || self.frames.iter().any(|p| p.frame == frame) {
+        if !self.room() || self.frames.iter().any(|p| p.frame == frame) {
             return false;
         }
-        self.frames.push(Pending { frame, mask: if self.wants_preview(frame) { 3 } else { 2 } });
+        self.frames.push(Pending { frame, mask: 3 });
         self.recent[frame as usize % 256] = Evidence { frame: Some(frame), ..Default::default() };
         true
     }
@@ -62,6 +57,9 @@ impl Tracker {
     }
     pub fn idle(&self, index: usize) -> bool {
         self.slots.get(index) == Some(&Owner::Idle)
+    }
+    pub fn reading(&self, index: usize) -> bool {
+        matches!(self.slots.get(index), Some(Owner::Reading(_)))
     }
     pub fn loan(&mut self, index: usize, stream: i32, frame: Option<u32>) -> bool {
         if self.tag(index) != Some(stream) || self.slots[index] != Owner::Idle {
@@ -126,12 +124,10 @@ impl Tracker {
             if e.frame != Some(frame) || e.pts != t {
                 return Err("PRIVATE readback not correlated to consecutive capture frames");
             }
-            if self.wants_preview(frame) {
-                if !e.preview {
-                    return Ok(None);
-                }
-                previews += 1;
+            if !e.preview {
+                return Ok(None);
             }
+            previews += 1;
         }
         Ok(Some((previews, times.len() as u64)))
     }
@@ -148,13 +144,13 @@ mod tests {
         assert!(t.loan(1, 2, Some(0)));
         assert!(!t.returned(1, 2, 1));
         assert!(t.returned(0, 2, 1));
-        assert!(!t.room(1));
+        assert!(!t.room());
         assert!(!t.unused(1, 2));
         assert!(!t.idle(1));
         assert!(!t.loan(1, 2, None));
         assert!(!t.returned(0, 2, 1));
         assert!(t.returned(0, 0, 0));
-        assert!(!t.room(1));
+        assert!(!t.room());
         assert!(!t.read(0, 2, 0, 42));
         assert!(t.read(0, 2, 1, 42));
         assert!(t.read(0, 0, 0, 0));
@@ -174,45 +170,42 @@ mod tests {
                 stamps.push(pts);
                 assert!(t.issue(f));
                 assert!(t.loan(2, 2, None));
-                if t.wants_preview(f) {
-                    assert!(t.loan(0, 0, Some(f)));
-                    assert!(t.returned(f, 0, 0));
-                    if f < 126 {
-                        assert!(t.read(f, 0, 0, 0));
-                    }
+                assert!(t.loan(0, 0, Some(f)));
+                assert!(t.returned(f, 0, 0));
+                if f < 126 {
+                    assert!(t.read(f, 0, 0, 0));
                 }
                 assert!(t.returned(f, 2, 2));
                 assert!(t.read(f, 2, 2, pts));
             }
             assert_eq!(t.evidence(&stamps), Ok(None));
             assert!(t.read(126, 0, 0, 0));
-            assert_eq!(t.evidence(&stamps), Ok(Some((if fps == 60 { 60 } else { 120 }, 120))));
+            assert_eq!(t.evidence(&stamps), Ok(Some((120, 120))));
             stamps.swap(17, 18);
             assert!(t.evidence(&stamps).is_err());
         }
     }
     #[test]
-    fn a_slow_preview_gates_only_its_target_and_reader_owned_record_slots_are_not_overcommitted() {
-        let mut t = Tracker::new(1, 3, 60).unwrap();
-        assert!(t.issue(0));
-        assert!(t.loan(0, 0, None));
-        assert!(t.issue(1));
-        assert!(!t.room(2));
-        assert!(t.returned(0, 0, 0));
-        assert!(!t.room(2));
-        assert!(t.read(0, 0, 0, 0));
-        assert!(t.issue(2));
-        for f in 0..3usize {
-            assert!(t.loan(f + 1, 2, None));
-            assert!(t.returned(f as u32, 2, f + 1));
+    fn every_repeating_request_targets_both_and_larger_pool_still_bounded() {
+        let mut t = Tracker::new(8, 6, 60).unwrap();
+        for frame in 0..6u32 {
+            assert!(t.issue(frame));
+            assert!(t.loan(frame as usize, 0, None));
+            assert!(t.loan(8 + frame as usize, 2, None));
+            assert!(t.returned(frame, 0, frame as usize));
+            assert!(t.read(frame, 0, frame as usize, 0));
+            assert!(t.returned(frame, 2, 8 + frame as usize));
         }
-        assert!(!t.room(3)); // all record slots held by the GPU, even though the HAL already returned them
-        assert!(t.read(1, 2, 2, 100));
-        assert!(t.room(3));
+        assert!(!t.room());
+        assert!(t.reading(11));
+        assert!(t.read(3, 2, 11, 100));
+        assert!(!t.reading(11));
+        assert!(t.issue(6));
+        assert!(!t.issue(7));
     }
     #[test]
-    fn reject_unissued_unscheduled_and_over_cap() {
-        for args in [(0, 1, 30), (1, 5, 60), (1, 0, 60), (2, 2, 24)] {
+    fn reject_unissued_duplicate_return_and_over_cap() {
+        for args in [(0, 1, 30), (1, 9, 60), (1, 0, 60), (2, 2, 24)] {
             assert!(Tracker::new(args.0, args.1, args.2).is_none());
         }
         let mut t = Tracker::new(1, 1, 60).unwrap();
@@ -220,7 +213,11 @@ mod tests {
         assert!(!t.returned(1, 0, 0));
         assert!(t.issue(1));
         assert!(!t.issue(1));
+        assert!(t.returned(1, 0, 0)); // odd frames also carry preview
         assert!(!t.returned(1, 0, 0));
+        assert!(!t.unused(0, 0));
+        assert!(t.read(1, 0, 0, 0));
+        assert!(t.loan(0, 0, None));
         assert!(t.unused(0, 0));
         assert!(!t.unused(0, 0));
         assert!(!t.loan(0, 2, Some(1)));

@@ -4,7 +4,13 @@
 use crate::proto::Role;
 
 pub(super) const COMMAND: &str = "probe-private-video";
-const USAGE: &str = "usage: camctl --backend hal --camera wide|ultrawide|tele3|tele5|front --size 1920x1080|3840x2160 --fps 30|60 probe-private-video";
+const USAGE: &str = "usage: camctl --backend hal --camera wide|ultrawide|tele3|tele5|front --size 1920x1080|3840x2160 --fps 30|60 [--logical-parent ID (rear only)] probe-private-video";
+
+// The existing provider inventory represents camera IDs as at most 31 bytes.
+// Preserve exact spelling, do not interpret numeric IDs, and don't accept option-like text.
+pub(super) fn valid_parent_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 31 && !id.starts_with('-') && id.bytes().all(|b| b.is_ascii_graphic())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Request {
@@ -17,9 +23,10 @@ struct Request {
 impl Request {
     // Do not inherit capture defaults, atoi's partial numbers, --frames, files, a matrix,
     // physical device IDs or any fallback. One explicit lens, resolution and rate per process.
-    fn parse(args: &[String]) -> Option<Self> {
+    fn parse(args: &[String]) -> Option<(Self, Option<&str>)> {
         let mut argv = args.iter().skip(1).map(String::as_str);
         let (mut command, mut hal, mut role, mut size, mut rate) = (false, false, None, None, None);
+        let mut parent = None;
         while let Some(arg) = argv.next() {
             match arg {
                 COMMAND if !command => command = true,
@@ -28,6 +35,9 @@ impl Request {
                     Role::None | Role::Other => return None,
                     r => role = Some(r),
                 },
+                "--logical-parent" if parent.is_none() => {
+                    parent = Some(argv.next().filter(|s| valid_parent_id(s))?);
+                }
                 "--size" if size.is_none() => {
                     size = Some(match argv.next()? {
                         "1920x1080" => (1920, 1080),
@@ -46,7 +56,9 @@ impl Request {
             }
         }
         let (width, height) = size?;
-        (command && hal).then_some(Self { role: role?, width, height, fps: rate? })
+        let role = role?;
+        (command && hal && (parent.is_none() || role != Role::Front))
+            .then_some((Self { role, width, height, fps: rate? }, parent))
     }
     #[cfg(any(target_os = "android", test))]
     fn samples(self) -> usize {
@@ -152,7 +164,7 @@ mod capture {
         if stamps.len() != req.samples() || stamps.first() == Some(&0) || stamps.windows(2).any(|p| p[1] <= p[0]) {
             return Err("incomplete or non-monotonic record window".into());
         }
-        if record_ok != stamps.len() as u64 || preview_ok != record_ok * 30 / req.fps as u64 {
+        if record_ok != stamps.len() as u64 || preview_ok != record_ok {
             return Err(format!(
                 "incomplete matched window: record={record_ok}, preview={preview_ok}, samples={}",
                 stamps.len()
@@ -204,7 +216,7 @@ mod capture {
 }
 
 #[cfg(target_os = "android")]
-fn one_session(req: Request) -> Result<String, String> {
+fn one_session(req: Request, parent: Option<String>) -> Result<String, String> {
     use crate::backend_hal::HalBackend;
     use crate::core::Backend;
     use crate::meta::CAM_MAX_LIST;
@@ -215,7 +227,9 @@ fn one_session(req: Request) -> Result<String, String> {
         .for_private_video_probe(req.role, req.width, req.height, req.fps)
         .ok_or("device or exact PRIVATE mode not supported")?;
     let cameras = backend.list(CAM_MAX_LIST).map_err(|e| format!("provider inventory: {e}"))?;
-    let camera = backend.private_video_target(&cameras).ok_or("no unambiguous route for requested camera")?;
+    let camera = backend
+        .private_video_target(&cameras, parent.as_deref())
+        .ok_or("no eligible exact route for requested camera/parent; see candidate list")?;
     let sink = Arc::new(Sink::new(req));
     let deadline = Instant::now() + Duration::from_secs(12);
     backend
@@ -237,7 +251,7 @@ fn one_session(req: Request) -> Result<String, String> {
         Ok(format!(
             concat!(
                 "oneios-camera-hal-split-private-sample-v1 requested_role={} opened_id_hex={} ",
-                "identity={} active_member_hex={} requested={}x{}@{} shutter_record_samples={} ",
+                "identity={} active_member_hex={} selected_parent_hex={} requested={}x{}@{} shutter_record_samples={} ",
                 "shutter_record_fps={:.2} max_gap_ms={:.2} preview_buffers_verified={} ",
                 "private_imports_verified={} warmup={} encoded_pts=unmeasured encoder_tested=0 ",
                 "inventory_changed=0 diagnostic_only=1"
@@ -246,6 +260,7 @@ fn one_session(req: Request) -> Result<String, String> {
             crate::meta::id_hex(&camera.id),
             identity,
             active_member,
+            parent.as_deref().map_or_else(|| "default".into(), crate::meta::id_hex),
             req.width,
             req.height,
             req.fps,
@@ -261,20 +276,21 @@ fn one_session(req: Request) -> Result<String, String> {
 }
 
 pub(super) fn run(args: &[String]) -> i32 {
-    let Some(req) = Request::parse(args) else {
+    let Some((req, parent)) = Request::parse(args) else {
         eprintln!("{USAGE}");
         return 2;
     };
     #[cfg(not(target_os = "android"))]
     {
-        let _ = req;
+        let _ = (req, parent);
         eprintln!("{COMMAND}: Android S26 Ultra HAL required; no camera opened");
         1
     }
     #[cfg(target_os = "android")]
     {
-        eprintln!("{COMMAND}: one exact request role={} preview=1920x1080/YUV@30 record={}x{}/PRIVATE@{} unbound=1 encoder_tested=0 timeout_exit=124 (no files)", req.role.name(),req.width,req.height,req.fps);
-        match capture::bounded(std::time::Duration::from_secs(20), move || one_session(req)) {
+        eprintln!("{COMMAND}: one exact request role={} logical_parent={parent:?} preview=1920x1080/YUV@capture_requests record={}x{}/PRIVATE@{} unbound=1 encoder_tested=0 timeout_exit=124 (no files)", req.role.name(),req.width,req.height,req.fps);
+        let parent = parent.map(str::to_owned);
+        match capture::bounded(std::time::Duration::from_secs(20), move || one_session(req, parent)) {
             // Hard, process-local cutoff. Do not join a stalled binder/GPU callback; do not call
             // vendor destructors, libc atexit handlers, or take Rust's shared stderr lock here.
             // The marker above is written BEFORE starting the worker and documents exit 124.
@@ -308,7 +324,7 @@ mod tests {
                 for role in ["wide", "ultrawide", "tele3", "tele5", "front"] {
                     let line = args(&format!("{COMMAND} --camera {role} --fps {rate} --size {size} --backend hal"));
                     assert_eq!(crate::camctl::options(&line).unwrap().command, COMMAND);
-                    let r = Request::parse(&line).unwrap();
+                    let r = Request::parse(&line).unwrap().0;
                     assert_eq!(r.role.name(), role);
                     assert_eq!(r.width.to_string() + "x" + &r.height.to_string(), size);
                     assert_eq!(r.fps.to_string(), rate);
@@ -343,20 +359,48 @@ mod tests {
     }
 
     #[test]
+    fn explicit_parent_is_a_rear_diagnostic_filter_not_a_camera_override() {
+        for id in ["0", "20", "020", "group.camera-2"] {
+            let line = args(&format!("{ROW} --logical-parent {id}"));
+            assert_eq!(crate::camctl::options(&line).unwrap().command, COMMAND);
+            let (r, parent) = Request::parse(&line).unwrap();
+            assert_eq!(r.role, Role::Tele3);
+            assert_eq!(parent, Some(id)); // no numeric reinterpretation of "020"
+        }
+        assert_eq!(Request::parse(&args(ROW)).unwrap().1, None);
+        for line in [
+            format!("{ROW} --logical-parent 20 --logical-parent 0"),
+            format!("{ROW} --logical-parent"),
+            format!("{ROW} --logical-parent --backend"),
+            format!("{ROW} --logical-parent 12345678901234567890123456789012"),
+            format!("{ROW} --logical-parent ạ"),
+            format!("{} --logical-parent 20", ROW.replace("tele3", "front")),
+            format!("{} --logical-parent 20", ROW.replace(COMMAND, "capture")),
+            format!("{} --logical-parent 20", ROW.replace(COMMAND, "probe-video")),
+        ] {
+            let line = args(&line);
+            assert!(Request::parse(&line).is_none(), "{line:?}");
+            assert!(crate::camctl::options(&line).is_none(), "{line:?}");
+        }
+        assert!(!valid_parent_id(""));
+        assert!(!valid_parent_id("an id"));
+    }
+
+    #[test]
     fn capture_only_window_never_fills_gaps_or_relabels_thirty_as_sixty() {
-        let r = Request::parse(&args(ROW)).unwrap();
+        let r = Request::parse(&args(ROW)).unwrap().0;
         let seq = |tick| (1..=r.samples() as u64).map(|i| i * tick).collect::<Vec<_>>();
         let stamps = seq(16_666_667);
-        assert!(capture::finish(r, &stamps, 60, 120).is_ok());
-        assert!(capture::finish(r, &seq(33_333_333), 60, 120).err().unwrap().contains("30.00 FPS"));
-        for (p, n) in [(0, 120), (60, 119), (59, 120), (120, 120), (60, 121)] {
+        assert!(capture::finish(r, &stamps, 120, 120).is_ok());
+        assert!(capture::finish(r, &seq(33_333_333), 120, 120).err().unwrap().contains("30.00 FPS"));
+        for (p, n) in [(0, 120), (120, 119), (60, 120), (119, 120), (121, 120), (120, 121)] {
             assert!(capture::finish(r, &stamps, p, n).is_err());
         }
-        assert!(capture::finish(r, &stamps[1..], 60, 120).is_err());
+        assert!(capture::finish(r, &stamps[1..], 120, 120).is_err());
         let mut dup = stamps;
         dup[1] = dup[0];
-        assert!(capture::finish(r, &dup, 60, 120).is_err());
-        let r30 = Request::parse(&args(&ROW.replace("--fps 60", "--fps 30"))).unwrap();
+        assert!(capture::finish(r, &dup, 120, 120).is_err());
+        let r30 = Request::parse(&args(&ROW.replace("--fps 60", "--fps 30"))).unwrap().0;
         let stamps = (1..=60).map(|i| i * 33_333_333).collect::<Vec<_>>();
         assert!(capture::finish(r30, &stamps, 60, 60).is_ok());
         assert!(capture::finish(r30, &stamps, 30, 60).is_err());
@@ -364,7 +408,7 @@ mod tests {
 
     #[test]
     fn sink_rejects_wrong_record_geometry_bad_stamps_stream_errors_and_timeout() {
-        let r = Request::parse(&args(ROW)).unwrap();
+        let r = Request::parse(&args(ROW)).unwrap().0;
         let plane_bytes = r.width as usize * r.height as usize;
         let pixels = vec![0; plane_bytes * 3 / 2];
         let (y, uv) = pixels.split_at(plane_bytes);

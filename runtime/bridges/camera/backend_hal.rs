@@ -860,7 +860,7 @@ pub enum Notify {
     /// ShutterMsg { frameNumber, timestamp, readoutTimestamp }
     Shutter { frame: u32, time: u64 },
     /// ErrorMsg { frameNumber, errorStreamId, errorCode }: 1 device, 2 request, 3 result, 4 buffer
-    Error { frame: i32, code: i32 },
+    Error { frame: i32, stream: i32, code: i32 },
 }
 
 /// notify(NotifyMsg[]): the messages, as far as the parcel can be read.
@@ -874,23 +874,25 @@ pub fn read_notify(p: &mut impl Parcel) -> Vec<Notify> {
             }
             let tag = p.read_i32()?;
             let end = get_begin(p)?;
-            let frame = p.read_i32()?;
-            let msg = match tag {
-                1 => Some(Notify::Shutter { frame: frame as u32, time: p.read_i64()? as u64 }),
-                0 => {
-                    let _stream = p.read_i32();
-                    let code = p.read_i32().unwrap_or(0);
-                    Some(Notify::Error { frame, code })
+            // Both known alternatives require twelve payload bytes; never borrow
+            // a missing stream ID or error code from the next NotifyMsg parcel.
+            let msg = if end.saturating_sub(p.position()) < 12 {
+                None
+            } else {
+                match tag {
+                    1 => Some(Notify::Shutter { frame: p.read_i32()? as u32, time: p.read_i64()? as u64 }),
+                    // Preserve the raw signed stream ID (-1 is not a stream).
+                    0 => Some(Notify::Error { frame: p.read_i32()?, stream: p.read_i32()?, code: p.read_i32()? }),
+                    _ => None,
                 }
-                _ => None,
             };
             Some((msg, end))
         })();
         let Some((msg, end)) = msg else { break };
-        out.extend(msg);
         if !p.set_position(end) {
             break;
         }
+        out.extend(msg);
     }
     out
 }
@@ -1062,6 +1064,34 @@ pub fn read_buffer_requests(p: &mut impl Parcel) -> Vec<(i32, i32)> {
     out
 }
 
+/// The diagnostic's two output lanes cannot receive repeated stream IDs,
+/// empty/negative requests or truncated child records. Never manufacture a
+/// shorter, successful array from the readable prefix of a malformed parcel.
+pub fn read_buffer_requests_strict(p: &mut impl Parcel) -> Option<Vec<(i32, i32)>> {
+    let count = p.read_i32()?;
+    if !(1..=2).contains(&count) {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        if p.read_i32()? != 1 {
+            return None;
+        }
+        let start = p.position();
+        let size = p.read_i32()?;
+        if !(12..=4096).contains(&size) || size % 4 != 0 {
+            return None;
+        }
+        let end = start.checked_add(size)?;
+        let (stream, wanted) = (p.read_i32()?, p.read_i32()?);
+        if stream < 0 || wanted <= 0 || rows.iter().any(|&(id, _)| id == stream) || !p.set_position(end) {
+            return None;
+        }
+        rows.push((stream, wanted));
+    }
+    Some(rows)
+}
+
 /// One of our buffers as the HAL holds it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BufferState {
@@ -1118,6 +1148,91 @@ pub fn write_buffer_replies<'a>(
     out.set_position(status_at);
     out.write_i32(if all { 0 } else { 1 }); // OK : FAILED_PARTIAL
     out.set_position(end);
+}
+
+/// PRIVATE's managed-buffer callback matches the AIDL v3 global/per-stream status contract.
+/// The limits are (managed stream ID, HAL-reported maxBuffers, buffers still owned by HAL).
+/// A local consumer's held slot is not a HAL-owned buffer, but remains unavailable for allocation.
+pub fn write_buffer_replies_private<'a>(
+    out: &mut impl Parcel,
+    requests: &[(i32, i32)],
+    running: bool,
+    limits: &[(i32, i32, i32)],
+    buffers: &mut [BufferState],
+    handle: impl Fn(usize) -> Option<&'a NativeHandle>,
+) -> i32 {
+    // AIDL BufferRequestStatus (OK=0, FAILED_PARTIAL=1, FAILED_CONFIGURING=2,
+    // FAILED_ILLEGAL_ARGUMENTS=3, FAILED_UNKNOWN=4).
+    // Invalid requests cannot transfer a subset of buffers.
+    let invalid = !(1..=2).contains(&requests.len())
+        || requests
+            .iter()
+            .enumerate()
+            .any(|(i, &(stream, count))| stream < 0 || count <= 0 || requests[..i].iter().any(|&(id, _)| id == stream))
+        || limits.iter().enumerate().any(|(i, &(stream, max, held))| {
+            stream < 0 || max <= 0 || held < 0 || held > max || limits[..i].iter().any(|&(id, _, _)| id == stream)
+        });
+    if invalid || (running && requests.iter().any(|&(id, _)| !limits.iter().any(|&(s, _, _)| s == id))) {
+        out.write_i32(3);
+        out.write_i32(0);
+        return 3;
+    }
+    if !running {
+        out.write_i32(2);
+        out.write_i32(0);
+        return 2;
+    }
+    let status_at = out.position();
+    out.write_i32(0);
+    out.write_i32(requests.len() as i32);
+    let mut succeeded = 0;
+    for &(stream, wanted) in requests {
+        let &(_, max, held) = limits.iter().find(|&&(id, _, _)| id == stream).expect("validated managed stream");
+        let ret = put_begin(out);
+        out.write_i32(stream);
+        out.write_i32(1); // StreamBuffersVal: nonnull
+        let slots: Vec<_> = buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| !slot.held && slot.stream == stream)
+            .take(wanted as usize)
+            .map(|(i, slot)| (i, if slot.sent { None } else { handle(i) }))
+            .collect();
+        let error = if i64::from(held) + i64::from(wanted) > i64::from(max) {
+            Some(2) // MAX_BUFFER_EXCEEDED: use the true negotiated maximum, not the local cap
+        } else if slots.len() != wanted as usize {
+            Some(1) // NO_BUFFER_AVAILABLE: local slots are occupied or fewer than requested
+        } else if slots.iter().any(|&(i, h)| !buffers[i].sent && h.is_none()) {
+            Some(4) // UNKNOWN_ERROR: a new buffer's native handle is unavailable
+        } else {
+            None
+        };
+        if let Some(code) = error {
+            out.write_i32(0);
+            out.write_i32(code);
+        } else {
+            out.write_i32(1); // buffers
+            out.write_i32(wanted);
+            for (i, h) in slots {
+                put_stream_buffer(out, stream, i as i64 + 1, h);
+                (buffers[i].held, buffers[i].sent) = (true, true);
+            }
+            succeeded += 1;
+        }
+        put_end(out, ret);
+    }
+    let status = if succeeded == requests.len() {
+        0
+    } else if succeeded > 0 {
+        1
+    } else {
+        4
+    };
+    let end = out.position();
+    out.set_position(status_at);
+    out.write_i32(status);
+    out.set_position(end);
+    status
 }
 
 /// What configureStreams answered of the stream (HalStream).
@@ -2816,7 +2931,39 @@ pub(crate) mod tests {
             put_end(&mut p, s);
         }
         let got = read_notify(p.rewind());
-        assert_eq!(got, [Notify::Shutter { frame: 12, time: 12000 }, Notify::Error { frame: 12, code: 1 }]);
+        assert_eq!(got, [Notify::Shutter { frame: 12, time: 12000 }, Notify::Error { frame: 12, stream: 0, code: 1 }]);
+    }
+
+    #[test]
+    fn notify_keeps_stream_identity_and_does_not_manufacture_an_error_from_short_parcel() {
+        let mut p = Fake::default();
+        let cases = [(1, -1, 1), (2, 0, 4), (3, 2, 4), (4, -1, 99)];
+        p.write_i32(cases.len() as i32 + 2);
+        for (index, (frame, stream, code)) in cases.into_iter().enumerate() {
+            if index == 1 {
+                p.write_i32(1);
+                p.write_i32(0);
+                let truncated = put_begin(&mut p);
+                p.write_i32(19);
+                p.write_i32(2);
+                put_end(&mut p, truncated); // missing errorCode; next union marker is NOT an error
+            }
+            if index == 2 {
+                p.write_i32(1);
+                p.write_i32(42);
+                let unknown = put_begin(&mut p);
+                put_end(&mut p, unknown); // unknown alternative with no payload
+            }
+            p.write_i32(1);
+            p.write_i32(0);
+            let error = put_begin(&mut p);
+            p.write_i32(frame);
+            p.write_i32(stream);
+            p.write_i32(code);
+            put_end(&mut p, error);
+        }
+        assert_eq!(read_notify(p.rewind()), cases.map(|(frame, stream, code)| Notify::Error { frame, stream, code }));
+        assert_eq!(p.at, p.data.len());
     }
 
     #[test]
@@ -2863,6 +3010,104 @@ pub(crate) mod tests {
             (out.read_i32(), out.read_i32(), out.read_i32(), out.read_i32()),
             (Some(0), Some(1), Some(0), Some(3))
         );
+    }
+
+    #[test]
+    fn private_buffer_requests_reject_bad_rows_and_truncated_lists_atomically() {
+        for (requests, valid) in [
+            (vec![(0, 2), (2, 1)], true),
+            (vec![(2, 1)], true),
+            (vec![], false),
+            (vec![(0, 1), (0, 2)], false),
+            (vec![(0, 0)], false),
+            (vec![(2, -1)], false),
+            (vec![(-1, 1)], false),
+            (vec![(0, 1), (2, 1), (3, 1)], false),
+        ] {
+            let mut p = Fake::default();
+            p.write_i32(requests.len() as i32);
+            for &(stream, wanted) in &requests {
+                let s = put_begin(&mut p);
+                p.write_i32(stream);
+                p.write_i32(wanted);
+                put_end(&mut p, s);
+            }
+            assert_eq!(read_buffer_requests_strict(p.rewind()), valid.then_some(requests));
+        }
+        let mut short = Fake::default();
+        short.write_i32(2);
+        let s = put_begin(&mut short);
+        short.write_i32(0);
+        put_end(&mut short, s);
+        let s = put_begin(&mut short);
+        short.write_i32(2);
+        short.write_i32(1);
+        put_end(&mut short, s);
+        assert!(read_buffer_requests_strict(short.rewind()).is_none());
+        let mut truncated = Fake::default();
+        truncated.write_i32(1);
+        let s = put_begin(&mut truncated);
+        truncated.write_i32(0);
+        truncated.write_i32(1);
+        put_end(&mut truncated, s);
+        truncated.data.pop();
+        assert!(read_buffer_requests_strict(truncated.rewind()).is_none());
+    }
+
+    #[test]
+    fn private_managed_reply_reports_global_status_and_per_lane_limits_truthfully() {
+        let limits = [(0, 4, 1), (2, 48, 0)];
+        let native = NativeHandle { fds: vec![9], ints: vec![] };
+        let initial = [
+            BufferState { held: true, sent: true, stream: 0 },
+            BufferState { held: false, sent: false, stream: 0 },
+            BufferState { held: false, sent: true, stream: 2 },
+        ];
+        // Root test helper reads each StreamBufferRet's union tag and either buffer count or error code.
+        let parse = |p: &mut Fake| {
+            p.rewind();
+            let status = p.read_i32().unwrap();
+            let rows = p.read_i32().unwrap();
+            let mut summary = Vec::new();
+            for _ in 0..rows {
+                let e = get_begin(p).unwrap();
+                let id = p.read_i32().unwrap();
+                assert_eq!(p.read_i32(), Some(1));
+                let tag = p.read_i32().unwrap();
+                let n = p.read_i32().unwrap();
+                summary.push((id, tag, n));
+                assert!(p.set_position(e));
+            }
+            (status, summary)
+        };
+        for (requests, running, status, rows) in [
+            (vec![(0, 1), (2, 1)], true, 0, vec![(0, 1, 1), (2, 1, 1)]),
+            (vec![(0, 4), (2, 1)], true, 1, vec![(0, 0, 2), (2, 1, 1)]),
+            (vec![(0, 4), (2, 2)], true, 4, vec![(0, 0, 2), (2, 0, 1)]),
+            (vec![(2, 49)], true, 4, vec![(2, 0, 2)]),
+            (vec![(0, 2)], true, 4, vec![(0, 0, 1)]), // local cap, not negotiated max
+            (vec![(0, 1)], false, 2, vec![]),
+            (vec![(0, 1), (0, 1)], true, 3, vec![]),
+            (vec![(0, 1), (1, 1)], true, 3, vec![]),
+            (vec![(0, 0)], true, 3, vec![]),
+        ] {
+            let mut b = initial;
+            let mut p = Fake::default();
+            assert_eq!(
+                write_buffer_replies_private(&mut p, &requests, running, &limits, &mut b, |_| Some(&native)),
+                status
+            );
+            for (i, slot) in b.iter().enumerate() {
+                let loaned = rows.iter().any(|&(id, tag, _)| id == slot.stream && tag == 1);
+                assert_eq!(slot.held, initial[i].held || loaned);
+            }
+            assert_eq!(parse(&mut p), (status, rows));
+        }
+        let mut b = initial;
+        let mut p = Fake::default();
+        assert_eq!(write_buffer_replies_private(&mut p, &[(0, 1)], true, &limits, &mut b, |_| None), 4);
+        assert_eq!(parse(&mut p), (4, vec![(0, 0, 4)]));
+        assert_eq!(b, initial);
     }
 
     #[test]

@@ -100,6 +100,8 @@ static bool has_fixed_fps(const ACameraMetadata *m, int32_t fps) {
         if (e.data.i32[i] == fps && e.data.i32[i + 1] == fps) return true;
     return false;
 }
+#include "surface_camera_inventory.h"
+
 // Hardware classification comes from the public API36 codec store, not a name heuristic.
 // Resolve at runtime so the existing encctl binary still loads on supported older devices.
 static AMediaCodec *hardware_encoder(const AMediaFormat *f) {
@@ -163,6 +165,7 @@ static bool drain_one(AMediaCodec *c, struct au_evidence *o, int w, int h) {
 int oneios_stock_surface_probe(const char *id, int w, int h, int fps, int zoom_milli, const char *member) {
     ACameraManager *mgr = NULL;
     ACameraMetadata *chars = NULL;
+    char selected_id[PUBLIC_ID_MAX] = {0}, expected_anchor[PUBLIC_ID_MAX] = {0};
     ACameraDevice *dev = NULL;
     ACameraCaptureSession *sess = NULL;
     ACaptureRequest *req = NULL;
@@ -183,7 +186,7 @@ int oneios_stock_surface_probe(const char *id, int w, int h, int fps, int zoom_m
     if (sigaction(SIGALRM, &act, NULL) || pthread_sigmask(SIG_UNBLOCK, &unblock, NULL)) return 1;
     alarm(20);
     setvbuf(stdout, NULL, _IONBF, 0);
-    printf("source=android-public-camera2-control guest=false camera=%s size=%dx%d fps=%d requested_zoom_milli=%d\n", id, w, h, fps, zoom_milli);
+    printf("source=android-public-camera2-control guest=false camera=%s size=%dx%d fps=%d requested_zoom_milli=%d\n", id ? id : "inventory-only", w, h, fps, zoom_milli);
     obs.fps = fps;
     if (member) {
         NEED(strlen(member) < sizeof(obs.wanted), "expected member too long");
@@ -197,8 +200,13 @@ int oneios_stock_surface_probe(const char *id, int w, int h, int fps, int zoom_m
     NEED(start_threads, "binder callback pool unavailable");
     start_threads(); // keep library handle valid through all callbacks, until _exit().
     mgr = ACameraManager_create(); NEED(mgr, "camera manager unavailable");
-    REQUIRE(ACameraManager_getCameraCharacteristics(mgr, id, &chars));
-    NEED(has_fixed_fps(chars, fps), "no advertised normal fixed AE range for request");
+    REQUIRE(public_inventory(mgr, id, w, h, fps, zoom_milli, member, selected_id, expected_anchor, &chars));
+    if (!id) { status = 0; goto done; } // inventory mode never opens camera or codec
+    id = selected_id;
+    if (!member && expected_anchor[0]) {
+        member = expected_anchor;
+        snprintf(obs.wanted, sizeof(obs.wanted), "%s", member);
+    }
     format = AMediaFormat_new(); NEED(format, "no codec format");
     AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, "video/hevc");
     AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, w);
@@ -298,6 +306,7 @@ done:
     if (format) CLEANUP(AMediaFormat_delete(format));
     if (chars) ACameraMetadata_free(chars);
     if (mgr) ACameraManager_delete(mgr);
-    printf("stock_surface_control=%s guest_iOS_MOV=untested\n", status ? "not-proven" : "pass");
+    if (id) printf("stock_surface_control=%s guest_iOS_MOV=untested\n", status ? "not-proven" : "pass");
+    else printf("stock_inventory=%s capture=none guest_iOS_MOV=untested\n", status ? "not-proven" : "listed");
     alarm(0); return status;
 }

@@ -177,6 +177,59 @@ impl LogicalGroups {
         None
     }
 
+    /// Diagnostic-only enumeration: a different logical namespace can expose the
+    /// same set of optical roles as the preferred Wide camera. Keep these options
+    /// separate; never join member IDs across parents or try an unlisted ID.
+    pub(super) fn diagnostic_candidates(
+        &self,
+        accepts: impl Fn(&CamInfo) -> bool,
+    ) -> Vec<(CamInfo, Vec<(String, Role)>)> {
+        self.0
+            .iter()
+            .filter(|p| self.0.iter().filter(|other| other.camera.id == p.camera.id).count() == 1)
+            .filter_map(|p| Self::diagnostic_resolved(p, &accepts))
+            .collect()
+    }
+
+    /// Select one enumerated, complete and mode-eligible parent by its exact
+    /// provider ID. No fallback to the production Wide anchor or the first
+    /// candidate on rejection; this is only eligibility for a new live probe.
+    pub(super) fn diagnostic_candidate(
+        &self,
+        parent_id: &str,
+        accepts: impl Fn(&CamInfo) -> bool,
+    ) -> Option<(CamInfo, Vec<(String, Role)>)> {
+        if !representable_id(parent_id) {
+            return None;
+        }
+        let mut exact = self.0.iter().filter(|p| p.camera.id == parent_id);
+        let p = exact.next()?;
+        if exact.next().is_some() {
+            return None;
+        }
+        Self::diagnostic_resolved(p, &accepts)
+    }
+
+    fn diagnostic_resolved(p: &Parent, accepts: &impl Fn(&CamInfo) -> bool) -> Option<(CamInfo, Vec<(String, Role)>)> {
+        let c = &p.camera;
+        if !representable_id(&c.id)
+            || !c.logical
+            || !c.parent.is_empty()
+            || !calibrated(c)
+            || c.natural_role() != Role::Wide
+            || !accepts(c)
+            || p.members.len() != ROLES.len()
+            || ROLES
+                .iter()
+                .any(|role| p.members.iter().filter(|(_, lens)| lens.is_some_and(|l| &l.role == role)).count() != 1)
+        {
+            return None;
+        }
+        let mut camera = c.clone();
+        camera.role = Role::Wide;
+        Some((camera, p.members.iter().filter_map(|(id, l)| l.map(|l| (id.clone(), l.role))).collect()))
+    }
+
     pub(super) fn member_optics(&self, parent: &str, member: &str) -> Option<(f32, f32)> {
         self.0
             .iter()
@@ -317,6 +370,48 @@ mod tests {
         let mut unrelated = c;
         unrelated.focal_mm = 3.;
         assert!(g.candidate(&unrelated, 3840, 2160, 30).is_none());
+    }
+
+    #[test]
+    fn alternate_diagnostic_parent_is_exact_and_does_not_change_the_production_anchor() {
+        let mut graph = LogicalGroups::default();
+        let chosen = group(&mut graph, "first", &["wa", "ua", "ta", "la"], false);
+        let _alternate = group(&mut graph, "second", &["wb", "ub", "tb", "lb"], false);
+        let pairs = graph.diagnostic_candidates(|c| c.logical_fixed_video_request(3840, 2160, 30));
+        assert_eq!(pairs.iter().map(|(parent, _)| parent.id.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+        let alternate = graph.diagnostic_candidate("second", |_| true).unwrap();
+        assert_eq!(alternate.0.id, "second");
+        assert_eq!(alternate.0.role, Role::Wide);
+        assert!(alternate.0.parent.is_empty());
+        assert!(alternate.1.contains(&("wb".to_owned(), Role::Wide)));
+        assert!(alternate.1.contains(&("tb".to_owned(), Role::Tele3)));
+        assert!(!alternate.1.iter().any(|(id, _)| id == "wa" || id == "ta"));
+        assert_eq!(graph.candidate(&chosen, 3840, 2160, 30).unwrap().0.id, "first");
+        for wrong in ["", "SECOND", "wb", "hidden-20", "second\0", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"] {
+            assert!(graph.diagnostic_candidate(wrong, |_| true).is_none(), "invalid {wrong:?}");
+        }
+        assert!(graph.diagnostic_candidate("second", |_| false).is_none());
+        graph.0[1].members[3].1 = None;
+        assert!(graph.diagnostic_candidate("second", |_| true).is_none());
+        assert_eq!(graph.diagnostic_candidates(|_| true).len(), 1);
+    }
+
+    #[test]
+    fn duplicate_enumerated_identity_and_ineligible_static_tuple_are_not_diagnostic_routes() {
+        let mut graph = LogicalGroups::default();
+        group(&mut graph, "duplicate", &["w1", "u1", "t1", "l1"], false);
+        group(&mut graph, "unique", &["w2", "u2", "t2", "l2"], false);
+        // Simulate duplicate provider IDs without changing production list behavior.
+        graph.0.push(Parent { camera: graph.0[0].camera.clone(), members: graph.0[0].members.clone() });
+        assert!(graph.diagnostic_candidate("duplicate", |_| true).is_none());
+        assert_eq!(graph.diagnostic_candidates(|_| true).len(), 1);
+        use crate::backend_hal::private_video::SplitMode;
+        let mode = SplitMode::new(3840, 2160, 60).unwrap();
+        assert!(graph.diagnostic_candidates(|p| mode.advertised(p)).is_empty());
+        graph.0[1].camera.modes.session_keys.push(CAM_TAG_AE_TARGET_FPS_RANGE as i32);
+        let only = graph.diagnostic_candidates(|p| mode.advertised(p));
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].0.id, "unique");
     }
 
     #[test]

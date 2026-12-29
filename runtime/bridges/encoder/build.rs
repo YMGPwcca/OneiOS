@@ -22,7 +22,13 @@ fn build_stock_control() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let obj = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("surface_probe.o");
     let compiler = root.join("../../ndk-cc");
-    for file in ["bin/surface_probe.c", "bin/surface_evidence.h", "../../ndk-cc"] {
+    for file in [
+        "bin/surface_probe.c",
+        "bin/surface_evidence.h",
+        "bin/surface_inventory.h",
+        "bin/surface_camera_inventory.h",
+        "../../ndk-cc",
+    ] {
         println!("cargo:rerun-if-changed={file}");
     }
     for name in ["NDK", "ANDROID_NDK_ROOT", "ANDROID_NDK_HOME"] {

@@ -805,12 +805,30 @@ fps`.
 
 ### Stock Android recording-Surface control (optional diagnostic)
 
-`encctl camera-surface CAMERA_ID 1080p|2160p 30|60 [ZOOM_MILLI [EXPECTED_PHYSICAL_ID]]`
+`encctl camera-surface auto|CAMERA_ID 1080p|2160p 30|60 [ZOOM_MILLI [EXPECTED_PHYSICAL_ID]]`
 is a bounded control for an **authorized stock Android** camera client with an available
 camera service and API 36+ hardware codec inventory. It is not a takeover recorder and
 is never started automatically. It does not change Android permissions, register a
 replacement system service, save media, or enable a guest mode. IDs are the public IDs
-visible to this caller, not inferred from focal length or UI labels.
+visible to this caller, not the private IDs seen in another Camera2 client.
+Use `encctl camera-inventory` to list without opening any camera. Inventory records
+public IDs, disclosed logical members, accessible sensor focal length/width/FoV,
+standard zoom range and the fixed-rate PRIVATE preview/video minimum durations for
+1080p/2160p30/60. Child optics are reported when independently enumerated; a disclosed
+but unlisted child is not probed as a standalone camera. Selection with `auto` requires
+one public rear logical wide with exact PRIVATE dimensions and fixed AE range (~50–90° horizontal FoV, zoom range
+including 0.8× and 3×). Explicit capture accepts only a listed ID that advertises these required
+individual outputs and fixed range. A missing or too-slow static minimum duration
+is reported as metadata-ineligible. A bounded public session attempt remains useful
+as a control in this case (the camera pair query still vetoes unsupported pairs;
+capture cadence and encoder output still must pass). No candidate, ambiguity and
+missing required metadata fail with
+the visible inventory, not an automatic fallback to a different lens or rate.
+For automatic 1× capture a uniquely matching, separately visible physical Wide
+member (parent focal length and sensor width both within 5%) becomes the expected
+member; when that evidence is missing, the member expectation is explicitly
+unknown and the per-frame active ID report is independent.
+Static metadata does not prove a session can configure or run.
 
 One ordinary RECORD request feeds two surfaces: a drained PRIVATE 1920×1080 preview
 reader and the input Surface created by an explicitly hardware-classified HEVC encoder
