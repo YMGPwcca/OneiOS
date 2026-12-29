@@ -3,7 +3,11 @@
 **S26 Ultra logical rear Video experiment (host-tested only).** The helper
 negotiates independent exact 1280×720 and 1920×1080 modes at 24/30/60 fps,
 and 3840×2160 at 24/30 fps, when the provider proves the corresponding normal
-YUV tuple and fixed AE range. This is not a claim of measured device FPS.
+YUV tuple and fixed AE range. The S26 Ultra guest profile now exposes **only
+30/60 fps** for normal Video, and only at each role's established normal
+resolution/rate. The underlying 24/120 and PAL code is retained for later Pro
+Video work; it is not part of this picker. This is not a claim of measured
+device FPS.
 It discovers the provider's logical parent/member graph without relying on numeric camera IDs and
 requires all four calibrated rear optics, a normal YUV stream at the exact
 size/rate, standard zoom/crop request keys and active-member result metadata.
@@ -35,6 +39,33 @@ claim video encoder cadence. The optional `--all-modes` makes a much longer
 diagnostic sweep; do not run it unattended on a heating device.
 `camctl query-photo-logical` checks the separate exact preview/still output
 pairs without opening a camera. See the Photo diagnostics below.
+
+**Experimental S26 Ultra PRIVATE video, normal 30/60 only.** The opt-in
+`camctl --backend hal --camera wide --size 3840x2160 --fps 60 probe-private-video`
+opens at most one direct-provider NORMAL session, with an independent FHD
+YUV preview and an exact FHD/UHD PRIVATE recording output. Replace the role
+or tuple only with an explicit requested normal-mode sample; no matrix is
+run. The probe requires an exact settings-aware query, the HAL's negotiated
+per-stream formats, usage and dataspace, bounded ownership, ready fences,
+actual preview buffers and GPU-imported recording buffers joined to SHUTTER
+and (for the logical back camera) active physical ID. It times out after
+20 seconds, does not save frames or update inventory, and does not silently
+fall back to a different lens, size or FPS.
+
+The experimental GPU path imports the actual AHardwareBuffer via EGL and
+samples supported YUV external images into packed NV12 rather than interpreting
+a vendor compressed pixel format as linear CPU memory. Unsupported attributes,
+extensions or negotiated dataspace fail closed. This still downloads the
+raw NV12 payload (about 746 MB/s at UHD60); it is **not** a zero-copy encoder
+connection or proof of sustained throughput. The separate stock-only
+`encctl camera-surface` control checks standard Android Camera2 PRIVATE
+preview + hardware HEVC encoder Surface and encoder PTS independently.
+Neither diagnostic changes the live iOS camera path. Production video,
+Photo, stills, RAW and guest MOV/audio ownership remain unchanged; do not
+promote UHD60 or claim independent preview/encode integration until physical
+capture and native iOS file/PTS validation succeed. No vendor identity or
+private stream-use-case spoof is needed by these diagnostic routes. Pro
+Video at 24 or 120 FPS (including constrained high-speed) is deferred.
 
 **Native Photo and Video changes ([Galaxy S26 Ultra #468](https://github.com/akshaynexus/OneiOS/issues/468), host-tested only).**
 The 24C69 report shows a 1440x1080 rear preview followed by a stream flush.

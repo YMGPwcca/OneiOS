@@ -2,8 +2,10 @@
 //! encctl: the video encoder bridge's phone test ([`oneencoder::encctl`]).
 use std::io::Write;
 
+mod stock_surface;
+
 fn main() {
-    let code = oneencoder::encctl::main();
+    let code = stock_surface::dispatch().unwrap_or_else(oneencoder::encctl::main);
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     // Android 16's libmediandk.so aborts inside Scudo during __cxa_finalize

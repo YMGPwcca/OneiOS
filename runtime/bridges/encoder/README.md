@@ -802,3 +802,38 @@ opened nothing; a GOP set after STREAMON is in the `EncoderConfig` the backend i
 once. **Proof on the phone:** `encoder: session N: HEVC WxH on mediacodec-helper: ... [bitrate=B bps, gop=Some(G),
 fps=F, mode=...]` for a session an app or the Camera recorder configured, and its 10 s line's `asked VBR B Mbit/s at F
 fps`.
+
+### Stock Android recording-Surface control (optional diagnostic)
+
+`encctl camera-surface CAMERA_ID 1080p|2160p 30|60 [ZOOM_MILLI [EXPECTED_PHYSICAL_ID]]`
+is a bounded control for an **authorized stock Android** camera client with an available
+camera service and API 36+ hardware codec inventory. It is not a takeover recorder and
+is never started automatically. It does not change Android permissions, register a
+replacement system service, save media, or enable a guest mode. IDs are the public IDs
+visible to this caller, not inferred from focal length or UI labels.
+
+One ordinary RECORD request feeds two surfaces: a drained PRIVATE 1920×1080 preview
+reader and the input Surface created by an explicitly hardware-classified HEVC encoder
+at the requested size. The control uses 34/56 Mbit/s at 1080p30/60 and 96/120 Mbit/s
+at 2160p30/60, matching stock S26 Ultra encoder allocations (not clip measurements).
+These are diagnostic settings only, not replacements for guest-requested bitrates.
+It checks an advertised fixed AE range, requests it, and reports
+sensor-result timestamps separately from encoded access-unit presentation timestamps.
+A requested physical ID must appear in **every** post-warmup capture result; absent
+evidence is not silently treated as the requested lens. The stream-pair query checks
+surfaces only; a missing optional query is followed by actual session configuration,
+not treated as proof. No Samsung private mode, high-speed constrained session or
+vendor tag is selected.
+
+Success requires positive preview delivery; a two-second encoded sample after startup;
+matching output dimensions/MIME, accessible encoded AUs, a keyframe and EOS; no
+capture failures or lost buffers; and strictly increasing sensor timestamps and output
+PTS with mean within 5% of target and no post-warmup gap above 2.25 frame periods.
+The first 12 samples on each clock are excluded from cadence. A 20-second watchdog caps
+opening, capture, drain and teardown. A denied camera ID, capability or permission is
+a failed or unavailable control, not evidence that stock One UI cannot record.
+
+This checks encoder output buffers, not bitstream playback, MOV muxing, audio sync or
+the iOS preview. The iKernel camera and VideoToolbox helpers run in separate processes;
+nothing here replaces a guest input frame or writes a sidecar file instead of returning
+the guest's encoded access units.

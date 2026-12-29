@@ -9,6 +9,8 @@
 //!   camctl --backend hal --all-modes probe-logical-matrix     also test known NORMAL YUV tuples
 //!   camctl --backend hal --camera wide --size 1920x1080 --fps 120 probe-logical
 //!   camctl query-photo-logical            read-only S26 Ultra logical Photo dual-output matrix (no device open)
+//!   camctl --backend hal --camera wide --size 3840x2160 --fps 60 probe-private-video
+//!                                             one split YUV preview + PRIVATE record session; no files or inventory changes
 //!   camctl [options] probe-video              opt-in bounded probe of one exact, normal-session YUV video mode
 //!   camctl --backend hal --camera tele3 --size 3840x2160 --fps 60 probe-tele3-logical
 //!                                             S26 Ultra logical-parent experiment; no inventory output
@@ -46,6 +48,8 @@ use crate::util::{atof, atoi, now, parse_size, set_verbose, strerror, truncate, 
 use std::io::Write;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
+
+mod private_video;
 
 /// The frame notes and the stream's end, from the core's or the bridge's thread to the reading loop.
 #[derive(Default)]
@@ -313,7 +317,7 @@ fn report(s: &Stats, f: &OcFrame, nv12: &[u8], out: &str, raw: Option<&str>, ope
     0
 }
 
-const USAGE: &str = "usage: camctl --features | camctl query-photo-logical | camctl [--all-modes (matrix only)] [--control-caps] [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [-v | -vv] list | inventory | modes | probe-video | probe-logical-matrix | probe-logical | probe-tele3-logical | capture | helper PATH-TO-oneios-camera | torch off|1..100";
+const USAGE: &str = "usage: camctl --features | camctl query-photo-logical | camctl [--all-modes (matrix only)] [--control-caps] [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [-v | -vv] list | inventory | modes | probe-private-video | probe-video | probe-logical-matrix | probe-logical | probe-tele3-logical | capture | helper PATH-TO-oneios-camera | torch off|1..100";
 
 #[derive(Clone)]
 struct Options {
@@ -428,6 +432,7 @@ fn options(args: &[String]) -> Option<Options> {
                 "list"
                 | "inventory"
                 | "modes"
+                | "probe-private-video"
                 | "probe-video"
                 | "probe-logical"
                 | "probe-logical-matrix"
@@ -1105,7 +1110,7 @@ pub fn main() -> i32 {
     if args.len() == 2 && args[1] == "--features" {
         println!("oneios-camera-control-caps-v1\noneios-camera-hal-video-probe-v2");
         #[cfg(target_os = "android")]
-        println!("oneios-camera-hal-tele3-logical-probe-v1\noneios-camera-hal-logical-matrix-v1\noneios-camera-hal-photo-query-v1");
+        println!("oneios-camera-hal-tele3-logical-probe-v1\noneios-camera-hal-logical-matrix-v1\noneios-camera-hal-photo-query-v1\noneios-camera-hal-split-private-probe-v1");
         return 0; // query does not enumerate a camera, initialize binder, or open streams
     }
     if args.get(1).is_some_and(|c| c == "query-photo-logical") {
@@ -1131,6 +1136,9 @@ pub fn main() -> i32 {
         eprintln!("{USAGE}");
         return 2;
     };
+    if o.command == private_video::COMMAND {
+        return private_video::run(&args);
+    }
     if o.command == "probe-logical-matrix" {
         #[cfg(target_os = "android")]
         {

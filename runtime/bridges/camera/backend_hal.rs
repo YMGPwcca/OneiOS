@@ -409,7 +409,7 @@ pub fn get_begin(p: &mut impl Parcel) -> Option<i32> {
     }
     let start = p.position();
     let size = p.read_i32()?;
-    (4..=1 << 28).contains(&size).then_some(start + size)
+    (4..=1 << 28).contains(&size).then(|| start.checked_add(size)).flatten()
 }
 
 pub fn skip_parcelable(p: &mut impl Parcel) -> bool {
@@ -613,7 +613,7 @@ fn put_output_stream(
     (width, height): (i32, i32),
     physical_camera_id: &str,
     dataspace: i32,
-    format: i32,
+    (format, consumer_usage): (i32, i64),
     use_case: i64,
 ) {
     let stream = put_begin(p); //   Stream
@@ -622,7 +622,7 @@ fn put_output_stream(
     p.write_i32(width);
     p.write_i32(height);
     p.write_i32(format);
-    p.write_i64(USAGE_CPU_READ_OFTEN); //     usage: the consumer's
+    p.write_i64(consumer_usage); //     usage: the consumer's
     p.write_i32(dataspace);
     p.write_i32(0); //     rotation 0
     p.write_string(physical_camera_id); //     physicalCameraId
@@ -654,7 +654,7 @@ fn write_configuration_with_use_case(p: &mut impl Parcel, spec: &StreamConfigSpe
         (spec.width, spec.height),
         spec.physical_camera_id,
         spec.dataspace,
-        FORMAT_YCBCR_420_888,
+        (FORMAT_YCBCR_420_888, USAGE_CPU_READ_OFTEN),
         use_case,
     );
     if let Some((sw, sh)) = spec.still {
@@ -666,7 +666,7 @@ fn write_configuration_with_use_case(p: &mut impl Parcel, spec: &StreamConfigSpe
             (sw, sh),
             spec.physical_camera_id,
             dataspace,
-            format,
+            (format, USAGE_CPU_READ_OFTEN),
             crate::meta::STREAM_USE_CASE_DEFAULT,
         );
     }
@@ -755,8 +755,9 @@ pub fn write_still_request(
     p.write_i32(0); // cachesToRemove: none
 }
 
-/// Reads a NativeHandle that holds a fence and waits for it (at most a second).
-fn wait_fence(p: &mut impl Parcel) {
+/// Historical AIDL compatibility path: leave CPU-readable preview/still polling
+/// and picture-status interpretation unchanged. PRIVATE never calls this helper.
+fn wait_legacy_fence(p: &mut impl Parcel) {
     let Some(end) = get_begin(p) else { return };
     if let Some(count) = p.read_i32() {
         for _ in 0..count.clamp(0, 4) {
@@ -774,6 +775,32 @@ fn wait_fence(p: &mut impl Parcel) {
     p.set_position(end);
 }
 
+/// A camera3 release fence is either an explicitly empty NativeHandle, or one
+/// sync-file FD and no ints. Nothing may sample/reuse a PRIVATE buffer after a
+/// malformed, unsignalled, or error fence. Its FD (owned via the binder parcel)
+/// is closed on every path; EINTR cannot extend the original deadline.
+fn wait_fence(p: &mut impl Parcel, buffer_end: i32) -> bool {
+    use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+    let Some(end) = get_begin(p) else { return false };
+    if end > buffer_end || p.position() >= end {
+        return false;
+    }
+    let fd = match p.read_i32() {
+        Some(0) => None,
+        Some(1) if p.position() < end => match p.read_fd() {
+            // SAFETY: read_fd transfers ownership to its caller; nonnegative FD.
+            Some(fd) if fd >= 0 => Some(unsafe { OwnedFd::from_raw_fd(fd) }),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    if p.position() >= end || p.read_i32() != Some(0) || p.position() > end || !p.set_position(end) {
+        return false;
+    }
+    let Some(fd) = fd else { return true };
+    private_fence::wait(fd.as_fd())
+}
+
 /// A buffer the HAL gave back: its id (1.. are ours), the frame, whether it holds a picture of a result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Returned {
@@ -782,12 +809,20 @@ pub struct Returned {
     pub stream: i32,
     pub frame: u32,
     pub picture: bool,
+    /// Only the strict PRIVATE parser can attest a signalled (or empty) release fence.
+    /// False must quarantine that pool item; legacy callers continue to use picture.
+    pub fence_ready: bool,
     pub result: bool,
 }
 
 /// One StreamBuffer of a result (`with_picture`) or of returnStreamBuffers, handed to `done`. False when the parcel
 /// is broken.
-fn take_stream_buffer(p: &mut impl Parcel, frame: u32, with_picture: bool, done: &mut impl FnMut(Returned)) -> bool {
+fn take_stream_buffer<const STRICT: bool>(
+    p: &mut impl Parcel,
+    frame: u32,
+    with_picture: bool,
+    done: &mut impl FnMut(Returned),
+) -> bool {
     let Some(end) = get_begin(p) else { return false };
     let mut id = 0;
     let mut stream = -1;
@@ -800,10 +835,22 @@ fn take_stream_buffer(p: &mut impl Parcel, frame: u32, with_picture: bool, done:
         skip_parcelable(p).then_some(())
     })()
     .is_some();
-    if ok {
-        wait_fence(p);
-    }
-    done(Returned { id, stream, frame, picture: ok && with_picture && status == 0, result: with_picture });
+    let fence_ready = if STRICT {
+        ok && p.position() < end && wait_fence(p, end)
+    } else {
+        if ok && p.position() < end {
+            wait_legacy_fence(p);
+        }
+        false // unverified, not used for legacy pool accounting
+    };
+    done(Returned {
+        id,
+        stream,
+        frame,
+        picture: ok && (!STRICT || fence_ready) && with_picture && status == 0,
+        fence_ready,
+        result: with_picture,
+    });
     p.set_position(end)
 }
 
@@ -880,6 +927,25 @@ fn read_results_with_physical(
     on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
     done: &mut impl FnMut(Returned),
 ) {
+    read_results_policy::<false>(p, want_meta, on_meta, done);
+}
+
+/// PRIVATE callback: any malformed, unsignalled or failed fence is reported as not ready.
+pub fn read_results_with_physical_strict(
+    p: &mut impl Parcel,
+    want_meta: bool,
+    on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
+    done: &mut impl FnMut(Returned),
+) {
+    read_results_policy::<true>(p, want_meta, on_meta, done);
+}
+
+fn read_results_policy<const STRICT: bool>(
+    p: &mut impl Parcel,
+    want_meta: bool,
+    on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
+    done: &mut impl FnMut(Returned),
+) {
     let Some(count) = p.read_i32() else { return };
     for _ in 0..count.max(0) {
         let Some(end) = get_begin(p) else { return };
@@ -896,11 +962,20 @@ fn read_results_with_physical(
             Some((frame, p.read_i32()?))
         })();
         let Some((frame, buffers)) = head else { return };
+        if STRICT && (p.position() > end || !(0..=2).contains(&buffers)) {
+            return; // a split capture contains only its two independently named outputs
+        }
         // A physical camera's color calibration follows the buffers on the
         // wire. Apply it before handing the associated RAW image to the sink.
         let mut pending = [None; 2];
         for slot in 0..buffers.max(0) {
-            if !take_stream_buffer(p, frame as u32, true, &mut |r| {
+            if STRICT {
+                let start = p.position();
+                if start >= end || !get_begin(p).is_some_and(|child| child <= end) || !p.set_position(start) {
+                    return; // fields of the next outer CaptureResult are not evidence for this frame
+                }
+            }
+            if !take_stream_buffer::<STRICT>(p, frame as u32, true, &mut |r| {
                 if let Some(entry) = pending.get_mut(slot as usize) {
                     *entry = Some(r);
                 } else {
@@ -951,9 +1026,18 @@ fn read_results_with_physical(
 
 /// returnStreamBuffers(StreamBuffer[]): unused buffers coming back.
 pub fn read_returned(p: &mut impl Parcel, done: &mut impl FnMut(Returned)) {
+    read_returned_policy::<false>(p, done);
+}
+
+/// PRIVATE returnStreamBuffers: even an unused buffer must not be reused before release.
+pub fn read_returned_strict(p: &mut impl Parcel, done: &mut impl FnMut(Returned)) {
+    read_returned_policy::<true>(p, done);
+}
+
+fn read_returned_policy<const STRICT: bool>(p: &mut impl Parcel, done: &mut impl FnMut(Returned)) {
     if let Some(count) = p.read_i32() {
         for _ in 0..count.max(0) {
-            if !take_stream_buffer(p, 0, false, done) {
+            if !take_stream_buffer::<STRICT>(p, 0, false, done) {
                 break;
             }
         }
@@ -1308,8 +1392,15 @@ pub fn discover_provider_instances(root: &str, env_override: Option<&str>) -> Ve
 // ---- Camera2 capture-request metadata tags (verified against Android NDK 28 NdkCameraMetadataTags.h) ------------
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod fmq;
+mod private_fence;
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "backend_hal/private_gpu_layout.rs"]
+mod private_gpu_layout;
+pub mod private_video;
 pub mod quality;
 pub(crate) mod raw;
+#[cfg(any(target_os = "android", test))]
+pub(super) mod split_tracker;
 pub const TAG_CONTROL_AE_EXPOSURE_COMPENSATION: u32 = 0x0001_0001; // int32
 pub const TAG_CONTROL_AE_LOCK: u32 = 0x0001_0002; // byte (0=OFF, 1=ON)
 pub const TAG_CONTROL_AE_MODE: u32 = 0x0001_0003; // byte (0=OFF, 1=ON, 2=ON_AUTO_FLASH, 3=ON_ALWAYS_FLASH)
@@ -2668,14 +2759,14 @@ pub(crate) mod tests {
         }
         let mut got = Vec::new();
         read_results(p.rewind(), &mut |r| got.push(r));
-        let r = |id, frame, picture| Returned { id, stream: 0, frame, picture, result: true };
+        let r = |id, frame, picture| Returned { id, stream: 0, frame, picture, fence_ready: false, result: true };
         assert_eq!(got, [r(1, 4, true), r(2, 4, false), r(3, 5, true)]);
         let mut p = Fake::default();
         p.write_i32(1);
         returned_buffer(&mut p, 2, 0);
         let mut got = Vec::new();
         read_returned(p.rewind(), &mut |r| got.push(r));
-        assert_eq!(got, [Returned { id: 2, stream: 0, frame: 0, picture: false, result: false }]);
+        assert_eq!(got, [Returned { id: 2, stream: 0, frame: 0, picture: false, fence_ready: false, result: false }]);
     }
 
     #[test]
@@ -2696,12 +2787,12 @@ pub(crate) mod tests {
             put_handle(&mut p, None);
             p.write_i32(0);
             put_handle(&mut p, None);
-            put_end(&mut p, b);
+            put_end(&mut p, b); // legacy Exynos-style record omits the optional release field
         }
         put_end(&mut p, s);
         let mut got = Vec::new();
         read_results(p.rewind(), &mut |r| got.push(r));
-        let r = |stream| Returned { id: 0, stream, frame: 62, picture: true, result: true };
+        let r = |stream| Returned { id: 0, stream, frame: 62, picture: true, fence_ready: false, result: true };
         assert_eq!(got, [r(0), r(STILL_STREAM)]);
     }
 
@@ -3648,7 +3739,7 @@ pub(crate) mod tests {
         assert_eq!(ae.exposure_ns, 12_500_000);
         assert_eq!(ae.iso, 400);
         assert!((ae.zoom_ratio - 2.0).abs() < 1e-6);
-        assert_eq!(got, [Returned { id: 1, stream: 0, frame: 35, picture: true, result: true }]);
+        assert_eq!(got, [Returned { id: 1, stream: 0, frame: 35, picture: true, fence_ready: false, result: true }]);
     }
 
     #[test]
