@@ -1972,7 +1972,7 @@ mod tests {
         {
             inventory.push_str(&format!("oneios-camera-v1 role={role} id_hex={id} parent_hex={parent} facing=back logical=0 orientation=90 still_w=4000 still_h=3000 min_focus_d=5 equiv35_mm={equivalent} pixel_um=1.4 focal_mm=8 aperture=2.4 videoModes=- fpsRanges=-\n"));
         }
-        let manual_sync = |with_provider: bool| {
+        let manual_sync = |with_provider: bool, expect_ok: bool| {
             use crate::ikernel::{update_script, UpdateItem, PUSH};
             let upload = stage.join("upload");
             fs::create_dir(&upload).unwrap();
@@ -2014,6 +2014,12 @@ mod tests {
                 ])
                 .output()
                 .unwrap();
+            if !expect_ok {
+                assert!(!output.status.success());
+                assert!(String::from_utf8_lossy(&output.stdout).contains("@@REFUSED another V54 preparation"));
+                fs::remove_dir_all(&upload).unwrap();
+                return;
+            }
             assert!(output.status.success(), "{output:?}");
             assert_eq!(fs::read(root.join(CAM)).unwrap(), normal);
         };
@@ -2044,8 +2050,15 @@ mod tests {
         run(0, "malformed", 0, true);
         run(0, &valid, 8, false);
         assert!(!camera::s26_private_movie_profile_allowed(&fs::read(root.join(CAM)).unwrap(), false));
-        manual_sync(true); // camera-only: even a matching ISP entails an ordinary profile write
-        manual_sync(false); // a full sync can replace the profile without an explicit provider
+        let stage_lock = fs::File::open(&stage).unwrap();
+        stage_lock.try_lock().unwrap(); // same inode and primitive as prepare-v54
+        let qualified = fs::read(root.join(CAM)).unwrap();
+        manual_sync(true, false);
+        assert_eq!(fs::read(root.join(CAM)).unwrap(), qualified);
+        assert_eq!(fs::read_to_string(root.join(STAMP)).unwrap(), release);
+        drop(stage_lock);
+        manual_sync(true, true); // camera-only: even a matching ISP entails an ordinary profile write
+        manual_sync(false, true); // a full sync can replace the profile without an explicit provider
         assert_eq!(fs::read_to_string(root.join(STAMP)).unwrap(), format!("{release}{CAMERA_PENDING}"));
         assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::CameraPending);
         run(0, &valid, 8, false);
@@ -2054,7 +2067,7 @@ mod tests {
         let disabled = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
         assert!(!disabled.stamp.contains(CAMERA_PRIVATE_VIDEO_STAMP));
         member(&root, STAMP, disabled.stamp.as_bytes());
-        manual_sync(true);
+        manual_sync(true, true);
         assert_eq!(fs::read_to_string(root.join(STAMP)).unwrap(), disabled.stamp);
         assert!(disabled.installed_guest(&root).unwrap() == InstalledGuest::Current);
     }

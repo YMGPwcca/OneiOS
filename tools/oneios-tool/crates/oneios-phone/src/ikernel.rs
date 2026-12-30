@@ -2220,10 +2220,13 @@ fn private_profile_sync_guard() -> String {
 
 fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> String {
     let mut s = format!("set -e\nS=/data/local/tmp/oneios\nP={PUSH}-upd\ncd \"$S\"\n");
-    s += "if pidof xnuhost ikernel >/dev/null 2>&1; then echo '@@REFUSED iOS session is open: stop it before updating'; exit 1; fi\n";
     if items.iter().any(|item| item.in_root && item.rel == V54_CAMERA) {
+        // prepare-v54 protects its profile+stamp transaction with File::try_lock
+        // on the stage *directory*. Keep that same flock until this shell exits.
+        s += "exec 9<\"$S\"\nflock -n 9 || { echo '@@REFUSED another V54 preparation or camera sync is running'; exit 1; }\n";
         s += &private_profile_sync_guard();
     }
+    s += "if pidof xnuhost ikernel >/dev/null 2>&1; then echo '@@REFUSED iOS session is open: stop it before updating'; exit 1; fi\n";
     if let Some(provider) = items.iter().find(|item| item.in_root && item.rel == V54_CAMERA_PROVIDER) {
         s += &camera_provider_update_guard(&provider.sha256);
     }
@@ -2354,11 +2357,6 @@ fi
              cp \"{src}\" \"{dst}.part\" && chown root:root \"{dst}.part\" && chmod {mode} \"{dst}.part\" && mv -f \"{dst}.part\" \"{dst}\" || exit 1\n",
             mode = item.mode,
         );
-        if item.in_root && item.rel == V54_CAMERA {
-            // Recheck if a concurrent prepare renamed the stamped root file
-            // between marking and installing the ordinary profile.
-            s += "mark_private_camera_pending\n";
-        }
         if !item.in_root {
             s += &format!(
                 "id=$(stat -c '%d:%i:%s:%Y' \"{dst}\")\n\
