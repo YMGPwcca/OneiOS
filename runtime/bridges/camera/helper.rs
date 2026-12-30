@@ -20,12 +20,12 @@ use crate::cam_log;
 use crate::core::Core;
 use crate::msg::{self, Kind, Msg};
 use crate::pod::Pod;
-use crate::proto::{OcCamera, Role, OC_MAX_CAMERAS};
+use crate::proto::{OC_MAX_CAMERAS, OcCamera, Role};
 use crate::ring::CAM_RING_VERSION;
 use crate::util::{atoi, set_verbose, strerror};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 static QUIT: AtomicBool = AtomicBool::new(false);
 
@@ -93,10 +93,7 @@ fn send_state(channel: BorrowedFd<'_>, core: &Core, status: i32) -> bool {
         seq: (start_floor << 32) | u64::from(still_packed),
         ..Msg::new(Kind::State)
     };
-    let sent = msg::send(channel, &state, &[], None).is_ok();
-    #[cfg(target_os = "android")]
-    crate::backend_hal::flush_private_phase_after_state(sent);
-    sent
+    msg::send(channel, &state, &[], None).is_ok()
 }
 
 /// The helper's main: its exit code.

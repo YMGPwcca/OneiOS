@@ -191,11 +191,7 @@ pub const USAGE_CAMERA_OUTPUT: u64 = 1 << 17;
 
 /// Resolves the AHardwareBuffer format from HalStream.overrideFormat (0 = no override -> YCbCr_420_888).
 pub fn resolve_alloc_format(hal_format: i32) -> u32 {
-    if hal_format > 0 {
-        hal_format as u32
-    } else {
-        FORMAT_YCBCR_420_888 as u32
-    }
+    if hal_format > 0 { hal_format as u32 } else { FORMAT_YCBCR_420_888 as u32 }
 }
 
 /// Whether the active stream uses HAL buffer management (requestStreamBuffers): either the stream's
@@ -239,11 +235,7 @@ pub const SYSFS_TORCH_SWITCHES: [&str; 2] = ["/sys/class/leds/led:switch_0", "/s
 pub const SYSFS_SAMSUNG_REAR_FLASH: &str = "/sys/class/camera/flash/rear_flash";
 
 fn sysfs_path(root: &str, path: &str) -> String {
-    if root.is_empty() || path.starts_with(root) {
-        path.to_owned()
-    } else {
-        format!("{root}{path}")
-    }
+    if root.is_empty() || path.starts_with(root) { path.to_owned() } else { format!("{root}{path}") }
 }
 
 fn zero_if_nonzero(path: &str) -> bool {
@@ -581,7 +573,7 @@ pub fn uhd60_session_params(record: &[u8]) -> Option<Vec<u8>> {
     fixed_rate_session_params(record, 60)
 }
 fn fixed_rate_session_params(record: &[u8], expected: i32) -> Option<Vec<u8>> {
-    use crate::meta::{find, CAM_META_INT32, CAM_TAG_AE_TARGET_FPS_RANGE};
+    use crate::meta::{CAM_META_INT32, CAM_TAG_AE_TARGET_FPS_RANGE, find};
     let fps = find(record, CAM_TAG_AE_TARGET_FPS_RANGE).ok()?;
     if !matches!(expected, 24 | 30 | 60 | 120)
         || fps.ty != CAM_META_INT32
@@ -1826,8 +1818,6 @@ mod private_fence;
 #[path = "backend_hal/private_gpu_layout.rs"]
 mod private_gpu_layout;
 mod private_telemetry;
-#[cfg(target_os = "android")]
-pub(crate) use private_telemetry::flush_private_phase_after_state;
 pub mod private_video;
 pub mod quality;
 pub(crate) mod raw;
@@ -2609,7 +2599,7 @@ impl ResultAe {
 
     /// Updates any tags present in `meta` (partial results may carry only a subset of tags).
     pub fn update_from_metadata(&mut self, frame: u32, meta: &[u8]) {
-        use crate::meta::{find, CAM_META_BYTE, CAM_META_FLOAT, CAM_META_INT32, CAM_META_INT64};
+        use crate::meta::{CAM_META_BYTE, CAM_META_FLOAT, CAM_META_INT32, CAM_META_INT64, find};
         if meta.len() < 48 {
             return;
         }
@@ -2849,7 +2839,7 @@ pub(crate) mod aidl_sensor;
 pub(crate) mod hidl_sensor;
 
 #[cfg(target_os = "android")]
-pub use ffi::{restore_cameraserver, sensor_stand_in_main, HalBackend};
+pub use ffi::{HalBackend, restore_cameraserver, sensor_stand_in_main};
 
 #[cfg(any(target_os = "android", test))]
 mod logical_photo;
@@ -2921,8 +2911,10 @@ pub(crate) mod tests {
         }
         assert!(StreamBinding::new("SM-S948B", "member", Other).allow_logical_retry(false, refused));
         assert!(!StreamBinding::new("SM-S928B", "", Wide).allow_logical_retry(false, refused));
-        assert!(!StreamBinding::new("SM-S928B", "member", Tele3)
-            .allow_logical_retry(false, CallFailure::Transaction(STATUS_DEAD_OBJECT)));
+        assert!(
+            !StreamBinding::new("SM-S928B", "member", Tele3)
+                .allow_logical_retry(false, CallFailure::Transaction(STATUS_DEAD_OBJECT))
+        );
     }
 
     #[test]
@@ -3798,7 +3790,7 @@ pub(crate) mod tests {
     #[test]
     fn uhd60_serializes_only_verified_standard_fps_and_video_usecase_on_bound_yuv_stream() {
         use crate::meta::tests::Builder;
-        use crate::meta::{find, CAM_TAG_AE_TARGET_FPS_RANGE, STREAM_USE_CASE_VIDEO_RECORD};
+        use crate::meta::{CAM_TAG_AE_TARGET_FPS_RANGE, STREAM_USE_CASE_VIDEO_RECORD, find};
         let template = Builder::new()
             .bytes(TAG_CONTROL_CAPTURE_INTENT, &[3])
             .i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &[60, 60])
@@ -3851,9 +3843,9 @@ pub(crate) mod tests {
         assert!(v3[4..].iter().all(|a| a.use_case == STREAM_USE_CASE_DEFAULT));
         let v3_nonconfig = configure_uhd60_stream_plan(3, false, true, false);
         assert_eq!(v3_nonconfig.len(), 2);
-        assert!(v3_nonconfig
-            .iter()
-            .all(|a| !a.use_v2 && a.use_session_params && a.use_case == STREAM_USE_CASE_DEFAULT));
+        assert!(
+            v3_nonconfig.iter().all(|a| !a.use_v2 && a.use_session_params && a.use_case == STREAM_USE_CASE_DEFAULT)
+        );
         let no_hints = configure_uhd60_stream_plan(1, false, false, false);
         assert_eq!(no_hints.len(), 2);
         assert!(no_hints.iter().all(|a| !a.use_session_params && a.use_case == STREAM_USE_CASE_DEFAULT));
@@ -3863,7 +3855,7 @@ pub(crate) mod tests {
     #[test]
     fn physical_camera_ids() {
         use crate::meta::tests::Builder;
-        use crate::meta::{CamInfo, CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS};
+        use crate::meta::{CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, CamInfo};
 
         let meta = Builder::new().bytes(CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, b"2\x005\x0052\x0058\x00").finish();
         assert_eq!(CamInfo::physical_ids(&meta[..]), vec!["2", "5", "52", "58"]);
@@ -4086,11 +4078,7 @@ pub(crate) mod tests {
             &mut state,
             |s| {
                 s.0 += 1;
-                if s.0 == 1 {
-                    Err(CallFailure::Transaction(STATUS_DEAD_OBJECT))
-                } else {
-                    Ok(42)
-                }
+                if s.0 == 1 { Err(CallFailure::Transaction(STATUS_DEAD_OBJECT)) } else { Ok(42) }
             },
             |e| e.is_dead_object(),
             |s| {
@@ -4540,7 +4528,7 @@ pub(crate) mod tests {
     fn patch_camera_metadata_replaces_inserts_sorts_and_preserves_vendor_id() {
         use crate::meta::tests::Builder;
         use crate::meta::{
-            find, CAM_META_BYTE, CAM_META_FLOAT, CAM_META_INT32, CAM_META_INT64, CAM_TAG_AE_TARGET_FPS_RANGE,
+            CAM_META_BYTE, CAM_META_FLOAT, CAM_META_INT32, CAM_META_INT64, CAM_TAG_AE_TARGET_FPS_RANGE, find,
         };
 
         let mut base =
@@ -4588,11 +4576,13 @@ pub(crate) mod tests {
 
         // Corrupt / truncated inputs and mismatched override sizes are rejected cleanly.
         assert!(patch_camera_metadata(&base[..12], &overrides).is_none());
-        assert!(patch_camera_metadata(
-            &base,
-            &[MetaOverride { tag: TAG_CONTROL_ZOOM_RATIO, ty: CAM_META_FLOAT, count: 1, data: vec![0, 1] }]
-        )
-        .is_none());
+        assert!(
+            patch_camera_metadata(
+                &base,
+                &[MetaOverride { tag: TAG_CONTROL_ZOOM_RATIO, ty: CAM_META_FLOAT, count: 1, data: vec![0, 1] }]
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -4707,7 +4697,7 @@ pub(crate) mod tests {
 
     #[test]
     fn metering_follows_visible_preview_for_af_and_ae_after_rotation() {
-        use crate::meta::{find, tests::Builder, CamInfo};
+        use crate::meta::{CamInfo, find, tests::Builder};
         use crate::msg::{CameraControl, ControlState, MeteringRegion};
 
         // Boot 27 front: a 16:9 preview rotates 180 degrees before the guest sees it.
