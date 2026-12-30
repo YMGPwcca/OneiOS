@@ -12,5 +12,13 @@ static inline size_t oneios_private_startup_options(uint8_t *out, size_t capacit
   size_t logical = oneios_private_logical_offer(out, initial, capacity, true, milli);
   if (logical == initial) return 0;
   size_t shared = oneios_request_shared(out, logical, capacity, true, false);
-  return shared == logical ? 0 : shared;
+  if (shared == logical) return 0;
+  // New low byte is ignored by old hosts; they continue their exact V2
+  // negotiation. Only explicit private UHD60 requests the optional V3 offer.
+  if (wire[0] == 3840 && wire[1] == 2160 && wire[2] == 60) {
+    if (shared >= capacity || out[shared-1] != 6) return 0;
+    out[shared-1] = OneIOSSharedCompanionOptIn;
+    out[shared++] = 6;
+  }
+  return shared;
 }

@@ -365,7 +365,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  struct OneIOSZoomInventory zoomInventory;\n",
             "  uint8_t zoomGroupMask;\n",
             "  // Negotiated on this fd only, after a frame-bound physical member is known.\n",
-            "  bool logicalRequested, privateLogicalRequested, privateArenaReady;\n",
+            "  bool logicalRequested, privateLogicalRequested, privateCompanionRequested, privateArenaReady;\n",
             "  unsigned privateSnapshotPending;\n",
             "  uint16_t privateLogicalModes;\n",
             "  uint8_t logicalRoles;\n",
@@ -519,7 +519,7 @@ static size_t oneios_private_primary_sample_bytes(CVPixelBufferRef pixel) {
             "    if (!keep) { state->requestedDisplay = state->requestedOptical = 0; state->zoomFactor = 1; }\n",
             "    state->clientZoom = 0; state->feedbackRole = 0;\n",
             "  }\n",
-            "  state->logicalRequested = state->privateLogicalRequested = state->privateArenaReady = false; state->privateSnapshotPending = 0; state->logicalRoles = 0; state->logicalMilli = state->offeredLogicalMilli = 0;\n",
+            "  state->logicalRequested = state->privateLogicalRequested = state->privateCompanionRequested = state->privateArenaReady = false; state->privateSnapshotPending = 0; state->logicalRoles = 0; state->logicalMilli = state->offeredLogicalMilli = 0;\n",
             "  pthread_mutex_lock(&g_oneios_active_lock);\n",
             "  if (g_oneios_active_stream == state) {\n",
             "    g_oneios_active_stream = NULL;\n",
@@ -1796,6 +1796,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
     size_t sharedSlotBytes = oneios_shared_slot_bytes(sizes[0].width, sizes[0].height);
     bool sharedRequested = state->session == session && state->sharedOfferRequested;
     bool privateRequested = state->session == session && state->privateLogicalRequested;
+    bool companionRequested = privateRequested && state->privateCompanionRequested;
     bool privateAck = false;
     bool sharedEnabled = sharedRequested && sharedSlotBytes != 0;
     unsigned startRole = state->role;
@@ -1805,6 +1806,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
     struct OneIOSGuestTiming perfRead = {0}, perfAlloc[2] = {0}, perfCopy[2] = {0},
         perfEmit[2] = {0}, perfRelease = {0}, perfFrame = {0};
     uint64_t dualPrepared = 0, splitLeases = 0, areaFrames = 0, halfFrames = 0, areaFallback = 0;
+    uint64_t companionReceived=0, companionAbsent=0, companionFilledFrames=0, companionFallback=0;
     uintptr_t lastSecondaryPool=0;
     uint64_t lastSecondaryRevision=0;
     unsigned secondaryShapeLogs=0;
@@ -1813,12 +1815,16 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
       uint8_t tag = 0;
       int arenaFd = -1;
       if (sharedEnabled ? !oneios_shared_read_tag(fd, &tag, &arenaFd) : !read_all(fd, &tag, 1)) break;
-      if (tag == OneIOSSharedOffer) {
+      if (tag == OneIOSSharedOffer || tag == OneIOSSharedCompanionOffer) {
+        bool pairedOffer = tag == OneIOSSharedCompanionOffer;
+        if (pairedOffer && (!companionRequested || !privateAck)) { if (arenaFd >= 0) close(arenaFd); break; }
         if (privateRequested && !privateAck) { if (arenaFd >= 0) close(arenaFd); break; }
         uint8_t offer[OneIOSSharedOfferBytes];
         if (!sharedEnabled || arenaFd < 0) break;
         if (!read_all(fd, offer, sizeof(offer))) { close(arenaFd); break; }
-        enum OneIOSSharedMapResult mapped = oneios_shared_map(&arena, arenaFd, offer, sharedSlotBytes);
+        enum OneIOSSharedMapResult mapped = pairedOffer
+            ? oneios_shared_map_companion(&arena, arenaFd, offer, sharedSlotBytes, companionRequested)
+            : oneios_shared_map(&arena, arenaFd, offer, sharedSlotBytes);
         if (mapped == OneIOSSharedInvalid) break; // malformed/untrusted offer is fatal
         // READY(0) is a negotiated decline, only after validating the
         // entire offer/descriptor. Host can safely continue sending V1.
@@ -1834,18 +1840,23 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
           sharedEnabled = false; // one offer per socket, no shared descriptors after a decline
           os_log(OS_LOG_DEFAULT, "oneios-camera-shared: mmap unavailable; continuing V1");
         } else {
-          os_log(OS_LOG_DEFAULT, "oneios-camera-shared: arena accepted %{public}ux%{public}u slots=%{public}u bytes=%{public}zu",
-                 (unsigned)sizes[0].width, (unsigned)sizes[0].height, (unsigned)OneIOSSharedSlots, arena.slotBytes);
+          os_log(OS_LOG_DEFAULT, "oneios-camera-shared: arena accepted %{public}ux%{public}u slots=%{public}u bytes=%{public}zu companion=%{public}d",
+                 (unsigned)sizes[0].width, (unsigned)sizes[0].height, (unsigned)OneIOSSharedSlots, arena.slotBytes, arena.paired);
         }
         continue;
       }
-      uint8_t descriptor[OneIOSSharedFrameBytes];
-      bool shared = tag == OneIOSSharedFrame;
+      uint8_t descriptor[OneIOSSharedCompanionFrameBytes];
+      bool pairedFrame = tag == OneIOSSharedCompanionFrame;
+      bool shared = tag == OneIOSSharedFrame || pairedFrame;
+      const uint8_t *companion = NULL;
       uint8_t *payload = buf + 8;
       if (shared) {
         int64_t timestamp = 0;
-        if (!sharedEnabled || !read_all(fd, descriptor, sizeof(descriptor))) break;
-        payload = oneios_shared_frame(&arena, descriptor, &timestamp);
+        if (!sharedEnabled || (pairedFrame && (!companionRequested || !privateAck)) ||
+            !read_all(fd, descriptor, pairedFrame ? OneIOSSharedCompanionFrameBytes : OneIOSSharedFrameBytes)) break;
+        payload = pairedFrame ? oneios_shared_companion_frame(&arena, descriptor, &timestamp, &companion)
+                              : oneios_shared_frame(&arena, descriptor, &timestamp);
+        if (payload && pairedFrame) { if (companion) ++companionReceived; else ++companionAbsent; }
         if (!payload) break;
         memcpy(buf, &timestamp, sizeof(timestamp));
         ++sharedReceived;
@@ -2124,7 +2135,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "          }\n",
             "          uint64_t copyStarted = timePrivateUHD60 ? torch_now_ns() : 0;\n",
             "          bool scopedSecondary = timePrivateUHD60 && [output[@\"OneIOSOutputName\"] isEqualToString:@\"SecondaryScaler\"];\n",
-            "          bool areaFilled = false, halfFilled = false;\n",
+            "          bool scopedCompanion = scopedSecondary && privateAck && (oneios_role_bit(frameRole) & OneIOSLogicalRearRoles);\n",
+            "          bool areaFilled = false, halfFilled = false, companionFilled = false;\n",
             "          if (mosaic) {\n",
             "            uint8_t rendered = 0;\n",
             "            if (hasDNG) rendered = oneios_system_render(mosaic, sensorMetadata, pixel);\n",
@@ -2137,7 +2149,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "            pthread_mutex_unlock(&state->lock);\n",
             "            if (!rendered) { ++frameStats[stats].conversion; CVPixelBufferRelease(pixel); continue; }\n",
             "          } else if (!oneios_processed_nv12_output(pixel) ||\n",
-            "                     !((areaFilled=oneios_guest_fill_private_scaled_preview(pixel, payload, frameWidth, frameHeight, scopedSecondary, privateAck, &halfFilled)) ||\n",
+            "                     !((companionFilled=oneios_guest_fill_private_companion(pixel, companion, scopedCompanion)) ||\n",
+            "                       (areaFilled=oneios_guest_fill_private_scaled_preview(pixel, payload, frameWidth, frameHeight, scopedSecondary, privateAck, &halfFilled)) ||\n",
             "                       oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD60) ||\n",
             "                       fill_nv12(pixel, payload, frameWidth, frameHeight))) {\n",
             "            ++frameStats[stats].conversion;\n",
@@ -2154,14 +2167,21 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "                                kCVImageBufferTransferFunction_ITU_R_709_2,\n",
             "                                kCVAttachmentMode_ShouldPropagate);\n",
             r#"          if (scopedSecondary) {
-            if (halfFilled) ++halfFrames; else if (areaFilled) ++areaFrames; else ++areaFallback;
+            if (companionFilled) {
+              if (++companionFilledFrames==1)
+                os_log(OS_LOG_DEFAULT,"oneios-camera-companion: first native 1920x1080 secondary fill revision=%{public}llu",
+                       (unsigned long long)frameOutputRevision);
+            } else {
+              if (companionRequested) ++companionFallback;
+              if (halfFilled) ++halfFrames; else if (areaFilled) ++areaFrames; else ++areaFallback;
+            }
             // Log only successful actual negotiated pool/revision, never image data.
             if (((uintptr_t)pool!=lastSecondaryPool || frameOutputRevision!=lastSecondaryRevision) && secondaryShapeLogs<32u) {
               lastSecondaryPool=(uintptr_t)pool;lastSecondaryRevision=frameOutputRevision;++secondaryShapeLogs;
               os_log(OS_LOG_DEFAULT,"oneios-private-secondary: revision=%{public}llu actual=%{public}zux%{public}zu format=0x%{public}x path=%{public}s",
                      (unsigned long long)frameOutputRevision,CVPixelBufferGetWidth(pixel),
                      CVPixelBufferGetHeight(pixel),(unsigned)CVPixelBufferGetPixelFormatType(pixel),
-                     halfFilled?"half-q7":areaFilled?"area-q7":"original");
+                     companionFilled?"native-companion":halfFilled?"half-q7":areaFilled?"area-q7":"original");
             }
           }
 "#,
@@ -2367,6 +2387,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    os_log(OS_LOG_DEFAULT, \"oneios-frame: final received_video=%{public}llu received_still=%{public}llu unbound_video=%{public}llu unbound_still=%{public}llu\", (unsigned long long)received[0], (unsigned long long)received[1], (unsigned long long)unbound[0], (unsigned long long)unbound[1]);\n",
             "    if (startupRetries) os_log(OS_LOG_DEFAULT, \"oneios-record-pool: final retries=%{public}llu recovered_allocations=%{public}llu rejected_backing=%{public}llu rejected_epoch=%{public}llu\", (unsigned long long)startupRetries, (unsigned long long)startupRecovered, (unsigned long long)startupRejectedBacking, (unsigned long long)startupRejectedEpoch);\n",
             "    if (privatePrimaryAttempts || privatePrimaryDenied) os_log(OS_LOG_DEFAULT, \"oneios-private-primary-pool: final retries=%{public}llu recovered_allocations=%{public}llu denied=%{public}llu rejected_stale=%{public}llu\", (unsigned long long)privatePrimaryAttempts, (unsigned long long)privatePrimaryRecovered, (unsigned long long)privatePrimaryDenied, (unsigned long long)privatePrimaryStale);\n",
+            "    if (companionRequested) os_log(OS_LOG_DEFAULT, \"oneios-camera-companion: final negotiated=%{public}d received=%{public}llu absent=%{public}llu secondary_used=%{public}llu secondary_fallback=%{public}llu\", arena.paired, (unsigned long long)companionReceived, (unsigned long long)companionAbsent, (unsigned long long)companionFilledFrames, (unsigned long long)companionFallback);\n",
             "    if (sharedRequested) os_log(OS_LOG_DEFAULT, \"oneios-camera-shared: final start_role=%{public}u wire=%{public}ux%{public}u v1_preview=%{public}llu v2_preview=%{public}llu released=%{public}llu\", startRole, (unsigned)sizes[0].width, (unsigned)sizes[0].height, (unsigned long long)legacyPreviewReceived, (unsigned long long)sharedReceived, (unsigned long long)sharedReleased);\n",
             "    if (arena.epoch) shutdown(fd, SHUT_RDWR); // revoke unreleased leases on every exit\n",
             "    oneios_shared_unmap(&arena);\n",
@@ -2380,7 +2401,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             OSType format = CVPixelBufferGetPixelFormatType(pixel);
             bool nv12 = oneios_processed_nv12_output(pixel);
             uint16_t cropW = frameWidth, cropH = frameHeight;
-            bool filled = nv12 ? ((areaFilled=oneios_guest_fill_private_scaled_preview(pixel, payload, frameWidth, frameHeight, scopedSecondary, privateAck, &halfFilled)) ||
+            bool filled = nv12 ? ((companionFilled=oneios_guest_fill_private_companion(pixel, companion, scopedCompanion)) ||
+                                  (areaFilled=oneios_guest_fill_private_scaled_preview(pixel, payload, frameWidth, frameHeight, scopedSecondary, privateAck, &halfFilled)) ||
                                   oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD60) ||
                                   fill_nv12(pixel, payload, frameWidth, frameHeight$CROP))
                                : !still && format == kCVPixelFormatType_32BGRA &&
@@ -2467,7 +2489,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  state->offeredLogicalMilli = oneios_logical_milli(initialDisplay);\n",
             "  bool requirePrivate = oneios_private_group_mode(state, state->zoomGroupMask, state->zoomVideoMode);\n",
             "  size_t n = 0;\n",
-            "  state->logicalRequested = state->privateLogicalRequested = state->sharedOfferRequested = false;\n",
+            "  state->logicalRequested = state->privateLogicalRequested = state->privateCompanionRequested = state->sharedOfferRequested = false;\n",
             "  if (requirePrivate) {\n",
             "    n = oneios_private_startup_options(opts, sizeof(opts), offerGroup, state->role, wire, state->offeredLogicalMilli);\n",
             "    if (!n) {\n",
@@ -2475,6 +2497,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "      pthread_mutex_unlock(&state->lock); shutdown(fd, SHUT_RDWR); close(control); close(fd); return -12784;\n",
             "    }\n",
             "    state->logicalRequested = state->privateLogicalRequested = state->sharedOfferRequested = true;\n",
+            "    state->privateCompanionRequested = wire[0]==3840 && wire[1]==2160 && wire[2]==60;\n",
             "  } else {\n",
             "    n = oneios_initial_options(opts, strict, state->role, wire);\n",
             "    size_t beforeGroup = n;\n",
@@ -6714,6 +6737,13 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert!(patched_provider.contains("oneios_shared_read_tag(fd, &tag, &arenaFd)"));
         assert!(patched_provider.contains("!sensor && !shared && !read_all"));
         assert!(patched_provider.contains("oneios_shared_frame(&arena, descriptor"));
+        assert!(patched_provider
+            .contains("oneios_shared_map_companion(&arena, arenaFd, offer, sharedSlotBytes, companionRequested)"));
+        assert!(patched_provider.contains("oneios_shared_companion_frame(&arena, descriptor, &timestamp, &companion)"));
+        assert!(patched_provider.contains(
+            "companionFilled=oneios_guest_fill_private_companion(pixel, companion, scopedCompanion)"
+        ));
+        assert!(patched_provider.contains("oneios-camera-companion: final negotiated="));
         assert!(patched_provider.contains("oneios_send_ctrl(fd, OneIOSSharedRelease, descriptor"));
         assert!(patched_provider.contains("oneios_shared_unmap(&arena)"));
         assert!(patched_provider.contains("privateRequested && shared && !tag &&"));

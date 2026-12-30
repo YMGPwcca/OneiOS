@@ -15,8 +15,11 @@
 enum {
   OneIOSSharedUHDOptIn = 5, // original fixed Wide UHD60 implementation
   OneIOSSharedOptIn = 7,    // exact preview header size, not a capability claim
+  OneIOSSharedCompanionOptIn = 8, // optional inside exact PRIVATE UHD60 startup
   OneIOSSharedOffer = 4,
   OneIOSSharedFrame = 5,
+  OneIOSSharedCompanionOffer = 9, // separate SCM_RIGHTS tag
+  OneIOSSharedCompanionFrame = 10,
   OneIOSSharedReady = 0x26,
   OneIOSSharedRelease = 0x27,
   // The largest packed wire surface is bounded by the helper camera ABI.
@@ -28,6 +31,10 @@ enum {
   OneIOSSharedOfferBytes = 16,
   OneIOSSharedLeaseBytes = 20,
   OneIOSSharedFrameBytes = 28,
+  OneIOSSharedCompanionFrameBytes = 29, // original lease+PTS followed by presence flag
+  OneIOSSharedUHDBytes = 3840 * 2160 * 3 / 2,
+  OneIOSSharedFHDBytes = 1920 * 1080 * 3 / 2,
+  OneIOSSharedPairBytes = OneIOSSharedUHDBytes + OneIOSSharedFHDBytes,
 };
 
 struct OneIOSSharedArena {
@@ -35,6 +42,7 @@ struct OneIOSSharedArena {
   uint64_t epoch;
   uint64_t lastSeq;
   size_t slotBytes;
+  bool paired;
 };
 
 static uint32_t oneios_shared_u32(const uint8_t *p) {
@@ -112,7 +120,8 @@ static bool oneios_shared_read_tag(int socketFd, uint8_t *tag, int *arenaFd) {
       else close(item);
     }
   }
-  if (!valid || (*tag == OneIOSSharedOffer ? count != 1 : count != 0)) {
+  const bool offer = *tag == OneIOSSharedOffer || *tag == OneIOSSharedCompanionOffer;
+  if (!valid || (offer ? count != 1 : count != 0)) {
     if (*arenaFd >= 0) close(*arenaFd);
     *arenaFd = -1;
     return false;
@@ -178,14 +187,31 @@ static enum OneIOSSharedMapResult oneios_shared_map(
   return oneios_shared_map_with(arena, fd, offer, expectedSlotBytes, mmap);
 }
 
-static uint8_t *oneios_shared_frame(struct OneIOSSharedArena *arena,
-                                    const uint8_t frame[OneIOSSharedFrameBytes], int64_t *timestamp) {
+// Require local exact UHD60 opt-in, then the complete paired offer
+// before accepting any pixel descriptor. The legacy offer remains valid on
+// an older host and is never reinterpreted as a paired mapping.
+static enum OneIOSSharedMapResult oneios_shared_map_companion(
+    struct OneIOSSharedArena *arena, int fd, const uint8_t offer[OneIOSSharedOfferBytes],
+    size_t expectedPrimaryBytes, bool requested) {
+  if (!requested || expectedPrimaryBytes != OneIOSSharedUHDBytes) {
+    if (fd >= 0) close(fd);
+    return OneIOSSharedInvalid;
+  }
+  enum OneIOSSharedMapResult result = oneios_shared_map(arena, fd, offer, OneIOSSharedPairBytes);
+  if (result == OneIOSSharedMapped) arena->paired = true;
+  return result;
+}
+
+static uint8_t *oneios_shared_frame_common(struct OneIOSSharedArena *arena,
+                                    const uint8_t frame[OneIOSSharedFrameBytes], int64_t *timestamp,
+                                    bool paired) {
   uint64_t epoch = oneios_shared_u64(frame);
   uint64_t seq = oneios_shared_u64(frame + 8);
   uint32_t slot = oneios_shared_u32(frame + 16);
   uint64_t ts = oneios_shared_u64(frame + 20);
-  if (!arena->epoch || epoch != arena->epoch || seq <= arena->lastSeq ||
-      slot >= OneIOSSharedSlots || !ts || ts > INT64_MAX)
+  if (!arena->epoch || arena->paired != paired || epoch != arena->epoch || seq <= arena->lastSeq ||
+      slot >= OneIOSSharedSlots || !ts || ts > INT64_MAX ||
+      (paired && arena->slotBytes != OneIOSSharedPairBytes))
     return NULL;
   __atomic_thread_fence(__ATOMIC_ACQUIRE);
   arena->lastSeq = seq;
@@ -193,4 +219,23 @@ static uint8_t *oneios_shared_frame(struct OneIOSSharedArena *arena,
   // The historical fill API accepts uint8_t * but the source is read-only.
   // No pointer/reference to this region is attached to any Fig output.
   return arena->data + (size_t)slot * arena->slotBytes;
+}
+
+
+// V2 descriptors can never address the companion tail.
+static uint8_t *oneios_shared_frame(struct OneIOSSharedArena *arena,
+                                    const uint8_t frame[OneIOSSharedFrameBytes], int64_t *timestamp) {
+  return oneios_shared_frame_common(arena, frame, timestamp, false);
+}
+
+static uint8_t *oneios_shared_companion_frame(struct OneIOSSharedArena *arena,
+                                    const uint8_t frame[OneIOSSharedCompanionFrameBytes],
+                                    int64_t *timestamp, const uint8_t **companion) {
+  *companion = NULL;
+  // An absent companion is deliberately not read, even if the free slot
+  // retains bytes from a previously released paired picture.
+  if (frame[OneIOSSharedFrameBytes] > 1) return NULL;
+  uint8_t *payload = oneios_shared_frame_common(arena, frame, timestamp, true);
+  if (payload && frame[OneIOSSharedFrameBytes]) *companion = payload + OneIOSSharedUHDBytes;
+  return payload;
 }

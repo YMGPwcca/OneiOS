@@ -16,6 +16,30 @@ static inline bool oneios_guest_copy_packed_plane(void *dst, size_t dstStride,
 // other mode, Photo/Still, or a lock/address failure follows the prior fill path.
 // Make no writes before both destinations have been validated under the lock.
 #ifdef ONEIOS_GUEST_DELIVERY_COREVIDEO
+// A native companion is already exact FHD NV12 from the matching shutter.
+// Copy visible bytes into the independent bound Fig pool, preserving padding.
+// Range/color attachments remain the same as the original secondary path.
+static inline bool oneios_guest_fill_private_companion(CVPixelBufferRef pixel,
+                                                        const uint8_t *src,bool scope) {
+  const size_t w=1920u,h=1080u;
+  if (!scope || !src || !oneios_processed_nv12_output(pixel) ||
+      CVPixelBufferGetWidthOfPlane(pixel,0)!=w || CVPixelBufferGetHeightOfPlane(pixel,0)!=h) return false;
+  const size_t ys=CVPixelBufferGetBytesPerRowOfPlane(pixel,0),uvs=CVPixelBufferGetBytesPerRowOfPlane(pixel,1);
+  if (ys<w || uvs<w || ys>SIZE_MAX/h || uvs>SIZE_MAX/(h/2)) return false;
+  if (CVPixelBufferLockBaseAddress(pixel,0)) return false;
+  uint8_t *y=CVPixelBufferGetBaseAddressOfPlane(pixel,0),*uv=CVPixelBufferGetBaseAddressOfPlane(pixel,1);
+  bool copied=y && uv;
+  if (copied) {
+    if (!oneios_guest_copy_packed_plane(y,ys,src,w,w,h))
+      for (size_t r=0;r<h;++r) memcpy(y+r*ys,src+r*w,w);
+    const uint8_t *srcUV=src+w*h;
+    if (!oneios_guest_copy_packed_plane(uv,uvs,srcUV,w,w,h/2))
+      for (size_t r=0;r<h/2;++r) memcpy(uv+r*uvs,srcUV+r*w,w);
+  }
+  CVPixelBufferUnlockBaseAddress(pixel,0);
+  return copied;
+}
+
 static inline bool oneios_guest_fill_private_packed(CVPixelBufferRef pixel,
                                                     const uint8_t *src,
                                                     size_t width, size_t height,
