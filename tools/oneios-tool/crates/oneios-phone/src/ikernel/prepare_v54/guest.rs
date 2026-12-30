@@ -1177,9 +1177,13 @@ fn same_camera_release(actual: &str, expected: &str) -> bool {
             .or_else(|| LEGACY_CAMERA_VIDEO_PROBE_STAMPS.into_iter().find_map(|old| stamp.strip_suffix(old)))
             .unwrap_or(stamp)
     }
-    // A pending PRIVATE discovery on an older tool remains a profile-only
-    // migration when package, build, UI and the other settings still match.
-    let actual = actual.strip_suffix(CAMERA_PENDING).unwrap_or(actual);
+    // Only the old PRIVATE stamp on the *same* release can be resumed from a
+    // pending manual update. Older zoom schemas and unrelated pending states
+    // must still take the full preparation path.
+    if let Some(previous) = actual.strip_suffix(CAMERA_PENDING) {
+        return expected.contains(CAMERA_PRIVATE_VIDEO_STAMP)
+            && previous == expected.replacen(CAMERA_PRIVATE_VIDEO_STAMP, PREVIOUS_PRIVATE_VIDEO_STAMP, 1);
+    }
     if actual.ends_with(":uicache") != expected.ends_with(":uicache") {
         return false;
     }
