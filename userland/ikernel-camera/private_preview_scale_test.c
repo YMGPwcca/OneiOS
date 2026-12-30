@@ -94,7 +94,6 @@ static inline void *CVPixelBufferGetBaseAddressOfPlane(CVPixelBufferRef p,unsign
 static inline int CVPixelBufferUnlockBaseAddress(CVPixelBufferRef p,unsigned flags) { assert(!flags); ++p->unlocks; return 0; }
 #define ONEIOS_GUEST_DELIVERY_COREVIDEO 1
 #include "private_preview_scale.inc"
-#include "guest_delivery.inc"
 
 static uint32_t rng=0x13ddde77;
 static uint8_t next(void) {
@@ -300,82 +299,6 @@ static void test_half_scope(void) {
   free(src);free(y);free(uv);
 }
 
-
-static void compare_fused(bool padded) {
-  const unsigned w=3840,h=2160,hw=w/2,hh=h/2;
-  const size_t len=(size_t)w*h,ps=w+(padded?19:0),pus=w+(padded?37:0),hs=hw+33,hus=hw+57;
-  size_t a=ps*(h+3),b=pus*(hh+3),c=hs*(hh+3),d=hus*(hh/2+3);
-  uint8_t *src=malloc(len*3/2),*py=malloc(a),*pu=malloc(b),*sy=malloc(c),*su=malloc(d),*ry=malloc(c),*ru=malloc(d);
-  assert(src&&py&&pu&&sy&&su&&ry&&ru);
-  for(size_t i=0;i<len*3/2;++i) src[i]=next();
-  memset(ry,0x5a,c);memset(ru,0x5a,d);
-  reference_half(src,w,ry,hs,hw,hh,1);
-  reference_half(src+len,w,ru,hus,hw/2,hh/2,2);
-  for(unsigned vector=0;vector<=1;++vector) {
-    memset(py,0x5a,a);memset(pu,0x5a,b);memset(sy,0x5a,c);memset(su,0x5a,d);
-    assert(oneios_guest_fused_pair(src,w,h,py,pu,ps,pus,sy,su,hs,hus,vector!=0));
-    for(unsigned y=0;y<h+3;++y) {
-      if(y<h)assert(!memcmp(py+y*ps,src+(size_t)y*w,w));
-      for(size_t x=y<h?w:0;x<ps;++x)assert(py[y*ps+x]==0x5a);
-    }
-    for(unsigned y=0;y<hh+3;++y) {
-      if(y<hh)assert(!memcmp(pu+y*pus,src+len+(size_t)y*w,w));
-      for(size_t x=y<hh?w:0;x<pus;++x)assert(pu[y*pus+x]==0x5a);
-    }
-    assert(!memcmp(sy,ry,c)&&!memcmp(su,ru,d));
-  }
-  // Every destination and overlap is checked before either image is written.
-  assert(!oneios_guest_fused_pair(src,w,h,py,pu,w-1,pus,sy,su,hs,hus,true));
-  assert(!oneios_guest_fused_pair(src,w,h,py,pu,ps,pus,sy,su,hw-1,hus,true));
-  assert(!oneios_guest_fused_pair(src,w,h,py,pu,ps,pus,sy,su,hs,SIZE_MAX,true));
-  assert(!oneios_guest_fused_pair(src,w,h,py,NULL,ps,pus,sy,su,hs,hus,true));
-  assert(!oneios_guest_fused_pair(src,w,h,py,pu,ps,pus,sy,NULL,hs,hus,true));
-  assert(!oneios_guest_fused_pair(src,w,h,py,pu,ps,pus,py,su,hs,hus,true));
-  assert(!oneios_guest_fused_pair(src,w,h,py,pu,ps,pus,sy,src,hs,hus,true));
-  assert(!memcmp(sy,ry,c)&&!memcmp(su,ru,d));
-  if(!padded) {
-    struct MockPixel primary={w,h,{ps,pus},{py,pu},0x34323076u,false,0,0};
-    struct MockPixel secondary={hw,hh,{hs,hus},{sy,su},0x34323066u,false,0,0};
-    assert(!oneios_guest_fill_private_fused(&primary,&secondary,src,w,h,false));
-    assert(!oneios_guest_fill_private_fused(&primary,&primary,src,w,h,true));
-    assert(!oneios_guest_fill_private_packed(&primary,src,w,h,false));
-    assert(!primary.locks&&!secondary.locks);
-#if defined(ONEIOS_AREA_NEON)||defined(ONEIOS_AREA_SSSE3)
-    assert(oneios_guest_private_fusion_primary(&primary,w,h));
-    secondary.w+=2;
-    assert(!oneios_guest_fill_private_fused(&primary,&secondary,src,w,h,true));
-    secondary.w=hw;secondary.format=0x78343230u;
-    assert(!oneios_guest_fill_private_fused(&primary,&secondary,src,w,h,true));
-    secondary.format=0x34323066u;primary.fail_lock=true;
-    assert(!oneios_guest_fill_private_fused(&primary,&secondary,src,w,h,true));
-    assert(primary.locks==1&&!primary.unlocks&&!secondary.locks);
-    primary.fail_lock=false;secondary.fail_lock=true;
-    memset(py,0x5a,a);memset(pu,0x5a,b);memset(sy,0x5a,c);memset(su,0x5a,d);
-    assert(!oneios_guest_fill_private_fused(&primary,&secondary,src,w,h,true));
-    assert(primary.locks==2&&primary.unlocks==1&&secondary.locks==1&&!secondary.unlocks);
-    assert(py[0]==0x5a&&pu[0]==0x5a&&sy[0]==0x5a&&su[0]==0x5a);
-    secondary.fail_lock=false;secondary.plane[1]=NULL;
-    assert(!oneios_guest_fill_private_fused(&primary,&secondary,src,w,h,true));
-    assert(primary.locks==3&&primary.unlocks==2&&secondary.locks==2&&secondary.unlocks==1);
-    assert(py[0]==0x5a&&pu[0]==0x5a&&sy[0]==0x5a&&su[0]==0x5a);
-    secondary.plane[1]=su;
-    assert(oneios_guest_fill_private_fused(&primary,&secondary,src,w,h,true));
-    assert(primary.locks==4&&primary.unlocks==3&&secondary.locks==3&&secondary.unlocks==2);
-    assert(!memcmp(py,src,len)&&!memcmp(pu,src+len,len/2)&&!memcmp(sy,ry,c)&&!memcmp(su,ru,d));
-    // In a failed or missing secondary, primary remains independently fillable;
-    // a rejected primary never invalidates the actual valid secondary path.
-    secondary.fail_lock=true;
-    assert(!oneios_guest_fill_private_fused(&primary,&secondary,src,w,h,true));
-    assert(oneios_guest_fill_private_packed(&primary,src,w,h,true));
-    secondary.fail_lock=false;
-    bool half=false;
-    assert(oneios_guest_fill_private_scaled_preview(&secondary,src,w,h,true,true,&half)&&half);
-    assert(!memcmp(py,src,len)&&!memcmp(pu,src+len,len/2)&&!memcmp(sy,ry,c)&&!memcmp(su,ru,d));
-#endif
-  }
-  free(src);free(py);free(pu);free(sy);free(su);free(ry);free(ru);
-}
-
 static uint64_t benchmark_now(clockid_t clock) {
   struct timespec ts;
   assert(!clock_gettime(clock,&ts));
@@ -422,45 +345,6 @@ static void benchmark_pair(void) {
   free(src);free(y);free(uv);free(hy);free(huv);
 }
 
-// Same actual source and destination bytes for both modes, four rotating
-// buffers to avoid a tiny warm working set. Measure only image work.
-static void benchmark_fused(void) {
-  enum { W=3840,H=2160,HW=W/2,HH=H/2,N=180,S=4 };
-  const size_t len=(size_t)W*H,half=(size_t)HW*HH;
-  uint8_t *src[S],*p[S],*q[S],*ref=malloc(half*3/2);
-  assert(ref);
-  for(unsigned j=0;j<S;++j) {
-    src[j]=malloc(len*3/2);p[j]=malloc(len*3/2);q[j]=malloc(half*3/2);
-    assert(src[j]&&p[j]&&q[j]);
-    for(size_t i=0;i<len*3/2;++i)src[j][i]=next();
-  }
-  uint64_t wall[2][N],cpu[2][N];
-  for(unsigned i=0;i<N+8;++i)for(unsigned m=0;m<2;++m){
-    unsigned mode=(i+m)%2,j=(2*i+i/2+m)%S;
-    uint64_t start=benchmark_now(CLOCK_MONOTONIC),c=benchmark_now(CLOCK_PROCESS_CPUTIME_ID);
-    if(!mode) {
-      memcpy(p[j],src[j],len);memcpy(p[j]+len,src[j]+len,len/2);
-      assert(oneios_guest_half_pair(src[j],W,H,W,W,q[j],q[j]+half,HW,HH,HW,HW,true));
-    } else assert(oneios_guest_fused_pair(src[j],W,H,p[j],p[j]+len,W,W,q[j],q[j]+half,HW,HW,true));
-    uint64_t c1=benchmark_now(CLOCK_PROCESS_CPUTIME_ID),end=benchmark_now(CLOCK_MONOTONIC);
-    if(i<8) {
-      assert(!memcmp(src[j],p[j],len*3/2));
-      reference_half(src[j],W,ref,HW,HW,HH,1);
-      reference_half(src[j]+len,W,ref+half,HW,HW/2,HH/2,2);
-      assert(!memcmp(ref,q[j],half*3/2));
-    } else {
-      wall[mode][i-8]=end-start;cpu[mode][i-8]=c1-c;
-    }
-  }
-  for(unsigned mode=0;mode<2;++mode) {
-    qsort(wall[mode],N,sizeof(uint64_t),benchmark_order);
-    qsort(cpu[mode],N,sizeof(uint64_t),benchmark_order);
-    printf("dual-output path=%s n=%u wall_ms p50=%.3f p95=%.3f cpu_ms p50=%.3f p95=%.3f\n",
-        mode?"fused":"separate",N,wall[mode][N/2]/1e6,wall[mode][N*95/100]/1e6,cpu[mode][N/2]/1e6,cpu[mode][N*95/100]/1e6);
-  }
-  for(unsigned j=0;j<S;++j){free(src[j]);free(p[j]);free(q[j]);}free(ref);
-}
-
 static void test_scope(void) {
   const unsigned sw=3840,sh=2160,dw=2944,dh=1656;
   size_t srcBytes=(size_t)sw*sh*3/2,ds=dw+64;
@@ -502,15 +386,12 @@ static void test_scope(void) {
 }
 
 int main(int argc,char **argv) {
-  // guest_delivery.inc is also the provider's timing helper; its own fixture exercises counters.
-  (void)oneios_guest_timing_note; (void)oneios_guest_timing_avg_us;
   host_start();
   if(argc==2 && !strcmp(argv[1],"--benchmark")) {
     benchmark_pair();
     host_finish();
     return 0;
   }
-  if (argc==2 && !strcmp(argv[1],"--benchmark-fused")) { benchmark_fused(); host_finish(); return 0; }
   assert(argc==1);
   assert(!oneios_area_geometry(3840,2160,1920,1080,3840,1920,1)); // ratio too large
   assert(!oneios_area_geometry(3840,2160,2944,1658,3840,2944,1)); // nonmatching aspect/crop
@@ -536,8 +417,6 @@ int main(int argc,char **argv) {
   compare_half_pair(160,12);
   test_scope();
   test_half_scope();
-  compare_fused(false);
-  compare_fused(true);
   host_finish();
   return 0;
 }
