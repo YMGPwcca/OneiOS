@@ -525,7 +525,22 @@ fn native_uhd60_raw_offer_exact_bytes_and_rapid_reopen() {
         assert_eq!(enc.feed(&[1], 99, true), Err(libc::EINVAL), "must negotiate the exact shared lane");
         let pts = 100_000 + clip * 200_000;
         for i in 0..2 {
-            enc.feed(&frame, pts + i * 16_667, i == 0).expect("exact packed shared input");
+            if clip == 0 {
+                assert!(enc.begin_direct_input(frame.len(), &frame[..23]));
+                let mut at = 23;
+                while at < frame.len() {
+                    at += enc
+                        .read_direct_input(&mut |to| {
+                            let n = to.len().min(57_013);
+                            to[..n].copy_from_slice(&frame[at..at + n]);
+                            Ok(n)
+                        })
+                        .unwrap();
+                }
+                enc.finish_direct_input(pts + i * 16_667, i == 0).expect("exact direct packed input");
+            } else {
+                enc.feed(&frame, pts + i * 16_667, i == 0).expect("exact packed shared input");
+            }
         }
         enc.drain().expect("ordered drain");
         let began = Instant::now();

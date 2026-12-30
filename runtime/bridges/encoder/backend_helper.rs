@@ -357,8 +357,71 @@ impl Shared {
                 st = self.cond.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
             }
         };
-        let m =
-            EncMsg { pts, a: u32::from(force), b: token.slot, c: token.sequence, ..EncMsg::new(ENC_MSG_RAW_FEED, id) };
+        self.send_raw_token(token, pts, force)
+    }
+
+    fn begin_direct(&self, id: u32, bytes: usize, prefix: &[u8]) -> bool {
+        let mut st = self.lock();
+        if !st.alive() || !st.slot_of(id).is_some_and(|s| s.fault.is_none()) {
+            return false;
+        }
+        st.raw
+            .as_mut()
+            .filter(|r| r.owner == id && r.ready && !r.closing)
+            .is_some_and(|r| r.arena.reserve(id, bytes, prefix))
+    }
+
+    fn read_direct(
+        &self,
+        id: u32,
+        read: &mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        let mut st = self.lock();
+        let error = if !st.alive() { Some(libc::EPIPE) } else { st.slot_of(id).map_or(Some(libc::EPIPE), |s| s.fault) };
+        if let Some(err) = error {
+            // A terminal helper fault may itself be EAGAIN/EINTR; only
+            // those errors from the actual guest recv are retryable.
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, format!("raw encoder fault errno {err}")));
+        }
+        let raw = st
+            .raw
+            .as_mut()
+            .filter(|r| r.owner == id && r.ready && !r.closing)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EPIPE))?;
+        // No waiting on arena capacity or socket progress under this lock:
+        // the caller performs just one bounded nonblocking receive.
+        raw.arena.read_reserved(id, read)
+    }
+
+    fn finish_direct(&self, id: u32, pts: i64, force: bool) -> Result<(), i32> {
+        let token = {
+            let mut st = self.lock();
+            let error =
+                if !st.alive() { Some(libc::EPIPE) } else { st.slot_of(id).map_or(Some(libc::EPIPE), |s| s.fault) };
+            let raw = st.raw.as_mut().filter(|r| r.owner == id && r.ready && !r.closing).ok_or(libc::EPIPE)?;
+            if let Some(err) = error {
+                raw.arena.abort_reserved(id);
+                return Err(err);
+            }
+            match raw.arena.finish_reserved(id) {
+                Ok(token) => token,
+                Err(err) => {
+                    raw.arena.abort_reserved(id);
+                    return Err(err);
+                }
+            }
+        };
+        self.send_raw_token(token, pts, force)
+    }
+
+    fn send_raw_token(&self, token: raw_arena::Token, pts: i64, force: bool) -> Result<(), i32> {
+        let m = EncMsg {
+            pts,
+            a: u32::from(force),
+            b: token.slot,
+            c: token.sequence,
+            ..EncMsg::new(ENC_MSG_RAW_FEED, token.session)
+        };
         // The token was staged once. On a partial or failed write retire the
         // entire helper; never reuse an ambiguous slot or resend pixel bytes.
         let result = self.send(m, &[]);
@@ -395,7 +458,7 @@ impl Shared {
                 r.arena.release(raw_arena::Token { session: m.session, slot: m.a, sequence: m.b })
             }
             ENC_MSG_RAW_CLOSED if r.ready && r.closing && m.a == 0 && m.b == 0 && r.arena.all_released() => {
-                logi!("encoder: native UHD60 helper session {} raw arena closed sent={} released={} peak_slots={} copy_calls_avg_max_us={:?} lease_calls_avg_max_us={:?}",m.session,r.arena.sent,r.arena.released,r.arena.peak,r.arena.copy.summary(),r.arena.hold.summary());
+                logi!("encoder: native UHD60 helper session {} raw arena closed sent={} released={} peak_slots={} copy_calls_avg_max_us={:?} lease_calls_avg_max_us={:?} direct_frames={} direct_prefix_bytes={} direct_reads={} direct_aborted={}",m.session,r.arena.sent,r.arena.released,r.arena.peak,r.arena.copy.summary(),r.arena.hold.summary(),r.arena.direct_frames,r.arena.direct_prefix_bytes,r.arena.direct_reads,r.arena.direct_aborted);
                 st.raw = None;
                 true
             }
@@ -974,6 +1037,27 @@ impl Session for HelperSession {
         self.send(m, frame, "did not take a frame").map_err(|err| if self.terminal_errors { err } else { libc::EIO })
     }
 
+    fn begin_direct_input(&mut self, bytes: usize, prefix: &[u8]) -> bool {
+        self.raw_input && self.shared.begin_direct(self.id, bytes, prefix)
+    }
+
+    fn read_direct_input(
+        &mut self,
+        read: &mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        if !self.raw_input {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTSUP));
+        }
+        self.shared.read_direct(self.id, read)
+    }
+
+    fn finish_direct_input(&mut self, pts: i64, force: bool) -> Result<(), i32> {
+        if !self.raw_input {
+            return Err(libc::ENOTSUP);
+        }
+        self.shared.finish_direct(self.id, pts, force)
+    }
+
     fn drain(&mut self) -> Result<(), i32> {
         self.send(EncMsg::new(ENC_MSG_DRAIN, self.id), &[], "did not take a drain").map_err(|err| {
             if self.terminal_errors {
@@ -1037,6 +1121,7 @@ impl Drop for HelperSession {
         let alive = {
             let mut st = self.shared.lock();
             if let Some(r) = st.raw.as_mut().filter(|r| r.owner == self.id) {
+                r.arena.abort_reserved(self.id);
                 r.closing = true;
             }
             st.alive() && st.slots.iter().any(|s| s.used && s.id == self.id)
@@ -1063,6 +1148,190 @@ mod failure_tests {
 
     fn coded(pts: i64) -> Coded {
         Coded { bytes: vec![1, 2, 3], pts, key: false, eos: false }
+    }
+
+    #[test]
+    fn raw_partial_fault_and_drop_retire_without_a_descriptor() {
+        let backend = HelperBackend::new("unused-in-this-fixture");
+        let shared = backend.shared.clone();
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        *lock(&shared.writer) = Some(host);
+        {
+            let mut st = shared.lock();
+            st.started = true;
+            st.slots[0] = Slot { used: true, id: 7, open_ok: true, terminal_errors: true, ..Default::default() };
+            st.raw =
+                Some(RawInput { owner: 7, ready: true, closing: false, arena: raw_arena::Writer::create().unwrap() });
+        }
+        let mut session = HelperSession {
+            shared: shared.clone(),
+            id: 7,
+            coding: Coding::Eight,
+            fault_reported: false,
+            terminal_errors: true,
+            raw_input: true,
+        };
+        assert!(session.begin_direct_input(raw_arena::FRAME_BYTES, &[1, 2]));
+        {
+            let mut st = shared.lock();
+            st.slot_of(7).unwrap().fault = Some(libc::EAGAIN);
+        }
+        assert_eq!(
+            session.read_direct_input(&mut |_| panic!("terminal fault must not read guest socket")).unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(session.finish_direct_input(1, false), Err(libc::EAGAIN));
+        {
+            let mut st = shared.lock();
+            assert!(st.raw.as_ref().unwrap().arena.all_released());
+            st.slot_of(7).unwrap().fault = None;
+        }
+        assert!(session.begin_direct_input(raw_arena::FRAME_BYTES, &[7]));
+        drop(session);
+        assert_eq!(EncMsg::receive(&mut peer).unwrap(), EncMsg::new(ENC_MSG_CLOSE, 7));
+        let mut st = shared.lock();
+        let arena = &st.raw.as_ref().unwrap().arena;
+        assert!(arena.all_released());
+        assert_eq!((arena.sent, arena.direct_aborted), (0, 2));
+        assert!(Shared::raw_reply(&mut st, EncMsg::new(ENC_MSG_RAW_CLOSED, 7)));
+        assert!(st.raw.is_none());
+    }
+
+    #[test]
+    #[ignore = "explicit release benchmark: OCDC socket to real RAW1 descriptor"]
+    fn raw_ingress_stream_to_descriptor_benchmark() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::time::Instant;
+        const N: usize = 220;
+        const WARM: usize = 12;
+        use crate::backend::DIRECT_RAW_CHUNK;
+        fn recv(fd: RawFd, bytes: &mut [u8]) -> std::io::Result<usize> {
+            // SAFETY: writable bounded slice; nonblocking recv does not retain it.
+            let n = unsafe { libc::recv(fd, bytes.as_mut_ptr().cast(), bytes.len(), libc::MSG_DONTWAIT) };
+            if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        }
+        fn wait_read(fd: RawFd) {
+            let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: valid local pollfd, finite wait in the host benchmark.
+            assert!(unsafe { libc::poll(&mut p, 1, 5000) } > 0);
+        }
+        fn read_exact_nonblocking(fd: RawFd, dst: &mut [u8]) {
+            let mut at = 0;
+            while at < dst.len() {
+                match recv(fd, &mut dst[at..]) {
+                    Ok(0) => panic!("early EOF"),
+                    Ok(n) => at += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => wait_read(fd),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+        for direct in [false, true] {
+            let backend = HelperBackend::new("benchmark-fixture");
+            let shared = backend.shared.clone();
+            let (writer, mut desc_rx) = UnixStream::pair().unwrap();
+            *lock(&shared.writer) = Some(writer);
+            let mut reader = {
+                let mut st = shared.lock();
+                st.started = true;
+                st.slots[0] = Slot { used: true, id: 7, open_ok: true, terminal_errors: true, ..Default::default() };
+                let arena = raw_arena::Writer::create().unwrap();
+                let reader = raw_arena::Reader::attach(arena.fd().try_clone_to_owned().unwrap()).unwrap();
+                st.raw = Some(RawInput { owner: 7, ready: true, closing: false, arena });
+                reader
+            };
+            let (mut tx, mut rx) = UnixStream::pair().unwrap();
+            let sender = std::thread::spawn(move || {
+                let mut frame = vec![0x71; raw_arena::FRAME_BYTES];
+                frame[19..23].copy_from_slice(b"OCDC");
+                frame[raw_arena::FRAME_BYTES - 1] = 0x8b;
+                for i in 0..N + WARM {
+                    let mut h = [0u8; 28];
+                    h[..4].copy_from_slice(b"OCDC");
+                    h[4..6].copy_from_slice(&0x11u16.to_le_bytes());
+                    h[8..12].copy_from_slice(&7u32.to_le_bytes());
+                    h[12..16].copy_from_slice(&((12 + frame.len()) as u32).to_le_bytes());
+                    h[16..24].copy_from_slice(&(i as i64 * 16_667).to_le_bytes());
+                    h[24..28].copy_from_slice(&u32::from(i % 2 == 0).to_le_bytes());
+                    frame[0] = i as u8;
+                    tx.write_all(&h).unwrap();
+                    tx.write_all(&frame).unwrap();
+                    let mut ack = [0];
+                    tx.read_exact(&mut ack).unwrap();
+                }
+            });
+            let mut full = if direct { Vec::new() } else { vec![0; raw_arena::FRAME_BYTES] };
+            let mut prefix = vec![0; DIRECT_RAW_CHUNK - 28];
+            let mut times = Vec::with_capacity(N);
+            for i in 0..N + WARM {
+                let start = Instant::now();
+                let fd = rx.as_raw_fd();
+                let mut hdr = [0u8; 28];
+                read_exact_nonblocking(fd, &mut hdr);
+                assert_eq!(&hdr[..4], b"OCDC");
+                let pts = i64::from_le_bytes(hdr[16..24].try_into().unwrap());
+                let force = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) & 1 != 0;
+                if direct {
+                    read_exact_nonblocking(fd, &mut prefix);
+                    assert!(shared.begin_direct(7, raw_arena::FRAME_BYTES, &prefix));
+                    let mut at = prefix.len();
+                    while at < raw_arena::FRAME_BYTES {
+                        match shared.read_direct(7, &mut |to| recv(fd, to)) {
+                            Ok(0) => panic!("early direct EOF"),
+                            Ok(n) => at += n,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => wait_read(fd),
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(e) => panic!("{e}"),
+                        }
+                    }
+                    shared.finish_direct(7, pts, force).unwrap();
+                } else {
+                    for chunk in full.chunks_mut(DIRECT_RAW_CHUNK) {
+                        read_exact_nonblocking(fd, chunk);
+                    }
+                    shared.feed_raw(7, &full, pts, force).unwrap();
+                }
+                let m = EncMsg::receive(&mut desc_rx).unwrap();
+                assert_eq!(
+                    (m.type_, m.session, m.pts, m.a, m.c, m.len),
+                    (ENC_MSG_RAW_FEED, 7, pts, u32::from(force), (i + 1) as u32, 0)
+                );
+                let token = raw_arena::Token { session: m.session, slot: m.b, sequence: m.c };
+                let data = reader.frame(token).unwrap();
+                assert_eq!((data[0], data[raw_arena::FRAME_BYTES - 1]), (i as u8, 0x8b));
+                assert_eq!(&data[19..23], b"OCDC");
+                if i >= WARM {
+                    times.push(start.elapsed().as_micros());
+                }
+                if i % 37 == 0 {
+                    assert!(data[1..19].iter().chain(&data[23..raw_arena::FRAME_BYTES - 1]).all(|b| *b == 0x71));
+                }
+                raw_arena::release_fence();
+                {
+                    let mut st = shared.lock();
+                    assert!(Shared::raw_reply(
+                        &mut st,
+                        EncMsg { a: m.b, b: m.c, ..EncMsg::new(ENC_MSG_RAW_RELEASE, 7) }
+                    ));
+                }
+                rx.write_all(&[1]).unwrap();
+            }
+            sender.join().unwrap();
+            let st = shared.lock();
+            let arena = &st.raw.as_ref().unwrap().arena;
+            assert_eq!(arena.sent, (N + WARM) as u64);
+            assert_eq!(arena.released, arena.sent);
+            assert_eq!(arena.direct_frames, if direct { arena.sent } else { 0 });
+            times.sort_unstable();
+            eprintln!("OCDC socket→RAW1 descriptor direct={direct} n={N} median_us={} p95_us={} max_us={} staged_calls={} direct_prefix_bytes={} direct_reads={}",
+                      times[N/2],times[N*95/100],times[N-1],arena.copy.summary()[0],arena.direct_prefix_bytes,arena.direct_reads);
+        }
     }
 
     #[test]

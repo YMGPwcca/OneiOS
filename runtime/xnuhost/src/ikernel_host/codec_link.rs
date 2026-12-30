@@ -71,7 +71,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use oneencoder::backend::{uhd60_nv12_timing, Backend, BitrateMode, EncoderConfig, Refusal, Session, StageTiming};
+use oneencoder::backend::{
+    uhd60_nv12_timing, Backend, BitrateMode, EncoderConfig, Refusal, Session, StageTiming, DIRECT_RAW_CHUNK,
+    NATIVE_UHD60_NV12_BYTES,
+};
 use oneencoder::backend_helper::HelperBackend;
 use oneencoder::backend_stub::StubBackend;
 use oneencoder::decoder::{CapLayout, DecEvent, DecodeBackend, DecodeSink, Decoder, PoolMem, StubDecodeBackend};
@@ -659,6 +662,24 @@ struct Uhd60IngressTiming {
     packet_receive: StageTiming,
     backend_feed: StageTiming,
     feed_failures: u64,
+    direct_packets: u64,
+    direct_prefix_bytes: u64,
+    direct_reads: u64,
+}
+
+struct DirectInput {
+    session: u32,
+    pts: i64,
+    force: bool,
+    remaining: usize,
+    started: Instant,
+    prefix: usize,
+    reads: u64,
+}
+
+enum EncoderInput<'a> {
+    Buffered(&'a [u8]),
+    Direct,
 }
 
 struct EncSess {
@@ -685,6 +706,12 @@ struct Conn {
     /// connection with a negotiated native UHD60 session; no guest timestamps are inferred.
     rx_started: Option<Instant>,
     uhd60_sessions: u32,
+    // Incomplete native packet reserved in this connection's encoder. No
+    // subsequent wire message is consumed until the exact body completes.
+    direct_input: Option<DirectInput>,
+    // A failed reservation is sticky for this incomplete packet; do not
+    // retry after more bytes have accumulated in the ordinary Vec.
+    direct_declined: bool,
     tx: VecDeque<u8>,
     hello: bool,
     /// Per-client isolated sparse memfd; guest receives only an `O_RDONLY` fd to this pool.
@@ -1040,6 +1067,25 @@ fn dispatch_rx(rx: &mut Vec<u8>, mut dispatch: impl FnMut(Header, &[u8]) -> bool
     true
 }
 
+// An incomplete exact UHD packet after FIFO dispatch. The parser already
+// verified the fixed header; only the first bounded prefix can be copied
+// into a reservation. Header flags retain the existing interpretation.
+fn direct_prefix(rx: &[u8]) -> Option<(Header, i64, bool, &[u8])> {
+    const PREFIX: usize = HEADER_LEN + 12;
+    let h = Header::decode(rx)?;
+    if h.kind != MSG_ENC_FEED
+        || h.len as usize != 12 + NATIVE_UHD60_NV12_BYTES
+        || rx.len() < PREFIX
+        || rx.len() >= PREFIX + NATIVE_UHD60_NV12_BYTES
+        || rx.len() - PREFIX > DIRECT_RAW_CHUNK
+    {
+        return None;
+    }
+    let pts = i64::from_le_bytes(rx[HEADER_LEN..HEADER_LEN + 8].try_into().ok()?);
+    let force = u32::from_le_bytes(rx[HEADER_LEN + 8..PREFIX].try_into().ok()?) & 1 != 0;
+    Some((h, pts, force, &rx[PREFIX..]))
+}
+
 impl Loop {
     fn run(&mut self) {
         loop {
@@ -1137,6 +1183,8 @@ impl Loop {
                     rx: Vec::new(),
                     rx_started: None,
                     uhd60_sessions: 0,
+                    direct_input: None,
+                    direct_declined: false,
                     tx: VecDeque::new(),
                     hello: false,
                     pool: None,
@@ -1149,6 +1197,59 @@ impl Loop {
     fn read(&mut self, id: u64) -> bool {
         loop {
             let Some(c) = self.conns.get_mut(&id) else { return false };
+            if let Some(mut input) = c.direct_input.take() {
+                if self.stop.load(Ordering::Acquire) {
+                    return false; // Drop the encoder and its uncommitted reservation.
+                }
+                let fd = c.fd.as_raw_fd();
+                let Some(s) = self.enc_sessions.get_mut(&input.session).filter(|s| s.conn == id) else { return false };
+                let n = s.encoder.read_direct_input(&mut |remaining| {
+                    if remaining.len() != input.remaining.min(DIRECT_RAW_CHUNK) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "raw encoder remainder mismatch"));
+                    }
+                    let len = remaining.len();
+                    // SAFETY: the encoder lent its unfilled exclusive slot
+                    // suffix; recv cannot write beyond len or retain it.
+                    let n = unsafe { libc::recv(fd, remaining.as_mut_ptr().cast(), len, libc::MSG_DONTWAIT) };
+                    if n < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(n as usize)
+                    }
+                });
+                match n {
+                    Ok(0) => return false, // EOF: no partial descriptor; close the connection.
+                    Ok(n) if n <= input.remaining => {
+                        input.remaining -= n;
+                        input.reads = input.reads.saturating_add(1);
+                    }
+                    Ok(_) => return false,
+                    Err(e) => {
+                        if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) {
+                            c.direct_input = Some(input);
+                            return true;
+                        }
+                        // Never replay a partially diverted message on the
+                        // ordinary wire parser, even when the helper dies.
+                        return false;
+                    }
+                }
+                if input.remaining != 0 {
+                    c.direct_input = Some(input);
+                    continue;
+                }
+                if let Some(t) = s.uhd60_timing.as_mut() {
+                    t.packet_receive.note(input.started.elapsed());
+                    t.direct_packets = t.direct_packets.saturating_add(1);
+                    t.direct_prefix_bytes = t.direct_prefix_bytes.saturating_add(input.prefix as u64);
+                    t.direct_reads = t.direct_reads.saturating_add(input.reads);
+                }
+                self.submit_encode(id, input.session, input.pts, input.force, EncoderInput::Direct);
+                if !self.conns.contains_key(&id) {
+                    return false;
+                }
+                continue; // Any coalesced control or next header is still in the socket.
+            }
             match rx_buffer::receive(c.fd.as_raw_fd(), &mut c.rx) {
                 Ok(0) => return false,
                 Ok(_) => {}
@@ -1159,6 +1260,7 @@ impl Loop {
             let mut rx = std::mem::take(&mut c.rx);
             let received_at = (c.uhd60_sessions != 0).then(Instant::now);
             let mut started = c.rx_started.take().or(received_at);
+            let mut dispatched = false;
             if !dispatch_rx(&mut rx, |h, payload| {
                 if h.kind == MSG_ENC_FEED {
                     if let Some((timing, (start, end))) = self
@@ -1174,14 +1276,67 @@ impl Loop {
                 // All complete messages in this received chunk (and any remaining
                 // suffix) were already available by its read completion time.
                 started = received_at;
+                dispatched = true;
                 self.message(id, h, payload) && self.conns.contains_key(&id)
             }) {
                 return false;
             }
             let Some(c) = self.conns.get_mut(&id) else { return false };
+            if dispatched {
+                c.direct_declined = false;
+            }
+            // Only the incomplete suffix is considered, after all preceding
+            // complete commands were dispatched in order.
+            if c.hello && c.uhd60_sessions != 0 && !c.direct_declined {
+                if let Some((h, pts, force, prefix)) = direct_prefix(&rx) {
+                    let accepted = self
+                        .enc_sessions
+                        .get_mut(&h.session)
+                        .filter(|s| s.conn == id && s.uhd60_timing.is_some())
+                        .is_some_and(|s| s.encoder.begin_direct_input(NATIVE_UHD60_NV12_BYTES, prefix));
+                    if accepted {
+                        c.direct_input = Some(DirectInput {
+                            session: h.session,
+                            pts,
+                            force,
+                            remaining: NATIVE_UHD60_NV12_BYTES - prefix.len(),
+                            started: started.unwrap_or_else(Instant::now),
+                            prefix: prefix.len(),
+                            reads: 0,
+                        });
+                        rx.clear();
+                    } else {
+                        // No free slot/old helper: ordinary buffered ingest
+                        // remains authoritative for this exact wire packet.
+                        c.direct_declined = true;
+                    }
+                }
+            }
             c.rx_started =
                 if !rx.is_empty() && c.uhd60_sessions != 0 { started.or_else(|| Some(Instant::now())) } else { None };
             c.rx = rx;
+        }
+    }
+
+    fn submit_encode(&mut self, id: u64, session: u32, pts: i64, force: bool, input: EncoderInput<'_>) {
+        if let Some(s) = self.enc_sessions.get_mut(&session).filter(|s| s.conn == id) {
+            s.fed += 1;
+            s.sync_requests += u32::from(force);
+            self.counters.encode_fed.fetch_add(1, Ordering::Relaxed);
+            let start = s.uhd60_timing.as_ref().map(|_| Instant::now());
+            let fed = match input {
+                EncoderInput::Buffered(frame) => s.encoder.feed(frame, pts, force),
+                EncoderInput::Direct => s.encoder.finish_direct_input(pts, force),
+            };
+            if let Some((timing, start)) = s.uhd60_timing.as_mut().zip(start) {
+                timing.backend_feed.note(start.elapsed());
+                timing.feed_failures = timing.feed_failures.saturating_add(u64::from(fed.is_err()));
+            }
+            if fed.is_err() {
+                self.send(id, &message(MSG_ENC_ERROR, session, &ERR_ENCODER_FAILED.to_le_bytes()));
+            } else {
+                self.poll_encoder(session);
+            }
         }
     }
 
@@ -1308,22 +1463,7 @@ impl Loop {
                 let pts_us = i64::from_le_bytes(p[0..8].try_into().unwrap());
                 let flags = u32::from_le_bytes(p[8..12].try_into().unwrap());
                 let force_key = (flags & 1) != 0;
-                if let Some(s) = self.enc_sessions.get_mut(&h.session).filter(|s| s.conn == id) {
-                    s.fed += 1;
-                    s.sync_requests += u32::from(force_key);
-                    self.counters.encode_fed.fetch_add(1, Ordering::Relaxed);
-                    let start = s.uhd60_timing.as_ref().map(|_| Instant::now());
-                    let fed = s.encoder.feed(&p[12..], pts_us, force_key);
-                    if let Some((timing, start)) = s.uhd60_timing.as_mut().zip(start) {
-                        timing.backend_feed.note(start.elapsed());
-                        timing.feed_failures = timing.feed_failures.saturating_add(u64::from(fed.is_err()));
-                    }
-                    if fed.is_err() {
-                        self.send(id, &message(MSG_ENC_ERROR, h.session, &ERR_ENCODER_FAILED.to_le_bytes()));
-                    } else {
-                        self.poll_encoder(h.session);
-                    }
-                }
+                self.submit_encode(id, h.session, pts_us, force_key, EncoderInput::Buffered(&p[12..]));
             }
             MSG_ENC_DRAIN => {
                 if let Some(s) = self.enc_sessions.get_mut(&h.session).filter(|s| s.conn == id) {
@@ -1502,6 +1642,7 @@ impl Loop {
     fn poll_encoder(&mut self, session: u32) {
         let mut out_msgs: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut saw_coded = 0u32;
+        let mut faulted = None;
         if let Some(s) = self.enc_sessions.get_mut(&session) {
             loop {
                 match s.encoder.poll(&mut self.coded_buf) {
@@ -1529,6 +1670,7 @@ impl Loop {
                     }
                     Err(_) => {
                         s.draining = false;
+                        faulted = Some(s.conn);
                         out_msgs.push((s.conn, message(MSG_ENC_ERROR, session, &ERR_ENCODER_FAILED.to_le_bytes())));
                         break;
                     }
@@ -1540,6 +1682,13 @@ impl Loop {
         }
         for (conn, bytes) in out_msgs {
             self.send(conn, &bytes);
+        }
+        if let Some(conn) = faulted {
+            // A partial direct frame cannot be replayed. Abort its owning
+            // connection even if the guest stops sending after this fault.
+            if self.conns.get(&conn).is_some_and(|c| c.direct_input.as_ref().is_some_and(|p| p.session == session)) {
+                self.drop_conn(conn);
+            }
         }
     }
 
@@ -1621,8 +1770,9 @@ impl Loop {
                 c.uhd60_sessions = c.uhd60_sessions.saturating_sub(1);
             }
             logi!(
-                "codec: native UHD60 session {session} stages calls_avg_max_us packet_receive_observed={:?} backend_feed_send={:?} backend_feed_failures={}",
-                t.packet_receive.summary(), t.backend_feed.summary(), t.feed_failures
+                "codec: native UHD60 session {session} stages calls_avg_max_us packet_receive_observed={:?} backend_feed_send={:?} backend_feed_failures={} direct_packets={} direct_prefix_bytes={} direct_reads={}",
+                t.packet_receive.summary(), t.backend_feed.summary(), t.feed_failures,
+                t.direct_packets, t.direct_prefix_bytes, t.direct_reads
             );
         }
         drop(s.encoder);
@@ -2079,6 +2229,296 @@ mod tests {
             p.extend_from_slice(nv12);
             self.send(MSG_ENC_FEED, session, &p);
         }
+    }
+
+    #[test]
+    fn native_raw_ingress_fragmented_fifo_fallback_disconnect_and_stop() {
+        use oneencoder::backend::Polled;
+        type Trace = Arc<Mutex<Vec<String>>>;
+        struct Recorder {
+            trace: Trace,
+            next: AtomicU32,
+            frame: Arc<Vec<u8>>,
+        }
+        impl Backend for Recorder {
+            fn name(&self) -> &'static str {
+                "direct-input-fixture"
+            }
+            fn open(&self, _: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn Session>> {
+                None
+            }
+            fn open_with_config(
+                &self,
+                _: u32,
+                input: u32,
+                w: u32,
+                h: u32,
+                cfg: &EncoderConfig,
+            ) -> Option<Box<dyn Session>> {
+                assert!(uhd60_nv12_timing(input, w, h, cfg));
+                let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+                Some(Box::new(RecordedSession {
+                    id,
+                    trace: self.trace.clone(),
+                    frame: self.frame.clone(),
+                    partial: None,
+                    output: VecDeque::new(),
+                    eos: false,
+                }))
+            }
+        }
+        struct RecordedSession {
+            id: u32,
+            trace: Trace,
+            frame: Arc<Vec<u8>>,
+            partial: Option<(Vec<u8>, usize)>,
+            output: VecDeque<(i64, bool)>,
+            eos: bool,
+        }
+        impl RecordedSession {
+            fn record(&self, event: impl AsRef<str>) {
+                self.trace.lock().unwrap().push(format!("{}:{}", self.id, event.as_ref()));
+            }
+        }
+        impl Drop for RecordedSession {
+            fn drop(&mut self) {
+                self.record(if self.partial.is_some() { "abort" } else { "close" });
+            }
+        }
+        impl Session for RecordedSession {
+            fn feed(&mut self, data: &[u8], pts: i64, force: bool) -> Result<(), i32> {
+                if data.len() != self.frame.len() {
+                    self.record("bad-size");
+                    return Err(libc::EINVAL);
+                }
+                assert_eq!(data, self.frame.as_slice());
+                self.record(format!("buffer:{pts}:{force}"));
+                self.output.push_back((pts, force));
+                Ok(())
+            }
+            fn begin_direct_input(&mut self, bytes: usize, prefix: &[u8]) -> bool {
+                self.record("offer");
+                // Session 2 models old helper or busy arena. Never retries
+                // negotiating direct input midway through this packet.
+                if self.id == 2 {
+                    return false;
+                }
+                assert_eq!(bytes, self.frame.len());
+                assert!(self.partial.is_none());
+                let mut data = vec![0; bytes];
+                data[..prefix.len()].copy_from_slice(prefix);
+                self.partial = Some((data, prefix.len()));
+                self.record("reserve");
+                true
+            }
+            fn read_direct_input(&mut self, read: &mut dyn FnMut(&mut [u8]) -> io::Result<usize>) -> io::Result<usize> {
+                let (data, at) = self.partial.as_mut().unwrap();
+                let end = (*at + DIRECT_RAW_CHUNK).min(data.len());
+                let n = read(&mut data[*at..end])?;
+                assert!(n <= end - *at);
+                *at += n;
+                Ok(n)
+            }
+            fn finish_direct_input(&mut self, pts: i64, force: bool) -> Result<(), i32> {
+                let (data, at) = self.partial.take().unwrap();
+                assert_eq!(at, data.len());
+                assert_eq!(data, self.frame.as_slice());
+                self.record(format!("direct:{pts}:{force}"));
+                self.output.push_back((pts, force));
+                Ok(())
+            }
+            fn drain(&mut self) -> Result<(), i32> {
+                self.record("drain");
+                self.eos = true;
+                Ok(())
+            }
+            fn set_bitrate(&mut self, rate: u32) -> Result<(), i32> {
+                self.record(format!("rate:{rate}"));
+                Ok(())
+            }
+            fn poll(&mut self, b: &mut [u8]) -> Result<Polled, i32> {
+                if let Some((pts, key)) = self.output.pop_front() {
+                    b[..5].copy_from_slice(&[0, 0, 0, 1, 0x65]);
+                    Ok(Polled { bytes: 5, pts_us: pts, key, eos: false })
+                } else if std::mem::take(&mut self.eos) {
+                    Ok(Polled { eos: true, ..Default::default() })
+                } else {
+                    Ok(Default::default())
+                }
+            }
+        }
+        fn wait(trace: &Trace, event: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !trace.lock().unwrap().iter().any(|v| v == event) {
+                assert!(Instant::now() < deadline, "missing {event}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        fn head(sid: u32, pts: i64, force: bool) -> Vec<u8> {
+            let mut b =
+                Header { kind: MSG_ENC_FEED, flags: 0, session: sid, len: (12 + NATIVE_UHD60_NV12_BYTES) as u32 }
+                    .encode()
+                    .to_vec();
+            b.extend_from_slice(&pts.to_le_bytes());
+            b.extend_from_slice(&u32::from(force).to_le_bytes());
+            b
+        }
+        fn req() -> EncOpenMsg {
+            EncOpenMsg {
+                codec: 1,
+                input_fourcc: MEDIA_PIXFMT_NV12,
+                width: 3840,
+                height: 2160,
+                fps: 60,
+                bitrate_bps: 80_000_000,
+                gop_frames: 60,
+                bitrate_mode: BitrateMode::Vbr as u32,
+                prepend_headers: 2,
+            }
+        }
+        fn coded(p: &mut Peer, sid: u32, pts: i64, force: bool) {
+            let (h, b) = p.recv();
+            assert_eq!((h.kind, h.session), (MSG_ENC_CODED, sid));
+            let e = EncCodedHead::decode(&b).unwrap();
+            assert_eq!((e.pts_us, e.flags & 1 != 0), (pts, force));
+        }
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let mut frame = vec![0x69; NATIVE_UHD60_NV12_BYTES];
+        frame[24..28].copy_from_slice(b"OCDC");
+        frame[NATIVE_UHD60_NV12_BYTES - 1] = 0xaa;
+        let frame = Arc::new(frame);
+        let pool = Arc::new(Pool::create("direct-input-fixture", 1 << 20).unwrap());
+        // Exercise the real reactor on accepted-equivalent socketpairs. Only
+        // pathname bind/accept is omitted: some host CI sandboxes forbid bind.
+        let mut conns = BTreeMap::new();
+        let mut peers = Vec::new();
+        for id in 1..=3 {
+            let (guest, host) = UnixStream::pair().unwrap();
+            host.set_nonblocking(true).unwrap();
+            guest.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            peers.push(Peer { s: guest, pool: None, encode_codecs: 0 });
+            conns.insert(
+                id,
+                Conn {
+                    fd: host.into(),
+                    rx: Vec::new(),
+                    rx_started: None,
+                    uhd60_sessions: 0,
+                    direct_input: None,
+                    direct_declined: false,
+                    tx: VecDeque::new(),
+                    hello: false,
+                    pool: None,
+                    pool_alloc: PoolAlloc::new(pool.size),
+                },
+            );
+        }
+        let wake_fd = Arc::new(eventfd().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let counters = Arc::new(Counters::default());
+        let mut lp = Loop {
+            listener: eventfd().unwrap(), // never signaled; all peer sockets are preconnected.
+            wake: wake_fd.clone(),
+            stop: stop.clone(),
+            backend: Arc::new(ChangingFormat),
+            enc_backend: Some(Arc::new(Recorder {
+                trace: trace.clone(),
+                next: AtomicU32::new(0),
+                frame: frame.clone(),
+            })),
+            helper: None,
+            alloc: PoolAlloc::new(pool.size),
+            pool,
+            strips: Strips::new("t-raw-direct", 0),
+            codecs: 1,
+            encode_codecs: 3,
+            events: Arc::default(),
+            conns,
+            sessions: BTreeMap::new(),
+            enc_sessions: BTreeMap::new(),
+            coded_buf: vec![0; CODED_BUF_CAP],
+            next_conn: 4,
+            next_session: 1,
+            counters: counters.clone(),
+            window: (Instant::now(), 0, 0, 0, 0, 0, 0),
+            refusals: EncRefusals::default(),
+        };
+        let thread = std::thread::spawn(move || lp.run());
+        let mut srv = CodecServer { wake: wake_fd, stop, thread: Some(thread), path: String::new(), counters };
+        let mut peers = peers.into_iter();
+        let mut p = peers.next().unwrap();
+        p.hello_with_backend("changing-format-test");
+        let (a, err, _) = p.open_encode(req());
+        assert_eq!(err, 0);
+        let mut q = peers.next().unwrap();
+        q.hello_with_backend("changing-format-test");
+        let (b, err, _) = q.open_encode(req());
+        assert_eq!(err, 0);
+        let h = head(a, 123, true);
+        p.s.write_all(&h[..15]).unwrap();
+        std::thread::sleep(Duration::from_millis(8));
+        p.s.write_all(&h[15..27]).unwrap();
+        std::thread::sleep(Duration::from_millis(8));
+        p.s.write_all(&h[27..]).unwrap();
+        p.s.write_all(&frame[..13]).unwrap();
+        wait(&trace, "1:reserve");
+        // While A is incomplete and EAGAIN, another connection can submit;
+        // touching A's session from the wrong connection must not reserve.
+        q.feed_encode(a, 999, false, &frame);
+        q.feed_encode(b, 456, false, &frame);
+        coded(&mut q, b, 456, false);
+        q.feed_encode(b, 999, false, &[1, 2]);
+        let (h, _) = q.recv();
+        assert_eq!((h.kind, h.session), (MSG_ENC_ERROR, b));
+        p.s.write_all(&frame[13..frame.len() - 5]).unwrap();
+        let mut tail = frame[frame.len() - 5..].to_vec();
+        tail.extend_from_slice(&message(MSG_ENC_SET_BITRATE, a, &33u32.to_le_bytes()));
+        tail.extend_from_slice(&head(a, 124, false));
+        tail.extend_from_slice(&frame[..31]);
+        p.s.write_all(&tail).unwrap();
+        coded(&mut p, a, 123, true);
+        p.s.write_all(&frame[31..frame.len() - 7]).unwrap();
+        let mut tail = frame[frame.len() - 7..].to_vec();
+        tail.extend_from_slice(&message(MSG_ENC_DRAIN, a, &[]));
+        tail.extend_from_slice(&message(MSG_ENC_CLOSE, a, &[]));
+        p.s.write_all(&tail).unwrap();
+        coded(&mut p, a, 124, false);
+        let (h, _) = p.recv();
+        assert_eq!((h.kind, h.session), (MSG_ENC_EOS, a));
+        wait(&trace, "1:close");
+        let (c, err, _) = p.open_encode(req());
+        assert_eq!(err, 0);
+        p.s.write_all(&head(c, 125, true)).unwrap();
+        p.s.write_all(&[7]).unwrap();
+        wait(&trace, "3:reserve");
+        drop(p);
+        wait(&trace, "3:abort");
+        let mut p = peers.next().unwrap();
+        p.hello_with_backend("changing-format-test");
+        let (d, err, _) = p.open_encode(req());
+        assert_eq!(err, 0);
+        p.s.write_all(&head(d, 126, true)).unwrap();
+        wait(&trace, "4:reserve");
+        srv.stop();
+        wait(&trace, "4:abort");
+        let events = trace.lock().unwrap();
+        let a_events = events.iter().filter(|v| v.starts_with("1:")).map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(
+            a_events,
+            [
+                "1:offer",
+                "1:reserve",
+                "1:direct:123:true",
+                "1:rate:33",
+                "1:offer",
+                "1:reserve",
+                "1:direct:124:false",
+                "1:drain",
+                "1:close"
+            ]
+        );
+        assert_eq!(events.iter().filter(|v| v.as_str() == "2:offer").count(), 1);
+        assert_eq!(srv.counters.encode_fed.load(Ordering::Relaxed), 4); // includes old path wrong-size attempt; not aborted frames
     }
 
     #[test]

@@ -177,6 +177,11 @@ impl StageTiming {
     }
 }
 
+/// Tightly packed UHD NV12 payload, exclusive of any wire header.
+pub const NATIVE_UHD60_NV12_BYTES: usize = 3840 * 2160 * 3 / 2;
+/// Maximum host ingress prefix and single nonblocking direct read.
+pub const DIRECT_RAW_CHUNK: usize = 64 * 1024;
+
 /// Exact native UHD60 NV12 measurements only; not a claim of Camera.app identity or supported cadence.
 pub fn uhd60_nv12_timing(input: u32, width: u32, height: u32, config: &EncoderConfig) -> bool {
     input == MEDIA_PIXFMT_NV12
@@ -200,6 +205,28 @@ pub trait Session: Send {
     /// with two bytes a sample); pts in microseconds; `force_key` asks for an IDR. The backend copies what it needs:
     /// the caller may reuse the buffer at once. An errno on failure.
     fn feed(&mut self, frame: &[u8], pts_us: i64, force_key: bool) -> Result<(), i32>;
+    /// Optional host-only ingress into the negotiated RAW1 arena. A false
+    /// return changes nothing and permits the caller's ordinary buffered feed.
+    /// Once accepted, finish this single input or drop the session; do not feed
+    /// a second packet or retry a partially consumed packet on another path.
+    fn begin_direct_input(&mut self, _bytes: usize, _prefix: &[u8]) -> bool {
+        false
+    }
+    /// Supply a bounded writable remainder to one nonblocking reader call.
+    /// The reader cannot retain the borrowed slot after returning. A successful
+    /// count advances exactly that many bytes; EOF/error never publishes it.
+    fn read_direct_input(
+        &mut self,
+        _read: &mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
+    }
+    /// Publish only after the complete frame was received. Same PTS/force and
+    /// hardware ownership semantics as feed(), with no second pixel copy.
+    fn finish_direct_input(&mut self, _pts_us: i64, _force_key: bool) -> Result<(), i32> {
+        Err(libc::ENOTSUP)
+    }
+
     /// Diagnostic only: the helper scopes this to a native negotiated UHD60 NV12 session.
     fn enable_input_timing(&mut self) {}
     /// Only the native helper's exact UHD60 NV12 session may enable a persistent copy pool.

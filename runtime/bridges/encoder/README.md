@@ -882,3 +882,17 @@ falls back to caller-side copying. Other sizes/rates and P010 keep their
 original paths. The opt-in host release benchmark
 `copy_pool::tests::uhd60_serial_vs_persistent_copy` compares byte-identical
 packed and padded frames; it is not a handset frame-rate claim.
+
+The same negotiated native UHD60 RAW1 owner can accept an incomplete OCDC
+encoder packet directly into a reserved free arena slot. The fixed header and
+PTS/force flags still travel over the original guest socket, and at most 64 KiB
+of already-buffered pixels are copied into the slot. The remaining payload is
+received in bounded nonblocking reads; only a complete, exact-size frame can
+publish a sequence/descriptor. A refused reservation (old helper, another
+owner, or full arena) leaves the entire packet on the previous buffered path.
+Disconnect, malformed receive or Stop drops an unpublished reservation with
+no sequence or lease; a terminal helper fault during partial reception closes
+that connection rather than replaying a fragment. No P010, other frame size or
+rate, hosted encoder, or guest protocol changes are involved. The host still
+receives real post-VideoToolbox pixels over OCDC; this eliminates the additional
+Vec-to-arena copy, not the guest socket transfer or MediaCodec input copy.
