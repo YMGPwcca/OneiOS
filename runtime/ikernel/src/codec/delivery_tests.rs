@@ -711,6 +711,7 @@ fn format_reopen_busy_preserves_epoch_and_succeeds_after_old_ack() {
     let tx = io.tx.lock().unwrap();
     let kinds: Vec<_> = tx.iter().map(|(packet, _)| OcdcHeader::decode(packet).unwrap().kind).collect();
     assert_eq!(kinds, [MSG_ENC_CLOSE, MSG_ENC_OPEN]);
+    assert_eq!(OcdcHeader::decode(&tx[0].0).unwrap().session, 77);
     drop(tx);
     Client::teardown_session(&io, c.sessions.get_mut(&uuid).unwrap());
 }
