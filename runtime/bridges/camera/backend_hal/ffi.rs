@@ -946,7 +946,7 @@ fn result_meta(
     if meta.is_empty() {
         return;
     }
-    private_capture::note_meta(&st, "result-metadata", frame, physical, meta);
+    private_capture::note_meta(&st, "result-metadata", frame, physical, partial, meta);
     if fmq == 0 && st.results_said & 2 == 0 {
         st.results_said |= 2;
         if verbose() != 0 {
@@ -954,9 +954,10 @@ fn result_meta(
         }
     }
     if st.running {
-        if physical.is_none() {
+        if physical.is_none() && st.split.as_ref().is_some_and(private_capture::Split::companion_needs_metadata) {
+            let member = st.logical_frames.as_ref().map_or(Err(()), |group| group.companion_role(meta));
             if let Some(split) = st.split.as_mut() {
-                split.note_companion_meta(frame, partial, meta);
+                split.note_companion_meta(frame, partial, meta, member);
             }
         }
         if let Some(group) = st.logical_frames.as_mut() {

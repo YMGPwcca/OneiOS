@@ -3,7 +3,7 @@
 //! stale metadata. The camera HAL's ordinary release witness remains authoritative.
 use super::{TAG_CONTROL_ZOOM_RATIO, TAG_SCALER_CROP_REGION};
 use crate::meta::{find_unique, MetaError, CAM_META_BYTE, CAM_META_FLOAT, CAM_META_INT32};
-use crate::proto::{PRIVATE_FHD_COMPANION_BYTES, PRIVATE_UHD_BYTES};
+use crate::proto::{Role, PRIVATE_FHD_COMPANION_BYTES, PRIVATE_UHD_BYTES};
 
 const STABILIZATION: u32 = 0x0001_0011; // ACAMERA_CONTROL_VIDEO_STABILIZATION_MODE
 const META_SLOTS: usize = 64;
@@ -11,14 +11,56 @@ const STAGING_SLOTS: usize = 3;
 pub(super) const WIDTH: usize = 1920;
 pub(super) const HEIGHT: usize = 1080;
 
+/// A single first-reason receipt per primary attempt. No arbitrary metadata
+/// values or per-frame logging, including when this lane is circuit-broken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum Deny {
+    NoMetadata,
+    BadPartial,
+    DuplicateOrLatePartial,
+    BadStab,
+    OrdinaryStabOn,
+    BadCrop,
+    BadZoom,
+    BadMember,
+    RepeatedField,
+    IncompletePartials,
+    MissingStab,
+    MissingCrop,
+    MissingZoom,
+    MissingMember,
+    MemberMismatch,
+}
+const DENY_COUNT: usize = 15;
+pub(super) const DENY_NAMES: [&str; DENY_COUNT] = [
+    "no_metadata",
+    "bad_partial",
+    "duplicate_or_late_partial",
+    "bad_stab",
+    "ordinary_stab_on",
+    "bad_crop",
+    "bad_zoom",
+    "bad_member",
+    "repeated_field",
+    "incomplete_partials",
+    "missing_stab",
+    "missing_crop",
+    "missing_zoom",
+    "missing_member",
+    "member_mismatch",
+];
+
 #[derive(Clone, Copy, Default)]
 struct Evidence {
     frame: Option<u32>,
     stab: Option<u8>,
     crop: Option<[i32; 4]>,
     zoom: Option<u32>,
-    invalid: bool,
+    member: Option<Role>,
+    invalid: Option<Deny>,
     partials: u32,
+    complete_final: bool,
 }
 
 struct ProofBook {
@@ -26,13 +68,15 @@ struct ProofBook {
     active: [i32; 4],
     zoom: (f32, f32),
     partial_count: u8,
+    late_or_duplicate: u64,
 }
 impl ProofBook {
     fn new(active: [i32; 4], zoom: (f32, f32), partial_count: u8) -> Self {
-        Self { rows: [Evidence::default(); META_SLOTS], active, zoom, partial_count }
+        Self { rows: [Evidence::default(); META_SLOTS], active, zoom, partial_count, late_or_duplicate: 0 }
     }
 
-    fn observe(&mut self, frame: u32, partial: Option<u32>, metadata: &[u8]) {
+    fn observe(&mut self, frame: u32, partial: Option<u32>, metadata: &[u8], member: Result<Option<Role>, ()>) {
+        let final_bit = self.final_bit();
         let row = &mut self.rows[frame as usize % META_SLOTS];
         if row.frame.is_some_and(|f| f != frame && frame.wrapping_sub(f) > i32::MAX as u32) {
             return;
@@ -40,25 +84,33 @@ impl ProofBook {
         if row.frame != Some(frame) {
             *row = Evidence { frame: Some(frame), ..Evidence::default() };
         }
-        if row.invalid {
-            return;
-        }
         let Some(partial) = partial.filter(|n| (1..=u32::from(self.partial_count)).contains(n)) else {
-            row.invalid = true;
+            row.invalid.get_or_insert(Deny::BadPartial);
             return;
         };
         let bit = 1u32 << (partial - 1);
-        if row.partials & bit != 0 {
-            row.invalid = true;
+        // A final result is terminal (Camera3OutputUtils.cpp, isPartialResult
+        // iff partial_result < numPartialResults). Later nonempty metadata for
+        // it is anomalous, not evidence for this or a different frame.
+        if row.partials & (bit | final_bit) != 0 {
+            self.late_or_duplicate += 1;
+            row.invalid.get_or_insert(Deny::DuplicateOrLatePartial);
+            return;
+        }
+        if row.invalid.is_some() {
             return;
         }
         row.partials |= bit;
         let stab = match find_unique(metadata, STABILIZATION) {
             Err(MetaError::NotFound) => None,
             Ok(v) if v.ty == CAM_META_BYTE && v.count == 1 && matches!(v.data[0], 0 | 2) => Some(v.data[0]),
+            Ok(v) if v.ty == CAM_META_BYTE && v.count == 1 && v.data[0] == 1 => {
+                row.invalid = Some(Deny::OrdinaryStabOn);
+                return;
+            }
             _ => {
-                row.invalid = true;
-                None
+                row.invalid = Some(Deny::BadStab);
+                return;
             }
         };
         let crop = match find_unique(metadata, TAG_SCALER_CROP_REGION) {
@@ -68,13 +120,13 @@ impl ProofBook {
                 if crop_in(r, self.active) {
                     Some(r)
                 } else {
-                    row.invalid = true;
-                    None
+                    row.invalid = Some(Deny::BadCrop);
+                    return;
                 }
             }
             _ => {
-                row.invalid = true;
-                None
+                row.invalid = Some(Deny::BadCrop);
+                return;
             }
         };
         let zoom = match find_unique(metadata, TAG_CONTROL_ZOOM_RATIO) {
@@ -84,45 +136,80 @@ impl ProofBook {
                 if z.is_finite() && z > 0.0 && z >= self.zoom.0 && z <= self.zoom.1 {
                     Some(z.to_bits())
                 } else {
-                    row.invalid = true;
-                    None
+                    row.invalid = Some(Deny::BadZoom);
+                    return;
                 }
             }
             _ => {
-                row.invalid = true;
-                None
+                row.invalid = Some(Deny::BadZoom);
+                return;
             }
         };
-        row.invalid |= !merge(&mut row.stab, stab) || !merge(&mut row.crop, crop) || !merge(&mut row.zoom, zoom);
+        let Ok(member) = member else {
+            row.invalid = Some(Deny::BadMember);
+            return;
+        };
+        // AOSP's final index can carry an aggregate or full result without
+        // earlier partial indices. Accept it directly only if *this packet*
+        // contains every required typed key, including the unique parent-
+        // calibrated active member. Never borrow a missing key from an unseen
+        // partial. Otherwise retain the all-indices merge requirement.
+        row.complete_final = bit == final_bit && stab.is_some() && crop.is_some() && zoom.is_some() && member.is_some();
+        // Partial metadata must not repeat keys. Reject even repeated equal
+        // values in this optional path (legacy FrameRoles remains unchanged).
+        if !merge(&mut row.stab, stab)
+            || !merge(&mut row.crop, crop)
+            || !merge(&mut row.zoom, zoom)
+            || !merge(&mut row.member, member)
+        {
+            row.invalid = Some(Deny::RepeatedField);
+        }
     }
 
     fn complete_mask(&self) -> u32 {
         u32::MAX >> (32 - self.partial_count)
     }
+    fn final_bit(&self) -> u32 {
+        1 << (self.partial_count - 1)
+    }
     fn definitely_invalid(&self, frame: u32) -> bool {
         let row = self.rows[frame as usize % META_SLOTS];
-        row.frame == Some(frame) && (row.invalid || (row.partials == self.complete_mask() && !self.valid(frame)))
-    }
-    fn valid(&self, frame: u32) -> bool {
-        let row = self.rows[frame as usize % META_SLOTS];
-        let all = self.complete_mask();
         row.frame == Some(frame)
-            && !row.invalid
-            && row.partials == all
-            && row.stab.is_some()
-            && row.crop.is_some()
-            && row.zoom.is_some()
+            && (row.invalid.is_some() || (row.partials & self.final_bit() != 0 && self.qualified(frame).is_err()))
+    }
+    /// Result contains its own terminal proof; a known role from a different
+    /// source or previous frame can never substitute for missing metadata.
+    fn qualified(&self, frame: u32) -> Result<(Role, bool), Deny> {
+        let row = self.rows[frame as usize % META_SLOTS];
+        if row.frame != Some(frame) {
+            return Err(Deny::NoMetadata);
+        }
+        if let Some(reason) = row.invalid {
+            return Err(reason);
+        }
+        let all = row.partials == self.complete_mask();
+        if row.partials & self.final_bit() == 0 {
+            return Err(Deny::IncompletePartials); // still waiting for terminal metadata
+        }
+        row.stab.ok_or(Deny::MissingStab)?;
+        row.crop.ok_or(Deny::MissingCrop)?;
+        row.zoom.ok_or(Deny::MissingZoom)?;
+        let member = row.member.ok_or(Deny::MissingMember)?;
+        if !all && !row.complete_final {
+            return Err(Deny::IncompletePartials); // split fields from missing indices cannot qualify
+        }
+        Ok((member, !all))
     }
 }
 
-fn merge<T: Copy + Eq>(old: &mut Option<T>, new: Option<T>) -> bool {
+fn merge<T: Copy>(old: &mut Option<T>, new: Option<T>) -> bool {
     match (*old, new) {
         (_, None) => true,
         (None, Some(v)) => {
             *old = Some(v);
             true
         }
-        (Some(x), Some(y)) => x == y,
+        (Some(_), Some(_)) => false,
     }
 }
 // Both raw NDK tags use [left, top, width, height], not Java Rect's
@@ -284,6 +371,8 @@ pub(super) struct Staging {
     pub attempts: u64,
     pub disabled: bool,
     pub skipped: u64,
+    pub denied: [u64; DENY_COUNT],
+    pub complete_final_only: u64,
 }
 impl Staging {
     pub(super) fn new(active: [i32; 4], range: Option<(f32, f32)>, partial_count: u8) -> Option<Self> {
@@ -316,11 +405,35 @@ impl Staging {
             attempts: 0,
             disabled: false,
             skipped: 0,
+            denied: [0; DENY_COUNT],
+            complete_final_only: 0,
         })
     }
 
-    pub(super) fn observe(&mut self, frame: u32, partial: Option<u32>, metadata: &[u8]) {
-        self.proof.observe(frame, partial, metadata);
+    pub(super) fn observe(
+        &mut self,
+        frame: u32,
+        partial: Option<u32>,
+        metadata: &[u8],
+        member: Result<Option<Role>, ()>,
+    ) {
+        if !self.disabled {
+            self.proof.observe(frame, partial, metadata, member);
+        }
+    }
+    pub(super) fn partial_count(&self) -> u8 {
+        self.proof.partial_count
+    }
+    pub(super) fn late_or_duplicate(&self) -> u64 {
+        self.proof.late_or_duplicate
+    }
+    /// Two lines, both fit the helper's 399-byte limit, even at u64::MAX.
+    pub(super) fn proof_receipt(&self) -> [String; 2] {
+        [
+            format!("hal: PRIVATE companion proof_denied_attempts={:?}", self.denied),
+            format!("hal: PRIVATE companion reason_names={:?} final_only_eligible={} late_or_duplicate={} expected_partials={}",
+                DENY_NAMES, self.complete_final_only, self.late_or_duplicate(), self.partial_count()),
+        ]
     }
 
     pub(super) fn processing_allowed(&mut self, frame: u32) -> bool {
@@ -376,7 +489,7 @@ impl Staging {
             }
         }
     }
-    pub(super) fn take(&mut self, frame: u32, role_known: bool) -> Option<Vec<u8>> {
+    pub(super) fn take(&mut self, frame: u32, header_role: Option<u32>) -> Option<Vec<u8>> {
         if self.disabled {
             return None;
         }
@@ -387,6 +500,19 @@ impl Staging {
             return None;
         }
         self.latest_primary = Some(frame);
+        let proof = self.proof.qualified(frame).and_then(|(member, final_only)| {
+            if header_role == Some(member as u32) {
+                if final_only {
+                    self.complete_final_only += 1;
+                }
+                Ok(())
+            } else {
+                Err(Deny::MemberMismatch)
+            }
+        });
+        if let Err(reason) = proof {
+            self.denied[reason as usize] += 1;
+        }
         let pos = self.ready.iter().position(|(f, _)| *f == frame);
         let got = pos.map(|i| self.ready.swap_remove(i).1);
         let mut i = 0;
@@ -402,7 +528,7 @@ impl Staging {
             self.maybe_disable();
             return None;
         };
-        if !role_known || !self.proof.valid(frame) {
+        if proof.is_err() {
             self.ineligible += 1;
             self.free.push(bytes);
             self.maybe_disable();
@@ -410,14 +536,34 @@ impl Staging {
         }
         Some(bytes)
     }
-    pub(super) fn recycle(&mut self, bytes: Vec<u8>, used: bool) {
-        if used {
-            self.used += 1;
-        } else {
-            self.bad_framing += 1;
-        }
+    /// Recheck immediately before the caller sets the paired slot flag. The
+    /// framing/copy ran off the HAL mutex; refuse any same-frame conflicting or
+    /// late metadata actually observed during that work. The HAL contract makes
+    /// final terminal; no future metadata is awaited and a committed frame
+    /// cannot be retracted. The primary still commits independently.
+    pub(super) fn recycle(&mut self, bytes: Vec<u8>, framing: bool, frame: u32, header_role: Option<u32>) -> bool {
+        let used =
+            if framing {
+                match self.proof.qualified(frame).and_then(|(member, _)| {
+                    (header_role == Some(member as u32)).then_some(()).ok_or(Deny::MemberMismatch)
+                }) {
+                    Ok(()) => {
+                        self.used += 1;
+                        true
+                    }
+                    Err(reason) => {
+                        self.denied[reason as usize] += 1;
+                        self.ineligible += 1;
+                        false
+                    }
+                }
+            } else {
+                self.bad_framing += 1;
+                false
+            };
         self.free.push(bytes);
         self.maybe_disable();
+        used
     }
 }
 
@@ -435,37 +581,37 @@ mod tests {
     #[test]
     fn evidence_exact_frame_typed_and_conflict_denied() {
         let mut p = ProofBook::new([0, 0, 4080, 3060], (0.6, 5.0), 1);
-        p.observe(3, Some(1), &meta(0, 1., [0, 0, 4080, 3060]));
-        assert!(p.valid(3));
-        assert!(!p.valid(4));
-        p.observe(3, Some(1), &meta(1, 1., [0, 0, 4080, 3060]));
-        assert!(!p.valid(3));
-        p.observe(4, Some(1), &meta(2, 3., [8, 8, 4000, 3000]));
-        assert!(p.valid(4));
-        p.observe(5, Some(1), &meta(0, 1., [0, 0, 4081, 3060]));
-        assert!(!p.valid(5));
-        p.observe(6, Some(1), &meta(0, f32::NAN, [0, 0, 4080, 3060]));
-        assert!(!p.valid(6));
-        p.observe(7, Some(1), &Builder::new().bytes(STABILIZATION, &[0]).finish());
-        assert!(!p.valid(7));
-        p.observe(70, Some(1), &meta(0, 2., [0, 0, 4080, 3060]));
-        p.observe(6, Some(1), &meta(0, 1., [0, 0, 4080, 3060]));
-        assert!(p.valid(70));
-        assert!(!p.valid(6));
+        p.observe(3, Some(1), &meta(0, 1., [0, 0, 4080, 3060]), Ok(Some(Role::Wide)));
+        assert!(p.qualified(3).is_ok());
+        assert!(p.qualified(4).is_err());
+        p.observe(3, Some(1), &meta(1, 1., [0, 0, 4080, 3060]), Ok(Some(Role::Wide)));
+        assert!(p.qualified(3).is_err());
+        p.observe(4, Some(1), &meta(2, 3., [8, 8, 4000, 3000]), Ok(Some(Role::Wide)));
+        assert!(p.qualified(4).is_ok());
+        p.observe(5, Some(1), &meta(0, 1., [0, 0, 4081, 3060]), Ok(Some(Role::Wide)));
+        assert!(p.qualified(5).is_err());
+        p.observe(6, Some(1), &meta(0, f32::NAN, [0, 0, 4080, 3060]), Ok(Some(Role::Wide)));
+        assert!(p.qualified(6).is_err());
+        p.observe(7, Some(1), &Builder::new().bytes(STABILIZATION, &[0]).finish(), Ok(None));
+        assert!(p.qualified(7).is_err());
+        p.observe(70, Some(1), &meta(0, 2., [0, 0, 4080, 3060]), Ok(Some(Role::Wide)));
+        p.observe(6, Some(1), &meta(0, 1., [0, 0, 4080, 3060]), Ok(Some(Role::Wide)));
+        assert!(p.qualified(70).is_ok());
+        assert!(p.qualified(6).is_err());
     }
     #[test]
     fn qualification_waits_for_all_actual_partial_results() {
         let mut p = ProofBook::new([10, 20, 4080, 3060], (0.6, 5.), 2);
-        p.observe(1, Some(1), &meta(0, 1., [10, 20, 4080, 3060]));
-        assert!(!p.valid(1));
+        p.observe(1, Some(1), &meta(0, 1., [10, 20, 4080, 3060]), Ok(Some(Role::Wide)));
+        assert!(p.qualified(1).is_err());
         let irrelevant = Builder::new().bytes(0x10000, &[0]).finish();
-        p.observe(1, Some(2), &irrelevant);
-        assert!(p.valid(1));
-        p.observe(2, Some(1), &meta(0, 1., [10, 20, 4080, 3060]));
-        p.observe(2, Some(2), &meta(0, 2., [10, 20, 4080, 3060]));
-        assert!(!p.valid(2));
-        p.observe(3, None, &meta(0, 1., [10, 20, 4080, 3060]));
-        assert!(!p.valid(3));
+        p.observe(1, Some(2), &irrelevant, Ok(None));
+        assert!(p.qualified(1).is_ok());
+        p.observe(2, Some(1), &meta(0, 1., [10, 20, 4080, 3060]), Ok(Some(Role::Wide)));
+        p.observe(2, Some(2), &meta(0, 2., [10, 20, 4080, 3060]), Ok(Some(Role::Wide)));
+        assert!(p.qualified(2).is_err());
+        p.observe(3, None, &meta(0, 1., [10, 20, 4080, 3060]), Ok(Some(Role::Wide)));
+        assert!(p.qualified(3).is_err());
     }
     #[test]
     fn bounded_owned_buffers_and_late_companions_do_not_replace_primary() {
@@ -474,32 +620,32 @@ mod tests {
         assert!(!s.enqueue(2, 1, 2));
         let job = s.pending.take().unwrap();
         assert_eq!((job.frame, job.index, job.buffer), (1, 0, 1));
-        assert!(s.take(1, true).is_none());
+        assert!(s.take(1, Some(Role::Wide as u32)).is_none());
         s.finish(job, true); // late: immediately recycled
         assert!(s.enqueue(2, 1, 2));
         let job = s.pending.take().unwrap();
-        s.observe(2, Some(1), &meta(0, 1., [0, 0, 4080, 3060]));
+        s.observe(2, Some(1), &meta(0, 1., [0, 0, 4080, 3060]), Ok(Some(Role::Wide)));
         s.finish(job, true);
-        let data = s.take(2, true).unwrap();
+        let data = s.take(2, Some(Role::Wide as u32)).unwrap();
         assert_eq!(data.len(), PRIVATE_FHD_COMPANION_BYTES);
-        s.recycle(data, true);
+        assert!(s.recycle(data, true, 2, Some(Role::Wide as u32)));
         assert_eq!(s.free.len(), STAGING_SLOTS);
         assert_eq!((s.used, s.missed, s.busy), (1, 1, 1));
         assert!(s.enqueue(3, 1, 2));
         let job = s.pending.take().unwrap();
         s.finish(job, true);
-        assert!(s.take(3, false).is_none());
+        assert!(s.take(3, None).is_none());
         assert_eq!(s.free.len(), STAGING_SLOTS);
     }
     #[test]
     fn optional_circuit_breaker_never_discards_unreleased_preview_loan() {
         let mut s = Staging::new([0, 0, 4080, 3060], Some((0.6, 5.)), 1).unwrap();
-        s.observe(1, Some(1), &meta(1, 1., [0, 0, 4080, 3060]));
+        s.observe(1, Some(1), &meta(1, 1., [0, 0, 4080, 3060]), Ok(Some(Role::Wide)));
         assert!(!s.enqueue(1, 0, 1)); // provider's known ON EIS => no packing
         assert_eq!(s.skipped, 1);
         assert!(s.enqueue(100, 3, 11));
         for n in 1..=60 {
-            assert!(s.take(n, true).is_none());
+            assert!(s.take(n, Some(Role::Wide as u32)).is_none());
         }
         assert!(s.disabled);
         assert_eq!(s.attempts, 60);
@@ -509,6 +655,93 @@ mod tests {
         assert!(!s.processing_allowed(job.frame)); // worker returns without a lock
         s.finish(job, false);
         assert_eq!(s.free.len(), STAGING_SLOTS);
+    }
+
+    #[test]
+    fn complete_final_itself_qualifies_without_unobserved_partial_but_never_missing_keys() {
+        let mut p = ProofBook::new([0, 0, 4080, 3060], (0.6, 5.), 3);
+        let all = meta(0, 1., [0, 0, 4080, 3060]);
+        p.observe(1, Some(3), &all, Ok(Some(Role::Wide)));
+        assert_eq!(p.qualified(1), Ok((Role::Wide, true)));
+        p.observe(1, Some(3), &all, Ok(Some(Role::Wide)));
+        assert_eq!(p.qualified(1), Err(Deny::DuplicateOrLatePartial));
+        p.observe(2, Some(3), &all, Ok(None));
+        assert_eq!(p.qualified(2), Err(Deny::MissingMember));
+        assert!(p.definitely_invalid(2));
+        p.observe(3, Some(1), &Builder::new().bytes(STABILIZATION, &[0]).finish(), Ok(None));
+        let crop_zoom = Builder::new()
+            .i32s(TAG_SCALER_CROP_REGION, &[0, 0, 4080, 3060])
+            .f32s(TAG_CONTROL_ZOOM_RATIO, &[1.])
+            .finish();
+        p.observe(3, Some(3), &crop_zoom, Ok(Some(Role::Wide)));
+        assert_eq!(p.qualified(3), Err(Deny::IncompletePartials));
+        p.observe(4, Some(1), &Builder::new().bytes(STABILIZATION, &[0]).finish(), Ok(None));
+        p.observe(4, Some(2), &crop_zoom, Ok(None));
+        p.observe(4, Some(3), &Builder::new().finish(), Ok(Some(Role::Wide)));
+        assert_eq!(p.qualified(4), Ok((Role::Wide, false)));
+        p.observe(5, Some(1), &Builder::new().bytes(STABILIZATION, &[0]).finish(), Ok(None));
+        p.observe(5, Some(3), &all, Ok(Some(Role::Wide)));
+        assert_eq!(p.qualified(5), Err(Deny::RepeatedField)); // even equal values
+        p.observe(6, Some(3), &meta(1, 1., [0, 0, 4080, 3060]), Ok(Some(Role::Wide)));
+        assert_eq!(p.qualified(6), Err(Deny::OrdinaryStabOn));
+        p.observe(7, Some(3), &all, Err(()));
+        assert_eq!(p.qualified(7), Err(Deny::BadMember));
+        p.observe(8, Some(3), &all, Ok(Some(Role::Wide)));
+        p.observe(8, Some(1), &Builder::new().finish(), Ok(None));
+        assert_eq!(p.qualified(8), Err(Deny::DuplicateOrLatePartial));
+        assert_eq!(p.late_or_duplicate, 2);
+    }
+    #[test]
+    fn companion_primary_header_must_match_final_actual_member_and_denials_are_bounded() {
+        let mut s = Staging::new([0, 0, 4080, 3060], Some((0.6, 5.)), 2).unwrap();
+        let all = meta(2, 1., [0, 0, 4080, 3060]);
+        s.observe(1, Some(2), &all, Ok(Some(Role::Wide)));
+        assert!(s.enqueue(1, 0, 1));
+        let job = s.pending.take().unwrap();
+        s.finish(job, true);
+        assert!(s.take(1, Some(Role::Tele3 as u32)).is_none());
+        assert_eq!(s.denied[Deny::MemberMismatch as usize], 1);
+        s.observe(2, Some(2), &all, Ok(Some(Role::Wide)));
+        assert!(s.enqueue(2, 0, 1));
+        let job = s.pending.take().unwrap();
+        s.finish(job, true);
+        let data = s.take(2, Some(Role::Wide as u32)).unwrap();
+        assert!(s.recycle(data, true, 2, Some(Role::Wide as u32)));
+        assert_eq!((s.complete_final_only, s.used), (1, 1));
+        assert!(s.take(3, None).is_none());
+        assert_eq!(s.denied[Deny::NoMetadata as usize], 1); // count even when no preview packed
+    }
+
+    #[test]
+    fn late_result_observed_during_framing_refuses_the_companion_before_commit() {
+        let mut s = Staging::new([0, 0, 4080, 3060], Some((0.6, 5.)), 2).unwrap();
+        let all = meta(0, 1., [0, 0, 4080, 3060]);
+        assert_eq!(s.partial_count(), 2);
+        s.observe(1, Some(2), &all, Ok(Some(Role::Wide)));
+        assert!(s.enqueue(1, 0, 1));
+        let job = s.pending.take().unwrap();
+        s.finish(job, true);
+        let bytes = s.take(1, Some(Role::Wide as u32)).unwrap();
+        s.observe(1, Some(2), &all, Ok(Some(Role::Tele3)));
+        assert!(!s.recycle(bytes, true, 1, Some(Role::Wide as u32)));
+        assert_eq!(s.late_or_duplicate(), 1);
+        assert_eq!(s.denied[Deny::DuplicateOrLatePartial as usize], 1);
+        assert_eq!(DENY_NAMES[Deny::DuplicateOrLatePartial as usize], "duplicate_or_late_partial");
+        assert_eq!((s.ineligible, s.used, s.bad_framing, s.free.len()), (1, 0, 0, STAGING_SLOTS));
+    }
+
+    #[test]
+    fn every_companion_reason_and_counter_fits_helper_log_limit() {
+        let mut s = Staging::new([0, 0, 4080, 3060], Some((0.6, 5.)), 32).unwrap();
+        s.denied = [u64::MAX; DENY_COUNT];
+        s.complete_final_only = u64::MAX;
+        s.proof.late_or_duplicate = u64::MAX;
+        let [counts, names] = s.proof_receipt();
+        assert!(counts.len() <= 399 && names.len() <= 399);
+        assert_eq!(counts.matches(&u64::MAX.to_string()).count(), DENY_COUNT);
+        assert!(names.contains("expected_partials=32"));
+        assert!(names.contains("final_only_eligible="));
+        assert!(DENY_NAMES.iter().all(|name| names.contains(name)));
     }
 
     #[test]

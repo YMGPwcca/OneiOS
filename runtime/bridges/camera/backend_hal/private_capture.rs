@@ -192,9 +192,18 @@ impl Split {
     pub(super) fn disable_companion(&mut self) {
         self.companion = None;
     }
-    pub(super) fn note_companion_meta(&mut self, frame: u32, partial: Option<u32>, meta: &[u8]) {
+    pub(super) fn companion_needs_metadata(&self) -> bool {
+        self.companion.as_ref().is_some_and(|c| !c.disabled)
+    }
+    pub(super) fn note_companion_meta(
+        &mut self,
+        frame: u32,
+        partial: Option<u32>,
+        meta: &[u8],
+        member: Result<Option<Role>, ()>,
+    ) {
         if let Some(c) = &mut self.companion {
-            c.observe(frame, partial, meta);
+            c.observe(frame, partial, meta, member);
         }
     }
     fn note_phase(&mut self, stage: PhaseStage, elapsed: Duration) {
@@ -230,6 +239,9 @@ impl Split {
             self.pending_cap_waits, self.other_room_waits, self.issue_to_shutter.summary(), self.issue_to_pair.summary(), self.stop_preflush_rejected);
         if let Some(c) = &self.companion {
             cam_log!("hal: PRIVATE companion packed={} published={} missing={} metadata_ineligible={} framing_inconclusive={} busy={} attempts={} disabled_no_first60_pair={} skipped={}",c.packed,c.used,c.missed,c.ineligible,c.bad_framing,c.busy,c.attempts,c.disabled,c.skipped);
+            for line in c.proof_receipt() {
+                cam_log!("{line}");
+            }
         }
         cam_log!("hal: PRIVATE loans complete_calls={} shortage_calls={} peak_hal_loans_preview_record={:?} peak_reader_held_at_loan_preview_record={:?} reader_wait_calls_avg_max_us={:?}",
             self.loan_grants, self.loan_shortages, self.peak_hal_loans, self.peak_reader_held, self.loan_reader_wait.summary());
@@ -743,7 +755,14 @@ pub(super) fn note_loans(st: &mut Stream, req: &[(i32, i32)], states: &[BufferSt
     }
 }
 
-pub(super) fn note_meta(st: &Stream, stage: &str, frame: u32, physical: Option<&str>, bytes: &[u8]) {
+pub(super) fn note_meta(
+    st: &Stream,
+    stage: &str,
+    frame: u32,
+    physical: Option<&str>,
+    partial: Option<u32>,
+    bytes: &[u8],
+) {
     if st.split.is_none() || frame >= 8 || physical.is_some() {
         return;
     }
@@ -768,7 +787,12 @@ pub(super) fn note_meta(st: &Stream, stage: &str, frame: u32, physical: Option<&
         .ok()
         .filter(|e| e.ty == CAM_META_BYTE && e.count == 1)
         .map(|e| e.data[0]);
-    cam_log!("hal: PRIVATE {stage} frame={frame} bytes={} active_member={active:?} zoom={zoom:?} ae_fps={fps:?} crop={crop:?} intent={intent:?}", bytes.len());
+    let stab = crate::meta::find_unique(bytes, 0x10011)
+        .ok()
+        .filter(|e| e.ty == CAM_META_BYTE && e.count == 1)
+        .map(|e| e.data[0]);
+    let expected = st.split.as_ref().and_then(|s| s.companion.as_ref()).map(|c| c.partial_count());
+    cam_log!("hal: PRIVATE {stage} frame={frame} bytes={} active_member={active:?} zoom={zoom:?} ae_fps={fps:?} crop={crop:?} intent={intent:?} partial={partial:?} expected_partials={expected:?} video_stab={stab:?}", bytes.len());
 }
 
 /// Validate before serializing any buffer handle: an inconsistent ledger must not return
@@ -1175,7 +1199,7 @@ pub(super) fn publish() {
                                         if !st.running || st.split.as_ref().is_none_or(|s| s.failed) {
                                             return false;
                                         }
-                                        let known = header_role.is_some_and(|r| {
+                                        let known = header_role.filter(|&r| {
                                             st.logical_frames
                                                 .as_ref()
                                                 .and_then(|l| l.role(job.frame))
@@ -1195,10 +1219,19 @@ pub(super) fn publish() {
                                         out.copy_from_slice(&bytes);
                                     }
                                     let mut st = stream();
-                                    if let Some(c) = st.split.as_mut().and_then(|s| s.companion.as_mut()) {
-                                        c.recycle(bytes, valid);
-                                    }
-                                    valid
+                                    let current = header_role.filter(|&r| {
+                                        st.running
+                                            && st.split.as_ref().is_some_and(|s| !s.failed)
+                                            && st
+                                                .logical_frames
+                                                .as_ref()
+                                                .and_then(|l| l.role(job.frame))
+                                                .is_some_and(|actual| actual as u32 == r)
+                                    });
+                                    st.split
+                                        .as_mut()
+                                        .and_then(|s| s.companion.as_mut())
+                                        .is_some_and(|c| c.recycle(bytes, valid, job.frame, current))
                                 },
                             )
                         } else {
@@ -1379,7 +1412,7 @@ pub(super) fn submit_split() {
         }
         if frame < 8 {
             if !settings.is_empty() {
-                note_meta(&st, "request-metadata", frame, None, &settings);
+                note_meta(&st, "request-metadata", frame, None, None, &settings);
             }
             let ids = loans.each_ref().map(|loan| loan.as_ref().map_or(0, |l| l.idx + 1));
             cam_log!("hal: PRIVATE submit frame={frame} targets={streams:?} buffered_ids={ids:?} settings_bytes={} pool={:?}", settings.len(), pool_counts(&st));
