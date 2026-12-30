@@ -185,11 +185,19 @@ pub const DIRECT_RAW_CHUNK: usize = 64 * 1024;
 /// Exact native UHD30/60 NV12 transport/measurements only; the caller must also qualify the native session.
 /// Not a claim of Camera.app identity or supported cadence.
 pub fn uhd_nv12_transport(input: u32, width: u32, height: u32, config: &EncoderConfig) -> bool {
+    (width, height) == (3840, 2160) && recording_nv12(input, config)
+}
+
+fn recording_nv12(input: u32, config: &EncoderConfig) -> bool {
     input == MEDIA_PIXFMT_NV12
-        && width == 3840
-        && height == 2160
         && matches!(config.fps, 30 | 60)
         && !matches!(config.gop_frames, Some(AIRPLAY_SCREEN_GOP | AIRPLAY_DISPLAY_AVC_GOP))
+}
+
+pub(crate) fn movie_copy_eligible(input: u32, width: u32, height: u32, config: &EncoderConfig) -> bool {
+    matches!((width, height), (1920, 1080) | (3840, 2160))
+        && config.gop_frames != Some(1)
+        && recording_nv12(input, config)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -230,8 +238,8 @@ pub trait Session: Send {
 
     /// Diagnostic only: the helper scopes this to an exact native UHD30/60 NV12 session.
     fn enable_input_timing(&mut self) {}
-    /// Only the native helper's exact UHD60 NV12 session may enable a persistent copy pool.
-    fn enable_uhd_copy(&mut self) {}
+    /// Only eligible native HD/UHD 30/60 NV12 movie inputs enable a persistent copy pool.
+    fn enable_movie_copy(&mut self) {}
     fn input_timing(&self) -> Option<InputStageTiming> {
         None
     }
@@ -371,6 +379,32 @@ pub fn p010_to_nv12(p010: &[u8], nv12: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copy_policy_covers_four_native_movie_tuples_without_extending_raw1_or_display() {
+        use super::*;
+        for fps in [30, 60] {
+            let c = EncoderConfig { fps, ..Default::default() };
+            for (w, h) in [(1920, 1080), (3840, 2160)] {
+                assert!(movie_copy_eligible(MEDIA_PIXFMT_NV12, w, h, &c));
+                assert!(!movie_copy_eligible(MEDIA_PIXFMT_P010, w, h, &c));
+                for gop in [1, AIRPLAY_DISPLAY_AVC_GOP, AIRPLAY_SCREEN_GOP] {
+                    assert!(!movie_copy_eligible(
+                        MEDIA_PIXFMT_NV12,
+                        w,
+                        h,
+                        &EncoderConfig { gop_frames: Some(gop), ..c }
+                    ));
+                }
+            }
+            assert!(!movie_copy_eligible(MEDIA_PIXFMT_NV12, 1280, 720, &c));
+            assert!(!uhd_nv12_transport(MEDIA_PIXFMT_NV12, 1920, 1080, &c));
+        }
+        for fps in [24, 25, 120] {
+            let c = EncoderConfig { fps, ..Default::default() };
+            assert!(!movie_copy_eligible(MEDIA_PIXFMT_NV12, 1920, 1080, &c));
+        }
+    }
+
     #[test]
     fn uhd_transport_gate_and_exact_aggregate() {
         use super::*;

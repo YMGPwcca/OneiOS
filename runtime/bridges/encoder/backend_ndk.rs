@@ -640,10 +640,9 @@ impl<C: Codec> Session for CodecSession<C> {
         self.input_timing = Some(InputStageTiming::default());
     }
 
-    fn enable_uhd_copy(&mut self) {
+    fn enable_movie_copy(&mut self) {
         if self.input_copies.is_none()
-            && self.layout.width == 3840
-            && self.layout.height == 2160
+            && matches!((self.layout.width, self.layout.height), (1920, 1080) | (3840, 2160))
             && self.layout.input_bytes == 1
             && self.layout.codec_bytes == 1
         {
@@ -1765,30 +1764,34 @@ mod tests {
     }
 
     #[test]
-    fn native_uhd60_pool_places_padded_input_before_queue_and_keeps_pts() {
-        let layout = Layout::new(1, 1, 3840, 2160, 3904, 2176).with_rows(4096, 2192);
-        let cap = layout.buffer_bytes() + 17;
-        let frame: Vec<u8> = (0..layout.frame_bytes()).map(|i| (i % 251) as u8).collect();
-        let mut expected = vec![0; cap];
-        assert!(layout.place(&frame, &mut expected));
-        let mut session = CodecSession::new(Fake { cap, ..Fake::default() }, layout, Coding::Eight);
-        assert!(session.input_copies.is_none());
-        session.enable_input_timing();
-        session.enable_uhd_copy();
-        assert!(session.input_copies.is_some());
-        session.feed(&frame, 789_123, true).unwrap();
-        assert_eq!(session.codec.inputs[0], expected);
-        assert_eq!(session.codec.queued, [(0, layout.buffer_bytes(), 789_123, 0)]);
-        assert_eq!(session.codec.sync_requests, [0]);
-        assert_eq!(session.input_timing().unwrap().copy.summary()[0], 1);
+    fn native_movie_pool_places_padded_inputs_before_queue_and_keeps_pts() {
+        for layout in [
+            Layout::new(1, 1, 3840, 2160, 3904, 2176).with_rows(4096, 2192),
+            Layout::new(1, 1, 1920, 1080, 1920, 1088).with_rows(2048, 1104),
+        ] {
+            let cap = layout.buffer_bytes() + 17;
+            let frame: Vec<u8> = (0..layout.frame_bytes()).map(|i| (i % 251) as u8).collect();
+            let mut expected = vec![0; cap];
+            assert!(layout.place(&frame, &mut expected));
+            let mut session = CodecSession::new(Fake { cap, ..Fake::default() }, layout, Coding::Eight);
+            assert!(session.input_copies.is_none());
+            session.enable_input_timing();
+            session.enable_movie_copy();
+            assert!(session.input_copies.is_some());
+            session.feed(&frame, 789_123, true).unwrap();
+            assert_eq!(session.codec.inputs[0], expected);
+            assert_eq!(session.codec.queued, [(0, layout.buffer_bytes(), 789_123, 0)]);
+            assert_eq!(session.codec.sync_requests, [0]);
+            assert_eq!(session.input_timing().unwrap().copy.summary()[0], 1);
+        }
 
         for other in [
-            Layout::new(1, 1, 1920, 1080, 1920, 1080),
+            Layout::new(1, 1, 1280, 720, 1280, 720),
             Layout::new(2, 2, 3840, 2160, 3840, 2160),
             Layout::new(2, 1, 3840, 2160, 3840, 2160),
         ] {
             let mut untouched = CodecSession::new(Fake::default(), other, Coding::Eight);
-            untouched.enable_uhd_copy();
+            untouched.enable_movie_copy();
             assert!(untouched.input_copies.is_none());
         }
     }

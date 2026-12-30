@@ -27,7 +27,7 @@
 //! (ENC_MSG_POOL: the RAM's memfd by SCM_RIGHTS), which the helper maps; a decoder session (DEC_MSG_OPEN) is MediaCodec
 //! in asynchronous mode on Android ([`crate::decode_ndk`]; the stand-in on a host), which writes each picture straight
 //! into a CAPTURE buffer the device gave it (DEC_MSG_CAPTURE) and says it (DEC_MSG_FRAME) from MediaCodec's own thread.
-use crate::backend::{uhd_nv12_transport, Backend, Polled, Session, StageTiming};
+use crate::backend::{movie_copy_eligible, uhd_nv12_transport, Backend, Polled, Session, StageTiming};
 use crate::backend_stub::StubBackend;
 use crate::decoder::{DecEvent, DecodeBackend, DecodeSink, Decoder, PoolMem, StubDecodeBackend};
 use crate::link::*;
@@ -791,7 +791,9 @@ pub fn main() -> i32 {
                 if let Some(mut enc) = enc {
                     if timed {
                         enc.enable_input_timing();
-                        enc.enable_uhd_copy();
+                    }
+                    if native && movie_copy_eligible(input, m.b, m.c, &config) {
+                        enc.enable_movie_copy();
                     }
                     sessions.push(EncoderSlot {
                         id: m.session,
