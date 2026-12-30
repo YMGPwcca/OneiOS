@@ -1024,6 +1024,18 @@ fn read_results_with_physical(
     read_results_legacy(p, want_meta, on_meta, done);
 }
 
+// Must match the widest managed pending window; only stopped split callers
+// request this bound. The parser cannot depend on Android-only tracker types.
+const MAX_EXTENDED_DRAIN_ROWS: usize = 24;
+
+/// A bufferless ERROR response while draining an extended managed window
+/// must not introduce a new handle, fence, or usable buffer. Only the exact
+/// NativeHandle empty representation is accepted for such placeholders.
+fn strict_empty_native_handle(p: &mut impl Parcel, outer: i32) -> bool {
+    let Some(end) = strict_begin(p, outer) else { return false };
+    end - p.position() == 8 && p.read_i32() == Some(0) && p.read_i32() == Some(0)
+}
+
 /// PRIVATE callback: a malformed result parcel must terminate the session, not
 /// silently strand a slot. Parse the bounded callback before dispatching
 /// buffers and metadata; a short child cannot manufacture evidence from its
@@ -1034,7 +1046,7 @@ pub fn read_results_with_physical_strict(
     on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
     done: &mut impl FnMut(Returned),
 ) -> bool {
-    read_results_with_physical_measured(p, want_meta, on_meta, done, None)
+    read_results_with_physical_measured(p, want_meta, on_meta, done, None, false)
 }
 fn read_results_with_physical_measured(
     p: &mut impl Parcel,
@@ -1042,6 +1054,7 @@ fn read_results_with_physical_measured(
     on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
     done: &mut impl FnMut(Returned),
     telemetry: Option<&private_telemetry::CallbackTelemetry>,
+    extended_drain: bool,
 ) -> bool {
     struct Metadata {
         frame: u32,
@@ -1058,6 +1071,13 @@ fn read_results_with_physical_measured(
         let mut metadata = Vec::<Metadata>::new();
         let mut inline_total = 0usize;
         let mut returned = Vec::<Returned>::new();
+        let mut output_rows = 0usize;
+        // FLUSH may legally batch error rows for captures whose buffers were
+        // never requested: bufferId==0 means no buffer (StreamBuffer.aidl).
+        // This is not additional physical ownership. Only the stopped widened
+        // route can receive 12*2 rows; active/legacy strict retains 16.
+        let max_output_rows = if extended_drain { MAX_EXTENDED_DRAIN_ROWS } else { 16 };
+        let mut drain_targets = Vec::<(u32, i32)>::new();
         for _ in 0..count {
             let end = strict_begin(p, i32::MAX)?;
             if end - p.position() < 12 {
@@ -1082,12 +1102,51 @@ fn read_results_with_physical_measured(
                 return None;
             }
             let buffers = p.read_i32()?;
-            if !(0..=2).contains(&buffers) || returned.len() + buffers as usize > 16 {
+            if !(0..=2).contains(&buffers) || output_rows + buffers as usize > max_output_rows {
                 return None;
             }
+            output_rows += buffers as usize;
             for _ in 0..buffers {
                 let start = p.position();
-                strict_begin(p, end)?;
+                let child = strict_begin(p, end)?;
+                if extended_drain {
+                    if child - p.position() < 12 {
+                        return None;
+                    }
+                    let stream = p.read_i32()?;
+                    let id = p.read_i64()?;
+                    if !matches!(stream, private_video::PREVIEW_STREAM | private_video::RECORD_STREAM)
+                        || drain_targets.contains(&(frame, stream))
+                    {
+                        return None;
+                    }
+                    drain_targets.push((frame, stream));
+                    if id == 0 {
+                        // No physical slot; this capture never got a gralloc
+                        // loan. BufferStatus.ERROR == 1, no handle/fences.
+                        if !strict_empty_native_handle(p, child)
+                            || child - p.position() < 4
+                            || p.read_i32() != Some(1)
+                            || !strict_empty_native_handle(p, child)
+                            || !strict_empty_native_handle(p, child)
+                            || p.position() != child
+                        {
+                            return None;
+                        }
+                        continue; // never dispatch an unloaned ID to the slot ledger
+                    }
+                    // The exact widened session has 8+8 physical slots and
+                    // never loans again after stop starts. Retain the actual
+                    // handle/fence parser and the original real-buffer limit.
+                    let valid = match stream {
+                        private_video::PREVIEW_STREAM => (1..=8).contains(&id),
+                        private_video::RECORD_STREAM => (9..=16).contains(&id),
+                        _ => false,
+                    };
+                    if !valid || returned.len() >= 16 || returned.iter().any(|r| r.id == id) {
+                        return None;
+                    }
+                }
                 if !p.set_position(start)
                     || !take_stream_buffer_measured::<true>(
                         p,
@@ -3324,6 +3383,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn extended_stop_drains_bufferless_errors_without_exposing_extra_real_slots() {
+        // Pair this protocol bound with the actual extended request policy.
+        assert_eq!(MAX_EXTENDED_DRAIN_ROWS, split_tracker::MAX_MANAGED_PENDING * 2);
+        fn fixture(frames: i32, real: usize, malformed: i32) -> Fake {
+            let mut p = Fake::default();
+            p.write_i32(frames);
+            for frame in 0..frames {
+                let result = put_begin(&mut p);
+                p.write_i32(frame);
+                p.write_i64(0);
+                put_metadata(&mut p, &[]);
+                p.write_i32(2);
+                for lane in 0..2 {
+                    let output = put_begin(&mut p);
+                    p.write_i32(if lane == 0 { 0 } else { 2 });
+                    let row = (frame * 2 + lane) as usize;
+                    let is_real = row < real;
+                    let id = if is_real { 1 + (frame % 8) as i64 + lane as i64 * 8 } else { 0 };
+                    p.write_i64(id);
+                    let bad_handle = NativeHandle { fds: vec![], ints: vec![1] };
+                    put_handle(&mut p, (row == 23 && malformed == 2).then_some(&bad_handle));
+                    p.write_i32(if row == 23 && malformed == 1 { 0 } else { 1 });
+                    put_handle(&mut p, None);
+                    put_handle(&mut p, None);
+                    put_end(&mut p, output);
+                }
+                put_end(&mut p, result);
+            }
+            p
+        }
+        for (frames, real, malformed, drain, accepted, delivered) in [
+            (12, 0, 0, true, true, 0),   // 24 bufferless ERROR placeholders
+            (12, 16, 0, true, true, 16), // exactly 16 real returned slots, 8 placeholders
+            (12, 0, 0, false, false, 0), // active path retains old cap
+            (13, 0, 0, true, false, 0),  // over the actual pending window
+            (12, 17, 0, true, false, 0), // extra real row not a placeholder
+            (12, 0, 1, true, false, 0),  // unloaned ID with OK status
+            (12, 0, 2, true, false, 0),  // unloaned ID carrying an unexpected handle
+        ] {
+            let mut p = fixture(frames, real, malformed);
+            let mut metadata = 0;
+            let mut returned = Vec::new();
+            let ok = read_results_with_physical_measured(
+                p.rewind(),
+                true,
+                &mut |_, _, _, _| metadata += 1,
+                &mut |r| returned.push(r),
+                None,
+                drain,
+            );
+            assert_eq!(ok, accepted, "frames={frames} real={real} malformed={malformed} drain={drain}");
+            assert_eq!(returned.len(), delivered);
+            assert_eq!(metadata, if accepted { frames } else { 0 });
+            assert!(returned.iter().all(|r| r.id != 0 && !r.picture && r.fence_ready));
+        }
+    }
+
+    #[test]
     fn measured_result_preserves_fmq_order_and_counts_only_nonempty_fences() {
         use private_telemetry::CallbackTelemetry;
         use std::io::Write;
@@ -3362,6 +3479,7 @@ pub(crate) mod tests {
             },
             &mut |b| events.borrow_mut().push((b.id, b.picture && b.fence_ready)),
             Some(&metrics),
+            false,
         ));
         assert_eq!(events.into_inner(), [(0, true), (1, true), (2, false)]);
         assert_eq!(metrics.result_parse.summary()[0], 1);

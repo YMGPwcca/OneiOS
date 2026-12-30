@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: MIT
 //! Two outputs may arrive in either order and in different CaptureResults. Bind both to the issued frame,
 //! keep every buffer unavailable until its own consumer is done, and audit only the requested sample window.
+use std::time::{Duration, Instant};
+
+// Only the already enabled, fully managed UHD60 session with both eight-buffer
+// local pools and valid depth gets four additional bufferless request credits.
+pub(super) const MAX_MANAGED_PENDING: usize = 12;
+// ShutterJoin and FrameRoles both keep 64 exact-frame entries. A stalled active
+// lease must never be aged out of either in the widened window.
+const LIVE_HISTORY: u32 = 64;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Owner {
     Idle,
@@ -13,6 +22,9 @@ struct Evidence {
     pts: u64,
     preview: bool,
     published_with_member: Option<bool>,
+    issued_at: Option<Instant>,
+    shutter_observed: bool,
+    both_returns_observed: bool,
 }
 struct Pending {
     frame: u32,
@@ -68,8 +80,54 @@ impl LivePts {
     }
 }
 
+/// State of the one existing synchronous submit RPC. The widened route may
+/// need a concurrent AIDL FLUSH to break vendor-controlled backpressure at
+/// stop. This state grants no additional request/loan credit.
+#[derive(Default)]
+pub(super) struct SubmitLifecycle {
+    in_flight: bool,
+    preflush_requested: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SubmitCompletion {
+    Accepted,
+    Rejected,
+    StoppedByPreflush,
+}
+impl SubmitLifecycle {
+    pub fn begin(&mut self) {
+        debug_assert!(!self.in_flight);
+        self.in_flight = true;
+    }
+    /// AIDL explicitly permits FLUSH concurrently with processCaptureRequest.
+    /// The caller has already closed submission and will still perform the
+    /// ordinary final FLUSH/CLOSE after joining the sole submitter.
+    pub fn request_stop_preflush(&mut self, widened: bool) -> bool {
+        if widened && self.in_flight {
+            self.preflush_requested = true;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn finish(&mut self, accepted: bool, stopping: bool) -> SubmitCompletion {
+        debug_assert!(self.in_flight);
+        self.in_flight = false;
+        let preflush_requested = std::mem::take(&mut self.preflush_requested);
+        if accepted {
+            SubmitCompletion::Accepted
+        } else if stopping && preflush_requested {
+            SubmitCompletion::StoppedByPreflush
+        } else {
+            SubmitCompletion::Rejected
+        }
+    }
+}
+
 pub(super) struct Tracker {
     preview_count: usize,
+    fps: i32,
     slots: Vec<Owner>,
     frames: Vec<Pending>,
     recent: [Evidence; 256],
@@ -81,6 +139,7 @@ impl Tracker {
     pub fn new(preview: usize, record: usize, fps: i32) -> Option<Self> {
         (matches!(fps, 30 | 60) && (1..=8).contains(&preview) && (1..=8).contains(&record)).then(|| Self {
             preview_count: preview,
+            fps,
             slots: vec![Owner::Idle; preview + record],
             frames: Vec::with_capacity(preview + record),
             recent: [Evidence::default(); 256],
@@ -94,9 +153,17 @@ impl Tracker {
     /// maxBuffers limits simultaneously HAL-owned buffers, not the number of queued requests
     /// without buffers. The existing per-stream loan ledger still bounds physical allocation.
     ///
-    /// Keep the pending cap at or below the former empty-pool window (and <=8); the
-    /// characteristics depth is a conservative stages upper bound, not an advertised request
-    /// queue size. If absent or smaller than that window, preserve the established policy.
+    /// The camera's pipelineMaxDepth characteristic counts processing stages between
+    /// exposure and availability, not the queued requests awaiting exposure. HAL buffer
+    /// management explicitly removes the framework's maxBuffers-based submit throttle
+    /// and requires the provider to backpressure processCaptureRequest instead:
+    /// https://source.android.com/docs/core/camera/buffer-management-api
+    /// https://android.googlesource.com/platform/system/media/+/master/camera/docs/metadata_definitions.xml
+    ///
+    /// First retain the established empty-pool pending window (at most 8)
+    /// for all previously qualified routes. A later narrow opt-in may widen
+    /// it for the measured 8/8 live UHD60 path; neither queue size nor actual
+    /// 60 FPS is an advertised capability.
     pub fn enable_managed_window(&mut self, managed: [bool; 2], depth: Option<u8>) -> Option<usize> {
         if managed != [true; 2] || self.peak_pending != 0 || self.slots.iter().any(|o| *o != Owner::Idle) {
             return None;
@@ -106,6 +173,19 @@ impl Tracker {
             return None;
         }
         self.managed_pending_limit = Some(baseline);
+        self.managed_pending_limit
+    }
+    /// Refine the existing live UHD60 managed window only for the measured
+    /// negotiated 8/8 maxBuffers shape, not a larger HAL max clamped locally.
+    pub fn extend_managed_window(&mut self, negotiated: [i32; 2]) -> Option<usize> {
+        if self.fps == 60
+            && negotiated == [8, 8]
+            && self.managed_pending_limit == Some(8)
+            && self.peak_pending == 0
+            && self.slots.iter().all(|o| *o == Owner::Idle)
+        {
+            self.managed_pending_limit = Some(MAX_MANAGED_PENDING);
+        }
         self.managed_pending_limit
     }
 
@@ -143,6 +223,16 @@ impl Tracker {
         if !self.room() || self.frames.iter().any(|p| p.frame == frame) {
             return false;
         }
+        if self.managed_pending_limit == Some(MAX_MANAGED_PENDING) {
+            let outside_history = |old| frame.checked_sub(old).is_none_or(|age| age >= LIVE_HISTORY);
+            if self.frames.iter().any(|p| outside_history(p.frame))
+                || self.slots.iter().any(|o| matches!(o, Owner::Reading(old) if outside_history(*old)))
+            {
+                // The widened window must not lose the original timestamp or
+                // active-member identity if an old result/consumer stalls.
+                return false;
+            }
+        }
         let ledger_slot = frame as usize % self.recent.len();
         if self.managed_pending_limit.is_some()
             && (self.frames.iter().any(|p| p.frame as usize % self.recent.len() == ledger_slot)
@@ -156,8 +246,37 @@ impl Tracker {
         }
         self.frames.push(Pending { frame, mask: 3 });
         self.peak_pending = self.peak_pending.max(self.frames.len());
-        self.recent[ledger_slot] = Evidence { frame: Some(frame), ..Default::default() };
+        self.recent[ledger_slot] = Evidence {
+            frame: Some(frame),
+            issued_at: self.managed_pending_limit.map(|_| Instant::now()),
+            ..Default::default()
+        };
         true
+    }
+    /// CPU-observed delay from issue to first exact-frame SHUTTER callback.
+    /// Missing, duplicate, or stale notifications never manufacture a sample.
+    pub fn first_shutter_latency(&mut self, frame: u32) -> Option<Duration> {
+        let e = &mut self.recent[frame as usize % 256];
+        if e.frame != Some(frame) || e.shutter_observed {
+            return None;
+        }
+        let issued = e.issued_at?;
+        e.shutter_observed = true;
+        Some(issued.elapsed())
+    }
+    /// Only after both successfully validated output callbacks have retired
+    /// the request. This does not imply a completed CPU/GPU consumer.
+    pub fn paired_return_latency(&mut self, frame: u32) -> Option<Duration> {
+        if self.frames.iter().any(|p| p.frame == frame) {
+            return None;
+        }
+        let e = &mut self.recent[frame as usize % 256];
+        if e.frame != Some(frame) || e.both_returns_observed {
+            return None;
+        }
+        let issued = e.issued_at?;
+        e.both_returns_observed = true;
+        Some(issued.elapsed())
     }
     fn tag(&self, index: usize) -> Option<i32> {
         (index < self.slots.len()).then_some(if index < self.preview_count { 0 } else { 2 })
@@ -315,8 +434,9 @@ mod tests {
         let mut t = Tracker::new(8, 8, 60).unwrap();
         assert_eq!(t.managed_credits(), None);
         assert_eq!(t.enable_managed_window([true; 2], Some(8)), Some(8));
-        for i in 0..8 {
-            assert_eq!(t.managed_credits(), Some(8 - i as usize));
+        assert_eq!(t.extend_managed_window([8, 8]), Some(MAX_MANAGED_PENDING));
+        for i in 0..MAX_MANAGED_PENDING as u32 {
+            assert_eq!(t.managed_credits(), Some(MAX_MANAGED_PENDING - i as usize));
             assert!(t.issue(i));
         }
         assert_eq!(t.managed_credits(), Some(0));
@@ -482,6 +602,103 @@ mod tests {
     }
 
     #[test]
+    fn widened_requests_do_not_expand_physical_loans_or_release_readers() {
+        let mut t = Tracker::new(8, 8, 60).unwrap();
+        assert_eq!(t.enable_managed_window([true; 2], Some(8)), Some(8));
+        assert_eq!(t.extend_managed_window([8, 8]), Some(MAX_MANAGED_PENDING));
+        for frame in 0..12 {
+            assert!(t.issue(frame));
+        }
+        assert!(!t.issue(12));
+        for slot in 0..8 {
+            assert!(t.loan(slot, 0, None));
+            assert!(t.loan(slot + 8, 2, None));
+        }
+        assert!(!t.loan(8, 0, None));
+        assert!(!t.loan(16, 2, None));
+        assert!(!t.loan(7, 0, None));
+        assert!(!t.loan(15, 2, None));
+        assert!(t.first_shutter_latency(0).is_some());
+        assert!(t.first_shutter_latency(0).is_none());
+        assert!(t.first_shutter_latency(12).is_none());
+        assert!(t.paired_return_latency(0).is_none());
+        assert!(t.returned(0, 2, 8)); // cross-stream result order is independent
+        assert!(t.paired_return_latency(0).is_none());
+        assert_eq!(t.managed_credits(), Some(0));
+        assert!(t.returned(0, 0, 0));
+        assert!(t.paired_return_latency(0).is_some());
+        assert!(t.paired_return_latency(0).is_none());
+        assert!(t.issue(12));
+        assert!(!t.loan(0, 0, None)); // CPU preview still owns
+        assert!(!t.loan(8, 2, None)); // GPU record still owns
+        assert!(t.read(0, 0, 0, 0));
+        assert!(t.read(0, 2, 8, 42));
+        assert!(t.loan(0, 0, None));
+        assert!(t.loan(8, 2, None));
+        assert_eq!(t.peak_pending(), 12);
+        // Session teardown can discard every outstanding credit without
+        // carrying old lease identities into a fresh configured stream.
+        drop(t);
+        let mut fresh = Tracker::new(8, 8, 60).unwrap();
+        assert_eq!(fresh.enable_managed_window([true; 2], Some(8)), Some(8));
+        assert_eq!(fresh.extend_managed_window([8, 8]), Some(MAX_MANAGED_PENDING));
+        assert_eq!(fresh.managed_credits(), Some(12));
+        assert!(fresh.first_shutter_latency(0).is_none());
+        assert!(!fresh.returned(0, 0, 0));
+    }
+
+    #[test]
+    fn concurrent_preflush_only_marks_a_widened_inflight_submit_and_never_fakes_acceptance() {
+        let mut state = SubmitLifecycle::default();
+        assert!(!state.request_stop_preflush(true)); // no call outstanding
+        state.begin();
+        assert!(!state.request_stop_preflush(false)); // old route/fallback
+        assert_eq!(state.finish(false, true), SubmitCompletion::Rejected);
+        state.begin();
+        assert!(state.request_stop_preflush(true));
+        assert_eq!(state.finish(false, true), SubmitCompletion::StoppedByPreflush);
+        assert!(!state.request_stop_preflush(true));
+        let mut state = SubmitLifecycle::default();
+        state.begin();
+        assert!(state.request_stop_preflush(true));
+        assert_eq!(state.finish(true, true), SubmitCompletion::Accepted); // real late success
+        assert!(!state.request_stop_preflush(true));
+        let mut state = SubmitLifecycle::default();
+        state.begin();
+        assert!(state.request_stop_preflush(true));
+        assert_eq!(state.finish(false, false), SubmitCompletion::Rejected); // live errors remain real
+    }
+
+    #[test]
+    fn widened_window_cannot_age_active_identity_out_of_64_frame_history() {
+        let mut t = Tracker::new(8, 8, 60).unwrap();
+        assert_eq!(t.enable_managed_window([true; 2], Some(8)), Some(8));
+        assert_eq!(t.extend_managed_window([8, 8]), Some(MAX_MANAGED_PENDING));
+        assert!(t.issue(0));
+        assert!(t.loan(0, 0, None));
+        assert!(t.returned(0, 0, 0)); // preview held; record pending
+        for frame in 1..64u32 {
+            assert!(t.issue(frame));
+            assert!(t.loan(1, 0, None));
+            assert!(t.loan(9, 2, None));
+            assert!(t.returned(frame, 0, 1));
+            assert!(t.returned(frame, 2, 9));
+            assert!(t.read(frame, 0, 1, 0));
+            assert!(t.read(frame, 2, 9, u64::from(frame)));
+        }
+        assert!(t.room()); // credits alone aren't sufficient
+        assert!(!t.issue(64));
+        assert!(t.loan(8, 2, None));
+        assert!(t.returned(0, 2, 8));
+        assert!(t.paired_return_latency(0).is_some());
+        assert!(t.read(0, 2, 8, 42));
+        assert!(!t.issue(64)); // until the independent preview reader finishes
+        assert!(t.read(0, 0, 0, 0));
+        assert!(t.issue(64));
+        assert!(!t.returned(0, 0, 0));
+    }
+
+    #[test]
     fn managed_window_falls_back_for_unconfirmed_lanes_or_depth() {
         for (managed, depth) in [
             ([false, true], Some(8)),
@@ -503,9 +720,23 @@ mod tests {
             assert!(!t.room()); // original policy counts unfinished readers
             assert!(!t.issue(8));
         }
+        let mut t = Tracker::new(8, 8, 30).unwrap();
+        assert_eq!(t.enable_managed_window([true; 2], Some(8)), Some(8));
+        assert_eq!(t.extend_managed_window([8, 8]), Some(8)); // 30 FPS never extends
+        for frame in 0..8 {
+            assert!(t.issue(frame));
+        }
+        assert!(!t.room());
+        let mut t = Tracker::new(8, 8, 60).unwrap();
+        assert_eq!(t.enable_managed_window([true; 2], Some(8)), Some(8));
+        assert_eq!(t.extend_managed_window([10, 8]), Some(8)); // locally clamped
+        assert_eq!(t.extend_managed_window([8, 10]), Some(8));
+        assert!(t.issue(0));
+        assert_eq!(t.extend_managed_window([8, 8]), Some(8)); // no midstream widening
         let mut t = Tracker::new(8, 6, 60).unwrap();
         assert_eq!(t.enable_managed_window([true; 2], Some(255)), Some(6));
         assert_eq!(t.managed_pending_limit(), Some(6));
+        assert_eq!(t.extend_managed_window([8, 8]), Some(6));
         for frame in 0..6u32 {
             assert!(t.issue(frame));
         }

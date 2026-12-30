@@ -1092,13 +1092,26 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
             reply_ok(out);
         }
         CALLBACK_RESULT => {
-            let telemetry = stream().split.as_ref().map(private_capture::Split::callback_telemetry);
+            let (telemetry, extended_drain) = {
+                let st = stream();
+                (
+                    st.split.as_ref().map(private_capture::Split::callback_telemetry),
+                    !st.running && st.split.as_ref().is_some_and(private_capture::Split::extended_drain),
+                )
+            };
             let mut done = |r| buffer_done(stream(), r);
             let mut on_meta = |frame, physical: Option<&str>, fmq, inline: &[u8]| {
                 result_meta(frame, physical, fmq, inline, telemetry.as_deref());
             };
             if let Some(telemetry) = telemetry.as_deref() {
-                if !read_results_with_physical_measured(&mut p, true, &mut on_meta, &mut done, Some(telemetry)) {
+                if !read_results_with_physical_measured(
+                    &mut p,
+                    true,
+                    &mut on_meta,
+                    &mut done,
+                    Some(telemetry),
+                    extended_drain,
+                ) {
                     private_capture::fail(stream(), "malformed PRIVATE capture result parcel", libc::EPROTO);
                 }
             } else {
@@ -3567,20 +3580,38 @@ impl Backend for HalBackend {
         };
         // Cancel the continuous watchdog only once the bounded shutdown watchdog is installed.
         drop(self.private_progress.take());
-        let was = {
+        let (was, preflush_session) = {
             let mut st = stream();
             let was = st.running;
             (st.running, st.submitting) = (false, false);
+            // AIDL ICameraDeviceSession explicitly permits concurrent FLUSH
+            // with an active processCaptureRequest, which should return
+            // quickly. Only a genuinely widened and committed submit needs
+            // this early backpressure break. Keep the session's strong ref
+            // until the ordinary teardown after both workers join.
+            let preflush = was
+                && self.streams_configured
+                && !st.session.is_null()
+                && st.split.as_mut().is_some_and(private_capture::Split::request_stop_preflush);
+            let session = preflush.then_some(st.session);
             // No queued payload survives the stop. The publisher is joined before flush/close releases buffers.
             discard_join(&mut st);
             WAKE.notify_all();
-            was
+            (was, session)
         };
         if !was {
             return;
         }
         let private = self.private_mode().is_some();
         let publisher_joined = self.video_publisher.take().is_some_and(|t| t.join().is_ok());
+        if let Some(session) = preflush_session {
+            // No STREAM lock across Binder IPC. This precedes submitter join
+            // to break vendor queue backpressure. Teardown still FLUSHes
+            // after join, including the call-start race and this call's error;
+            // the existing stop watchdog and CLOSE ownership gate are intact.
+            let ok = call(session, SESSION_FLUSH, "PRIVATE extended preflush", |_| {}).is_some();
+            cam_log!("hal: PRIVATE extended preflush before submitter join success={ok}");
+        }
         let submitter_joined = self.submitter.take().is_some_and(|t| t.join().is_ok());
         stream().sink = None;
         let teardown = self.teardown(private && (!publisher_joined || !submitter_joined));

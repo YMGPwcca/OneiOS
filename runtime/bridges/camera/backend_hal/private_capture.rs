@@ -7,7 +7,7 @@ use crate::core::PackedWrite;
 use crate::proto::Role;
 use private_telemetry::{CallbackTelemetry, ShutterTelemetry, SHUTTER_BUCKETS_US};
 use private_video::{Allocation, SplitMode, PREVIEW_STREAM, RECORD_STREAM};
-use split_tracker::{LivePts, PtsDecision, Tracker};
+use split_tracker::{LivePts, PtsDecision, SubmitCompletion, SubmitLifecycle, Tracker, MAX_MANAGED_PENDING};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -153,7 +153,18 @@ pub(super) struct Split {
     room_wait_timing: StageTiming,
     callback_telemetry: Arc<CallbackTelemetry>,
     shutter_telemetry: ShutterTelemetry,
-    credits_at_submit: [u64; 9],
+    credits_at_submit: [u64; MAX_MANAGED_PENDING + 1],
+    issue_to_shutter: StageTiming,
+    issue_to_pair: StageTiming,
+    loan_reader_wait: StageTiming,
+    pending_cap_waits: u64,
+    other_room_waits: u64,
+    loan_grants: u32,
+    loan_shortages: u32,
+    peak_hal_loans: [usize; 2],
+    peak_reader_held: [usize; 2],
+    submit_lifecycle: SubmitLifecycle,
+    stop_preflush_rejected: u32,
     direct_ring_reads: u32,
     accepted_requests: u32,
 }
@@ -163,6 +174,19 @@ impl Split {
     }
     pub(super) fn note_shutter(&mut self, frame: u32, stamp: u64) {
         self.shutter_telemetry.observe(frame, stamp);
+        if stamp == 0 {
+            return;
+        }
+        if let Some(age) = self.tracker.first_shutter_latency(frame) {
+            self.issue_to_shutter.record(age);
+        }
+    }
+    pub(super) fn extended_drain(&self) -> bool {
+        self.tracker.managed_pending_limit() == Some(MAX_MANAGED_PENDING) && self.tracker.peak_pending() > 8
+    }
+    pub(super) fn request_stop_preflush(&mut self) -> bool {
+        let widened = self.extended_drain();
+        self.submit_lifecycle.request_stop_preflush(widened)
     }
     pub(super) fn log_timings(&self) {
         // Durations are CPU-observed stage elapsed times, not isolated sensor or GPU counters.
@@ -176,8 +200,12 @@ impl Split {
         cam_log!("hal: PRIVATE shutter seen={} contiguous_count_avg_max_us={:?} out_of_order_or_duplicate={} skipped_on_arrival={} nonmonotonic={}",
             shutters.seen, shutters.summary(), shutters.out_of_order, shutters.skipped, shutters.nonmonotonic);
         cam_log!("hal: PRIVATE shutter histogram={:?} bounds_us={SHUTTER_BUCKETS_US:?}", shutters.histogram);
-        cam_log!("hal: PRIVATE pending managed_limit={:?} peak_pending_requests={} credits_before_submit_histogram_0_to_8={:?}",
+        cam_log!("hal: PRIVATE pending managed_limit={:?} peak_pending_requests={} credits_before_submit_histogram_0_to_{MAX_MANAGED_PENDING}={:?}",
             self.tracker.managed_pending_limit(), self.tracker.peak_pending(), self.credits_at_submit);
+        cam_log!("hal: PRIVATE pending pending_cap_wait_calls={} other_room_wait_calls={} issue_observed_to_shutter_calls_avg_max_us={:?} issue_observed_to_both_outputs_calls_avg_max_us={:?} preflush_submit_not_accepted={}",
+            self.pending_cap_waits, self.other_room_waits, self.issue_to_shutter.summary(), self.issue_to_pair.summary(), self.stop_preflush_rejected);
+        cam_log!("hal: PRIVATE loans complete_calls={} shortage_calls={} peak_hal_loans_preview_record={:?} peak_reader_held_at_loan_preview_record={:?} reader_wait_calls_avg_max_us={:?}",
+            self.loan_grants, self.loan_shortages, self.peak_hal_loans, self.peak_reader_held, self.loan_reader_wait.summary());
     }
 }
 impl HalBackend {
@@ -369,8 +397,12 @@ impl HalBackend {
         let mut tracker = Tracker::new(preview.pool_len, record.pool_len, mode.fps())
             .ok_or_else(|| OpenErr::step("PRIVATE buffer pool limits"))?;
         let direct_packed = self.private_live.is_some() && mode.record_size() == (3840, 2160) && mode.fps() == 60;
-        let managed_pending_limit =
-            if direct_packed { tracker.enable_managed_window(managed, camera.modes.pipeline_max_depth) } else { None };
+        let managed_pending_limit = if direct_packed {
+            tracker.enable_managed_window(managed, camera.modes.pipeline_max_depth);
+            tracker.extend_managed_window([ret.preview.max_buffers, ret.record.max_buffers])
+        } else {
+            None
+        };
         alloc_pool(preview, record)?;
         let mut st = stream();
         st.split = Some(Split {
@@ -396,7 +428,18 @@ impl HalBackend {
             room_wait_timing: StageTiming::default(),
             callback_telemetry: Arc::new(CallbackTelemetry::default()),
             shutter_telemetry: ShutterTelemetry::default(),
-            credits_at_submit: [0; 9],
+            credits_at_submit: [0; MAX_MANAGED_PENDING + 1],
+            issue_to_shutter: StageTiming::default(),
+            issue_to_pair: StageTiming::default(),
+            loan_reader_wait: StageTiming::default(),
+            pending_cap_waits: 0,
+            other_room_waits: 0,
+            loan_grants: 0,
+            loan_shortages: 0,
+            peak_hal_loans: [0; 2],
+            peak_reader_held: [0; 2],
+            submit_lifecycle: SubmitLifecycle::default(),
+            stop_preflush_rejected: 0,
             direct_ring_reads: 0,
             accepted_requests: 0,
         });
@@ -593,7 +636,11 @@ pub(super) fn await_loan_room(mut st: MutexGuard<'static, Stream>, req: &[(i32, 
         if !waiting || time.is_zero() {
             break;
         }
+        let start = Instant::now();
         st = WAKE.wait_timeout(st, time).unwrap_or_else(PoisonError::into_inner).0;
+        if let Some(s) = st.split.as_mut() {
+            s.loan_reader_wait.record(start.elapsed());
+        }
     }
     st
 }
@@ -616,6 +663,30 @@ pub(super) fn note_loans(st: &mut Stream, req: &[(i32, i32)], states: &[BufferSt
         })
         .collect::<Vec<_>>();
     let complete = running && req.iter().zip(&given).all(|(&(_, n), &(_, count))| n > 0 && n as usize == count);
+    if running {
+        if complete {
+            s.loan_grants = s.loan_grants.saturating_add(1);
+        } else {
+            s.loan_shortages = s.loan_shortages.saturating_add(1);
+        }
+        // The callback has serialized its granted states, but no ledger loan
+        // has been installed yet. New held slots are necessarily HAL-owned;
+        // previously returned slots retain their independent consumer owner.
+        let mut hal = [0usize; 2];
+        let mut reading = [0usize; 2];
+        for (index, state) in states.iter().enumerate().filter(|(_, b)| b.held) {
+            let lane = usize::from(state.stream == RECORD_STREAM);
+            if s.tracker.reading(index) {
+                reading[lane] += 1;
+            } else {
+                hal[lane] += 1;
+            }
+        }
+        for lane in 0..2 {
+            s.peak_hal_loans[lane] = s.peak_hal_loans[lane].max(hal[lane]);
+            s.peak_reader_held[lane] = s.peak_reader_held[lane].max(reading[lane]);
+        }
+    }
     if seq <= 8 || (!complete && st.running) {
         cam_log!("hal: PRIVATE loan seq={seq} request={req:?} granted={given:?} complete={complete} aidl_status={status} request_active={running} next_frame={} pool_len_free_reading={:?}", st.next_frame, pool_counts(st));
     }
@@ -739,6 +810,9 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
     if !r.picture || !st.split.as_mut().unwrap().tracker.returned(r.frame, r.stream, i) {
         cam_log!("hal: PRIVATE failed returned output {r:?}");
         return fail(st, "failed, duplicate or unissued output", libc::EPROTO);
+    }
+    if let Some(age) = st.split.as_mut().unwrap().tracker.paired_return_latency(r.frame) {
+        st.split.as_mut().unwrap().issue_to_pair.record(age);
     }
     let buffer = st.buffers[i].buffer;
     if r.stream == PREVIEW_STREAM {
@@ -1035,12 +1109,20 @@ pub(super) fn submit_split() {
         let managed = s.managed;
         let streams = [PREVIEW_STREAM, RECORD_STREAM];
         let pos = streams.map(|stream| st.buffers.iter().position(|b| b.state.stream == stream && !b.state.held));
-        if !s.tracker.room() || (0..2).any(|i| !managed[i] && pos[i].is_none()) {
+        let tracker_room = s.tracker.room();
+        let pool_wait = (0..2).any(|i| !managed[i] && pos[i].is_none());
+        if !tracker_room || pool_wait {
             // Diagnostic caller has an independent process wall deadline including firmware hangs.
+            let pending_cap = !tracker_room && s.tracker.managed_pending_limit().is_some();
             let start = Instant::now();
             st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
             if let Some(s) = st.split.as_mut() {
                 s.room_wait_timing.record(start.elapsed());
+                if pending_cap {
+                    s.pending_cap_waits = s.pending_cap_waits.saturating_add(1);
+                } else {
+                    s.other_room_waits = s.other_room_waits.saturating_add(1);
+                }
             }
             continue;
         }
@@ -1101,6 +1183,10 @@ pub(super) fn submit_split() {
             cam_log!("hal: PRIVATE submit frame={frame} targets={streams:?} buffered_ids={ids:?} settings_bytes={} pool={:?}", settings.len(), pool_counts(&st));
         }
         let session = st.session;
+        // Register this sole committed invocation before releasing STREAM.
+        // Stop may FLUSH concurrently after closing submissions; the final
+        // ordinary FLUSH after join still covers a call starting in the race.
+        st.split.as_mut().unwrap().submit_lifecycle.begin();
         drop(st);
         let start = Instant::now();
         let reply = call(session, SESSION_PROCESS_REQUEST, "PRIVATE capture request", |p| {
@@ -1111,11 +1197,24 @@ pub(super) fn submit_split() {
         if let Some(s) = st.split.as_mut() {
             s.submit_timing.record(elapsed);
         }
-        if !reply.is_some_and(|r| accepted_single_request(&mut AParcelRef(r.0 .0))) {
-            cam_log!("hal: PRIVATE submit rejected frame={frame} targets={streams:?}");
-            return fail(st, "HAL did not accept exactly one PRIVATE request", libc::EIO);
-        }
+        let accepted = reply.is_some_and(|r| accepted_single_request(&mut AParcelRef(r.0 .0)));
+        let stopping = !st.running && !st.submitting;
         let s = st.split.as_mut().unwrap();
+        match s.submit_lifecycle.finish(accepted, stopping) {
+            SubmitCompletion::Accepted => (),
+            SubmitCompletion::StoppedByPreflush => {
+                // A deliberately canceled/failed stop RPC is not a live
+                // picture, accepted request, or reusable lease. No reissue:
+                // authoritative final FLUSH/CLOSE still runs after this join.
+                s.stop_preflush_rejected = s.stop_preflush_rejected.saturating_add(1);
+                WAKE.notify_all();
+                return;
+            }
+            SubmitCompletion::Rejected => {
+                cam_log!("hal: PRIVATE submit rejected frame={frame} targets={streams:?}");
+                return fail(st, "HAL did not accept exactly one PRIVATE request", libc::EIO);
+            }
+        }
         s.accepted_requests = s.accepted_requests.saturating_add(1);
         WAKE.notify_all(); // START also requires the real request's accepted count
         if frame < 8 {
