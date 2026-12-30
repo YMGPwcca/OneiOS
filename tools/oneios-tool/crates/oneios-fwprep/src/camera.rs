@@ -1191,8 +1191,12 @@ pub fn s26_movie_profile_current(source: &[u8]) -> bool {
     }
     let Some(profile_dict) = profile.as_dictionary() else { return false };
     if profile_dict.get(S26U_MOVIE_INVENTORY).and_then(PlistValue::as_boolean) != Some(true)
-        || profile_dict.contains_key(S26U_MOVIE_PAL_SUPPORTED)
-        || profile_dict.contains_key(S26U_MOVIE_30_60_ONLY)
+        || (private_enabled
+            && (profile_dict.get(S26U_MOVIE_PAL_SUPPORTED).and_then(PlistValue::as_boolean) != Some(false)
+                || profile_dict.get(S26U_MOVIE_30_60_ONLY).and_then(PlistValue::as_boolean) != Some(true)))
+        || (!private_enabled
+            && (profile_dict.contains_key(S26U_MOVIE_PAL_SUPPORTED)
+                || profile_dict.contains_key(S26U_MOVIE_30_60_ONLY)))
         || has_retired_movie_value(&profile)
     {
         return false;
@@ -1957,8 +1961,17 @@ pub fn configure_camera_profile_with_private_video(
     // Qualify evidence for the CameraUI adapter independently of preferences.
     // Preserve stock normal/PAL picker behavior. A real transport tuple still
     // needs exact route evidence; never synthesize PAL aliases or HFR formats.
-    profile.remove(S26U_MOVIE_PAL_SUPPORTED);
-    profile.remove(S26U_MOVIE_30_60_ONLY);
+    // A tool-only upgrade can still be paired with the v27.5 adapter. Its
+    // PRIVATE decoder requires both historical booleans before examining
+    // the graph. v27.6 explicitly ignores them as picker policy when the
+    // stock-inventory marker is present. Never add them on unrelated profiles.
+    if private_video != 0 {
+        profile.insert(S26U_MOVIE_PAL_SUPPORTED.into(), b(false));
+        profile.insert(S26U_MOVIE_30_60_ONLY.into(), b(true));
+    } else {
+        profile.remove(S26U_MOVIE_PAL_SUPPORTED);
+        profile.remove(S26U_MOVIE_30_60_ONLY);
+    }
     if s26_ultra {
         profile.insert(S26U_MOVIE_INVENTORY.into(), b(true));
     } else {
@@ -3388,6 +3401,15 @@ mod tests {
         )
         .unwrap();
         let experimental = unmarshal(&private_bytes).unwrap();
+        let private_dict = experimental.as_dictionary().unwrap();
+        assert_eq!(private_dict[S26U_MOVIE_INVENTORY].as_boolean(), Some(true)); // new shim: stock picker
+        assert_eq!(private_dict[S26U_MOVIE_PAL_SUPPORTED].as_boolean(), Some(false)); // old decoder gate
+        assert_eq!(private_dict[S26U_MOVIE_30_60_ONLY].as_boolean(), Some(true));
+        for key in [S26U_MOVIE_PAL_SUPPORTED, S26U_MOVIE_30_60_ONLY] {
+            let mut incomplete = experimental.clone();
+            incomplete.as_dictionary_mut().unwrap().remove(key);
+            assert!(!s26_movie_profile_current(&marshal_binary(&incomplete).unwrap()));
+        }
         assert!(s26_movie_profile_current(&private_bytes));
         assert!(s26_private_movie_profile_allowed(&private_bytes, true));
         assert!(!s26_private_movie_profile_allowed(&private_bytes, false));
