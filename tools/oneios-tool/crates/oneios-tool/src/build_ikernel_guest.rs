@@ -7695,10 +7695,13 @@ int main(void) {
 }
 "#,
         ]
-        .concat();
+        .concat()
+        // The fixture exercises the provider's C-only controls. Real ISP
+        // keeps this macro, but standalone C has no CoreVideo types.
+        .replace("#define ONEIOS_GUEST_DELIVERY_COREVIDEO 1\n", "");
         fs::write(dir.join("controls.c"), source).unwrap();
         let binary = dir.join("controls");
-        assert!(Command::new("cc")
+        assert!(Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
             .current_dir(&dir)
             .args(["-std=c11", "controls.c", "-lm", "-o"])
             .arg(&binary)
