@@ -725,7 +725,7 @@ impl Payload {
         }
         for path in self.absent_auth_helpers() {
             if optional(&root.join(path))?.is_some() {
-                return Ok(false);
+                return Ok(InstalledGuest::Stale);
             }
         }
         if optional(&root.join(LEGACY_CELL_DATA))?.is_some() {
