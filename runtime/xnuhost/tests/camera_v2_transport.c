@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Independent Linux camera wire fixture. Real sockets, FD passing and immutable
 // leased slots, but no Android HAL, Apple frameworks, camera or video codec.
-// Run camera-v2.sh; --bench adds an optional ABBA synthetic transport benchmark.
+// Run camera-v2.sh for the transport regression suite.
 #define _GNU_SOURCE
 #include <endian.h>
 #include <errno.h>
@@ -37,11 +37,6 @@
 enum { SLOTS = 4, OFFER = 4, FRAME = 5, READY = 0x26, RELEASE = 0x27, BAD = 1, CLOSED = 2 };
 static int socket_bytes = 128 * 1024;
 
-static uint64_t now_ns(void) {
-    struct timespec t;
-    CHECK(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
-    return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
-}
 static uint64_t pts(uint64_t seq, unsigned fps) { return 1000000000 + seq * 1000000000 / fps; }
 static uint64_t u64(const void *p) {
     uint64_t v;
@@ -108,12 +103,6 @@ static void mark(uint8_t *p, size_t n, uint64_t seq) {
     markers(n, off);
     for (unsigned i = 0; i < 5; i++)
         w64(p + off[i], seq);
-}
-static void check_mark(const uint8_t *p, size_t n, uint64_t seq) {
-    size_t off[5];
-    markers(n, off);
-    for (unsigned i = 0; i < 5; i++)
-        CHECK(u64(p + off[i]) == seq);
 }
 static void exact(const uint8_t *p, size_t n, uint64_t seq) {
     uint8_t *expected = source(n);
@@ -313,13 +302,9 @@ static unsigned held(const struct peer *s) {
             count++;
     return count;
 }
-struct timing {
-    uint64_t wait, copy, write, read;
-};
-static int publish(struct peer *s, const uint8_t *p, size_t n, uint64_t seq, struct timing *t) {
+static int publish(struct peer *s, const uint8_t *p, size_t n, uint64_t seq) {
     if (!s->ready || s->retired || seq <= s->last || n != s->bytes)
         return BAD;
-    uint64_t a = now_ns();
     while (held(s) == SLOTS) {
         int e = control(s);
         if (e)
@@ -331,9 +316,7 @@ static int publish(struct peer *s, const uint8_t *p, size_t n, uint64_t seq, str
     s->held[slot] = s->last = seq;
     if (held(s) > s->high)
         s->high = held(s);
-    uint64_t b = now_ns();
     memcpy(s->map + slot * n, p, n);
-    uint64_t c = now_ns();
     uint8_t d[29];
     d[0] = FRAME;
     w64(d + 1, s->epoch);
@@ -341,11 +324,6 @@ static int publish(struct peer *s, const uint8_t *p, size_t n, uint64_t seq, str
     w32(d + 17, slot);
     w64(d + 21, pts(seq, s->fps));
     put(s->fd, d, sizeof(d));
-    if (t) {
-        t->wait = b - a;
-        t->copy = c - b;
-        t->write = now_ns() - c;
-    }
     return 0;
 }
 static int drain(struct peer *s) {
@@ -468,7 +446,7 @@ static void produce(int fd, const struct scenario *c) {
     offer(&s);
     if (c->type == DECLINE) {
         mark(p, s.bytes, 1);
-        CHECK(s.declined && !s.ready && publish(&s, p, s.bytes, 1, NULL) == BAD);
+        CHECK(s.declined && !s.ready && publish(&s, p, s.bytes, 1) == BAD);
         raw_frame(fd, p, s.bytes, pts(1, s.fps));
     } else {
         CHECK(s.ready && !s.declined);
@@ -478,7 +456,7 @@ static void produce(int fd, const struct scenario *c) {
                                                                         : 1;
         for (unsigned i = 1; i <= n; i++) {
             mark(p, s.bytes, i);
-            int rc = publish(&s, p, s.bytes, i, NULL);
+            int rc = publish(&s, p, s.bytes, i);
             if (c->type == END_OF_FILE && i == n)
                 CHECK(rc == CLOSED);
             else
@@ -487,7 +465,7 @@ static void produce(int fd, const struct scenario *c) {
         if (c->type == RETIRE) {
             s.retired = true;
             mark(p, s.bytes, 2);
-            CHECK(publish(&s, p, s.bytes, 2, NULL) == BAD);
+            CHECK(publish(&s, p, s.bytes, 2) == BAD);
             raw_frame(fd, p, s.bytes, pts(2, s.fps));
             CHECK(s.last == 1);
         }
@@ -677,146 +655,7 @@ static void run_tests(void) {
     puts("camera-v2 wire: all 10 test groups passed, including 11 geometry/cadence cases");
 }
 
-// Offline ABBA microbenchmark: shared mailbox only holds measurements. Actual
-// frame bytes still travel using the tested transport, never through this mailbox.
-struct bench {
-    uint64_t end;
-    struct timing t[];
-};
-static int order_time(const void *a, const void *b) {
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return (x > y) - (x < y);
-}
-static void print_stat(const char *label, const struct timing *t, unsigned frames, unsigned field) {
-    uint64_t *a = calloc(frames, sizeof(*a));
-    CHECK(a);
-    for (unsigned i = 0; i < frames; i++)
-        a[i] = field == 0 ? t[i].copy : field == 1 ? t[i].write : field == 2 ? t[i].wait : t[i].read;
-    qsort(a, frames, sizeof(*a), order_time);
-    double median = ((double)a[(frames - 1) / 2] + (double)a[frames / 2]) / 2000000.0;
-    printf(" %s p50/p95=%.3f/%.3fms", label, median, a[((size_t)frames * 95 + 99) / 100 - 1] / 1e6);
-    free(a);
-}
-static void benchmark(bool shared, unsigned frames) {
-    const unsigned warm = 8, total = warm + frames, w = 3840, h = 2160;
-    size_t n = slot_bytes(w, h);
-    int fd[2];
-    pair(fd);
-    size_t z = sizeof(struct bench) + (size_t)total * sizeof(struct timing);
-    struct bench *b = mmap(NULL, z, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    CHECK(b != MAP_FAILED);
-    fflush(NULL);
-    pid_t child = fork();
-    CHECK(child >= 0);
-    if (!child) {
-        close(fd[1]);
-        uint8_t *src = source(n), *staging = NULL;
-        struct peer s;
-        if (shared) {
-            make_sender(&s, fd[0], w, h, 60, 100);
-            offer(&s);
-            CHECK(s.ready);
-        } else {
-            staging = malloc(n);
-            CHECK(staging);
-            dims(fd[0], w, h, w, h);
-        }
-        for (unsigned i = 0; i < total; i++) {
-            uint64_t seq = (uint64_t)i + 1;
-            mark(src, n, seq);
-            if (shared)
-                CHECK(!publish(&s, src, n, seq, b->t + i));
-            else {
-                uint64_t a = now_ns();
-                memcpy(staging, src, n);
-                uint64_t c = now_ns();
-                raw_frame(fd[0], staging, n, pts(seq, 60));
-                b->t[i].copy = c - a;
-                b->t[i].write = now_ns() - c;
-            }
-        }
-        if (shared)
-            CHECK(!drain(&s));
-        b->end = now_ns();
-        if (shared)
-            arena_close(&s);
-        free(src);
-        free(staging);
-        close(fd[0]);
-        _exit(0);
-    }
-    close(fd[0]);
-    struct peer r;
-    uint8_t *raw = NULL;
-    if (shared)
-        CHECK(!receive_offer(&r, fd[1], 60));
-    else {
-        uint8_t hdr[16];
-        get(fd[1], hdr, 16);
-        CHECK(u32(hdr) == w && u32(hdr + 4) == h && u32(hdr + 8) == w && u32(hdr + 12) == h);
-        raw = malloc(n);
-        CHECK(raw);
-    }
-    uint64_t start = 0;
-    for (unsigned i = 0; i < total; i++) {
-        uint64_t seq = (uint64_t)i + 1, t = now_ns();
-        if (i == warm)
-            start = t;
-        if (shared) {
-            unsigned slot = frame(&r, seq);
-            check_mark(view(&r, slot), n, seq);
-            ack(&r, slot);
-        } else {
-            raw_read(fd[1], raw, n, pts(seq, 60));
-            check_mark(raw, n, seq);
-        }
-        b->t[i].read = now_ns() - t;
-    }
-    uint64_t end = now_ns();
-    close(fd[1]);
-    CHECK(joined(child));
-    if (shared)
-        arena_close(&r);
-    free(raw);
-    if (b->end > end)
-        end = b->end;
-    printf("%s synthetic=%.1f frames/s", shared ? "shared" : "legacy", frames * 1e9 / (double)(end - start));
-    print_stat("ring-copy", b->t + warm, frames, 0);
-    print_stat("write", b->t + warm, frames, 1);
-    print_stat("ack wait", b->t + warm, frames, 2);
-    print_stat("receive+consume", b->t + warm, frames, 3);
-    printf(" pixel bytes on wire=%" PRIu64 "\n", shared ? UINT64_C(0) : (uint64_t)frames * n);
-    CHECK(!munmap(b, z));
-}
-static unsigned positive(const char *s, unsigned limit) {
-    char *end = NULL;
-    errno = 0;
-    long n = strtol(s, &end, 10);
-    CHECK(!errno && end != s && !*end && n > 0 && (unsigned long)n <= limit);
-    return (unsigned)n;
-}
-int main(int argc, char **argv) {
-    bool bench = false;
-    unsigned frames = 80;
-    for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--bench"))
-            bench = true;
-        else if (!strcmp(argv[i], "--frames") && i + 1 < argc)
-            frames = positive(argv[++i], UINT_MAX - 8u);
-        else if (!strcmp(argv[i], "--socket-bytes") && i + 1 < argc)
-            socket_bytes = (int)positive(argv[++i], INT_MAX);
-        else {
-            fprintf(stderr, "usage: camera-v2.sh [--bench] [--frames N] [--socket-bytes N]\n");
-            return 2;
-        }
-    }
+int main(void) {
     run_tests();
-    if (bench) {
-        puts("ABBA synthetic transport benchmark; no HAL, Fig, or encoder; not device FPS.");
-        benchmark(false, frames);
-        benchmark(true, frames);
-        benchmark(true, frames);
-        benchmark(false, frames);
-    }
     return 0;
 }
