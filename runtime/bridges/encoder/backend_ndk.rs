@@ -640,7 +640,7 @@ impl<C: Codec> Session for CodecSession<C> {
         self.input_timing = Some(InputStageTiming::default());
     }
 
-    fn enable_uhd60_copy(&mut self) {
+    fn enable_uhd_copy(&mut self) {
         if self.input_copies.is_none()
             && self.layout.width == 3840
             && self.layout.height == 2160
@@ -1774,7 +1774,7 @@ mod tests {
         let mut session = CodecSession::new(Fake { cap, ..Fake::default() }, layout, Coding::Eight);
         assert!(session.input_copies.is_none());
         session.enable_input_timing();
-        session.enable_uhd60_copy();
+        session.enable_uhd_copy();
         assert!(session.input_copies.is_some());
         session.feed(&frame, 789_123, true).unwrap();
         assert_eq!(session.codec.inputs[0], expected);
@@ -1788,7 +1788,7 @@ mod tests {
             Layout::new(2, 1, 3840, 2160, 3840, 2160),
         ] {
             let mut untouched = CodecSession::new(Fake::default(), other, Coding::Eight);
-            untouched.enable_uhd60_copy();
+            untouched.enable_uhd_copy();
             assert!(untouched.input_copies.is_none());
         }
     }

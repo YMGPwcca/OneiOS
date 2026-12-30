@@ -231,7 +231,7 @@ pub trait Session: Send {
     /// Diagnostic only: the helper scopes this to an exact native UHD30/60 NV12 session.
     fn enable_input_timing(&mut self) {}
     /// Only the native helper's exact UHD60 NV12 session may enable a persistent copy pool.
-    fn enable_uhd60_copy(&mut self) {}
+    fn enable_uhd_copy(&mut self) {}
     fn input_timing(&self) -> Option<InputStageTiming> {
         None
     }

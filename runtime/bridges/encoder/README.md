@@ -825,13 +825,12 @@ host copy/lease durations and peak occupied slots, alongside the existing
 mode-specific UHD30/60 stage timings. These are transport observations, not measured handset FPS.
 
 Exact native UHD30/60 NV12 raw arena staging uses the existing bounded
-persistent copy worker plus the caller. Only UHD60 also uses this worker model
-for MediaCodec input buffer placement. All row bands finish synchronously before publishing the
+persistent copy worker plus the caller for both arena staging and MediaCodec input buffer placement. All row bands finish synchronously before publishing the
 arena descriptor, queueing the codec buffer or releasing the input lease. The
 packed geometry uses large nonoverlapping byte copies; padded layouts preserve
 luma/chroma edge extension, row gaps and the plane boundary. A missing worker
 falls back to caller-side copying. Other sizes/rates and P010 keep their
-original paths; UHD30 retains the ordinary MediaCodec input buffer copy.
+original paths.
 
 The same negotiated native UHD30/60 RAW1 owner can accept an incomplete OCDC
 encoder packet directly into a reserved free arena slot. The fixed header and

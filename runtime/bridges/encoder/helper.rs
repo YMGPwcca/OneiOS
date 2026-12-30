@@ -791,9 +791,7 @@ pub fn main() -> i32 {
                 if let Some(mut enc) = enc {
                     if timed {
                         enc.enable_input_timing();
-                        if config.fps == 60 {
-                            enc.enable_uhd60_copy();
-                        }
+                        enc.enable_uhd_copy();
                     }
                     sessions.push(EncoderSlot {
                         id: m.session,
