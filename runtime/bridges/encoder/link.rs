@@ -34,7 +34,8 @@ pub const ENC_MSG_FEED: u32 = 4;
 pub const ENC_MSG_DRAIN: u32 = 5;
 /// device -> helper: session
 pub const ENC_MSG_CLOSE: u32 = 6;
-/// helper -> device: session, pts, flags (bit0 key, bit1 eos), payload = Annex-B AU
+/// helper -> device: session, pts, flags (bit0 key, bit1 legacy eos), payload = Annex-B AU.
+/// A native drain terminates with a distinct ENC_MSG_EOS; its last nonempty AU is ordinary CODED.
 pub const ENC_MSG_CODED: u32 = 7;
 /// helper -> device: session (the drain finished, no more coded buffers)
 pub const ENC_MSG_EOS: u32 = 8;

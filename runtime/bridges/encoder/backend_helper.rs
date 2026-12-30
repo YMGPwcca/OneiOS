@@ -1123,7 +1123,9 @@ impl Session for HelperSession {
                 return Err(libc::ENOSPC);
             }
             buf[..c.bytes.len()].copy_from_slice(&c.bytes);
-            return Ok(Polled { bytes: c.bytes.len(), key: c.key, pts_us: c.pts, eos: c.eos });
+            // Old native helpers can set EOS on the last nonempty packet and send
+            // ENC_MSG_EOS separately. Only the latter terminates a native drain.
+            return Ok(Polled { bytes: c.bytes.len(), key: c.key, pts_us: c.pts, eos: c.eos && !self.terminal_errors });
         }
         if s.got_eos {
             s.got_eos = false;
@@ -1572,6 +1574,74 @@ mod failure_tests {
         assert_eq!(slot.push_coded(coded(101)), Ok(true));
         assert_eq!(slot.ring.back().unwrap().pts, 101);
     }
+    #[test]
+    fn native_helper_drain_reports_one_terminal_for_old_and_new_peers() {
+        let backend = HelperBackend::new("unused-in-this-fixture");
+        let shared = backend.shared.clone();
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        *lock(&shared.writer) = Some(host.try_clone().unwrap());
+        {
+            let mut st = shared.lock();
+            st.started = true;
+            st.slots[0] = Slot { used: true, id: 7, open_ok: true, terminal_errors: true, ..Default::default() };
+        }
+        let rx = shared.clone();
+        let t = std::thread::spawn(move || rx.receive(host));
+        let session_for = |id| HelperSession {
+            shared: shared.clone(),
+            id,
+            coding: Coding::Eight,
+            fault_reported: false,
+            terminal_errors: true,
+            raw_input: false,
+        };
+        let mut session = session_for(7);
+        let mut check_drain = |session: &mut HelperSession, pts, flags| {
+            let id = session.id;
+            session.drain().unwrap();
+            assert_eq!(EncMsg::receive(&mut peer).unwrap(), EncMsg::new(ENC_MSG_DRAIN, id));
+            EncMsg { pts, a: flags, ..EncMsg::new(ENC_MSG_CODED, id) }.send(&mut peer, &[0, 0, 1, 0x65]).unwrap();
+            EncMsg::new(ENC_MSG_EOS, id).send(&mut peer, &[]).unwrap();
+            let (mut st, _) = shared
+                .cond
+                .wait_timeout_while(shared.lock(), Duration::from_secs(1), |st| !st.slot_of(id).unwrap().got_eos)
+                .unwrap();
+            assert!(st.slot_of(id).unwrap().got_eos);
+            drop(st);
+            let mut sample = [0; 8];
+            assert_eq!(session.poll(&mut sample), Ok(Polled { bytes: 4, key: true, pts_us: pts, eos: false }));
+            assert_eq!(&sample[..4], &[0, 0, 1, 0x65]);
+            assert_eq!(session.poll(&mut sample), Ok(Polled { eos: true, ..Polled::default() }));
+            assert_eq!(session.poll(&mut sample), Ok(Polled::default()));
+        };
+        check_drain(&mut session, 123, 3);
+        check_drain(&mut session, 456, 1);
+        drop(session);
+        assert_eq!(EncMsg::receive(&mut peer).unwrap(), EncMsg::new(ENC_MSG_CLOSE, 7));
+        {
+            let mut st = shared.lock();
+            st.slots[0] = Slot { used: true, id: 8, open_ok: true, terminal_errors: true, ..Default::default() };
+        }
+        let mut next = session_for(8);
+        EncMsg::new(ENC_MSG_EOS, 7).send(&mut peer, &[]).unwrap();
+        next.drain().unwrap();
+        assert_eq!(EncMsg::receive(&mut peer).unwrap(), EncMsg::new(ENC_MSG_DRAIN, 8));
+        EncMsg::new(ENC_MSG_EOS, 8).send(&mut peer, &[]).unwrap();
+        let (mut st, _) = shared
+            .cond
+            .wait_timeout_while(shared.lock(), Duration::from_secs(1), |st| !st.slot_of(8).unwrap().got_eos)
+            .unwrap();
+        assert!(st.slot_of(8).unwrap().got_eos);
+        drop(st);
+        assert_eq!(next.poll(&mut [0; 8]), Ok(Polled { eos: true, ..Polled::default() }));
+        assert_eq!(next.poll(&mut [0; 8]), Ok(Polled::default()));
+        drop(next);
+        assert_eq!(EncMsg::receive(&mut peer).unwrap(), EncMsg::new(ENC_MSG_CLOSE, 8));
+        drop(peer);
+        t.join().unwrap();
+    }
+
     #[test]
     fn terminal_helper_error_reaches_waiter_once_and_cannot_clear_on_late_eos() {
         let backend = HelperBackend::new("unused-in-this-fixture");

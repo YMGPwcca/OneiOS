@@ -246,7 +246,9 @@ fn after_drain(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8], de
     loop {
         let p = enc.poll(coded)?;
         if p.bytes > 0 {
-            send_coded(link, id, &p, coded);
+            // Native drains use the explicit EOS control as their sole terminal.
+            // Preserve the final nonempty sample, PTS and key flag.
+            send_coded(link, id, &Polled { eos: false, ..p }, coded);
         }
         if p.eos {
             send(link, EncMsg::new(ENC_MSG_EOS, id), &[]);
@@ -1071,6 +1073,50 @@ mod failure_tests {
         assert_eq!(enc.attempts, 1);
         assert_eq!(submit_drain(&mut enc, Instant::now(), |_| unreachable!()), Err(libc::ETIMEDOUT));
         assert_eq!(enc.attempts, 1);
+    }
+
+    struct FinalPoll(VecDeque<Polled>);
+
+    impl Session for FinalPoll {
+        fn feed(&mut self, _: &[u8], _: i64, _: bool) -> Result<(), i32> {
+            unreachable!()
+        }
+        fn drain(&mut self) -> Result<(), i32> {
+            Ok(())
+        }
+        fn poll(&mut self, out: &mut [u8]) -> Result<Polled, i32> {
+            let p = self.0.pop_front().unwrap_or_default();
+            if p.bytes != 0 {
+                out[..p.bytes].copy_from_slice(&[0, 0, 1, 0x65]);
+            }
+            Ok(p)
+        }
+    }
+
+    #[test]
+    fn native_drain_preserves_final_access_unit_and_emits_one_terminal() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        let (mut host, helper) = UnixStream::pair().unwrap();
+        let link = Arc::new(Mutex::new(File::from(OwnedFd::from(helper))));
+        host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut coded = [0u8; 16];
+        for pts in [123, 456] {
+            let mut enc = FinalPoll([Polled { bytes: 4, key: true, pts_us: pts, eos: true }].into());
+            after_drain(&link, 7, &mut enc, &mut coded, Instant::now() + Duration::from_secs(1)).unwrap();
+            let packet = EncMsg::receive(&mut host).unwrap();
+            assert_eq!((packet.type_, packet.session, packet.pts, packet.a, packet.len), (ENC_MSG_CODED, 7, pts, 1, 4));
+            let mut sample = [0; 4];
+            host.read_exact(&mut sample).unwrap();
+            assert_eq!(sample, [0, 0, 1, 0x65]);
+            assert_eq!(EncMsg::receive(&mut host).unwrap(), EncMsg::new(ENC_MSG_EOS, 7));
+            assert!(!message_within(host.as_raw_fd(), 0));
+        }
+        assert_eq!(
+            after_drain(&link, 7, &mut FinalPoll(VecDeque::new()), &mut coded, Instant::now()),
+            Err(libc::ETIMEDOUT)
+        );
+        assert!(!message_within(host.as_raw_fd(), 0));
     }
 
     #[test]

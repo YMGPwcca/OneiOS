@@ -604,7 +604,9 @@ fn legacy_host_wire_can_ignore_new_uhd30_offer_tag() {
         }
     }
     let (mut host, peer) = UnixStream::pair().unwrap();
-    host.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // CPU-only debug UHD encoding can take >10 s under concurrent test builds.
+    // This is only the outer fixture read, not any helper runtime deadline.
+    host.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     host.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
     let child = Child(spawn_with_fd3(env!("CARGO_BIN_EXE_oneios-encoder"), &["3"], peer.as_fd()).unwrap());
     drop(peer);
@@ -666,6 +668,7 @@ fn legacy_host_wire_can_ignore_new_uhd30_offer_tag() {
         match m.type_ {
             ENC_MSG_CODED => {
                 assert!(!body.is_empty());
+                assert_eq!(m.a & 2, 0, "native coded sample must not also signal terminal EOS");
                 pts.push(m.pts);
             }
             ENC_MSG_EOS => break,
