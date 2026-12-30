@@ -7,7 +7,7 @@ mod logical_integration {
         msg::{self, Kind, Msg},
         pod::Pod,
         proto::{self, FIXED_VIDEO_MAP_V1, OC_FMT_NV12, OC_FRAME_MAGIC},
-        ring::{RingWriter, CAM_RING_VERSION},
+        ring::{CAM_RING_VERSION, RingWriter},
     };
     use std::{
         io::{Read, Write},
@@ -35,15 +35,17 @@ mod logical_integration {
             // Exclusive creation: do not follow an existing path supplied by another process.
             std::fs::create_dir(&dir).unwrap();
             let guest = Self(dir);
-            assert!(Command::new("cc")
-                .args(["-std=c11", "-O1"])
-                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/camera_logical_guest_wire.c"))
-                .arg("-lm")
-                .arg("-o")
-                .arg(guest.0.join("guest"))
-                .status()
-                .unwrap()
-                .success());
+            assert!(
+                Command::new("cc")
+                    .args(["-std=c11", "-O1"])
+                    .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/camera_logical_guest_wire.c"))
+                    .arg("-lm")
+                    .arg("-o")
+                    .arg(guest.0.join("guest"))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
             guest
         }
         fn bytes(&self, args: &[&str]) -> Vec<u8> {
@@ -56,6 +58,75 @@ mod logical_integration {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(self.0.join("guest"));
             let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn shared_profile_default_and_same_size_photo_keep_the_requested_raw_and_full_still() {
+        let guest = Guest::compile();
+        // The guest format/reuse fixture selects fps=0 for both the shared
+        // named FHD30 default and explicit same-size Photo. Drive the real
+        // native-lens option encoder, host socket, and simulated helper.
+        let wire = guest.bytes(&["open", "0", "1920", "1080", "0", "1", "1000"]);
+        let joins = Arc::new(Mutex::new(Vec::new()));
+        let workers = joins.clone();
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let log = starts.clone();
+        let (mut peer, server) = paired_stream_for_model(
+            Box::new(move || {
+                spawn_inproc_helper_full(
+                    false,
+                    |_| true,
+                    Arc::default(),
+                    Arc::default(),
+                    workers.clone(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(log.clone()),
+                )
+            }),
+            Some("SM-S928B"),
+        );
+        peer.write_all(&wire).unwrap();
+        let mut hdr = [0; 16];
+        peer.read_exact(&mut hdr).unwrap();
+        assert_eq!([0, 4, 8, 12].map(|i| read_u32_le(&hdr, i)), [1920, 1080, 4000, 3000]);
+        let mut payload = vec![0; 4000 * 3000 * 3 / 2];
+        for again in [false, true] {
+            if again {
+                peer.write_all(&wire[1..]).unwrap();
+            } // same tuple on this live socket
+            peer.write_all(&[CMD_STILL]).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(Instant::now() < deadline, "dedicated photo not delivered");
+                let mut tag = [0];
+                peer.read_exact(&mut tag).unwrap();
+                match tag[0] {
+                    2 => {
+                        peer.read_exact(&mut [0; 5]).unwrap();
+                    }
+                    0 | 1 => {
+                        peer.read_exact(&mut [0; 8]).unwrap();
+                        let n = if tag[0] == 1 { payload.len() } else { 1920 * 1080 * 3 / 2 };
+                        peer.read_exact(&mut payload[..n]).unwrap();
+                        if tag[0] == 1 {
+                            break;
+                        }
+                    }
+                    t => panic!("unexpected photo tag {t}"),
+                }
+            }
+        }
+        // Helper Start validates its simultaneous still request and logs RAW.
+        // Reusing the same-size profile did not open a movie-only replacement.
+        assert_eq!(starts.lock().unwrap().as_slice(), &[true]);
+        drop(peer);
+        server.join().unwrap();
+        for h in joins.lock().unwrap().drain(..) {
+            h.join().unwrap();
         }
     }
 
