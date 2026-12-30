@@ -1046,12 +1046,19 @@ pub fn read_results_with_physical_strict(
     on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
     done: &mut impl FnMut(Returned),
 ) -> bool {
-    read_results_with_physical_measured(p, want_meta, on_meta, done, None, false)
+    read_results_with_physical_measured(
+        p,
+        want_meta,
+        &mut |f, id, _, size, bytes| on_meta(f, id, size, bytes),
+        done,
+        None,
+        false,
+    )
 }
 fn read_results_with_physical_measured(
     p: &mut impl Parcel,
     want_meta: bool,
-    on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
+    on_meta: &mut impl FnMut(u32, Option<&str>, Option<u32>, i64, &[u8]),
     done: &mut impl FnMut(Returned),
     telemetry: Option<&private_telemetry::CallbackTelemetry>,
     extended_drain: bool,
@@ -1059,6 +1066,7 @@ fn read_results_with_physical_measured(
     struct Metadata {
         frame: u32,
         physical: Option<String>,
+        partial: Option<u32>,
         size: i64,
         bytes: Vec<u8>,
     }
@@ -1094,7 +1102,7 @@ fn read_results_with_physical_measured(
                 if inline_total > 2 << 20 || metadata.len() >= 256 {
                     return None;
                 }
-                metadata.push(Metadata { frame, physical: None, size: fmq_size, bytes });
+                metadata.push(Metadata { frame, physical: None, partial: None, size: fmq_size, bytes });
             } else if !strict_skip(p, end) {
                 return None;
             }
@@ -1171,7 +1179,10 @@ fn read_results_with_physical_measured(
                 {
                     return None;
                 }
-                p.read_i32()?;
+                let partial = u32::try_from(p.read_i32()?).ok().filter(|&n| n != 0);
+                // The latest metadata row belongs to this capture's top-level
+                // result. Old parcels with no boundary remain unknown.
+                metadata.last_mut()?.partial = partial;
                 if p.position() < end {
                     if end - p.position() < 4 {
                         return None;
@@ -1198,7 +1209,7 @@ fn read_results_with_physical_measured(
                         if inline_total > 2 << 20 || metadata.len() >= 256 || !p.set_position(child) {
                             return None;
                         }
-                        metadata.push(Metadata { frame, physical: Some(id), size, bytes });
+                        metadata.push(Metadata { frame, physical: Some(id), partial, size, bytes });
                     }
                 }
             }
@@ -1217,7 +1228,7 @@ fn read_results_with_physical_measured(
     if !metadata.is_empty() {
         let _timing = telemetry.map(|t| t.result_meta.guard());
         for m in metadata {
-            on_meta(m.frame, m.physical.as_deref(), m.size, &m.bytes);
+            on_meta(m.frame, m.physical.as_deref(), m.partial, m.size, &m.bytes);
         }
     }
     if !returned.is_empty() {
@@ -1810,6 +1821,8 @@ pub fn discover_provider_instances(root: &str, env_override: Option<&str>) -> Ve
 // ---- Camera2 capture-request metadata tags (verified against Android NDK 28 NdkCameraMetadataTags.h) ------------
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod fmq;
+#[cfg(any(target_os = "android", test))]
+mod private_companion;
 mod private_fence;
 #[cfg(all(test, not(target_os = "android")))]
 #[path = "backend_hal/private_gpu_layout.rs"]
@@ -3430,7 +3443,7 @@ pub(crate) mod tests {
             let ok = read_results_with_physical_measured(
                 p.rewind(),
                 true,
-                &mut |_, _, _, _| metadata += 1,
+                &mut |_, _, _, _, _| metadata += 1,
                 &mut |r| returned.push(r),
                 None,
                 drain,
@@ -3475,8 +3488,8 @@ pub(crate) mod tests {
         assert!(read_results_with_physical_measured(
             p.rewind(),
             true,
-            &mut |f, id, size, bytes| {
-                assert_eq!((f, id, size, bytes), (7, None, 0, &[42][..]));
+            &mut |f, id, partial, size, bytes| {
+                assert_eq!((f, id, partial, size, bytes), (7, None, None, 0, &[42][..]));
                 events.borrow_mut().push((0, true));
             },
             &mut |b| events.borrow_mut().push((b.id, b.picture && b.fence_ready)),

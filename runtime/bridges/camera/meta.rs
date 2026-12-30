@@ -36,6 +36,7 @@ pub const CAM_TAG_FOCAL_LENGTHS: u32 = 0x90002;
 pub const CAM_TAG_LENS_MINIMUM_FOCUS_DISTANCE: u32 = 0x90005;
 /// ANDROID_REQUEST_PIPELINE_MAX_DEPTH, one nonzero byte (number of pipeline stages).
 pub const CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH: u32 = 0xc000a;
+pub const CAM_TAG_REQUEST_PARTIAL_RESULT_COUNT: u32 = 0xc000b;
 pub const CAM_TAG_CAPABILITIES: u32 = 0xc000c;
 pub const CAM_TAG_AVAILABLE_REQUEST_KEYS: u32 = 0xc000d;
 /// ANDROID_REQUEST_AVAILABLE_SESSION_KEYS, int32[] (AOSP HIDL v3.3).
@@ -200,6 +201,12 @@ pub fn find(buffer: &[u8], tag: u32) -> Result<Entry<'_>, MetaError> {
     let (_, values, count, ty) = locate(buffer, tag)?;
     Ok(Entry { data: &buffer[values..values + value_bytes(count, ty)], count, ty })
 }
+/// Preserve absent vs ambiguous/malformed evidence for optional preview qualification.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn find_unique(buffer: &[u8], tag: u32) -> Result<Entry<'_>, MetaError> {
+    let (_, values, count, ty) = locate_entry(buffer, tag, true)?;
+    Ok(Entry { data: &buffer[values..values + value_bytes(count, ty)], count, ty })
+}
 
 /// Overwrites an int32 entry's values in place, the same count (`cam_meta_set_i32`).
 pub fn set_i32(buffer: &mut [u8], tag: u32, values: &[i32]) -> Result<(), MetaError> {
@@ -243,6 +250,10 @@ pub struct CameraModes {
     /// Static pipeline depth is a conservative bound for the managed live request window,
     /// not a promise of concurrent captures or output-buffer capacity.
     pub pipeline_max_depth: Option<u8>,
+    /// Exact static metadata boundary; companion requires all partials before use.
+    pub partial_result_count: Option<u8>,
+    /// Actual unique active array, unlike the generic metering fallback.
+    pub companion_active_array: Option<[i32; 4]>,
     pub request_keys: Vec<i32>,
     pub ae: Vec<u8>,
     pub awb: Vec<u8>,
@@ -299,6 +310,16 @@ impl CameraModes {
                 .filter(|e| e.ty == CAM_META_BYTE && e.count == 1)
                 .and_then(|e| e.data.first().copied())
                 .filter(|&v| v != 0),
+            partial_result_count: meta
+                .unique_entry(CAM_TAG_REQUEST_PARTIAL_RESULT_COUNT)
+                .filter(|e| e.ty == CAM_META_INT32 && e.count == 1)
+                .and_then(|e| u8::try_from(e.i32_at(0)).ok())
+                .filter(|x| (1..=32).contains(x)),
+            companion_active_array: meta
+                .unique_entry(CAM_TAG_ACTIVE_ARRAY_SIZE)
+                .filter(|e| e.ty == CAM_META_INT32 && e.count == 4)
+                .map(|e| std::array::from_fn(|i| e.i32_at(i)))
+                .filter(|r| r[0] >= 0 && r[1] >= 0 && r[2] > 0 && r[3] > 0),
             session_keys: meta
                 .entry(CAM_TAG_AVAILABLE_SESSION_KEYS)
                 .and_then(|e| e.of(CAM_META_INT32, 1))

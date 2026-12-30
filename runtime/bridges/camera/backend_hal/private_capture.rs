@@ -154,6 +154,7 @@ pub(super) struct Split {
     callback_telemetry: Arc<CallbackTelemetry>,
     shutter_telemetry: ShutterTelemetry,
     phase_telemetry: Option<PhaseTelemetry>,
+    companion: Option<private_companion::Staging>,
     credits_at_submit: [u64; MAX_MANAGED_PENDING + 1],
     issue_to_shutter: StageTiming,
     issue_to_pair: StageTiming,
@@ -183,6 +184,17 @@ impl Split {
         }
         if let Some(age) = self.tracker.first_shutter_latency(frame) {
             self.issue_to_shutter.record(age);
+        }
+    }
+    pub(super) fn companion_active(&self) -> bool {
+        self.companion.is_some()
+    }
+    pub(super) fn disable_companion(&mut self) {
+        self.companion = None;
+    }
+    pub(super) fn note_companion_meta(&mut self, frame: u32, partial: Option<u32>, meta: &[u8]) {
+        if let Some(c) = &mut self.companion {
+            c.observe(frame, partial, meta);
         }
     }
     fn note_phase(&mut self, stage: PhaseStage, elapsed: Duration) {
@@ -216,6 +228,9 @@ impl Split {
             self.tracker.managed_pending_limit(), self.tracker.peak_pending(), self.credits_at_submit);
         cam_log!("hal: PRIVATE pending pending_cap_wait_calls={} other_room_wait_calls={} issue_observed_to_shutter_calls_avg_max_us={:?} issue_observed_to_both_outputs_calls_avg_max_us={:?} preflush_submit_not_accepted={}",
             self.pending_cap_waits, self.other_room_waits, self.issue_to_shutter.summary(), self.issue_to_pair.summary(), self.stop_preflush_rejected);
+        if let Some(c) = &self.companion {
+            cam_log!("hal: PRIVATE companion packed={} published={} missing={} metadata_ineligible={} framing_inconclusive={} busy={} attempts={} disabled_no_first60_pair={} skipped={}",c.packed,c.used,c.missed,c.ineligible,c.bad_framing,c.busy,c.attempts,c.disabled,c.skipped);
+        }
         cam_log!("hal: PRIVATE loans complete_calls={} shortage_calls={} peak_hal_loans_preview_record={:?} peak_reader_held_at_loan_preview_record={:?} reader_wait_calls_avg_max_us={:?}",
             self.loan_grants, self.loan_shortages, self.peak_hal_loans, self.peak_reader_held, self.loan_reader_wait.summary());
     }
@@ -425,6 +440,19 @@ impl HalBackend {
         } else {
             None
         };
+        let companion = if self.private_companion_requested && direct_packed && ret.record_dataspace == DATASPACE_JFIF {
+            let c = camera
+                .modes
+                .companion_active_array
+                .zip(camera.modes.partial_result_count)
+                .and_then(|(array, count)| private_companion::Staging::new(array, camera.zoom_range, count));
+            if c.is_none() {
+                cam_log!("hal: PRIVATE companion unavailable; derived preview retained");
+            }
+            c
+        } else {
+            None
+        };
         let mut st = stream();
         st.split = Some(Split {
             tracker,
@@ -450,6 +478,7 @@ impl HalBackend {
             callback_telemetry: Arc::new(CallbackTelemetry::default()),
             shutter_telemetry: ShutterTelemetry::default(),
             phase_telemetry,
+            companion,
             credits_at_submit: [0; MAX_MANAGED_PENDING + 1],
             issue_to_shutter: StageTiming::default(),
             issue_to_pair: StageTiming::default(),
@@ -844,6 +873,10 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
         // diagnostics never confirm live START and still sample every preview buffer.
         if !st.split.as_ref().unwrap().tracker.preview_sample_required() {
             let split = st.split.as_mut().unwrap();
+            if split.companion.as_mut().is_some_and(|c| c.enqueue(r.frame, i, buffer as usize)) {
+                WAKE.notify_all();
+                return; // CPU worker owns exact lease, no wait or pixel access in callback
+            }
             if !split.tracker.release_live_preview(r.frame, i) {
                 return fail(st, "invalid unsampled live preview release", libc::EPROTO);
             }
@@ -888,6 +921,108 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
         }
     }
     WAKE.notify_all();
+}
+
+/// Optional flexible YUV only; never map the PRIVATE recording allocation.
+/// A successful unlock is necessary before any safe recycle.
+fn pack_preview_buffer(buffer: *mut AHardwareBuffer, out: &mut [u8]) -> Result<bool, i32> {
+    let mut desc = std::mem::MaybeUninit::<HardwareBufferDesc>::uninit();
+    // SAFETY: exact held preview allocation; already verified at configure.
+    let desc = unsafe {
+        AHardwareBuffer_describe(buffer, desc.as_mut_ptr());
+        desc.assume_init()
+    };
+    if (desc.width, desc.height, desc.layers, desc.format) != (1920, 1080, 1, FORMAT_YCBCR_420_888 as u32)
+        || desc.usage & (1 << 14) != 0
+    {
+        return Ok(false);
+    }
+    // SAFETY: held lease, release fence verified before enqueue; zeroed out record.
+    let mut planes: HardwareBufferPlanes = unsafe { std::mem::zeroed() };
+    // SAFETY: this exact preview gralloc lease is held exclusively by the worker.
+    if unsafe { AHardwareBuffer_lockPlanes(buffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, null_mut(), &mut planes) }
+        != 0
+    {
+        return Ok(false);
+    }
+    let p = planes.planes;
+    let mut copied = false;
+    if planes.count == 3
+        && p[..3].iter().all(|p| !p.data.is_null())
+        && p[0].pixel_stride == 1
+        && p[1].pixel_stride == p[2].pixel_stride
+        && p[1].row_stride == p[2].row_stride
+    {
+        let (ys, cs, step) = (p[0].row_stride as usize, p[1].row_stride as usize, p[1].pixel_stride as usize);
+        if let Some((y_len, c_len)) = private_companion::plane_spans(ys, cs, step) {
+            // SAFETY: flexible YUV420's reported locked 3 plane layout, exact
+            // geometry and validated visible stride extents. Never read past
+            // the last visible sample or reuse pointers after unlock.
+            copied = unsafe {
+                private_companion::pack_preview(
+                    std::slice::from_raw_parts(p[0].data, y_len),
+                    std::slice::from_raw_parts(p[1].data, c_len),
+                    std::slice::from_raw_parts(p[2].data, c_len),
+                    ys,
+                    cs,
+                    step,
+                    out,
+                )
+            };
+        }
+    }
+    // SAFETY: exactly this worker owns CPU lock, synchronous unlock.
+    if unsafe { AHardwareBuffer_unlock(buffer, null_mut()) } != 0 {
+        return Err(libc::EIO);
+    }
+    Ok(copied)
+}
+
+/// One CPU preview reader. Never holds gralloc while waiting for the primary,
+/// metadata or guest. Its three packed slots are independent of HAL loans.
+pub(super) fn publish_companion() {
+    let mut st = stream();
+    while st.running && st.split.as_ref().is_some_and(|s| !s.failed && s.companion_active()) {
+        let job = st.split.as_mut().unwrap().companion.as_mut().unwrap().pending.take();
+        let Some(mut job) = job else {
+            st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        };
+        let allowed = st.split.as_mut().unwrap().companion.as_mut().unwrap().processing_allowed(job.frame);
+        st.copying += 1;
+        drop(st);
+        let copied =
+            if allowed { pack_preview_buffer(job.buffer as *mut AHardwareBuffer, &mut job.bytes) } else { Ok(false) };
+        st = stream();
+        st.copying -= 1;
+        WAKE.notify_all();
+        // A failed unlock is ambiguous even if STOP began meanwhile; keep the
+        // slot held until verified CLOSE, never loan it again.
+        let Ok(valid) = copied else {
+            return fail(st, "PRIVATE companion preview unlock failed", libc::EIO);
+        };
+        if !st.running || st.split.as_ref().is_none_or(|s| s.failed) {
+            return;
+        }
+        let split = st.split.as_mut().unwrap();
+        let released = if valid {
+            split.tracker.read(job.frame, PREVIEW_STREAM, job.index, 0)
+        } else {
+            split.tracker.release_live_preview(job.frame, job.index)
+        };
+        if !released {
+            return fail(st, "PRIVATE companion preview lost exact lease", libc::EPROTO);
+        }
+        if valid {
+            split.preview_reads = split.preview_reads.saturating_add(1);
+        } else {
+            split.preview_released_unread = split.preview_released_unread.saturating_add(1);
+        }
+        let index = job.index;
+        split.companion.as_mut().unwrap().finish(job, valid);
+        st.buffers[index].state.held = false;
+        WAKE.notify_all();
+    }
 }
 
 fn complete_readback(st: &mut Stream, job: &CopyJob, stamp: u64, bytes: usize) -> Result<(), &'static str> {
@@ -961,6 +1096,7 @@ pub(super) fn publish() {
                 // retain the original scratch/read/copy path, never writing a diagnostic sink
                 // directly. An unsupported sink must not call the packed producer.
                 let direct = s.direct_packed;
+                let companion_enabled = s.companion_active();
                 st.copying += 1;
                 drop(st);
                 let mut actual = None;
@@ -1025,7 +1161,49 @@ pub(super) fn publish() {
                 let write_started = Instant::now();
                 let direct_result = if direct {
                     job.sink.as_ref().map_or(Ok(PackedWrite::Unsupported), |sink| {
-                        sink.write_packed_nv12((w, h), stamp, &mut |out| produce(out, true))
+                        if companion_enabled {
+                            sink.write_packed_nv12_with_companion(
+                                (w, h),
+                                stamp,
+                                &mut |out| produce(out, true),
+                                &mut |primary, out, header_role| {
+                                    // The primary producer succeeded and used the exact tagged
+                                    // SHUTTER; only the same frame's already packed FHD can be used.
+                                    // No waiting and no AHardwareBuffer ownership in this closure.
+                                    let data = {
+                                        let mut st = stream();
+                                        if !st.running || st.split.as_ref().is_none_or(|s| s.failed) {
+                                            return false;
+                                        }
+                                        let known = header_role.is_some_and(|r| {
+                                            st.logical_frames
+                                                .as_ref()
+                                                .and_then(|l| l.role(job.frame))
+                                                .is_some_and(|actual| actual as u32 == r)
+                                        });
+                                        st.split
+                                            .as_mut()
+                                            .and_then(|s| s.companion.as_mut())
+                                            .and_then(|c| c.take(job.frame, known))
+                                    };
+                                    let Some(bytes) = data else {
+                                        return false;
+                                    };
+                                    let valid =
+                                        out.len() == bytes.len() && private_companion::framing_sane(primary, &bytes);
+                                    if valid {
+                                        out.copy_from_slice(&bytes);
+                                    }
+                                    let mut st = stream();
+                                    if let Some(c) = st.split.as_mut().and_then(|s| s.companion.as_mut()) {
+                                        c.recycle(bytes, valid);
+                                    }
+                                    valid
+                                },
+                            )
+                        } else {
+                            sink.write_packed_nv12((w, h), stamp, &mut |out| produce(out, true))
+                        }
                     })
                 } else {
                     Ok(PackedWrite::Unsupported)

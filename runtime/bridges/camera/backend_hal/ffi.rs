@@ -913,6 +913,7 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
 fn result_meta(
     frame: u32,
     physical: Option<&str>,
+    partial: Option<u32>,
     fmq: i64,
     inline: &[u8],
     telemetry: Option<&private_telemetry::CallbackTelemetry>,
@@ -953,6 +954,11 @@ fn result_meta(
         }
     }
     if st.running {
+        if physical.is_none() {
+            if let Some(split) = st.split.as_mut() {
+                split.note_companion_meta(frame, partial, meta);
+            }
+        }
         if let Some(group) = st.logical_frames.as_mut() {
             group.observe(frame, physical, meta);
             WAKE.notify_all();
@@ -1100,8 +1106,8 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
                 )
             };
             let mut done = |r| buffer_done(stream(), r);
-            let mut on_meta = |frame, physical: Option<&str>, fmq, inline: &[u8]| {
-                result_meta(frame, physical, fmq, inline, telemetry.as_deref());
+            let mut on_meta = |frame, physical: Option<&str>, partial, fmq, inline: &[u8]| {
+                result_meta(frame, physical, partial, fmq, inline, telemetry.as_deref());
             };
             if let Some(telemetry) = telemetry.as_deref() {
                 if !read_results_with_physical_measured(
@@ -1115,7 +1121,12 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
                     private_capture::fail(stream(), "malformed PRIVATE capture result parcel", libc::EPROTO);
                 }
             } else {
-                read_results_with_physical(&mut p, true, &mut on_meta, &mut done);
+                read_results_with_physical(
+                    &mut p,
+                    true,
+                    &mut |f, id, size, bytes| on_meta(f, id, None, size, bytes),
+                    &mut done,
+                );
             }
             reply_ok(out);
         }
@@ -2047,6 +2058,8 @@ pub struct HalBackend {
     private_stop: Option<Result<(), &'static str>>,
     // Armed only by an explicit LPV1 group start. Never inferred from Video geometry or role.
     private_live: Option<private_video::SplitMode>,
+    private_companion_requested: bool,
+    private_companion_worker: Option<JoinHandle<()>>,
     private_progress: Option<private_capture::LiveProgress>,
     ready: bool,
     inventory_only: bool,
@@ -3118,6 +3131,10 @@ impl Backend for HalBackend {
         self.pending_group = group;
     }
 
+    fn set_private_companion(&mut self, enabled: bool) {
+        self.private_companion_requested = enabled;
+    }
+
     fn probe_requires_settings_query(&self, c: &CamInfo, w: i32, h: i32, fps: i32) -> bool {
         self.probe_only
             && self.logical_probe_case.is_some()
@@ -3512,6 +3529,23 @@ impl Backend for HalBackend {
                     let mut st = stream();
                     (st.running, st.submitting) = (true, true);
                 }
+                let companion_active = stream().split.as_ref().is_some_and(private_capture::Split::companion_active);
+                if companion_active {
+                    match std::thread::Builder::new()
+                        .name("private-hal-companion".into())
+                        .spawn(private_capture::publish_companion)
+                    {
+                        Ok(t) => self.private_companion_worker = Some(t),
+                        Err(_) => {
+                            // No request has been submitted yet. Optional companion
+                            // failure must leave the primary route usable.
+                            if let Some(split) = stream().split.as_mut() {
+                                split.disable_companion();
+                            }
+                            cam_log!("hal: PRIVATE companion worker unavailable; derived preview retained");
+                        }
+                    }
+                }
                 let publishers = if self.fixed_video {
                     std::thread::Builder::new()
                         .name("camera-hal-video".into())
@@ -3547,6 +3581,9 @@ impl Backend for HalBackend {
                             WAKE.notify_all();
                         }
                         if let Some(t) = self.video_publisher.take() {
+                            let _ = t.join();
+                        }
+                        if let Some(t) = self.private_companion_worker.take() {
                             let _ = t.join();
                         }
                         "the camera worker thread"
@@ -3611,6 +3648,7 @@ impl Backend for HalBackend {
         }
         let private = self.private_mode().is_some();
         let publisher_joined = self.video_publisher.take().is_some_and(|t| t.join().is_ok());
+        let companion_joined = self.private_companion_worker.take().is_none_or(|t| t.join().is_ok());
         if let Some(session) = preflush_session {
             // No STREAM lock across Binder IPC. This precedes submitter join
             // to break vendor queue backpressure. Teardown still FLUSHes
@@ -3621,7 +3659,7 @@ impl Backend for HalBackend {
         }
         let submitter_joined = self.submitter.take().is_some_and(|t| t.join().is_ok());
         stream().sink = None;
-        let teardown = self.teardown(private && (!publisher_joined || !submitter_joined));
+        let teardown = self.teardown(private && (!publisher_joined || !submitter_joined || !companion_joined));
         if self.private_probe.is_some() {
             self.private_stop = Some(teardown);
         } else if private {

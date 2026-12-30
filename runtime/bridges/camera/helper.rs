@@ -137,7 +137,13 @@ pub fn main() -> i32 {
     });
     let stream_end = Arc::clone(&ended);
     let on_error = Box::new(move |error: i32| stream_end.set(error));
-    let mut core = match Core::new(backend.as_deref(), Some(on_frame), Some(on_error)) {
+    let companion_ring = std::env::var_os("ONEIOS_CAMERA_PRIVATE_VIDEO").is_some_and(|v| v == "1");
+    let core = if companion_ring {
+        Core::new_with_companion_ring(backend.as_deref(), Some(on_frame), Some(on_error))
+    } else {
+        Core::new(backend.as_deref(), Some(on_frame), Some(on_error))
+    };
+    let mut core = match core {
         Ok(core) => core,
         Err(e) => {
             cam_log!("no frame ring: {}", strerror(e));
@@ -238,6 +244,11 @@ pub fn main() -> i32 {
     if let Some(capability) = msg::private_video_capability(private_modes) {
         let _ = msg::send(channel, &capability, &[], None);
     }
+    let companion_offered =
+        core.supports_private_companion() && msg::private_companion_capability(private_modes).is_some();
+    if companion_offered {
+        let _ = msg::send(channel, &msg::private_companion_capability(private_modes).unwrap(), &[], None);
+    }
     if let Some(capability) = msg::logical_video_capability_v2(logical_modes) {
         let _ = msg::send(channel, &capability, &[], None);
     }
@@ -304,7 +315,17 @@ pub fn main() -> i32 {
                 let exact = message.seq & msg::START_FLAG_EXACT_VIDEO != 0;
                 let logical = message.seq & msg::START_FLAG_LOGICAL_VIDEO != 0;
                 let private = message.seq & msg::START_FLAG_PRIVATE_VIDEO != 0;
+                let companion = message.seq & msg::START_FLAG_PRIVATE_COMPANION != 0;
                 let rc = match core.by_role(message.a) {
+                    Some(_)
+                        if companion
+                            && (!companion_offered
+                                || !private
+                                || !logical
+                                || (message.b, message.c, message.d) != (3840, 2160, 60)) =>
+                    {
+                        Err(libc::EINVAL)
+                    }
                     Some(_) if private && (!logical || !(600..=5000).contains(&message.status)) => Err(libc::EINVAL),
                     Some(_)
                         if logical
@@ -312,7 +333,8 @@ pub fn main() -> i32 {
                                 != (msg::START_FLAG_LOGICAL_VIDEO
                                     | msg::START_FLAG_EXACT_VIDEO
                                     | msg::START_FLAG_FIXED_FPS
-                                    | if private { msg::START_FLAG_PRIVATE_VIDEO } else { 0 })
+                                    | if private { msg::START_FLAG_PRIVATE_VIDEO } else { 0 }
+                                    | if companion { msg::START_FLAG_PRIVATE_COMPANION } else { 0 })
                                 || (message.status != 0 && !(600..=5000).contains(&message.status))
                                 || message.a != Role::Wide as u32
                                 || msg::logical_video_mode_bit(message.b, message.c, message.d).is_none_or(
@@ -324,7 +346,7 @@ pub fn main() -> i32 {
                     Some(i) if logical => {
                         let (w, h, fps) = (message.b as i32, message.c as i32, message.d as i32);
                         if private {
-                            core.start_private_logical_video_at(i, w, h, fps, message.status)
+                            core.start_private_logical_video_with_companion_at(i, w, h, fps, message.status, companion)
                         } else if message.status == 0 {
                             core.start_logical_video(i, w, h, fps)
                         } else {
