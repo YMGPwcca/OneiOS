@@ -74,6 +74,8 @@ pub(super) struct Tracker {
     frames: Vec<Pending>,
     recent: [Evidence; 256],
     live_start_proven: bool,
+    managed_pending_limit: Option<usize>,
+    peak_pending: usize,
 }
 impl Tracker {
     pub fn new(preview: usize, record: usize, fps: i32) -> Option<Self> {
@@ -83,12 +85,47 @@ impl Tracker {
             frames: Vec::with_capacity(preview + record),
             recent: [Evidence::default(); 256],
             live_start_proven: false,
+            managed_pending_limit: None,
+            peak_pending: 0,
         })
     }
+    /// For the opt-in UHD60 live route *only*, independently limit the number of submitted
+    /// captures awaiting outputs when both streams negotiate HAL buffer management. AIDL
+    /// maxBuffers limits simultaneously HAL-owned buffers, not the number of queued requests
+    /// without buffers. The existing per-stream loan ledger still bounds physical allocation.
+    ///
+    /// Keep the pending cap at or below the former empty-pool window (and <=8); the
+    /// characteristics depth is a conservative stages upper bound, not an advertised request
+    /// queue size. If absent or smaller than that window, preserve the established policy.
+    pub fn enable_managed_window(&mut self, managed: [bool; 2], depth: Option<u8>) -> Option<usize> {
+        if managed != [true; 2] || self.peak_pending != 0 || self.slots.iter().any(|o| *o != Owner::Idle) {
+            return None;
+        }
+        let baseline = self.preview_count.min(self.slots.len() - self.preview_count).min(8);
+        if baseline < 2 || depth.is_none_or(|d| usize::from(d) < baseline) {
+            return None;
+        }
+        self.managed_pending_limit = Some(baseline);
+        self.managed_pending_limit
+    }
+
+    pub fn managed_pending_limit(&self) -> Option<usize> {
+        self.managed_pending_limit
+    }
+
+    pub fn peak_pending(&self) -> usize {
+        self.peak_pending
+    }
+
     /// Unreturned targets plus unfinished consumers must fit the actual pool on each lane.
     /// Submit the unchanged pair of outputs on every request, and retain buffers until their
     /// CPU/GPU reader has finished. HAL prefetch loans do not themselves represent extra captures.
     pub fn room(&self) -> bool {
+        if let Some(limit) = self.managed_pending_limit {
+            // Both outputs must be returned before advancing this count. Consumers may
+            // still own their returned slots; the actual loan allocator will not reuse them.
+            return self.frames.len() < limit;
+        }
         let (preview, record) = self.slots.split_at(self.preview_count);
         let room = |bit: u8, slots: &[Owner]| {
             self.frames.iter().filter(|p| p.mask & bit != 0).count()
@@ -101,8 +138,20 @@ impl Tracker {
         if !self.room() || self.frames.iter().any(|p| p.frame == frame) {
             return false;
         }
+        let ledger_slot = frame as usize % self.recent.len();
+        if self.managed_pending_limit.is_some()
+            && (self.frames.iter().any(|p| p.frame as usize % self.recent.len() == ledger_slot)
+                || self
+                    .slots
+                    .iter()
+                    .any(|o| matches!(o, Owner::Reading(old) if *old as usize % self.recent.len() == ledger_slot)))
+        {
+            // A stalled callback/consumer cannot lose its identity to a modulo ledger wrap.
+            return false;
+        }
         self.frames.push(Pending { frame, mask: 3 });
-        self.recent[frame as usize % 256] = Evidence { frame: Some(frame), ..Default::default() };
+        self.peak_pending = self.peak_pending.max(self.frames.len());
+        self.recent[ledger_slot] = Evidence { frame: Some(frame), ..Default::default() };
         true
     }
     fn tag(&self, index: usize) -> Option<i32> {
@@ -369,6 +418,107 @@ mod tests {
         assert!(t.issue(6));
         assert!(!t.issue(7));
     }
+    #[test]
+    fn managed_request_credit_is_separate_from_exclusive_buffer_ownership() {
+        let mut t = Tracker::new(8, 8, 60).unwrap();
+        assert_eq!(t.enable_managed_window([true, true], Some(8)), Some(8));
+        for frame in 0..8u32 {
+            assert!(t.issue(frame));
+        }
+        assert_eq!(t.peak_pending(), 8);
+        assert!(!t.room());
+        assert!(!t.issue(8));
+        assert!(t.loan(0, 0, None));
+        assert!(t.loan(8, 2, None));
+        // Unused HAL buffer and partial paired result cannot retire their request.
+        assert!(t.unused(0, 0));
+        assert!(!t.room());
+        assert!(t.loan(0, 0, None));
+        assert!(t.returned(0, 0, 0));
+        assert!(!t.room());
+        assert!(t.returned(0, 2, 8));
+        // Both results are returned, but their exclusive readers still own both slots.
+        assert!(t.reading(0));
+        assert!(t.reading(8));
+        assert!(t.room());
+        assert!(t.issue(8));
+        assert!(!t.room());
+        assert!(!t.loan(0, 0, None));
+        assert!(!t.loan(8, 2, None));
+        assert!(!t.returned(8, 2, 8));
+        assert!(t.read(0, 0, 0, 0));
+        assert!(t.read(0, 2, 8, 42));
+        assert!(t.loan(0, 0, None));
+        assert!(t.loan(8, 2, None));
+        assert!(t.returned(8, 2, 8));
+        assert!(t.returned(8, 0, 0));
+        assert!(t.issue(9));
+        assert_eq!(t.peak_pending(), 8);
+    }
+
+    #[test]
+    fn managed_window_falls_back_for_unconfirmed_lanes_or_depth() {
+        for (managed, depth) in [
+            ([false, true], Some(8)),
+            ([true, false], Some(8)),
+            ([false, false], Some(8)),
+            ([true, true], None),
+            ([true, true], Some(0)),
+            ([true, true], Some(7)),
+        ] {
+            let mut t = Tracker::new(8, 8, 60).unwrap();
+            assert_eq!(t.enable_managed_window(managed, depth), None);
+            for frame in 0..8u32 {
+                assert!(t.issue(frame));
+            }
+            assert!(t.loan(0, 0, None));
+            assert!(t.loan(8, 2, None));
+            assert!(t.returned(0, 0, 0));
+            assert!(t.returned(0, 2, 8));
+            assert!(!t.room()); // original policy counts unfinished readers
+            assert!(!t.issue(8));
+        }
+        let mut t = Tracker::new(8, 6, 60).unwrap();
+        assert_eq!(t.enable_managed_window([true; 2], Some(255)), Some(6));
+        assert_eq!(t.managed_pending_limit(), Some(6));
+        for frame in 0..6u32 {
+            assert!(t.issue(frame));
+        }
+        assert!(!t.room());
+        let mut t = Tracker::new(1, 1, 60).unwrap();
+        assert_eq!(t.enable_managed_window([true; 2], Some(8)), None);
+        let mut t = Tracker::new(2, 2, 60).unwrap();
+        assert!(t.issue(0));
+        assert_eq!(t.enable_managed_window([true; 2], Some(8)), None);
+    }
+
+    #[test]
+    fn managed_window_preserves_pending_and_consumer_identity_across_ledger_wrap() {
+        let mut t = Tracker::new(3, 3, 60).unwrap();
+        assert_eq!(t.enable_managed_window([true; 2], Some(8)), Some(3));
+        assert!(t.issue(0)); // provider leaves one target pending
+        assert!(t.loan(0, 0, None));
+        assert!(t.returned(0, 0, 0)); // preview reader is slow too
+        for frame in 1..256u32 {
+            assert!(t.issue(frame));
+            assert!(t.loan(1, 0, None));
+            assert!(t.loan(4, 2, None));
+            assert!(t.returned(frame, 0, 1));
+            assert!(t.returned(frame, 2, 4));
+            assert!(t.read(frame, 0, 1, 0));
+            assert!(t.read(frame, 2, 4, u64::from(frame)));
+        }
+        assert!(t.room());
+        assert!(!t.issue(256)); // no loss of old pending callback identity
+        assert!(t.loan(3, 2, None));
+        assert!(t.returned(0, 2, 3));
+        assert!(t.read(0, 2, 3, 1));
+        assert!(!t.issue(256)); // old preview still held
+        assert!(t.read(0, 0, 0, 0));
+        assert!(t.issue(256));
+        assert!(!t.returned(0, 0, 0));
+    }
+
     #[test]
     fn live_start_is_not_acknowledged_by_metadata_or_only_one_buffer() {
         let mut t = Tracker::new(1, 1, 60).unwrap();

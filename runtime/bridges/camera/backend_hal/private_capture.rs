@@ -157,10 +157,10 @@ impl Split {
     pub(super) fn log_timings(&self) {
         // Durations are CPU-observed stage elapsed times, not isolated sensor or GPU counters.
         // A successful whole-session standalone diagnostic still verifies every preview sample.
-        cam_log!("hal: PRIVATE stages live={} accepted={} preview_sampled={} preview_released_unread={} record_read={} direct_ring_reads={} stale_sensor_pts={} preview_lock_read_unlock_calls_avg_max_us={:?} gpu_readback_calls_avg_max_us={:?} sink_publish_calls_avg_max_us={:?} submit_rpc_calls_avg_max_us={:?} room_wait_calls_avg_max_us={:?}",
+        cam_log!("hal: PRIVATE stages live={} accepted={} preview_sampled={} preview_released_unread={} record_read={} direct_ring_reads={} stale_sensor_pts={} preview_lock_read_unlock_calls_avg_max_us={:?} gpu_readback_calls_avg_max_us={:?} sink_publish_calls_avg_max_us={:?} submit_rpc_calls_avg_max_us={:?} room_wait_calls_avg_max_us={:?} managed_pending_limit={:?} peak_pending_requests={}",
             self.live, self.accepted_requests, self.preview_reads, self.preview_released_unread,
             self.record_reads, self.direct_ring_reads, self.pts.rejected(), self.preview_timing.summary(),
-            self.readback_timing.summary(), self.publish_timing.summary(), self.submit_timing.summary(), self.room_wait_timing.summary());
+            self.readback_timing.summary(), self.publish_timing.summary(), self.submit_timing.summary(), self.room_wait_timing.summary(), self.tracker.managed_pending_limit(), self.tracker.peak_pending());
     }
 }
 impl HalBackend {
@@ -349,14 +349,17 @@ impl HalBackend {
             resolve_hal_buffers(ret.preview.hal_buffers, camera.hal_buffers),
             resolve_hal_buffers(ret.record.hal_buffers, camera.hal_buffers),
         ];
-        let tracker = Tracker::new(preview.pool_len, record.pool_len, mode.fps())
+        let mut tracker = Tracker::new(preview.pool_len, record.pool_len, mode.fps())
             .ok_or_else(|| OpenErr::step("PRIVATE buffer pool limits"))?;
+        let direct_packed = self.private_live.is_some() && mode.record_size() == (3840, 2160) && mode.fps() == 60;
+        let managed_pending_limit =
+            if direct_packed { tracker.enable_managed_window(managed, camera.modes.pipeline_max_depth) } else { None };
         alloc_pool(preview, record)?;
         let mut st = stream();
         st.split = Some(Split {
             tracker,
             live: self.private_live.is_some(),
-            direct_packed: self.private_live.is_some() && mode.record_size() == (3840, 2160) && mode.fps() == 60,
+            direct_packed,
             progress: None,
             pts: LivePts::default(),
             managed,
@@ -377,7 +380,7 @@ impl HalBackend {
             direct_ring_reads: 0,
             accepted_requests: 0,
         });
-        cam_log!("hal: PRIVATE config device={:?} device_v={version} session_v={session_version} configure_v2={v2} size={:?} fps={} preview(id=0 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) record(id=2 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) managed={managed:?} exact_query=true unbound=true both_targets_every_request=true",camera.id,mode.record_size(),mode.fps(),preview.format,preview.usage,ret.preview_dataspace,ret.preview.max_buffers,preview.pool_len,record.format,record.usage,ret.record_dataspace,ret.record.max_buffers,record.pool_len);
+        cam_log!("hal: PRIVATE config device={:?} device_v={version} session_v={session_version} configure_v2={v2} size={:?} fps={} preview(id=0 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) record(id=2 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) managed={managed:?} exact_query=true unbound=true both_targets_every_request=true pipeline_depth={:?} managed_pending_limit={managed_pending_limit:?}",camera.id,mode.record_size(),mode.fps(),preview.format,preview.usage,ret.preview_dataspace,ret.preview.max_buffers,preview.pool_len,record.format,record.usage,ret.record_dataspace,ret.record.max_buffers,record.pool_len,camera.modes.pipeline_max_depth);
         Ok(())
     }
     /// START must not acknowledge a merely accepted configuration: wait for a correlated real

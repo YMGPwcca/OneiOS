@@ -34,6 +34,8 @@ pub const CAM_TAG_LENS_FACING: u32 = 0x80005;
 pub const CAM_TAG_LENS_APERTURES: u32 = 0x90000;
 pub const CAM_TAG_FOCAL_LENGTHS: u32 = 0x90002;
 pub const CAM_TAG_LENS_MINIMUM_FOCUS_DISTANCE: u32 = 0x90005;
+/// ANDROID_REQUEST_PIPELINE_MAX_DEPTH, one nonzero byte (number of pipeline stages).
+pub const CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH: u32 = 0xc000a;
 pub const CAM_TAG_CAPABILITIES: u32 = 0xc000c;
 pub const CAM_TAG_AVAILABLE_REQUEST_KEYS: u32 = 0xc000d;
 /// ANDROID_REQUEST_AVAILABLE_SESSION_KEYS, int32[] (AOSP HIDL v3.3).
@@ -136,6 +138,11 @@ impl Entry<'_> {
 
 /// The entry of `tag`: (entry's offset, its values' offset, count, type).
 fn locate(buffer: &[u8], tag: u32) -> Result<(usize, usize, u32, u8), MetaError> {
+    locate_entry(buffer, tag, false)
+}
+
+/// Some policy-bearing characteristics require an unambiguous unique tag.
+fn locate_entry(buffer: &[u8], tag: u32, unique: bool) -> Result<(usize, usize, u32, u8), MetaError> {
     if buffer.len() < 48 {
         return Err(MetaError::Invalid);
     }
@@ -152,10 +159,14 @@ fn locate(buffer: &[u8], tag: u32) -> Result<(usize, usize, u32, u8), MetaError>
     {
         return Err(MetaError::Invalid);
     }
+    let mut found = None;
     for i in 0..entries {
         let at = entries_start + i * 16;
         if ne::u32(buffer, at) != tag {
             continue;
+        }
+        if found.is_some() {
+            return Err(MetaError::Invalid);
         }
         let n = ne::u32(buffer, at + 4);
         let ty = buffer[at + 12];
@@ -171,9 +182,13 @@ fn locate(buffer: &[u8], tag: u32) -> Result<(usize, usize, u32, u8), MetaError>
             }
             values = data_start + offset as usize;
         }
-        return Ok((at, values, n, ty));
+        let entry = (at, values, n, ty);
+        if !unique {
+            return Ok(entry);
+        }
+        found = Some(entry);
     }
-    Err(MetaError::NotFound)
+    found.ok_or(MetaError::NotFound)
 }
 
 fn value_bytes(count: u32, ty: u8) -> usize {
@@ -225,6 +240,9 @@ pub fn torch_strength_level(level_milli: u32, max_level: i32) -> i32 {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CameraModes {
     pub capabilities: Vec<u8>,
+    /// Static pipeline depth is a conservative bound for the managed live request window,
+    /// not a promise of concurrent captures or output-buffer capacity.
+    pub pipeline_max_depth: Option<u8>,
     pub request_keys: Vec<i32>,
     pub ae: Vec<u8>,
     pub awb: Vec<u8>,
@@ -276,6 +294,11 @@ impl CameraModes {
         };
         Self {
             capabilities: bytes(CAM_TAG_CAPABILITIES),
+            pipeline_max_depth: meta
+                .unique_entry(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH)
+                .filter(|e| e.ty == CAM_META_BYTE && e.count == 1)
+                .and_then(|e| e.data.first().copied())
+                .filter(|&v| v != 0),
             session_keys: meta
                 .entry(CAM_TAG_AVAILABLE_SESSION_KEYS)
                 .and_then(|e| e.of(CAM_META_INT32, 1))
@@ -618,11 +641,22 @@ fn short(text: &str) -> String {
 /// entry of a tag, if there is one.
 pub trait Characteristics {
     fn entry(&self, tag: u32) -> Option<Entry<'_>>;
+
+    /// Return only an independently verified unique tag. The opaque NDK lookup cannot
+    /// establish that, and the HAL-only managed request policy is not enabled there.
+    fn unique_entry(&self, _tag: u32) -> Option<Entry<'_>> {
+        None
+    }
 }
 
 impl Characteristics for [u8] {
     fn entry(&self, tag: u32) -> Option<Entry<'_>> {
         find(self, tag).ok()
+    }
+
+    fn unique_entry(&self, tag: u32) -> Option<Entry<'_>> {
+        let (_, values, count, ty) = locate_entry(self, tag, true).ok()?;
+        Some(Entry { data: &self[values..values + value_bytes(count, ty)], count, ty })
     }
 }
 
@@ -1372,6 +1406,35 @@ pub(crate) mod tests {
         let e = find(&m, CAM_TAG_PIXEL_ARRAY_SIZE).unwrap();
         assert!(e.count == 2 && e.i32_at(0) == 16320 && e.i32_at(1) == 12240);
         assert_eq!(find(&m, 0x12345).unwrap_err(), MetaError::NotFound);
+    }
+
+    #[test]
+    fn managed_pipeline_depth_requires_one_nonzero_byte() {
+        let check = |meta: Vec<u8>, expected| {
+            let mut info = CamInfo::default();
+            info.read(&meta[..]);
+            assert_eq!(info.modes.pipeline_max_depth, expected);
+        };
+        check(Builder::new().finish(), None);
+        check(Builder::new().bytes(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[0]).finish(), None);
+        check(Builder::new().bytes(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[8]).finish(), Some(8));
+        check(Builder::new().bytes(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[255]).finish(), Some(255));
+        check(Builder::new().bytes(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[8, 9]).finish(), None);
+        check(Builder::new().i32s(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[8]).finish(), None);
+        check(
+            Builder::new()
+                .bytes(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[8])
+                .bytes(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[7])
+                .finish(),
+            None,
+        );
+        check(
+            Builder::new()
+                .bytes(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[8])
+                .bytes(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[8])
+                .finish(),
+            None,
+        );
     }
 
     #[test]
