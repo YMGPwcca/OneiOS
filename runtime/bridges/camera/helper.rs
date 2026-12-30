@@ -93,7 +93,10 @@ fn send_state(channel: BorrowedFd<'_>, core: &Core, status: i32) -> bool {
         seq: (start_floor << 32) | u64::from(still_packed),
         ..Msg::new(Kind::State)
     };
-    msg::send(channel, &state, &[], None).is_ok()
+    let sent = msg::send(channel, &state, &[], None).is_ok();
+    #[cfg(target_os = "android")]
+    crate::backend_hal::flush_private_phase_after_state(sent);
+    sent
 }
 
 /// The helper's main: its exit code.

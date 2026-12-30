@@ -5,7 +5,7 @@
 use super::*;
 use crate::core::PackedWrite;
 use crate::proto::Role;
-use private_telemetry::{CallbackTelemetry, ShutterTelemetry, SHUTTER_BUCKETS_US};
+use private_telemetry::{CallbackTelemetry, PhaseStage, PhaseTelemetry, ShutterTelemetry, SHUTTER_BUCKETS_US};
 use private_video::{Allocation, SplitMode, PREVIEW_STREAM, RECORD_STREAM};
 use split_tracker::{LivePts, PtsDecision, SubmitCompletion, SubmitLifecycle, Tracker, MAX_MANAGED_PENDING};
 use std::sync::mpsc;
@@ -153,6 +153,7 @@ pub(super) struct Split {
     room_wait_timing: StageTiming,
     callback_telemetry: Arc<CallbackTelemetry>,
     shutter_telemetry: ShutterTelemetry,
+    phase_telemetry: Option<PhaseTelemetry>,
     credits_at_submit: [u64; MAX_MANAGED_PENDING + 1],
     issue_to_shutter: StageTiming,
     issue_to_pair: StageTiming,
@@ -174,12 +175,23 @@ impl Split {
     }
     pub(super) fn note_shutter(&mut self, frame: u32, stamp: u64) {
         self.shutter_telemetry.observe(frame, stamp);
+        if let Some(phase) = &mut self.phase_telemetry {
+            phase.shutter(crate::util::monotonic_ns(), frame, stamp);
+        }
         if stamp == 0 {
             return;
         }
         if let Some(age) = self.tracker.first_shutter_latency(frame) {
             self.issue_to_shutter.record(age);
         }
+    }
+    fn note_phase(&mut self, stage: PhaseStage, elapsed: Duration) {
+        if let Some(phase) = &mut self.phase_telemetry {
+            phase.stage(crate::util::monotonic_ns(), stage, elapsed);
+        }
+    }
+    pub(super) fn take_phase(&mut self) -> Option<PhaseTelemetry> {
+        self.phase_telemetry.take()
     }
     pub(super) fn extended_drain(&self) -> bool {
         self.tracker.managed_pending_limit() == Some(MAX_MANAGED_PENDING) && self.tracker.peak_pending() > 8
@@ -404,6 +416,15 @@ impl HalBackend {
             None
         };
         alloc_pool(preview, record)?;
+        let phase_telemetry = if direct_packed {
+            let telemetry = PhaseTelemetry::new(crate::util::monotonic_ns());
+            if telemetry.is_none() {
+                cam_log!("hal: PRIVATE phase telemetry unavailable (clock/allocation)");
+            }
+            telemetry
+        } else {
+            None
+        };
         let mut st = stream();
         st.split = Some(Split {
             tracker,
@@ -428,6 +449,7 @@ impl HalBackend {
             room_wait_timing: StageTiming::default(),
             callback_telemetry: Arc::new(CallbackTelemetry::default()),
             shutter_telemetry: ShutterTelemetry::default(),
+            phase_telemetry,
             credits_at_submit: [0; MAX_MANAGED_PENDING + 1],
             issue_to_shutter: StageTiming::default(),
             issue_to_pair: StageTiming::default(),
@@ -960,6 +982,7 @@ pub(super) fn publish() {
                     let mut st = stream();
                     if let Some(s) = st.split.as_mut() {
                         s.readback_timing.record(elapsed);
+                        s.note_phase(PhaseStage::Readback, elapsed);
                     }
                     if let Err(err) = read {
                         why = "failed to import/read negotiated PRIVATE AHB";
@@ -1061,6 +1084,7 @@ pub(super) fn publish() {
                             // Direct producer elapsed excludes GL readback; includes ring
                             // reservation, real member lookup, ownership and publication.
                             s.publish_timing.record(publish_elapsed);
+                            s.note_phase(PhaseStage::Sink, publish_elapsed);
                             if s.live && !s.tracker.published(job.frame, stamp, actual.is_some()) {
                                 return fail(st, "PRIVATE live sink publication lost frame identity", libc::EPROTO);
                             }
@@ -1196,6 +1220,7 @@ pub(super) fn submit_split() {
         st = stream();
         if let Some(s) = st.split.as_mut() {
             s.submit_timing.record(elapsed);
+            s.note_phase(PhaseStage::Submit, elapsed);
         }
         let accepted = reply.is_some_and(|r| accepted_single_request(&mut AParcelRef(r.0 .0)));
         let stopping = !st.running && !st.submitting;

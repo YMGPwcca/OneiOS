@@ -2359,9 +2359,10 @@ impl HalBackend {
             st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
         }
         let private_failed = st.split.as_ref().is_some_and(|s| s.failed);
-        if let Some(split) = st.split.take() {
+        let phase = st.split.take().and_then(|mut split| {
             split.log_timings();
-        }
+            split.take_phase()
+        });
         for b in st.buffers.drain(..) {
             // SAFETY: our buffer, released once.
             unsafe { AHardwareBuffer_release(b.buffer) };
@@ -2384,10 +2385,16 @@ impl HalBackend {
         st.pending_af_idle_reset = false;
         st.locked = ResultAe::default();
         st.ctrl_feedback_from = None;
+        drop(st);
+        // The workers/verified CLOSE have already finished; the snapshot owns
+        // no buffers. Do not write logs here (under the live STOP deadline).
+        // The helper emits this best-effort only after sending its State reply.
+        if let Some(phase) = phase {
+            phase.queue_after_state();
+        }
         if live && configured && !flush_ok {
             // CLOSE was verified, so buffers are reclaimed safely, but the persistent helper
             // must not acknowledge a successful STOP when FLUSH failed.
-            drop(st);
             cam_log!("hal: PRIVATE live FLUSH failed; ending helper instead of acknowledging stop");
             private_capture::terminate_live_helper();
         }

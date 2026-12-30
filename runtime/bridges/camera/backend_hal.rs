@@ -1815,6 +1815,8 @@ mod private_fence;
 #[path = "backend_hal/private_gpu_layout.rs"]
 mod private_gpu_layout;
 mod private_telemetry;
+#[cfg(target_os = "android")]
+pub(crate) use private_telemetry::flush_private_phase_after_state;
 pub mod private_video;
 pub mod quality;
 pub(crate) mod raw;
