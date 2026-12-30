@@ -1127,7 +1127,7 @@ pub(super) fn publish() {
                 let mut gpu_elapsed = None;
                 let mut complete = false;
                 let mut why = "PRIVATE sink rejected direct frame";
-                let mut produce = |out: &mut [u8], hold_until_commit: bool| {
+                let mut produce = |out: &mut [u8]| {
                     if gpu_elapsed.is_some() {
                         why = "PRIVATE sink invoked producer more than once";
                         return Err(libc::EPROTO);
@@ -1169,16 +1169,18 @@ pub(super) fn publish() {
                             cam_log!("hal: PRIVATE logical member returned frame={} sensor_ns={stamp} parent={:?} actual_role={role:?}", job.frame, st.active_id);
                         }
                     }
-                    if !hold_until_commit {
-                        // Older sinks stage into CPU memory and never alias the HAL buffer;
-                        // preserve their original release-before-sink behavior.
-                        if let Err(reason) = complete_readback(&mut st, &job, stamp, out.len()) {
-                            why = reason;
-                            return Err(libc::EPROTO);
-                        }
+                    // Both destinations are caller-owned packed CPU pixels: the
+                    // synchronous readback is finished and neither the ring
+                    // promise nor companion proof refers to the AHB afterward.
+                    // Return its physical lease immediately, including on the
+                    // direct-ring route. The exact frame/PTS read evidence stays
+                    // in Tracker; publication is recorded only after the sink
+                    // commits. `copying` remains held over the whole operation
+                    // so STOP/CLOSE cannot outlive the producer or sink.
+                    if let Err(reason) = complete_readback(&mut st, &job, stamp, out.len()) {
+                        why = reason;
+                        return Err(libc::EPROTO);
                     }
-                    // On the direct route the AHB remains exclusively held until the
-                    // ring writer commits the exact pixels and header (or fails/tears down).
                     complete = true;
                     Ok(feedback)
                 };
@@ -1189,7 +1191,7 @@ pub(super) fn publish() {
                             sink.write_packed_nv12_with_companion(
                                 (w, h),
                                 stamp,
-                                &mut |out| produce(out, true),
+                                &mut produce,
                                 &mut |primary, out, header_role| {
                                     // The primary producer succeeded and used the exact tagged
                                     // SHUTTER; only the same frame's already packed FHD can be used.
@@ -1235,7 +1237,7 @@ pub(super) fn publish() {
                                 },
                             )
                         } else {
-                            sink.write_packed_nv12((w, h), stamp, &mut |out| produce(out, true))
+                            sink.write_packed_nv12((w, h), stamp, &mut produce)
                         }
                     })
                 } else {
@@ -1247,7 +1249,7 @@ pub(super) fn publish() {
                     Ok(PackedWrite::Committed) => {
                         (Ok(true), direct_elapsed.saturating_sub(gpu_elapsed.unwrap_or_default()))
                     }
-                    Ok(PackedWrite::Unsupported) => match produce(&mut bytes, false) {
+                    Ok(PackedWrite::Unsupported) => match produce(&mut bytes) {
                         Ok(feedback) => {
                             let (y, uv) = bytes.split_at(w * h);
                             let img = Yuv {
@@ -1282,11 +1284,8 @@ pub(super) fn publish() {
                         if !complete {
                             return fail(st, "PRIVATE sink did not complete the record readback", libc::EPROTO);
                         }
-                        if was_direct {
-                            if let Err(reason) = complete_readback(&mut st, &job, stamp, len) {
-                                return fail(st, reason, libc::EPROTO);
-                            }
-                        }
+                        // The physical slot may already belong to a later
+                        // capture. Never inspect or release it again here.
                         let s = st.split.as_mut().unwrap();
                         if was_direct {
                             s.direct_ring_reads = s.direct_ring_reads.saturating_add(1);

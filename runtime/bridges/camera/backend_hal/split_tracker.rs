@@ -519,6 +519,49 @@ mod tests {
         assert!(t.unused(1, 2));
     }
     #[test]
+    fn completed_readback_can_release_physical_slot_before_exact_sink_publication() {
+        let mut t = Tracker::new(1, 1, 60).unwrap();
+        // A successful readback creates frame/PTS evidence, not a sink
+        // publication. The reader has finished with the physical buffer.
+        assert!(t.issue(0));
+        assert!(t.loan(0, 0, None));
+        assert!(t.loan(1, 2, None));
+        assert!(t.returned(0, 0, 0));
+        assert!(t.returned(0, 2, 1));
+        assert!(t.read(0, 0, 0, 0));
+        assert!(t.read(0, 2, 1, 10));
+        assert!(t.idle(1));
+        assert_eq!(t.first_live_frame(), None);
+        assert_eq!(t.confirm_live_start(1), None);
+
+        // The HAL can request the same gralloc slot for a later capture
+        // before the earlier CPU-packed ring reservation finishes. It may
+        // even return that new capture while the original sink is publishing.
+        assert!(t.issue(1));
+        assert!(t.loan(0, 0, None));
+        assert!(t.loan(1, 2, None));
+        assert!(t.returned(1, 2, 1));
+        assert!(t.reading(1));
+        assert!(!t.can_read(0, 2, 1, 10));
+        assert!(!t.read(0, 2, 1, 10)); // stale second release cannot recycle the new owner
+        assert!(!t.published(1, 10, true)); // no substitute frame or PTS
+        assert!(!t.published(0, 20, true));
+        assert!(t.published(0, 10, true)); // exact earlier independent CPU copy
+        assert!(!t.published(0, 10, true)); // exactly one sink publication
+        assert!(t.reading(1));
+        assert!(t.can_read(1, 2, 1, 20));
+        assert_eq!(t.confirm_live_start(1), Some((0, 10)));
+
+        // Completing the next real readback still requires its own sink
+        // receipt, with no coupling to the earlier publication's slot.
+        assert!(t.returned(1, 0, 0));
+        assert!(t.release_live_preview(1, 0));
+        assert!(t.read(1, 2, 1, 20));
+        assert!(t.idle(1));
+        assert!(t.published(1, 20, true));
+    }
+
+    #[test]
     fn preview_returns_must_match_the_record_window_even_after_out_of_order_results() {
         for fps in [30, 60] {
             let mut t = Tracker::new(2, 2, fps).unwrap();
