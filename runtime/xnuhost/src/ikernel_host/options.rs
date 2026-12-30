@@ -296,8 +296,6 @@ pub struct Settings {
     pub home_grid: bool,
     /// Explicit, experimental S26 Ultra dual-stream PRIVATE recording route (default off).
     pub camera_private_video: bool,
-    /// Opt-in native FHD companion experiment within PRIVATE UHD60 (default off).
-    pub camera_private_companion: bool,
     /// Preserve native island traits unless the profile selects a conventional notch.
     pub dynamic_island: bool,
     /// Use iDroid's uncompressed system-memory mode on the Mi A3 GSI.
@@ -385,7 +383,6 @@ impl Default for Settings {
             swap_pacing: true,
             home_grid: true,
             camera_private_video: false,
-            camera_private_companion: false,
             dynamic_island: true,
             turnip_uncompressed: true,
             refresh_source: RefreshSource::Kms,
@@ -448,10 +445,6 @@ impl Settings {
     pub fn private_camera_enabled(&self, model: &str, is_macos: bool) -> bool {
         self.camera_private_video && !is_macos && model.starts_with("SM-S948")
     }
-    /// Companion is never an implicit consequence of enabling PRIVATE Video.
-    pub fn private_camera_companion_enabled(&self, model: &str, is_macos: bool) -> bool {
-        self.camera_private_companion && self.private_camera_enabled(model, is_macos)
-    }
     /// One `ikernel-*` KEY=VALUE.
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), KeyError> {
         let Some(&known) = KEYS.iter().find(|k| **k == key) else { return Err(KeyError::Unknown) };
@@ -504,9 +497,8 @@ impl Settings {
             "ikernel-swap-pacing" => self.swap_pacing = parse_bool(value)?,
             "ikernel-home-grid" => self.home_grid = parse_bool(value)?,
             "ikernel-camera-private-video" => self.camera_private_video = parse_bool(value)?,
-            "ikernel-camera-private-companion" => self.camera_private_companion = parse_bool(value)?,
-            // The opt-in probe runs in prepare, never in xnuhost. The retired alias never enables PAL.
-            "ikernel-camera-video-probe" | "ikernel-camera-fhd25-alias" => {
+            // The opt-in probe runs in prepare, never in xnuhost. Retired keys remain typed no-ops.
+            "ikernel-camera-video-probe" | "ikernel-camera-fhd25-alias" | "ikernel-camera-private-companion" => {
                 parse_bool(value)?;
             }
             "ikernel-dynamic-island" => self.dynamic_island = parse_bool(value)?,
@@ -583,8 +575,7 @@ impl Settings {
                 "ikernel-swap-pacing" => self.swap_pacing = lower.swap_pacing,
                 "ikernel-home-grid" => self.home_grid = lower.home_grid,
                 "ikernel-camera-private-video" => self.camera_private_video = lower.camera_private_video,
-                "ikernel-camera-private-companion" => self.camera_private_companion = lower.camera_private_companion,
-                "ikernel-camera-video-probe" | "ikernel-camera-fhd25-alias" => {} // prepare-only or retired
+                "ikernel-camera-video-probe" | "ikernel-camera-fhd25-alias" | "ikernel-camera-private-companion" => {} // prepare-only or retired
                 "ikernel-dynamic-island" => self.dynamic_island = lower.dynamic_island,
                 "ikernel-turnip-uncompressed" => self.turnip_uncompressed = lower.turnip_uncompressed,
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
@@ -1101,31 +1092,30 @@ mod tests {
     }
 
     #[test]
-    fn private_companion_requires_independent_opt_in_and_supported_host() {
-        let video = "ikernel-camera-private-video";
-        let companion = "ikernel-camera-private-companion";
-        let rule = oneios_switches::switch(companion).unwrap().rule();
-        let off = Settings::default();
-        assert!(!off.private_camera_companion_enabled("SM-S948B", false));
-        for (v, c, eligible) in [("0", "0", false), ("1", "0", false), ("0", "1", false), ("1", "1", true)] {
-            let mut lower = Settings::default();
-            lower.set(video, v).unwrap();
-            lower.set(companion, c).unwrap();
-            assert!(oneios_switches::check(&rule, c).is_ok());
-            let mut session = Settings::default();
-            session.merge_under(&lower);
-            assert_eq!(session.private_camera_companion_enabled("SM-S948B", false), eligible);
-            assert!(!session.private_camera_companion_enabled("SM-S928B", false));
-            assert!(!session.private_camera_companion_enabled("SM-S948B", true));
-            session.set(companion, "0").unwrap();
-            session.merge_under(&lower);
-            assert!(!session.private_camera_companion_enabled("SM-S948B", false));
-            assert_eq!(session.private_camera_enabled("SM-S948B", false), v == "1");
+    fn retired_private_companion_is_typed_but_never_enables_a_runtime_feature() {
+        let key = "ikernel-camera-private-companion";
+        let rule = oneios_switches::key_named(key).unwrap().rule();
+        assert!(oneios_switches::switch(key).is_none(), "retired setting is not offered in the app");
+        for value in ["0", "no", "false", "1", "yes", "true"] {
+            assert!(oneios_switches::check(&rule, value).is_ok());
+            for video in ["0", "1"] {
+                let mut baseline = Settings::default();
+                baseline.set("ikernel-camera-private-video", video).unwrap();
+                let mut lower = baseline.clone();
+                lower.set(key, value).unwrap();
+                let mut merged = Settings::default();
+                merged.merge_under(&lower);
+                assert!(merged.given.remove(key));
+                assert_eq!(merged, baseline);
+                assert_eq!(merged.private_camera_enabled("SM-S948B", false), video == "1");
+                assert!(!merged.private_camera_enabled("SM-S928B", false));
+                assert!(!merged.private_camera_enabled("SM-S948B", true));
+            }
         }
         let mut rejected = Settings::default();
         assert!(oneios_switches::check(&rule, "auto").is_err());
-        assert_eq!(rejected.set(companion, "auto"), Err(KeyError::Bad));
-        assert_eq!(rejected, off);
+        assert_eq!(rejected.set(key, "auto"), Err(KeyError::Bad));
+        assert_eq!(rejected, Settings::default());
     }
 
     #[test]

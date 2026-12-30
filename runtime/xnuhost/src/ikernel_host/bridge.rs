@@ -89,7 +89,6 @@ pub struct Paths {
     /// Host-served camera stream socket (`<parent of ikernel-root>/camera.sock`, empty to disable in tests)
     pub camera_socket: String,
     pub camera_private_video: bool,
-    pub camera_private_companion: bool,
     /// Only the S26 Ultra iOS Camera adapter uses the physical no-contact predicate.
     pub camera_touch_idle: bool,
     /// Host-served H4 Bluetooth HCI socket (`<scratch>/bt.sock`, empty to disable in tests)
@@ -167,7 +166,6 @@ impl Default for Paths {
             mic_headroom_db: mic_link::DEFAULT_HEADROOM_DB,
             camera_socket: String::new(),
             camera_private_video: false,
-            camera_private_companion: false,
             camera_touch_idle: false,
             bt_socket: String::new(),
             brightness_socket: String::new(),
@@ -587,12 +585,8 @@ impl Bridge {
         }
         if !self.paths.camera_socket.is_empty() {
             let helper = format!("{}/oneios-camera", self.paths.bin);
-            *self.camera.lock().unwrap_or_else(|e| e.into_inner()) = CameraServer::start(
-                self.paths.camera_socket.clone(),
-                helper,
-                self.paths.camera_private_video,
-                self.paths.camera_private_companion,
-            );
+            *self.camera.lock().unwrap_or_else(|e| e.into_inner()) =
+                CameraServer::start(self.paths.camera_socket.clone(), helper, self.paths.camera_private_video);
         }
         if let Some(control) = &self.control {
             let state_of = |configured: bool, running: bool| {

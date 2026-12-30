@@ -666,18 +666,6 @@ pub const SWITCHES: &[Switch] = &[
         phone: Phone::NotBooted,
         part: "ikernel",
         line: false,
-        warning: Some("Experimental S26 Ultra only, requires PRIVATE video. Device tests found lower sustained recording FPS; keep disabled for performance."),
-        ..text(
-            conf("ikernel-camera-private-companion", BOOL, "0", None),
-            "iKernel",
-            "S26 Ultra native FHD companion",
-            "1: independently opt in to the optional native FHD secondary stream for PRIVATE UHD60 when both peers support it. 0: use the original V2 primary and guest-derived preview. Other modes are unchanged.",
-        )
-    },
-    Switch {
-        phone: Phone::NotBooted,
-        part: "ikernel",
-        line: false,
         ..text(
             conf("ikernel-hdr", BOOL, "0", None),
             "iKernel",
@@ -1231,6 +1219,7 @@ pub const KEYS: &[Key] = &[
     flag("ikernel-home-grid"),
     flag("ikernel-camera-video-probe"), // opt-in; consumed during guest preparation only
     flag("ikernel-camera-fhd25-alias"), // retired; compatibility with old configs only
+    flag("ikernel-camera-private-companion"), // retired; compatibility with old configs only
     flag("ikernel-dynamic-island"),
     flag("ikernel-turnip-uncompressed"),
     key("ikernel-refresh-source", Kind::Choice(&["kms", "legacy"])),

@@ -45,19 +45,17 @@ fn inventory_stdout_contains_only_assigned_lenses_and_requires_explicit_mock() {
 }
 
 #[test]
-fn helper_allocates_paired_ring_only_with_both_explicit_options() {
+fn private_video_spawn_and_default_both_allocate_the_primary_only_ring() {
     use onecamera::msg::{self, Kind, Msg};
     use onecamera::ring::RingReader;
     use onecamera::spawn::{reap_graceful, spawn_camera_with_fd3};
     use std::os::fd::{AsFd, AsRawFd};
 
     // Exercise the actual helper HELLO descriptor using its mock camera.
-    // A previous explicitly enabled spawn cannot leak into the default.
-    for (video, companion, paired) in
-        [(true, true, true), (true, false, false), (false, true, false), (false, false, false)]
-    {
+    // The supported PRIVATE Video setting and the default both allocate only the primary ring.
+    for video in [true, false] {
         let (host, helper) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
-        let pid = spawn_camera_with_fd3(HELPER, &["3", "test"], helper.as_fd(), video, companion).unwrap();
+        let pid = spawn_camera_with_fd3(HELPER, &["3", "test"], helper.as_fd(), video).unwrap();
         drop(helper);
         let mut poll = libc::pollfd { fd: host.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         let mut packet = [0; std::mem::size_of::<Msg>()];
@@ -73,7 +71,7 @@ fn helper_allocates_paired_ring_only_with_both_explicit_options() {
         assert_eq!(n, std::mem::size_of::<Msg>());
         assert_eq!(Kind::from_wire(Msg::read_from(&packet).kind), Some(Kind::Hello));
         let ring = RingReader::attach(fd.expect("HELLO ring descriptor")).unwrap();
-        assert_eq!(ring.slot_bytes() as usize == PRIVATE_PAIR_BYTES, paired);
+        assert_eq!(ring.slot_bytes(), CAM_HELPER_PREVIEW_BYTES_MAX);
     }
 }
 
