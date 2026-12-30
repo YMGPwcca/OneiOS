@@ -855,3 +855,19 @@ This checks encoder output buffers, not bitstream playback, MOV muxing, audio sy
 the iOS preview. The iKernel camera and VideoToolbox helpers run in separate processes;
 nothing here replaces a guest input frame or writes a sidecar file instead of returning
 the guest's encoded access units.
+
+### Native UHD60 helper input arena
+
+For native iKernel exact packed NV12 3840×2160@60 encoding (not hosted,
+decoding, or screen/AirPlay), the helper advertises `RAW1` in the reserved
+`HELLO.pts`. The host offers one fixed-size read-only sealed memfd to that
+session and waits for `RAW_READY`. Four slots of 12,441,600 bytes (49,766,400
+bytes total) are allocated only for this lane, with at most one owner per
+helper. Older peers or a mapping unavailable before admission keep the
+existing byte-stream FEED. Once admitted there is no mixed-mode fallback:
+each exact slot/sequence is released only after the synchronous backend input
+copy and feed/poll complete. The old arena retires after all releases and
+`RAW_CLOSED`; transport failure retires the helper socket. The guest OCDC
+wire and codec budgets are unchanged. Close logs report shared input counts,
+host copy/lease durations and peak occupied slots, alongside the existing
+UHD60 stage timings. These are transport observations, not measured handset FPS.

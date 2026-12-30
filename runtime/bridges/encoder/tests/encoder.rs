@@ -509,3 +509,46 @@ fn streaming_h264_through_the_helper_process() {
     assert!(coded_len > 0);
     assert_eq!(g.close(session), Some(0));
 }
+
+#[test]
+fn native_uhd60_raw_offer_exact_bytes_and_rapid_reopen() {
+    use std::time::Instant;
+    let backend = HelperBackend::new(env!("CARGO_BIN_EXE_oneios-encoder"));
+    let config = EncoderConfig { fps: 60, bitrate_bps: 100_000_000, gop_frames: Some(60), ..Default::default() };
+    let frame = vec![128u8; 3840 * 2160 * 3 / 2];
+    for clip in 0..2 {
+        let mut enc = backend
+            .open_checked_terminal(MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 3840, 2160, &config)
+            .expect("native exact encoder");
+        // The shared lane rejects a wrong-sized descriptor locally. Legacy FEED
+        // would accept a socket write then return a terminal asynchronous error.
+        assert_eq!(enc.feed(&[1], 99, true), Err(libc::EINVAL), "must negotiate the exact shared lane");
+        let pts = 100_000 + clip * 200_000;
+        for i in 0..2 {
+            enc.feed(&frame, pts + i * 16_667, i == 0).expect("exact packed shared input");
+        }
+        enc.drain().expect("ordered drain");
+        let began = Instant::now();
+        let mut got = Vec::new();
+        let mut out = vec![0; 8 << 20];
+        let mut ended = false;
+        while !ended && began.elapsed() < Duration::from_secs(10) {
+            let p = enc.poll(&mut out).expect("coded response");
+            if p.bytes > 0 {
+                got.push(p.pts_us);
+            }
+            if p.eos {
+                ended = true;
+            }
+            if p.bytes == 0 && !p.eos {
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        }
+        assert!(ended);
+        assert_eq!(got, vec![pts, pts + 16_667]);
+        // The next session opens immediately, and must get a fresh arena rather
+        // than enter legacy mode while the previous CLOSE acknowledgement drains.
+        drop(enc);
+    }
+    backend.stop();
+}

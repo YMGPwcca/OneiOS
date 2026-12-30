@@ -64,6 +64,20 @@ pub const DEC_MSG_FRAME: u32 = 18;
 /// device -> helper: session, a = target bitrate in bits/sec (dynamic mid-stream `AMediaCodec_setParameters`)
 pub const ENC_MSG_SET_BITRATE: u32 = 19;
 
+// Optional helper-local extension of V4 negotiated by HELLO.pts. No guest
+// protocol change. Allocate a mapping only when an exact UHD60 session opens.
+pub const ENC_RAW_ARENA_CAP: i64 = 0x52415731; // RAW1
+/// host -> helper, exact native session: only header with read-only SCM_RIGHTS.
+pub const ENC_MSG_RAW_OFFER: u32 = 20;
+/// helper -> host: a=1 accepted, 0 unavailable; no payload.
+pub const ENC_MSG_RAW_READY: u32 = 21;
+/// host -> helper: a=force key, b=slot, c=sequence, pts=frame PTS; no payload.
+pub const ENC_MSG_RAW_FEED: u32 = 22;
+/// helper -> host: a=slot, b=sequence; no payload.
+pub const ENC_MSG_RAW_RELEASE: u32 = 23;
+/// helper -> host after CLOSE and unmapping; no payload, exact owner session.
+pub const ENC_MSG_RAW_CLOSED: u32 = 24;
+
 /// Payload of `ENC_MSG_OPEN` (24 bytes; older 4-byte payloads carrying only `input` still decode with default config).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

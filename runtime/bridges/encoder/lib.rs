@@ -25,3 +25,5 @@ pub mod link;
 pub mod media_device;
 pub mod proto;
 pub mod switches;
+
+mod raw_arena;
