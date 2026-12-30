@@ -788,6 +788,7 @@ pub fn main() -> i32 {
                     let timed = native && uhd60_nv12_timing(input, m.b, m.c, &config);
                     if timed {
                         enc.enable_input_timing();
+                        enc.enable_uhd60_copy();
                     }
                     sessions.push(EncoderSlot {
                         id: m.session,

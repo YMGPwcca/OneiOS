@@ -871,3 +871,14 @@ copy and feed/poll complete. The old arena retires after all releases and
 wire and codec budgets are unchanged. Close logs report shared input counts,
 host copy/lease durations and peak occupied slots, alongside the existing
 UHD60 stage timings. These are transport observations, not measured handset FPS.
+
+Exact native UHD60 NV12 input uses a bounded persistent copy worker plus the
+caller for each of the raw arena's free-slot staging and the MediaCodec input
+buffer placement. All row bands finish synchronously before publishing the
+arena descriptor, queueing the codec buffer or releasing the input lease. The
+packed geometry uses large nonoverlapping byte copies; padded layouts preserve
+luma/chroma edge extension, row gaps and the plane boundary. A missing worker
+falls back to caller-side copying. Other sizes/rates and P010 keep their
+original paths. The opt-in host release benchmark
+`copy_pool::tests::uhd60_serial_vs_persistent_copy` compares byte-identical
+packed and padded frames; it is not a handset frame-rate claim.

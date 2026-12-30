@@ -202,6 +202,8 @@ pub trait Session: Send {
     fn feed(&mut self, frame: &[u8], pts_us: i64, force_key: bool) -> Result<(), i32>;
     /// Diagnostic only: the helper scopes this to a native negotiated UHD60 NV12 session.
     fn enable_input_timing(&mut self) {}
+    /// Only the native helper's exact UHD60 NV12 session may enable a persistent copy pool.
+    fn enable_uhd60_copy(&mut self) {}
     fn input_timing(&self) -> Option<InputStageTiming> {
         None
     }

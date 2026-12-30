@@ -2,6 +2,7 @@
 //! Optional helper-local input lane. The guest never maps this memory. One
 //! exact 4K NV12 frame per slot; only a correlated release permits reuse.
 use crate::backend::StageTiming;
+use crate::copy_pool::{CopyPool, Nv12Geometry};
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -84,6 +85,7 @@ pub(crate) struct Writer {
     readonly: OwnedFd,
     next_sequence: u32,
     leases: [Option<Lease>; SLOTS],
+    copies: CopyPool,
     pub sent: u64,
     pub released: u64,
     pub peak: usize,
@@ -119,6 +121,7 @@ impl Writer {
             readonly,
             next_sequence: 1,
             leases: std::array::from_fn(|_| None),
+            copies: CopyPool::new("oneios-encoder-raw"),
             sent: 0,
             released: 0,
             peak: 0,
@@ -141,14 +144,17 @@ impl Writer {
         }
         let slot = self.leases.iter().position(Option::is_none).ok_or(libc::EAGAIN)?;
         let sequence = self.next_sequence;
-        self.next_sequence = sequence.checked_add(1).ok_or(libc::EOVERFLOW)?;
+        let next_sequence = sequence.checked_add(1).ok_or(libc::EOVERFLOW)?;
         let token = Token { session, slot: slot as u32, sequence };
         let start = Instant::now();
         // SAFETY: fixed free slot, unique writer, and no helper read until the
         // descriptor is sent. Prior lease ended through the exact release token.
-        unsafe {
-            std::ptr::copy_nonoverlapping(frame.as_ptr(), self.map.0.as_ptr().add(slot * FRAME_BYTES), FRAME_BYTES)
-        };
+        let out = unsafe { std::slice::from_raw_parts_mut(self.map.0.as_ptr().add(slot * FRAME_BYTES), FRAME_BYTES) };
+        // All destination bands finish before publishing the lease.
+        if !self.copies.copy(frame, out, Nv12Geometry::packed(3840, 2160)) {
+            return Err(libc::EINVAL);
+        }
+        self.next_sequence = next_sequence;
         self.copy.note(start.elapsed());
         fence(Ordering::Release);
         self.leases[slot] = Some(Lease { token, since: Instant::now() });

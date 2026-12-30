@@ -27,6 +27,7 @@
 //! The session's logic ([`CodecSession`], [`Layout`]) is over a [`Codec`]: MediaCodec on Android (`ffi`), a fake in the
 //! host tests.
 use crate::backend::{BitrateMode, Coding, EncoderConfig, InputStageTiming, Polled, Session};
+use crate::copy_pool::{CopyPool, Nv12Geometry};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// MediaCodecInfo.EncoderCapabilities bitrate modes (`KEY_BITRATE_MODE`).
@@ -537,6 +538,7 @@ pub struct CodecSession<C: Codec> {
     /// the codec was given an end of stream: it takes no frame until it is flushed
     ended: bool,
     input_timing: Option<InputStageTiming>,
+    input_copies: Option<CopyPool>,
 }
 
 /// The encoders flushed after a drain to code again, this process (the helper's 60 s line).
@@ -552,6 +554,7 @@ impl<C: Codec> CodecSession<C> {
             eos_queued: false,
             ended: false,
             input_timing: None,
+            input_copies: None,
         }
     }
 
@@ -596,7 +599,21 @@ impl<C: Codec> Session for CodecSession<C> {
         let size = self.layout.buffer_bytes();
         let layout = self.layout;
         let start = self.input_timing.as_ref().map(|_| std::time::Instant::now());
-        let placed = self.codec.input_buffer(ix).is_some_and(|input| layout.place(frame, input));
+        let placed = self.codec.input_buffer(ix).is_some_and(|input| match self.input_copies.as_mut() {
+            None => layout.place(frame, input),
+            Some(copies) => copies.copy(
+                frame,
+                input,
+                Nv12Geometry {
+                    width: layout.width as usize,
+                    height: layout.height as usize,
+                    coded_width: layout.coded_width as usize,
+                    coded_height: layout.coded_height as usize,
+                    stride: layout.stride as usize,
+                    slice_height: layout.slice_height as usize,
+                },
+            ),
+        });
         if let Some((timing, start)) = self.input_timing.as_mut().zip(start) {
             timing.copy.note(start.elapsed());
         }
@@ -621,6 +638,17 @@ impl<C: Codec> Session for CodecSession<C> {
 
     fn enable_input_timing(&mut self) {
         self.input_timing = Some(InputStageTiming::default());
+    }
+
+    fn enable_uhd60_copy(&mut self) {
+        if self.input_copies.is_none()
+            && self.layout.width == 3840
+            && self.layout.height == 2160
+            && self.layout.input_bytes == 1
+            && self.layout.codec_bytes == 1
+        {
+            self.input_copies = Some(CopyPool::new("oneios-encoder-input"));
+        }
     }
 
     fn input_timing(&self) -> Option<InputStageTiming> {
@@ -1734,6 +1762,35 @@ mod tests {
 
     fn at16(b: &[u8], i: usize) -> u32 {
         u32::from(b[2 * i]) | u32::from(b[2 * i + 1]) << 8
+    }
+
+    #[test]
+    fn native_uhd60_pool_places_padded_input_before_queue_and_keeps_pts() {
+        let layout = Layout::new(1, 1, 3840, 2160, 3904, 2176).with_rows(4096, 2192);
+        let cap = layout.buffer_bytes() + 17;
+        let frame: Vec<u8> = (0..layout.frame_bytes()).map(|i| (i % 251) as u8).collect();
+        let mut expected = vec![0; cap];
+        assert!(layout.place(&frame, &mut expected));
+        let mut session = CodecSession::new(Fake { cap, ..Fake::default() }, layout, Coding::Eight);
+        assert!(session.input_copies.is_none());
+        session.enable_input_timing();
+        session.enable_uhd60_copy();
+        assert!(session.input_copies.is_some());
+        session.feed(&frame, 789_123, true).unwrap();
+        assert_eq!(session.codec.inputs[0], expected);
+        assert_eq!(session.codec.queued, [(0, layout.buffer_bytes(), 789_123, 0)]);
+        assert_eq!(session.codec.sync_requests, [0]);
+        assert_eq!(session.input_timing().unwrap().copy.summary()[0], 1);
+
+        for other in [
+            Layout::new(1, 1, 1920, 1080, 1920, 1080),
+            Layout::new(2, 2, 3840, 2160, 3840, 2160),
+            Layout::new(2, 1, 3840, 2160, 3840, 2160),
+        ] {
+            let mut untouched = CodecSession::new(Fake::default(), other, Coding::Eight);
+            untouched.enable_uhd60_copy();
+            assert!(untouched.input_copies.is_none());
+        }
     }
 
     #[test]
