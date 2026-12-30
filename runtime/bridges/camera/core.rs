@@ -31,9 +31,6 @@ pub enum PackedWrite {
 /// The producer synchronously fills the exact packed NV12 slice and returns this
 /// frame's correlated control/member feedback. Failure must never publish pixels.
 pub type PackedProducer<'a> = dyn FnMut(&mut [u8]) -> Result<u32, i32> + 'a;
-/// Optional same-frame companion, called only after the primary succeeds. It
-/// never waits for a preview and false leaves the primary publication intact.
-pub type CompanionProducer<'a> = dyn FnMut(&[u8], &mut [u8], Option<u32>) -> bool + 'a;
 
 /// Where a back end's pictures go: the core's stream.
 pub trait FrameSink: Send + Sync {
@@ -52,15 +49,6 @@ pub trait FrameSink: Send + Sync {
         _produce: &mut PackedProducer<'_>,
     ) -> Result<PackedWrite, i32> {
         Ok(PackedWrite::Unsupported)
-    }
-    fn write_packed_nv12_with_companion(
-        &self,
-        size: (usize, usize),
-        timestamp_ns: u64,
-        produce: &mut PackedProducer<'_>,
-        _companion: &mut CompanionProducer<'_>,
-    ) -> Result<PackedWrite, i32> {
-        self.write_packed_nv12(size, timestamp_ns, produce)
     }
     /// One full-resolution still capture picture from the dedicated still output stream, tagged with `tag`.
     fn still(&self, _picture: &Yuv<'_>, _timestamp_ns: u64, _bias_milli: i32, _tag: u32) {}
@@ -168,8 +156,6 @@ pub trait Backend: Send {
     }
     /// Selects the explicitly requested logical lane for this call to start only.
     fn arm_logical_group(&mut self, _group: Option<LogicalVideoGroup>) {}
-    /// Explicit next-start opt-in only; never inferred from geometry.
-    fn set_private_companion(&mut self, _enabled: bool) {}
     /// Opens `camera` and streams `width` x `height` at `fps_lo`-`fps_hi` into `sink`.
     /// A failed start must leave no active capture. EOPNOTSUPP means the stream
     /// configuration was refused and one smaller, same-lens mode can be tried.
@@ -389,11 +375,6 @@ impl Backend for FallbackBackend {
         }
     }
 
-    fn set_private_companion(&mut self, enabled: bool) {
-        self.primary.set_private_companion(enabled);
-        self.secondary.set_private_companion(enabled);
-    }
-
     fn start(
         &mut self,
         camera: &CamInfo,
@@ -597,7 +578,6 @@ struct StreamState {
     /// of the newest still frame; goes on over a stop and start
     still_sequence: u64,
     fixed_geometry: Option<(usize, usize)>,
-    private_companion: bool,
     video_rejected: u64,
     /// since the start
     frames: u64,
@@ -680,19 +660,9 @@ impl FrameSink for Stream {
 
     fn write_packed_nv12(
         &self,
-        size: (usize, usize),
-        timestamp_ns: u64,
-        produce: &mut PackedProducer<'_>,
-    ) -> Result<PackedWrite, i32> {
-        self.write_packed_nv12_with_companion(size, timestamp_ns, produce, &mut |_, _, _| false)
-    }
-
-    fn write_packed_nv12_with_companion(
-        &self,
         (w, h): (usize, usize),
         timestamp_ns: u64,
         produce: &mut PackedProducer<'_>,
-        companion: &mut CompanionProducer<'_>,
     ) -> Result<PackedWrite, i32> {
         let (sequence, first) = {
             let mut s = self.lock();
@@ -727,22 +697,9 @@ impl FrameSink for Stream {
             };
             // Hold the Core stream mutex through the synchronous producer, so neither
             // stop/restart nor another writer can publish into this reservation.
-            let want_companion = s.private_companion
-                && s.ring.supports_companion()
-                && (w, h, s.fps, bytes) == (3840, 2160, 60, crate::proto::PRIVATE_UHD_BYTES);
             let mut reservation = s.ring.reserve_preview();
             frame.reserved[1] = produce(&mut reservation.pixels()[..bytes])?;
-            let paired = if want_companion {
-                let (primary, tail) = reservation.pixels().split_at_mut(bytes);
-                companion(primary, &mut tail[..crate::proto::PRIVATE_FHD_COMPANION_BYTES], frame.logical_active_role())
-            } else {
-                false
-            };
-            if paired {
-                reservation.commit_with_companion(&frame, true);
-            } else {
-                reservation.commit(&frame);
-            }
+            reservation.commit(&frame);
             s.sequence = sequence;
             s.frames += 1;
             let first = s.frames == 1;
@@ -913,44 +870,18 @@ impl Core {
         Core::with_backend(backend, on_frame, on_error)
     }
 
-    pub(crate) fn new_with_companion_ring(
-        backend: Option<&str>,
-        on_frame: Option<FrameNote>,
-        on_error: Option<ErrorNote>,
-    ) -> Result<Self, i32> {
-        let backend = backend_by_name(backend).ok_or(libc::EINVAL)?;
-        Self::with_backend_ring(backend, on_frame, on_error, true)
-    }
-
     /// The same with a back end of one's own.
     pub fn with_backend(
         backend: Box<dyn Backend>,
         on_frame: Option<FrameNote>,
         on_error: Option<ErrorNote>,
     ) -> Result<Core, i32> {
-        Self::with_backend_ring(backend, on_frame, on_error, false)
-    }
-
-    fn with_backend_ring(
-        backend: Box<dyn Backend>,
-        on_frame: Option<FrameNote>,
-        on_error: Option<ErrorNote>,
-        companion: bool,
-    ) -> Result<Self, i32> {
-        let ordinary = || {
-            RingWriter::create_with_still_bytes(
-                CAM_RING_SLOTS,
-                CAM_RING_STILL_SLOTS,
-                CAM_HELPER_PREVIEW_BYTES_MAX,
-                OC_RAW_STILL_BYTES_MAX as u32,
-            )
-        };
-        let ring = if companion {
-            RingWriter::create_with_companion(CAM_RING_SLOTS, CAM_RING_STILL_SLOTS, OC_RAW_STILL_BYTES_MAX as u32)
-                .or_else(|_| ordinary())
-        } else {
-            ordinary()
-        }
+        let ring = RingWriter::create_with_still_bytes(
+            CAM_RING_SLOTS,
+            CAM_RING_STILL_SLOTS,
+            CAM_HELPER_PREVIEW_BYTES_MAX,
+            OC_RAW_STILL_BYTES_MAX as u32,
+        )
         .map_err(|e| errno_of(&e))?;
         let state = StreamState {
             ring,
@@ -961,7 +892,6 @@ impl Core {
             sequence: 0,
             still_sequence: 0,
             fixed_geometry: None,
-            private_companion: false,
             video_rejected: 0,
             frames: 0,
             first_ns: 0,
@@ -1007,10 +937,6 @@ impl Core {
 
     pub fn cameras(&self) -> &[CamInfo] {
         &self.cameras
-    }
-
-    pub(crate) fn supports_private_companion(&self) -> bool {
-        self.stream.lock().ring.supports_companion()
     }
 
     /// A copy of the ring's descriptor (for xnuhost, or a reader of one's own).
@@ -1117,7 +1043,7 @@ impl Core {
     /// An explicit capability-negotiated recording request. Do not call the physical
     /// fallback inside this operation: success is specifically an unbound parent stream.
     pub fn start_logical_video(&mut self, index: usize, w: i32, h: i32, fps: i32) -> Result<(), i32> {
-        self.start_logical_video_internal(index, w, h, fps, 1000, false, false)
+        self.start_logical_video_internal(index, w, h, fps, 1000, false)
     }
 
     pub fn start_logical_video_at(
@@ -1128,7 +1054,7 @@ impl Core {
         fps: i32,
         zoom_milli: u32,
     ) -> Result<(), i32> {
-        self.start_logical_video_internal(index, w, h, fps, zoom_milli, false, false)
+        self.start_logical_video_internal(index, w, h, fps, zoom_milli, false)
     }
 
     pub fn start_private_logical_video_at(
@@ -1139,22 +1065,9 @@ impl Core {
         fps: i32,
         zoom_milli: u32,
     ) -> Result<(), i32> {
-        self.start_private_logical_video_with_companion_at(index, w, h, fps, zoom_milli, false)
+        self.start_logical_video_internal(index, w, h, fps, zoom_milli, true)
     }
 
-    pub(crate) fn start_private_logical_video_with_companion_at(
-        &mut self,
-        index: usize,
-        w: i32,
-        h: i32,
-        fps: i32,
-        zoom_milli: u32,
-        companion: bool,
-    ) -> Result<(), i32> {
-        self.start_logical_video_internal(index, w, h, fps, zoom_milli, true, companion)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn start_logical_video_internal(
         &mut self,
         index: usize,
@@ -1163,11 +1076,7 @@ impl Core {
         fps: i32,
         zoom_milli: u32,
         private: bool,
-        companion: bool,
     ) -> Result<(), i32> {
-        if companion && (!private || (w, h, fps) != (3840, 2160, 60) || !self.supports_private_companion()) {
-            return Err(libc::ENOTSUP);
-        }
         let mut group = self.negotiated_logical_group(index, w, h, fps, private).ok_or(libc::ENOTSUP)?;
         group.initial_zoom_milli = zoom_milli;
         // Reject before stopping an existing stream. Do not clamp, select a bound lens, or submit
@@ -1180,15 +1089,9 @@ impl Core {
         self.backend.set_raw_still(false);
         let parent = group.parent.clone();
         let private_video = group.private_video;
-        self.backend.set_private_companion(companion);
-        self.stream.lock().private_companion = companion;
         self.backend.arm_logical_group(Some(group));
         let result = self.open_camera(parent, w, h, fps, None, true, true, private_video);
         self.backend.arm_logical_group(None);
-        self.backend.set_private_companion(false);
-        if result.is_err() {
-            self.stream.lock().private_companion = false;
-        }
         if result.is_ok() {
             self.logical_video_active = true;
             self.controls.zoom_ratio = Some(zoom);
@@ -1215,8 +1118,6 @@ impl Core {
         if self.running {
             self.stop();
         }
-        self.backend.set_private_companion(false);
-        self.stream.lock().private_companion = false;
         self.backend.set_fixed_video(exact_video);
         self.backend.set_raw_still(raw && still.is_some());
         let fps = if fps == 0 { 30 } else { fps };
@@ -1355,7 +1256,6 @@ impl Core {
         {
             let mut s = self.stream.lock();
             s.running = false;
-            s.private_companion = false;
             if s.fixed_geometry.is_some() {
                 cam_log!("camera: fixed {} published={} rejected_geometry_or_sensor_time={} first_sensor_ns={} last_sensor_ns={}",
                     s.role.name(),s.frames,s.video_rejected,s.first_ns,s.last_ns);

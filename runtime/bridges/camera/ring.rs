@@ -8,7 +8,7 @@
 //!
 //! The still lane (cherry-picked from PR #291): `still_slots` additional places after the preview slots, published via
 //! `still_latest` so a still never takes a preview slot and preview frames never overwrite a pending still.
-use crate::proto::{OcFrame, OC_FMT_NV12, OC_FRAME_MAGIC, OC_ROLE_WIDE, PRIVATE_PAIR_BYTES, PRIVATE_UHD_BYTES};
+use crate::proto::{OcFrame, OC_FRAME_MAGIC};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::ptr::NonNull;
@@ -32,19 +32,6 @@ const OFF_STILL_SLOTS: usize = 20;
 const OFF_LATEST: usize = 24;
 const OFF_STILL_LATEST: usize = 32;
 const OFF_STILL_SLOT_BYTES: usize = 40;
-// Legacy readers already honor slot_bytes and ignore these reserved words.
-const OFF_COMPANION_CAP: usize = 44;
-const COMPANION_CAP: u32 = u32::from_le_bytes(*b"LPC1");
-const OFF_COMPANION: usize = 4;
-
-fn eligible_companion(frame: &OcFrame) -> bool {
-    (frame.width, frame.height, frame.stride, frame.fps) == (3840, 2160, 3840, 60)
-        && frame.format == OC_FMT_NV12
-        && frame.bytes as usize == PRIVATE_UHD_BYTES
-        && frame.timestamp_ns != 0
-        && frame.role == OC_ROLE_WIDE
-        && frame.logical_active_role().is_some()
-}
 // A place's first page: lock (u32, atomic), reserved (u32), the frame's header.
 const OFF_FRAME: usize = 8;
 
@@ -87,7 +74,6 @@ struct Mapping {
     slot_bytes: u32,
     still_slots: u32,
     still_slot_bytes: u32,
-    companion: bool,
 }
 
 // SAFETY: the mapping is plain shared memory; every access that may race goes through atomics (the locks and
@@ -153,10 +139,6 @@ impl Mapping {
         self.u32_at(self.slot_offset(slot))
     }
 
-    fn companion_flag(&self, slot: u32) -> &AtomicU32 {
-        self.u32_at(self.slot_offset(slot) + OFF_COMPANION)
-    }
-
     fn data_ptr(&self, slot: u32) -> *mut u8 {
         // SAFETY: the place's picture area is inside the mapping (checked at create/attach).
         unsafe { self.at.as_ptr().add(self.slot_offset(slot) + CAM_RING_PAGE) }
@@ -206,20 +188,6 @@ impl RingWriter {
         slot_bytes: u32,
         still_slot_bytes: u32,
     ) -> io::Result<RingWriter> {
-        Self::create_layout(slots, still_slots, slot_bytes, still_slot_bytes, false)
-    }
-
-    pub fn create_with_companion(slots: u32, still_slots: u32, still_slot_bytes: u32) -> io::Result<Self> {
-        Self::create_layout(slots, still_slots, PRIVATE_PAIR_BYTES as u32, still_slot_bytes, true)
-    }
-
-    fn create_layout(
-        slots: u32,
-        still_slots: u32,
-        slot_bytes: u32,
-        still_slot_bytes: u32,
-        companion: bool,
-    ) -> io::Result<Self> {
         if !(2..=247).contains(&slots)
             || still_slots > 8
             || slot_bytes == 0
@@ -236,7 +204,7 @@ impl RingWriter {
             return Err(io::Error::last_os_error());
         }
         let at = Mapping::map(fd.as_fd(), size, true)?;
-        let map = Mapping { at, size, fd, slots, slot_bytes, still_slots, still_slot_bytes, companion };
+        let map = Mapping { at, size, fd, slots, slot_bytes, still_slots, still_slot_bytes };
         // SAFETY: the header page is ours to write before anyone else has the descriptor.
         unsafe { std::ptr::copy_nonoverlapping(CAM_RING_MAGIC.as_ptr(), map.at.as_ptr(), 8) };
         map.u32_at(OFF_VERSION).store(CAM_RING_VERSION, Ordering::Relaxed);
@@ -244,9 +212,6 @@ impl RingWriter {
         map.u32_at(OFF_SLOT_BYTES).store(slot_bytes, Ordering::Relaxed);
         map.u32_at(OFF_STILL_SLOTS).store(still_slots, Ordering::Relaxed);
         map.u32_at(OFF_STILL_SLOT_BYTES).store(still_slot_bytes, Ordering::Relaxed);
-        if companion {
-            map.u32_at(OFF_COMPANION_CAP).store(COMPANION_CAP, Ordering::Relaxed);
-        }
         Ok(RingWriter { map, next: 0, aborted_preview: None, next_still: 0 })
     }
 
@@ -269,10 +234,6 @@ impl RingWriter {
 
     pub fn still_slot_bytes(&self) -> u32 {
         self.map.still_slot_bytes
-    }
-
-    pub(crate) fn supports_companion(&self) -> bool {
-        self.map.companion
     }
 
     /// Starts writing the place after the last one (its lock goes odd) and returns it (`cam_ring_begin`).
@@ -329,15 +290,7 @@ impl RingWriter {
 
     /// Publishes place `slot` with `frame` as its header (`cam_ring_commit`).
     pub fn commit(&mut self, slot: u32, frame: &OcFrame) {
-        self.commit_preview(slot, frame, false);
-    }
-
-    pub fn commit_preview(&mut self, slot: u32, frame: &OcFrame, companion: bool) {
         assert!(slot < self.map.slots);
-        // This marker and the two payloads share the same seqlock; ordinary
-        // publication clears the marker before making the slot visible.
-        let companion = companion && self.map.companion && eligible_companion(frame);
-        self.map.companion_flag(slot).store(u32::from(companion), Ordering::Relaxed);
         // SAFETY: the place's header inside our writable mapping; volatile, since a reader may look at it meanwhile.
         unsafe { std::ptr::write_volatile(self.map.frame_ptr(slot), *frame) };
         self.map.lock(slot).fetch_add(1, Ordering::Release); // even: whole
@@ -365,11 +318,8 @@ impl PreviewReservation<'_> {
     pub(crate) fn pixels(&mut self) -> &mut [u8] {
         self.ring.picture(self.slot)
     }
-    pub(crate) fn commit(self, frame: &OcFrame) {
-        self.commit_with_companion(frame, false);
-    }
-    pub(crate) fn commit_with_companion(mut self, frame: &OcFrame, companion: bool) {
-        self.ring.commit_preview(self.slot, frame, companion);
+    pub(crate) fn commit(mut self, frame: &OcFrame) {
+        self.ring.commit(self.slot, frame);
         self.committed = true;
     }
 }
@@ -414,8 +364,7 @@ impl RingReader {
             word(OFF_STILL_SLOT_BYTES),
         );
         let still_slot_bytes = if raw_still_bytes == 0 { slot_bytes } else { raw_still_bytes };
-        let companion = word(OFF_COMPANION_CAP) == COMPANION_CAP && slot_bytes as usize == PRIVATE_PAIR_BYTES;
-        let map = Mapping { at, size, fd, slots, slot_bytes, still_slots, still_slot_bytes, companion };
+        let map = Mapping { at, size, fd, slots, slot_bytes, still_slots, still_slot_bytes };
         if &header[..8] != CAM_RING_MAGIC
             || version != CAM_RING_VERSION
             || !(2..=255).contains(&slots)
@@ -446,10 +395,6 @@ impl RingReader {
 
     pub fn still_slot_bytes(&self) -> u32 {
         self.map.still_slot_bytes
-    }
-
-    pub(crate) fn supports_companion(&self) -> bool {
-        self.map.companion
     }
 
     /// The newest frame's sequence, 0 = none (`cam_ring_newest`).
@@ -545,12 +490,12 @@ impl RingReader {
     fn read_lane_for_role(
         &self,
         head: &AtomicU64,
-        lane: (std::ops::Range<u32>, bool, bool),
+        lane: (std::ops::Range<u32>, bool),
         last: &mut u64,
         expected_role: Option<u32>,
         frame: &mut OcFrame,
         dst: &mut [u8],
-    ) -> Result<bool, ReadError> {
+    ) -> Result<(), ReadError> {
         for _ in 0..4 {
             let latest = head.load(Ordering::SeqCst);
             let sequence = latest >> 8;
@@ -558,7 +503,7 @@ impl RingReader {
             if latest == 0 || sequence == *last {
                 return Err(ReadError::Again);
             }
-            let (range, in_order, want_companion) = &lane;
+            let (range, in_order) = &lane;
             if !range.contains(&slot) {
                 return Err(ReadError::Corrupt);
             }
@@ -606,12 +551,7 @@ impl RingReader {
                     return Err(ReadError::Again);
                 }
             }
-            let companion = *want_companion
-                && slot < self.map.slots
-                && self.map.companion
-                && eligible_companion(&header)
-                && self.map.companion_flag(slot).load(Ordering::Relaxed) == 1;
-            let bytes = if companion { PRIVATE_PAIR_BYTES } else { header.bytes as usize };
+            let bytes = header.bytes as usize;
             if bytes > dst.len() {
                 if !whole(lock) {
                     continue;
@@ -641,7 +581,7 @@ impl RingReader {
             }
             *frame = header;
             *last = header.sequence;
-            return Ok(companion);
+            return Ok(());
         }
         Err(ReadError::Again)
     }
@@ -655,8 +595,7 @@ impl RingReader {
         frame: &mut OcFrame,
         dst: &mut [u8],
     ) -> Result<(), ReadError> {
-        self.read_lane_for_role(self.map.latest(), (0..self.map.slots, false, false), last, expected_role, frame, dst)
-            .map(|_| ())
+        self.read_lane_for_role(self.map.latest(), (0..self.map.slots, false), last, expected_role, frame, dst)
     }
 
     /// Oldest retained unread preview-lane sample (for a fixed video stream or cadence probe).
@@ -668,28 +607,7 @@ impl RingReader {
         frame: &mut OcFrame,
         dst: &mut [u8],
     ) -> Result<(), ReadError> {
-        self.read_lane_for_role(self.map.latest(), (0..self.map.slots, true, false), last, expected_role, frame, dst)
-            .map(|_| ())
-    }
-
-    pub(crate) fn read_next_with_companion(
-        &self,
-        last: &mut u64,
-        expected_role: u32,
-        frame: &mut OcFrame,
-        dst: &mut [u8],
-    ) -> Result<bool, ReadError> {
-        if dst.len() != PRIVATE_PAIR_BYTES {
-            return Err(ReadError::TooBig);
-        }
-        self.read_lane_for_role(
-            self.map.latest(),
-            (0..self.map.slots, true, true),
-            last,
-            Some(expected_role),
-            frame,
-            dst,
-        )
+        self.read_lane_for_role(self.map.latest(), (0..self.map.slots, true), last, expected_role, frame, dst)
     }
 
     /// Like [`RingReader::read_still`], filtering by `expected_role`.
@@ -705,13 +623,12 @@ impl RingReader {
         }
         self.read_lane_for_role(
             self.map.still_latest(),
-            (self.map.slots..self.map.places(), false, false),
+            (self.map.slots..self.map.places(), false),
             last,
             expected_role,
             frame,
             dst,
         )
-        .map(|_| ())
     }
 }
 
@@ -749,72 +666,46 @@ mod tests {
     }
 
     #[test]
-    fn companion_and_primary_share_seqlock_and_old_reader_ignores_tail() {
-        let mut w = RingWriter::create_with_companion(4, 1, 32).unwrap();
-        let r = RingReader::attach(w.fd().try_clone_to_owned().unwrap()).unwrap();
-        assert!(r.supports_companion());
-        let mut header = OcFrame {
-            magic: OC_FRAME_MAGIC,
-            sequence: 1,
-            timestamp_ns: 9,
-            width: 3840,
-            height: 2160,
-            stride: 3840,
-            format: OC_FMT_NV12,
-            bytes: PRIVATE_UHD_BYTES as u32,
-            role: OC_ROLE_WIDE,
-            fps: 60,
-            reserved: [0, OC_ROLE_WIDE << 12],
-            ..Default::default()
-        };
-        let slot = w.begin();
-        let pixels = w.picture(slot);
-        pixels[..PRIVATE_UHD_BYTES].fill(23);
-        pixels[PRIVATE_UHD_BYTES..].fill(81);
-        w.commit_preview(slot, &header, true);
+    fn old_companion_ring_still_reads_only_primary_and_ignores_reserved_tail() {
+        use crate::proto::{OC_ROLE_WIDE, PRIVATE_UHD_BYTES};
+        const LEGACY_SLOT_BYTES: usize = PRIVATE_UHD_BYTES + 1920 * 1080 * 3 / 2;
+        let mut w = RingWriter::create_with_still_bytes(4, 1, LEGACY_SLOT_BYTES as u32, 32).unwrap();
+        // Simulate the old optional capability in reserved page words (the reader
+        // must still honor the negotiated slot span, but never copy auxiliary data).
+        w.map.u32_at(44).store(u32::from_le_bytes(*b"LPC1"), Ordering::Relaxed);
+        let r = reader_of(&w);
         let mut last = 0;
         let mut frame = OcFrame::default();
-        let mut data = vec![0; PRIVATE_PAIR_BYTES];
-        assert_eq!(r.read_next_with_companion(&mut last, OC_ROLE_WIDE, &mut frame, &mut data), Ok(true));
-        assert!(data[..PRIVATE_UHD_BYTES].iter().all(|&x| x == 23));
-        assert!(data[PRIVATE_UHD_BYTES..].iter().all(|&x| x == 81));
-        let mut old = 0;
-        assert_eq!(
-            r.read_next_for_role(&mut old, Some(OC_ROLE_WIDE), &mut frame, &mut data[..PRIVATE_UHD_BYTES]),
-            Ok(())
-        );
-        assert_eq!(frame.bytes as usize, PRIVATE_UHD_BYTES);
-        for sequence in 2..=5 {
-            header.sequence = sequence;
-            header.timestamp_ns += 1;
+        let mut data = vec![0x35; LEGACY_SLOT_BYTES];
+        for sequence in 1..=6u64 {
             let slot = w.begin();
-            w.picture(slot)[..PRIVATE_UHD_BYTES].fill(sequence as u8);
-            w.commit(slot, &header);
-            assert_eq!(r.read_next_with_companion(&mut last, OC_ROLE_WIDE, &mut frame, &mut data), Ok(false));
-            assert_eq!(data[0], sequence as u8);
+            let pixels = w.picture(slot);
+            pixels[..PRIVATE_UHD_BYTES].fill(sequence as u8);
+            pixels[PRIVATE_UHD_BYTES..].fill(81);
+            w.map.u32_at(w.map.slot_offset(slot) + 4).store(1, Ordering::Relaxed);
+            w.commit(
+                slot,
+                &OcFrame {
+                    magic: OC_FRAME_MAGIC,
+                    sequence,
+                    timestamp_ns: sequence * 17_000_000,
+                    width: 3840,
+                    height: 2160,
+                    stride: 3840,
+                    format: OC_FMT_NV12,
+                    bytes: PRIVATE_UHD_BYTES as u32,
+                    role: OC_ROLE_WIDE,
+                    fps: 60,
+                    reserved: [0, OC_ROLE_WIDE << 12],
+                    ..Default::default()
+                },
+            );
+            r.read_next_for_role(&mut last, Some(OC_ROLE_WIDE), &mut frame, &mut data).unwrap();
+            assert_eq!(frame.sequence, sequence);
+            assert_eq!(frame.bytes as usize, PRIVATE_UHD_BYTES);
+            assert!(data[..PRIVATE_UHD_BYTES].iter().all(|&x| x == sequence as u8));
+            assert!(data[PRIVATE_UHD_BYTES..].iter().all(|&x| x == 0x35));
         }
-        // Invalid role cannot publish a companion marker and an aborted replacement
-        // cannot expose the preceding pair after partially changing its pixels.
-        header.sequence = 6;
-        header.timestamp_ns += 1;
-        header.reserved[1] = 0;
-        let slot = w.begin();
-        w.commit_preview(slot, &header, true);
-        assert_eq!(r.read_next_with_companion(&mut last, OC_ROLE_WIDE, &mut frame, &mut data), Ok(false));
-        {
-            let mut reserve = w.reserve_preview();
-            reserve.pixels().fill(0xee);
-        }
-        assert_eq!(r.read_next_with_companion(&mut last, OC_ROLE_WIDE, &mut frame, &mut data), Err(ReadError::Again));
-        header.sequence = 7;
-        header.timestamp_ns += 1;
-        header.reserved[1] = OC_ROLE_WIDE << 12;
-        let slot = w.begin();
-        w.picture(slot).fill(0x35);
-        w.commit_preview(slot, &header, true);
-        assert_eq!(r.read_next_with_companion(&mut last, OC_ROLE_WIDE, &mut frame, &mut data), Ok(true));
-        assert_eq!(last, 7);
-        assert_eq!(data[PRIVATE_UHD_BYTES], 0x35);
     }
 
     #[test]

@@ -514,8 +514,11 @@ pub const START_FLAG_EXACT_VIDEO: u64 = 4;
 pub const START_FLAG_LOGICAL_VIDEO: u64 = 8;
 /// Requires a separate LPV1 eligible tuple and positive initial global framing (milli-units).
 pub const START_FLAG_PRIVATE_VIDEO: u64 = 16;
-/// Separate opt-in for the native FHD companion alongside an exact PRIVATE UHD60 primary.
-pub const START_FLAG_PRIVATE_COMPANION: u64 = 32;
+pub const START_FLAGS_SUPPORTED: u64 = START_FLAG_RAW_STILL
+    | START_FLAG_FIXED_FPS
+    | START_FLAG_EXACT_VIDEO
+    | START_FLAG_LOGICAL_VIDEO
+    | START_FLAG_PRIVATE_VIDEO;
 pub const LOGICAL_VIDEO_CAP_V1: u32 = u32::from_le_bytes(*b"LGV1");
 /// a = complete rear role mask, seq = eligible geometry/rate bitmap; b/c/d = 0.
 pub const LOGICAL_VIDEO_CAP_V2: u32 = u32::from_le_bytes(*b"LGV2");
@@ -578,27 +581,6 @@ const PRIVATE_VIDEO_ALL_BITS: u16 = {
     }
     modes
 };
-
-pub const PRIVATE_COMPANION_CAP_V1: u32 = u32::from_le_bytes(*b"LPC1");
-
-pub fn private_companion_capability(modes: u16) -> Option<Msg> {
-    let bit = logical_video_mode_bit(3840, 2160, 60)?;
-    (modes & bit != 0).then_some(Msg {
-        status: PRIVATE_COMPANION_CAP_V1,
-        a: u32::from(LOGICAL_VIDEO_REAR_ROLES),
-        seq: u64::from(bit),
-        ..Msg::new(Kind::LogicalVideo)
-    })
-}
-
-pub fn private_companion_capability_valid(message: &Msg) -> bool {
-    let Some(bit) = logical_video_mode_bit(3840, 2160, 60) else { return false };
-    message.kind == Kind::LogicalVideo as u32
-        && message.status == PRIVATE_COMPANION_CAP_V1
-        && message.a == u32::from(LOGICAL_VIDEO_REAR_ROLES)
-        && (message.b, message.c, message.d) == (0, 0, 0)
-        && message.seq == u64::from(bit)
-}
 
 pub fn private_video_capability(modes: u16) -> Option<Msg> {
     if modes == 0 || modes & !PRIVATE_VIDEO_ALL_BITS != 0 {

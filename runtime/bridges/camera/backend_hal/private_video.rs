@@ -72,7 +72,7 @@ impl SplitMode {
         live && self.record_size() == (3840, 2160)
     }
 
-    /// Managed headroom, phase telemetry and experimental companion remain UHD60-only.
+    /// Managed headroom and phase telemetry remain UHD60-only.
     #[cfg(any(target_os = "android", test))]
     pub(super) fn live_uhd60(self, live: bool) -> bool {
         self.live_packed(live) && self.fps() == 60

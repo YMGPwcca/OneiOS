@@ -65,9 +65,7 @@ samples supported YUV external images into packed NV12 rather than interpreting
 a vendor compressed pixel format as linear CPU memory. Unsupported attributes,
 extensions or negotiated dataspace fail closed. This still downloads the
 raw NV12 payload (about 746 MB/s at UHD60); it is **not** a zero-copy encoder
-connection or proof of sustained throughput. The separate stock-only
-`encctl camera-surface` control checks standard Android Camera2 PRIVATE
-preview + hardware HEVC encoder Surface and encoder PTS independently.
+connection or proof of sustained throughput.
 The standalone diagnostics do not change the live iOS camera path. On an
 S26 Ultra, the explicit **`ikernel-camera-private-video=1`** session switch
 opts native rear-group Video into the tested capture architecture. Preparation
@@ -82,15 +80,10 @@ NV12 V2 stream and retains MOV/audio ownership. No inline V1 or physical
 fallback is permitted on a requested PRIVATE start. The default remains off,
 and Photo, RAW and standalone front routes are unchanged.
 
-The optional native FHD companion for the guest SecondaryScaler is a separate
-experimental session setting, `ikernel-camera-private-companion=1`, requiring
-PRIVATE Video and matching helper/guest capability on S26 Ultra at UHD60.
-It defaults to 0: the ordinary shared V2 primary and guest-derived FHD preview
-remain the performance path. In one native recording comparison, although
-94% of companion frames arrived with verified identity, sustained cadence was
-lower than the derived-preview route. Do not enable it implicitly; this setting
-is for experimentation, not a claim of improved FPS. No guest profile rebuild
-is needed merely to toggle it when the staged provider already understands V3.
+The optional native FHD companion experiment was slower than the guest-derived
+preview path and is retired. Older guests requesting the historical optional
+companion marker still receive ordinary V2, with no effect on the four PRIVATE
+movie tuples or primary frame ownership.
 
 Stock Android direct UHD60 Wide capture passed a short matched GPU/preview
 sample; neither other optical members nor native iOS MOV have been validated

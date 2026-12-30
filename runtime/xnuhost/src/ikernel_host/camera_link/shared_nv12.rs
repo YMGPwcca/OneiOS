@@ -11,16 +11,12 @@ use std::time::{Duration, Instant};
 
 pub(super) const REQUEST: u8 = 5; // original Wide UHD60-only opt-in
 pub(super) const DYNAMIC_REQUEST: u8 = 7; // independent, legacy-ignored startup option
-pub(super) const COMPANION_REQUEST: u8 = 8; // optional, only in atomic PRIVATE UHD60 Start
+pub(super) const RETIRED_COMPANION_REQUEST: u8 = 8; // compatibility: old atomic PRIVATE UHD60 START, primary V2 only
 pub(super) const OFFER: u8 = 4; // SCM_RIGHTS on tag byte only
 pub(super) const FRAME: u8 = 5;
-// Distinct tags; no old V2 frame or offer changes layout.
-pub(super) const COMPANION_OFFER: u8 = 9;
-pub(super) const COMPANION_FRAME: u8 = 10;
 pub(super) const READY: u8 = 0x26;
 pub(super) const RELEASE: u8 = 0x27;
 pub(super) const UHD_SLOT_BYTES: usize = onecamera::proto::PRIVATE_UHD_BYTES;
-pub(super) const COMPANION_SLOT_BYTES: usize = onecamera::proto::PRIVATE_PAIR_BYTES;
 const MAX_SLOT_BYTES: usize = 4096 * 3072 * 3 / 2;
 
 /// Use the fixed wire header's dimensions, not a HAL hint or a handset resolution table.
@@ -56,13 +52,11 @@ struct Lease {
     token: Token,
     since: Instant,
     announced: bool,
-    companion: bool,
 }
 
 pub(super) struct Arena {
     base: NonNull<u8>,
     slot_bytes: usize,
-    paired: bool,
     readonly: OwnedFd,
     epoch: u64,
     next_sequence: u64,
@@ -72,8 +66,6 @@ pub(super) struct Arena {
     leases: [Option<Lease>; SLOTS],
     pub sent: u64,
     pub released: u64,
-    pub companion_sent: u64,
-    pub companion_fallback_sent: u64,
     pub peak_inflight: usize,
     pub lease_age_sum: Duration,
     pub lease_age_max: Duration,
@@ -81,18 +73,7 @@ pub(super) struct Arena {
 
 impl Arena {
     pub fn create(slot_bytes: usize) -> io::Result<Self> {
-        Self::create_inner(slot_bytes, false)
-    }
-
-    pub fn create_companion() -> io::Result<Self> {
-        Self::create_inner(COMPANION_SLOT_BYTES, true)
-    }
-
-    fn create_inner(slot_bytes: usize, paired: bool) -> io::Result<Self> {
-        if !(6..=MAX_SLOT_BYTES).contains(&slot_bytes)
-            || !slot_bytes.is_multiple_of(6)
-            || (paired && slot_bytes != COMPANION_SLOT_BYTES)
-        {
+        if !(6..=MAX_SLOT_BYTES).contains(&slot_bytes) || !slot_bytes.is_multiple_of(6) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "camera v2 slot geometry"));
         }
         let bytes = slot_bytes * SLOTS;
@@ -161,7 +142,6 @@ impl Arena {
         Ok(Self {
             base,
             slot_bytes,
-            paired,
             readonly,
             epoch,
             next_sequence: 1,
@@ -171,24 +151,10 @@ impl Arena {
             leases: [None; SLOTS],
             sent: 0,
             released: 0,
-            companion_sent: 0,
-            companion_fallback_sent: 0,
             peak_inflight: 0,
             lease_age_sum: Duration::ZERO,
             lease_age_max: Duration::ZERO,
         })
-    }
-
-    pub fn paired(&self) -> bool {
-        self.paired
-    }
-
-    fn offer_tag(&self) -> u8 {
-        if self.paired {
-            COMPANION_OFFER
-        } else {
-            OFFER
-        }
     }
 
     /// Only the first byte of the offer carries SCM_RIGHTS; do not attach a descriptor twice if payload is partial.
@@ -197,14 +163,14 @@ impl Arena {
         let sock = unsafe { BorrowedFd::borrow_raw(fd) };
         xh_core::fd::send_with_fds(
             sock,
-            &[IoSlice::new(&[self.offer_tag()])],
+            &[IoSlice::new(&[OFFER])],
             &[self.readonly.as_fd()],
             libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
         )
     }
 
     pub fn append_offer(&self, prefix: &mut Vec<u8>) {
-        prefix.push(self.offer_tag());
+        prefix.push(OFFER);
         prefix.extend_from_slice(&self.epoch.to_le_bytes());
         prefix.extend_from_slice(&(self.slot_bytes as u32).to_le_bytes());
         prefix.extend_from_slice(&(SLOTS as u32).to_le_bytes());
@@ -257,47 +223,21 @@ impl Arena {
         Some(unsafe { std::slice::from_raw_parts_mut(self.base.as_ptr().add(slot * self.slot_bytes), self.slot_bytes) })
     }
 
-    /// Ordinary transformed/padded output writes only the primary part
-    /// even if the socket negotiated a companion arena.
-    pub fn writable_primary(&mut self, slot: usize) -> Option<&mut [u8]> {
-        let primary = if self.paired { UHD_SLOT_BYTES } else { self.slot_bytes };
-        self.writable(slot).map(|dst| &mut dst[..primary])
-    }
-
     pub fn publish(&mut self, slot: usize, ts: u64, prefix: &mut Vec<u8>) -> Result<Token, ()> {
-        self.publish_companion(slot, ts, false, prefix)
-    }
-
-    pub fn publish_companion(
-        &mut self,
-        slot: usize,
-        ts: u64,
-        companion: bool,
-        prefix: &mut Vec<u8>,
-    ) -> Result<Token, ()> {
-        if !self.active()
-            || slot >= SLOTS
-            || self.leases[slot].is_some()
-            || ts == 0
-            || ts > i64::MAX as u64
-            || (companion && !self.paired)
-        {
+        if !self.active() || slot >= SLOTS || self.leases[slot].is_some() || ts == 0 || ts > i64::MAX as u64 {
             return Err(());
         }
         let token = Token { epoch: self.epoch, sequence: self.next_sequence, slot: slot as u32 };
         self.next_sequence = self.next_sequence.checked_add(1).ok_or(())?;
         // Publish completed pixel writes before the socket can tell guest to read.
         fence(Ordering::Release);
-        self.leases[slot] = Some(Lease { token, since: Instant::now(), announced: false, companion });
+        self.leases[slot] = Some(Lease { token, since: Instant::now(), announced: false });
         self.peak_inflight = self.peak_inflight.max(self.leases.iter().flatten().count());
-        prefix.push(if self.paired { COMPANION_FRAME } else { FRAME });
+        prefix.push(FRAME);
         prefix.extend_from_slice(&token.epoch.to_le_bytes());
         prefix.extend_from_slice(&token.sequence.to_le_bytes());
         prefix.extend_from_slice(&token.slot.to_le_bytes());
         prefix.extend_from_slice(&ts.to_le_bytes());
-        if self.paired {
-            prefix.push(u8::from(companion));
-        }
         Ok(token)
     }
 
@@ -309,13 +249,6 @@ impl Arena {
         }
         lease.announced = true;
         self.sent += 1;
-        if self.paired {
-            if lease.companion {
-                self.companion_sent += 1;
-            } else {
-                self.companion_fallback_sent += 1;
-            }
-        }
         Ok(())
     }
 
@@ -387,48 +320,6 @@ mod tests {
         a.retire();
         a.release(new).unwrap();
         assert!(a.free().is_none());
-    }
-
-    #[test]
-    fn paired_slot_has_one_exact_lease_for_both_pictures() {
-        let mut a = Arena::create_companion().unwrap();
-        let mut offer = Vec::new();
-        a.append_offer(&mut offer);
-        assert_eq!(offer[0], COMPANION_OFFER);
-        assert_eq!(u32::from_le_bytes(offer[9..13].try_into().unwrap()) as usize, COMPANION_SLOT_BYTES);
-        a.confirm(a.epoch).unwrap();
-        let mut held = Vec::new();
-        for i in 0..SLOTS {
-            assert_eq!(a.free(), Some(i));
-            let dst = a.writable(i).unwrap();
-            assert_eq!(dst.len(), COMPANION_SLOT_BYTES);
-            dst[0] = i as u8;
-            dst[UHD_SLOT_BYTES] = (i + 20) as u8;
-            let mut packet = Vec::new();
-            let token = a.publish_companion(i, 100 + i as u64, i % 2 == 0, &mut packet).unwrap();
-            assert_eq!(packet.len(), 30);
-            assert_eq!(packet[0], COMPANION_FRAME);
-            assert_eq!(packet[29], u8::from(i % 2 == 0));
-            assert!(a.writable_primary(i).is_none() && a.release(token).is_err());
-            a.announced(token).unwrap();
-            held.push(token);
-        }
-        assert!(a.free().is_none());
-        assert_eq!((a.companion_sent, a.companion_fallback_sent), (2, 2));
-        a.release(held[0]).unwrap();
-        let dst = a.writable_primary(0).unwrap();
-        assert_eq!(dst.len(), UHD_SLOT_BYTES);
-        dst[0] = 99;
-        let mut packet = Vec::new();
-        let new = a.publish(0, 1000, &mut packet).unwrap();
-        assert_eq!((packet[0], packet[29]), (COMPANION_FRAME, 0));
-        assert!(a.release(held[0]).is_err()); // cannot recycle either half of a newer lease
-        a.announced(new).unwrap();
-        a.release(new).unwrap();
-        let mut old = Arena::create(UHD_SLOT_BYTES).unwrap();
-        old.confirm(old.epoch).unwrap();
-        assert!(old.publish_companion(0, 100, true, &mut Vec::new()).is_err());
-        assert!(old.free().is_some()); // failed option did not consume a slot
     }
 
     #[test]

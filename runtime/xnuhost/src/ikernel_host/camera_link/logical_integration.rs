@@ -65,9 +65,7 @@ mod logical_integration {
         V1,
         V2(u16),
         Private(u16),
-        PrivateCompanion(u16),
-        PrivateCompanionLegacyGuest(u16),
-        PrivateCompanionOptOut(u16),
+        LegacyCompanion(u16, bool), // old helper, including optionally old guest marker8
     }
 
     struct Session {
@@ -103,21 +101,14 @@ mod logical_integration {
         ) -> Self {
             let (host, helper) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
             let host = Mutex::new(Some(host));
-            let companion_allowed =
-                matches!(capability, Capability::PrivateCompanion(_) | Capability::PrivateCompanionLegacyGuest(_));
             let (mut peer, server) = paired_stream_for_model(
-                Box::new(move || {
-                    Camera::from_socket_with_private_companion(host.lock().unwrap().take()?, 0, companion_allowed)
-                }),
+                Box::new(move || Camera::from_socket(host.lock().unwrap().take()?, 0)),
                 Some("SM-S948B"),
             );
-            let ring = if matches!(
-                capability,
-                Capability::PrivateCompanion(_)
-                    | Capability::PrivateCompanionLegacyGuest(_)
-                    | Capability::PrivateCompanionOptOut(_)
-            ) {
-                RingWriter::create_with_companion(4, 0, w * h * 3 / 2).unwrap()
+            // An old helper used larger slots; an old LPC1 announcement must not
+            // change the primary-only V2 contract to the guest.
+            let ring = if matches!(capability, Capability::LegacyCompanion(..)) {
+                RingWriter::create(4, (proto::PRIVATE_UHD_BYTES + 1920 * 1080 * 3 / 2) as u32).unwrap()
             } else {
                 RingWriter::create(2, w * h * 3 / 2).unwrap()
             };
@@ -129,11 +120,18 @@ mod logical_integration {
                 Capability::V1 => send(msg::logical_video_capability(u32::from(mask)).unwrap(), &[], None),
                 Capability::V2(bitset) => send(msg::logical_video_capability_v2(bitset).unwrap(), &[], None),
                 Capability::Private(bitset) => send(msg::private_video_capability(bitset).unwrap(), &[], None),
-                Capability::PrivateCompanion(bitset)
-                | Capability::PrivateCompanionLegacyGuest(bitset)
-                | Capability::PrivateCompanionOptOut(bitset) => {
+                Capability::LegacyCompanion(bitset, _) => {
                     send(msg::private_video_capability(bitset).unwrap(), &[], None);
-                    send(msg::private_companion_capability(bitset).unwrap(), &[], None);
+                    send(
+                        Msg {
+                            status: u32::from_le_bytes(*b"LPC1"),
+                            a: u32::from(mask),
+                            seq: u64::from(msg::logical_video_mode_bit(3840, 2160, 60).unwrap()),
+                            ..Msg::new(Kind::LogicalVideo)
+                        },
+                        &[],
+                        None,
+                    );
                 }
             }
             let mut fixed = 0;
@@ -169,14 +167,7 @@ mod logical_integration {
             );
             // PRIVATE must exercise production C composition: the previously hand-built Rust
             // packet omitted the conflicting RAW flag in the real guest startup sequence.
-            let mut wire = if matches!(
-                capability,
-                Capability::Private(_)
-                    | Capability::PrivateCompanion(_)
-                    | Capability::PrivateCompanionLegacyGuest(_)
-                    | Capability::PrivateCompanionOptOut(_)
-            ) && offer
-            {
+            let mut wire = if matches!(capability, Capability::Private(_) | Capability::LegacyCompanion(..)) && offer {
                 guest.bytes(&[
                     "private",
                     &w.to_string(),
@@ -196,10 +187,19 @@ mod logical_integration {
                     &route.milli.to_string(),
                 ])
             };
-            if matches!(capability, Capability::PrivateCompanionLegacyGuest(_)) {
-                // Historical exact C packet is the new packet without its
-                // low optional byte; original zoom digits and terminator stay.
-                assert_eq!(&wire[wire.len() - 2..], &[shared_nv12::COMPANION_REQUEST, CMD_OPTIONS_READY]);
+            if matches!(capability, Capability::LegacyCompanion(_, old_guest) if old_guest) {
+                // Simulate the actual older guest optional marker independently
+                // of the C fixture, which is updated to no longer offer it.
+                assert_eq!(wire.last(), Some(&CMD_OPTIONS_READY));
+                if wire[wire.len() - 2] != shared_nv12::RETIRED_COMPANION_REQUEST {
+                    let terminal = wire.pop().unwrap();
+                    wire.extend([shared_nv12::RETIRED_COMPANION_REQUEST, terminal]);
+                }
+            } else if matches!(capability, Capability::LegacyCompanion(..))
+                && wire[wire.len() - 2] == shared_nv12::RETIRED_COMPANION_REQUEST
+            {
+                // Also exercise a new guest on this host, even when reviewing
+                // the host diff before the guest cleanup is cherry-picked.
                 wire.remove(wire.len() - 2);
             }
             if queued_lens_zoom {
@@ -258,17 +258,13 @@ mod logical_integration {
             self.frame_from(OC_ROLE_WIDE, member)
         }
         fn frame_from(&mut self, transport_role: u32, member: u32) {
-            self.frame_with_companion(transport_role, member, false);
-        }
-        fn frame_with_companion(&mut self, transport_role: u32, member: u32, companion: bool) {
             self.seq += 1;
             let slot = self.ring.begin();
             self.ring.picture(slot)[0] = self.seq as u8;
-            if companion {
+            if self.ring.slot_bytes() as usize > proto::PRIVATE_UHD_BYTES {
                 let picture = self.ring.picture(slot);
                 picture[proto::PRIVATE_UHD_BYTES - 1] = self.seq as u8;
-                picture[proto::PRIVATE_UHD_BYTES] = (self.seq as u8).wrapping_add(80);
-                picture[proto::PRIVATE_PAIR_BYTES - 1] = (self.seq as u8).wrapping_add(90);
+                picture[proto::PRIVATE_UHD_BYTES..].fill(0xa5);
             }
             let frame = OcFrame {
                 magic: OC_FRAME_MAGIC,
@@ -285,11 +281,7 @@ mod logical_integration {
                 reserved: [0, member << 12],
                 ..OcFrame::default()
             };
-            if companion {
-                self.ring.commit_preview(slot, &frame, true);
-            } else {
-                self.ring.commit(slot, &frame);
-            }
+            self.ring.commit(slot, &frame);
             msg::send(self.helper.as_fd(), &Msg { seq: self.seq, ..Msg::new(Kind::Frame) }, &[], None).unwrap();
         }
         fn header(&mut self) {
@@ -479,7 +471,7 @@ mod logical_integration {
                         feedback: true,
                         logical: true,
                         private: true,
-                        companion: (w, h, fps) == (3840, 2160, 60),
+                        retired_companion: false,
                         initial_group_zoom: Some(milli),
                     })]
                 );
@@ -547,73 +539,55 @@ mod logical_integration {
     }
 
     #[test]
-    fn exact_companion_needs_explicit_opt_in_and_both_peers() {
+    fn old_companion_helper_and_guest_fall_back_to_exact_primary_v2() {
         use std::os::unix::fs::FileExt;
         let guest = Guest::compile();
         let mode = msg::logical_video_mode_bit(W, H, 60).unwrap();
-        for (cap, paired) in [
-            (Capability::PrivateCompanion(mode), true),
-            (Capability::PrivateCompanionLegacyGuest(mode), false),
-            // Mixed old helper can advertise the paired ring by default;
-            // disabled sessions still must not send a paired START or offer.
-            (Capability::PrivateCompanionOptOut(mode), false),
-        ] {
-            let mut s = Session::mode(&guest, cap, true, (W, H, 60), WIDE, false);
+        for old_guest in [false, true] {
+            let mut s =
+                Session::mode(&guest, Capability::LegacyCompanion(mode, old_guest), true, (W, H, 60), WIDE, false);
             s.peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let start = s.command(Kind::Start);
-            assert_eq!(
-                start.seq & msg::START_FLAG_PRIVATE_COMPANION,
-                if paired { msg::START_FLAG_PRIVATE_COMPANION } else { 0 }
-            );
+            assert_ne!(start.seq & msg::START_FLAG_PRIVATE_VIDEO, 0);
+            assert_eq!(start.seq & 32, 0, "retired helper flag cannot be sent");
             s.state(0);
             s.frame(OC_ROLE_WIDE); // first proven image only commits header
             s.header();
             assert_eq!(s.read::<3>(), [TAG_PRIVATE_GROUP, msg::LOGICAL_VIDEO_REAR_ROLES, OC_ROLE_WIDE as u8]);
             let mut tag = [0];
             let mut rights = recv_with_fds(s.peer.as_fd(), &mut tag, 1, 0).unwrap();
-            assert_eq!(tag, [if paired { shared_nv12::COMPANION_OFFER } else { shared_nv12::OFFER }]);
+            assert_eq!(tag, [shared_nv12::OFFER]);
             assert_eq!(rights.fds.len(), 1);
             let file = std::fs::File::from(rights.fds.pop().unwrap());
             let offer = s.read::<16>();
             let slot_bytes = read_u32_le(&offer, 8) as usize;
-            assert_eq!(slot_bytes, if paired { proto::PRIVATE_PAIR_BYTES } else { proto::PRIVATE_UHD_BYTES });
+            assert_eq!(slot_bytes, proto::PRIVATE_UHD_BYTES);
             assert_eq!(file.metadata().unwrap().len() as usize, slot_bytes * shared_nv12::SLOTS);
             let mut ready = Vec::new();
             push_ext(&mut ready, shared_nv12::READY, &offer[..8]);
             s.peer.write_all(&ready).unwrap();
             let mut held = Vec::new();
-            for i in 0..shared_nv12::SLOTS {
-                let has_aux = paired && i % 2 == 0;
-                s.frame_with_companion(OC_ROLE_WIDE, OC_ROLE_WIDE, has_aux);
+            for _ in 0..shared_nv12::SLOTS {
+                s.frame(OC_ROLE_WIDE);
                 let mut tag = s.read::<1>();
                 if tag == [2] {
                     s.read::<5>();
                     tag = s.read::<1>();
                 }
-                assert_eq!(tag, [if paired { shared_nv12::COMPANION_FRAME } else { shared_nv12::FRAME }]);
+                assert_eq!(tag, [shared_nv12::FRAME]);
                 let body = s.read::<28>();
                 assert_eq!(&body[..8], &offer[..8]);
-                if paired {
-                    assert_eq!(s.read::<1>(), [u8::from(has_aux)]);
-                }
                 let slot = read_u32_le(&body, 16) as usize;
                 let offset = (slot * slot_bytes) as u64;
                 let mut pixel = [0];
                 file.read_exact_at(&mut pixel, offset).unwrap();
                 assert_eq!(pixel, [s.seq as u8]);
-                if has_aux {
-                    file.read_exact_at(&mut pixel, offset + proto::PRIVATE_UHD_BYTES as u64 - 1).unwrap();
-                    assert_eq!(pixel, [s.seq as u8]);
-                    file.read_exact_at(&mut pixel, offset + proto::PRIVATE_UHD_BYTES as u64).unwrap();
-                    assert_eq!(pixel, [(s.seq as u8).wrapping_add(80)]);
-                    file.read_exact_at(&mut pixel, offset + proto::PRIVATE_PAIR_BYTES as u64 - 1).unwrap();
-                    assert_eq!(pixel, [(s.seq as u8).wrapping_add(90)]);
-                }
+                file.read_exact_at(&mut pixel, offset + proto::PRIVATE_UHD_BYTES as u64 - 1).unwrap();
+                assert_eq!(pixel, [s.seq as u8]);
                 held.push((body, offset, s.seq as u8));
             }
-            // Both images remain pinned across more HAL production. No
-            // primary or companion bytes may change until exact release.
-            s.frame_with_companion(OC_ROLE_WIDE, OC_ROLE_WIDE, paired);
+            // The exact primary stays pinned across additional production.
+            s.frame(OC_ROLE_WIDE);
             assert_eq!(poll_one(s.peer.as_fd(), libc::POLLIN, 100, false).unwrap(), 0);
             for (_, off, seq) in &held {
                 let mut pix = [0];

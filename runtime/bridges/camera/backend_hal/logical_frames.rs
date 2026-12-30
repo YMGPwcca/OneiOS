@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Per-frame evidence for unbound logical capture. Neither the last observed member nor a
 //! physical child's metadata identifies which sensor supplied a *different* logical frame.
-use crate::meta::{find, find_unique, MetaError, CAM_META_BYTE};
+use crate::meta::{find, MetaError, CAM_META_BYTE};
 use crate::proto::Role;
 
 const SLOTS: usize = 64;
@@ -47,25 +47,6 @@ impl FrameRoles {
         }
     }
 
-    /// Optional companion proof: the actual member must be a unique typed
-    /// top-level result key, calibrated in this exact logical parent. Keep the
-    /// legacy feedback parser and its behavior unchanged.
-    pub(super) fn companion_role(&self, metadata: &[u8]) -> Result<Option<Role>, ()> {
-        match find_unique(metadata, super::TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) {
-            Err(MetaError::NotFound) => Ok(None),
-            Ok(e) if e.ty == CAM_META_BYTE && (2..=128).contains(&e.count) => {
-                let id = std::ffi::CStr::from_bytes_with_nul(e.data).map_err(|_| ())?.to_str().map_err(|_| ())?;
-                let mut roles = self.members.iter().filter(|(member, _)| member == id);
-                let role = roles.next().ok_or(())?.1;
-                if roles.next().is_some() || !matches!(role, Role::Wide | Role::Ultrawide | Role::Tele3 | Role::Tele5) {
-                    return Err(());
-                }
-                Ok(Some(role))
-            }
-            _ => Err(()),
-        }
-    }
-
     pub(super) fn reported(&self, number: u32) -> bool {
         self.records[number as usize % SLOTS].is_some_and(|(f, _)| f == number)
     }
@@ -82,25 +63,6 @@ mod tests {
     use super::*;
     use crate::backend_hal::TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID as ID;
     use crate::meta::tests::Builder;
-
-    #[test]
-    fn companion_role_requires_unique_typed_calibrated_id_without_changing_legacy() {
-        let mut f = FrameRoles::new(vec![("optic-wide".into(), Role::Wide), ("optic-tele".into(), Role::Tele3)]);
-        let valid = Builder::new().bytes(ID, b"optic-wide\0").finish();
-        assert_eq!(f.companion_role(&valid), Ok(Some(Role::Wide)));
-        assert_eq!(f.companion_role(&Builder::new().finish()), Ok(None));
-        let duplicate = Builder::new().bytes(ID, b"optic-wide\0").bytes(ID, b"optic-wide\0").finish();
-        assert_eq!(f.companion_role(&duplicate), Err(()));
-        f.observe(1, None, &duplicate);
-        assert_eq!(f.role(1), Some(Role::Wide)); // legacy behavior remains intact
-        for malformed in [
-            Builder::new().bytes(ID, b"alien\0").finish(),
-            Builder::new().bytes(ID, b"optic-wide").finish(),
-            Builder::new().i32s(ID, &[5]).finish(),
-        ] {
-            assert_eq!(f.companion_role(&malformed), Err(()));
-        }
-    }
 
     #[test]
     fn actual_member_is_frame_and_parent_scoped_not_the_requested_lens() {

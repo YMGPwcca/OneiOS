@@ -44,7 +44,6 @@ struct State {
     logical_video_modes: u16,
     logical_video_v2_modes: u16,
     private_video_modes: u16,
-    private_companion: bool,
     fixed_video: bool,
     fixed_overruns: u64,
     torch_steps: u32,
@@ -62,7 +61,6 @@ struct State {
 
 struct Shared {
     socket: OwnedFd,
-    allow_private_companion: bool,
     state: Mutex<State>,
     /// listed or gone became true ([`Camera::list`] waits on it)
     changed: Condvar,
@@ -138,8 +136,6 @@ impl Shared {
                         let modes = msg::logical_video_mode_map(&message);
                         state.logical_video_modes |= modes;
                         state.private_video_modes |= msg::private_video_mode_map(&message);
-                        state.private_companion |=
-                            self.allow_private_companion && msg::private_companion_capability_valid(&message);
                         if message.status == msg::LOGICAL_VIDEO_CAP_V2 {
                             state.logical_video_v2_modes |= modes;
                         }
@@ -160,11 +156,7 @@ impl Shared {
                         state.logical_video_modes = 0;
                         state.logical_video_v2_modes = 0;
                         state.private_video_modes = 0;
-                        state.private_companion = false;
                     }
-                    state.private_companion &= state.ring.as_ref().is_some_and(RingReader::supports_companion)
-                        && msg::logical_video_mode_bit(3840, 2160, 60)
-                            .is_some_and(|bit| state.private_video_modes & bit != 0);
                     state.listed = true;
                     state.torch_steps = message.b;
                     let admitted_private_modes = state.private_video_modes;
@@ -226,7 +218,6 @@ impl Shared {
         state.logical_video_modes = 0;
         state.logical_video_v2_modes = 0;
         state.private_video_modes = 0;
-        state.private_companion = false;
         state.listed = true;
         self.changed.notify_all();
         drop(state);
@@ -249,17 +240,6 @@ impl Camera {
     }
     /// A per-session option for the iKernel camera server only; never the default.
     pub fn helper_with_private_video(path: &str, backend: Option<&str>, private_video: bool) -> Option<Camera> {
-        Self::helper_with_private_video_options(path, backend, private_video, false)
-    }
-
-    /// The separately opted-in experimental companion lane is not implied by PRIVATE Video.
-    pub fn helper_with_private_video_options(
-        path: &str,
-        backend: Option<&str>,
-        private_video: bool,
-        private_companion: bool,
-    ) -> Option<Camera> {
-        let private_companion = private_video && private_companion;
         let (ours, theirs) = match xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC) {
             Ok(pair) => pair,
             Err(e) => {
@@ -269,7 +249,7 @@ impl Camera {
         };
         // The helper's end is its descriptor 3.
         let args: Vec<&str> = std::iter::once("3").chain(backend).collect();
-        let spawned = spawn_camera_with_fd3(path, &args, theirs.as_fd(), private_video, private_companion);
+        let spawned = spawn_camera_with_fd3(path, &args, theirs.as_fd(), private_video);
         drop(theirs);
         let pid = match spawned {
             Ok(pid) => pid,
@@ -278,7 +258,7 @@ impl Camera {
                 return None;
             }
         };
-        let Some(camera) = Camera::from_socket_with_private_companion(ours, pid, private_companion) else {
+        let Some(camera) = Camera::from_socket(ours, pid) else {
             reap_graceful(pid, Duration::from_millis(200), Duration::from_millis(200));
             return None;
         };
@@ -289,15 +269,6 @@ impl Camera {
     /// Attaches a camera link to an already-connected `SOCK_SEQPACKET` descriptor (`pid == 0` when in-process /
     /// caller-owned). Used by [`Camera::helper`] and host tests.
     pub fn from_socket(ours: OwnedFd, pid: libc::pid_t) -> Option<Camera> {
-        Self::from_socket_with_private_companion(ours, pid, false)
-    }
-
-    /// Explicit capability admission, including for a mixed old-helper/new-host build.
-    pub fn from_socket_with_private_companion(
-        ours: OwnedFd,
-        pid: libc::pid_t,
-        allow_private_companion: bool,
-    ) -> Option<Camera> {
         let state = State {
             ring: None,
             listed: false,
@@ -313,7 +284,6 @@ impl Camera {
             logical_video_modes: 0,
             logical_video_v2_modes: 0,
             private_video_modes: 0,
-            private_companion: false,
             fixed_video: false,
             fixed_overruns: 0,
             torch_steps: 0,
@@ -325,12 +295,7 @@ impl Camera {
             last_still: 0,
             listener: None,
         };
-        let shared = Arc::new(Shared {
-            socket: ours,
-            allow_private_companion,
-            state: Mutex::new(state),
-            changed: Condvar::new(),
-        });
+        let shared = Arc::new(Shared { socket: ours, state: Mutex::new(state), changed: Condvar::new() });
         let receiver = Arc::clone(&shared);
         let thread = std::thread::Builder::new().name("camera-link".into()).spawn(move || receiver.receive());
         let Ok(thread) = thread else {
@@ -445,7 +410,7 @@ impl Camera {
         raw: bool,
         require_fixed_fps: bool,
     ) -> Result<(), i32> {
-        self.start_capture(role, width, height, fps, still, raw, require_fixed_fps, false, None, false)
+        self.start_capture(role, width, height, fps, still, raw, require_fixed_fps, false, None)
     }
 
     /// An older helper may understand fixed AE without supporting the strict Video contract.
@@ -453,7 +418,7 @@ impl Camera {
         if self.supports_fixed_mode(role, width, height, fps) != Some(true) {
             return Err(libc::ENOTSUP);
         }
-        self.start_capture(role, width, height, fps, None, false, true, true, None, false)
+        self.start_capture(role, width, height, fps, None, false, true, true, None)
     }
 
     /// A logical group may be requested only after the helper explicitly advertised this tuple.
@@ -532,7 +497,7 @@ impl Camera {
     /// its original zero status at 1x only; no silent wrong framing on a legacy helper.
     pub fn start_logical_video_at(&self, width: u32, height: u32, fps: u32, zoom_milli: u32) -> Result<(), i32> {
         let status = self.logical_start_status(width, height, fps, zoom_milli, false)?;
-        self.start_capture(crate::proto::OC_ROLE_WIDE, width, height, fps, None, false, true, true, Some(status), false)
+        self.start_capture(crate::proto::OC_ROLE_WIDE, width, height, fps, None, false, true, true, Some(status))
     }
 
     pub fn start_private_logical_video_at(
@@ -542,38 +507,8 @@ impl Camera {
         fps: u32,
         zoom_milli: u32,
     ) -> Result<(), i32> {
-        self.start_private_logical_video_with_companion_at(width, height, fps, zoom_milli, false)
-    }
-
-    pub fn supports_private_companion(&self) -> bool {
-        let st = self.shared.lock();
-        st.listed && !st.gone && st.private_companion
-    }
-
-    pub fn start_private_logical_video_with_companion_at(
-        &self,
-        width: u32,
-        height: u32,
-        fps: u32,
-        zoom_milli: u32,
-        enable_companion: bool,
-    ) -> Result<(), i32> {
         let status = self.logical_start_status(width, height, fps, zoom_milli, true)?;
-        if enable_companion && ((width, height, fps) != (3840, 2160, 60) || !self.supports_private_companion()) {
-            return Err(libc::ENOTSUP);
-        }
-        self.start_capture(
-            crate::proto::OC_ROLE_WIDE,
-            width,
-            height,
-            fps,
-            None,
-            false,
-            true,
-            true,
-            Some(status),
-            enable_companion,
-        )
+        self.start_capture(crate::proto::OC_ROLE_WIDE, width, height, fps, None, false, true, true, Some(status))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -588,7 +523,6 @@ impl Camera {
         require_fixed_fps: bool,
         exact_video: bool,
         logical_zoom: Option<(u32, bool)>,
-        companion: bool,
     ) -> Result<(), i32> {
         let gone = {
             let mut state = self.shared.lock();
@@ -611,8 +545,7 @@ impl Camera {
                 | if require_fixed_fps { msg::START_FLAG_FIXED_FPS } else { 0 }
                 | if exact_video { msg::START_FLAG_EXACT_VIDEO } else { 0 }
                 | if logical_zoom.is_some() { msg::START_FLAG_LOGICAL_VIDEO } else { 0 }
-                | if logical_zoom.is_some_and(|(_, private)| private) { msg::START_FLAG_PRIVATE_VIDEO } else { 0 }
-                | if companion { msg::START_FLAG_PRIVATE_COMPANION } else { 0 },
+                | if logical_zoom.is_some_and(|(_, private)| private) { msg::START_FLAG_PRIVATE_VIDEO } else { 0 },
             a: role,
             b: width,
             c: height,
@@ -732,40 +665,6 @@ impl Camera {
                 result
             }
             Some(ring) => ring.read_for_role(&mut state.last, Some(role), frame, dst),
-            None => Err(ReadError::Again),
-        }
-    }
-
-    /// Exact paired slot. False means the primary is valid and the companion tail is not.
-    pub fn frame_for_role_with_companion(
-        &self,
-        role: u32,
-        frame: &mut OcFrame,
-        dst: &mut [u8],
-    ) -> Result<bool, ReadError> {
-        if dst.len() != crate::proto::PRIVATE_PAIR_BYTES {
-            return Err(ReadError::TooBig);
-        }
-        let mut state = self.shared.lock();
-        let state = &mut *state;
-        match &state.ring {
-            Some(ring) if state.fixed_video && state.private_companion => {
-                let before = state.last;
-                let result = ring.read_next_with_companion(&mut state.last, role, frame, dst);
-                if state.last > before {
-                    state.fixed_overruns += state.last - before - 1;
-                }
-                result
-            }
-            Some(ring) if state.fixed_video => {
-                let before = state.last;
-                let result = ring.read_next_for_role(&mut state.last, Some(role), frame, dst).map(|_| false);
-                if state.last > before {
-                    state.fixed_overruns += state.last - before - 1;
-                }
-                result
-            }
-            Some(ring) => ring.read_for_role(&mut state.last, Some(role), frame, dst).map(|_| false),
             None => Err(ReadError::Again),
         }
     }

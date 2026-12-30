@@ -1821,8 +1821,6 @@ pub fn discover_provider_instances(root: &str, env_override: Option<&str>) -> Ve
 // ---- Camera2 capture-request metadata tags (verified against Android NDK 28 NdkCameraMetadataTags.h) ------------
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod fmq;
-#[cfg(any(target_os = "android", test))]
-mod private_companion;
 mod private_fence;
 #[cfg(all(test, not(target_os = "android")))]
 #[path = "backend_hal/private_gpu_layout.rs"]
