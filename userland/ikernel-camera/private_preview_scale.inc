@@ -183,36 +183,110 @@ static void oneios_area_vertical(const uint8_t *a,const uint8_t *b,const uint8_t
 }
 
 // Width is in component samples, not bytes. UV uses channels=2 and its own
-// half-sized sample lattice; the filter never mixes U and V. Only active output
-// bytes are written, not row padding or CoreVideo extended pixels.
-static bool oneios_guest_scale_plane(const uint8_t *src,unsigned srcW,unsigned srcH,size_t srcStride,
-                                      uint8_t *dst,unsigned dstW,unsigned dstH,size_t dstStride,
-                                      unsigned channels,bool vector) {
-  if (!src || !dst || !oneios_area_geometry(srcW,srcH,dstW,dstH,srcStride,dstStride,channels)) return false;
+// half-sized sample lattice; the filter never mixes U and V. Immutable plans
+// share the horizontal tap table between workers; each strip owns its rows.
+struct OneIOSAreaPlane {
+  const uint8_t *src;
+  uint8_t *dst;
+  size_t srcStride,dstStride;
+  unsigned srcH,dstH,bytes;
   struct OneIOSAreaBlock blocks[ONEIOS_AREA_MAX_ROW/ONEIOS_AREA_VECTOR_BYTES];
-  if (!oneios_area_build_blocks(blocks,srcW,dstW,channels)) return false;
+};
+
+static bool oneios_area_prepare(struct OneIOSAreaPlane *p,
+                                const uint8_t *src,unsigned srcW,unsigned srcH,size_t srcStride,
+                                uint8_t *dst,unsigned dstW,unsigned dstH,size_t dstStride,
+                                unsigned channels) {
+  if (!src || !dst || !oneios_area_geometry(srcW,srcH,dstW,dstH,srcStride,dstStride,channels) ||
+      !oneios_area_build_blocks(p->blocks,srcW,dstW,channels)) return false;
+  p->src=src;p->dst=dst;
+  p->srcStride=srcStride;p->dstStride=dstStride;
+  p->srcH=srcH;p->dstH=dstH;p->bytes=dstW*channels;
+  return true;
+}
+
+static void oneios_area_rows(const struct OneIOSAreaPlane *plane,unsigned begin,unsigned end,bool vector) {
   // Three neighboring input rows are sufficient; source indices in a tap
   // are contiguous, so modulo-three slots cannot collide except identical edge clamps.
+  // A worker starting in the middle of the frame gets the same taps by
+  // absolute output row, and never depends on another strip's private cache.
   uint8_t rows[ONEIOS_AREA_TAPS][ONEIOS_AREA_MAX_ROW];
   unsigned cached[ONEIOS_AREA_TAPS]={UINT_MAX,UINT_MAX,UINT_MAX};
-  unsigned bytes=dstW*channels;
-  for (unsigned y=0;y<dstH;++y) {
-    struct OneIOSAreaTap p=oneios_area_tap(srcH,dstH,y);
+  for (unsigned y=begin;y<end;++y) {
+    struct OneIOSAreaTap p=oneios_area_tap(plane->srcH,plane->dstH,y);
     const uint8_t *row[ONEIOS_AREA_TAPS];
     for (unsigned i=0;i<ONEIOS_AREA_TAPS;++i) {
       unsigned from=p.index[i],slot=from%ONEIOS_AREA_TAPS;
       if (cached[slot]!=from) {
-        oneios_area_horizontal(src+(size_t)from*srcStride,rows[slot],blocks,bytes,vector);
+        oneios_area_horizontal(plane->src+(size_t)from*plane->srcStride,rows[slot],
+                              plane->blocks,plane->bytes,vector);
         cached[slot]=from;
       }
       row[i]=rows[slot];
     }
-    oneios_area_vertical(row[0],row[1],row[2],dst+(size_t)y*dstStride,bytes,&p,vector);
+    // Each worker owns a disjoint range of rows and writes active components
+    // only, never the neighboring strip's padding or extended pixels.
+    oneios_area_vertical(row[0],row[1],row[2],plane->dst+(size_t)y*plane->dstStride,
+                         plane->bytes,&p,vector);
   }
+}
+
+static inline bool oneios_guest_scale_plane(const uint8_t *src,unsigned srcW,unsigned srcH,size_t srcStride,
+                                           uint8_t *dst,unsigned dstW,unsigned dstH,size_t dstStride,
+                                           unsigned channels,bool vector) {
+  struct OneIOSAreaPlane p;
+  if (!oneios_area_prepare(&p,src,srcW,srcH,srcStride,dst,dstW,dstH,dstStride,channels)) return false;
+  oneios_area_rows(&p,0,p.dstH,vector);
   return true;
 }
 
 #ifdef ONEIOS_GUEST_DELIVERY_COREVIDEO
+// One synchronous GCD submission processes both planes. Two luma strips per
+// chroma strip balance the work because the active row byte counts are equal
+// and luma has twice as many rows. Keep workers bounded and reuse the system
+// pool; the caller keeps its arena lease and CVPixelBuffer locked until return.
+// Six tasks (4 luma, 2 chroma) are bounded independently of reported CPU count;
+// GCD controls how many reusable workers run at once.
+struct OneIOSAreaPair {
+  struct OneIOSAreaPlane plane[2];
+  unsigned jobs[2];
+  bool vector;
+};
+
+static void oneios_area_pair_worker(void *context,size_t index) {
+  const struct OneIOSAreaPair *pair=context;
+  unsigned lane=index>=pair->jobs[0],n=pair->jobs[lane];
+  unsigned i=(unsigned)(lane?index-pair->jobs[0]:index);
+  const struct OneIOSAreaPlane *p=&pair->plane[lane];
+  oneios_area_rows(p,p->dstH*i/n,p->dstH*(i+1)/n,pair->vector);
+}
+
+static bool oneios_guest_scale_pair(const uint8_t *src,unsigned width,unsigned height,
+                                    size_t sourceYStride,size_t sourceUVStride,
+                                    uint8_t *y,uint8_t *uv,unsigned dstW,unsigned dstH,
+                                    size_t yStride,size_t uvStride,bool vector,unsigned chromaJobs) {
+  if ((width|height|dstW|dstH)&1u ||
+      !oneios_area_geometry(width,height,dstW,dstH,sourceYStride,yStride,1) ||
+      !oneios_area_geometry(width/2,height/2,dstW/2,dstH/2,sourceUVStride,uvStride,2) ||
+      sourceYStride*height>SIZE_MAX-sourceUVStride*(height/2) ||
+      !src || !y || !uv || chromaJobs>2u) return false;
+  struct OneIOSAreaPair pair;
+  if (!oneios_area_prepare(&pair.plane[0],src,width,height,sourceYStride,
+                            y,dstW,dstH,yStride,1) ||
+      !oneios_area_prepare(&pair.plane[1],src+sourceYStride*height,width/2,height/2,sourceUVStride,
+                            uv,dstW/2,dstH/2,uvStride,2)) return false;
+  if (!chromaJobs || dstH<4u*chromaJobs) {
+    oneios_area_rows(&pair.plane[0],0,dstH,vector);
+    oneios_area_rows(&pair.plane[1],0,dstH/2,vector);
+  } else {
+    pair.jobs[0]=2u*chromaJobs;pair.jobs[1]=chromaJobs;
+    pair.vector=vector;
+    dispatch_apply_f(pair.jobs[0]+pair.jobs[1],dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),
+                     &pair,oneios_area_pair_worker);
+  }
+  return true;
+}
+
 // The caller passes true only for the negotiated PRIVATE UHD60 secondary
 // realtime output. Validate actual pool geometry rather than forcing dimensions
 // or substituting a different native format. Keep the ordinary Lanczos path for
@@ -232,10 +306,8 @@ static bool oneios_guest_fill_private_scaled_preview(CVPixelBufferRef pixel,cons
     return false;
   if (CVPixelBufferLockBaseAddress(pixel,0)) return false;
   uint8_t *y=CVPixelBufferGetBaseAddressOfPlane(pixel,0),*uv=CVPixelBufferGetBaseAddressOfPlane(pixel,1);
-  bool filled=y && uv &&
-      oneios_guest_scale_plane(src,width,height,width,y,(unsigned)w,(unsigned)h,yStride,1,true) &&
-      oneios_guest_scale_plane(src+(size_t)width*height,width/2,height/2,width,
-                               uv,(unsigned)w/2,(unsigned)h/2,uvStride,2,true);
+  bool filled=oneios_guest_scale_pair(src,width,height,width,width,y,uv,(unsigned)w,(unsigned)h,
+                                      yStride,uvStride,true,2u);
   CVPixelBufferUnlockBaseAddress(pixel,0);
   return filled;
 #else

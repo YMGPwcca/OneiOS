@@ -1,10 +1,78 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <time.h>
+
+// Model dispatch_apply_f with a real reusable six-worker host pool. This
+// verifies concurrent independent strips and measures steady-state overhead;
+// it is not a timing claim for iOS Grand Central Dispatch.
+typedef int dispatch_queue_t;
+#define DISPATCH_QUEUE_PRIORITY_DEFAULT 0
+#define dispatch_get_global_queue(priority, flags) 0
+enum { HostWorkers=6 };
+static pthread_t host_threads[HostWorkers];
+static pthread_mutex_t host_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t host_work=PTHREAD_COND_INITIALIZER,host_done=PTHREAD_COND_INITIALIZER;
+static size_t host_next,host_count,host_remaining,host_generation;
+static bool host_stop;
+static void *host_context;
+static void (*host_callback)(void *,size_t);
+
+static void *host_worker(void *opaque) {
+  (void)opaque;
+  size_t generation=0;
+  assert(!pthread_mutex_lock(&host_lock));
+  for (;;) {
+    while (!host_stop && generation==host_generation) assert(!pthread_cond_wait(&host_work,&host_lock));
+    if (host_stop) break;
+    generation=host_generation;
+    // Reverse index scheduling detects unwanted dependence on prior strips.
+    while (host_next<host_count) {
+      size_t i=host_count-(++host_next);
+      void *context=host_context;
+      void (*fn)(void *,size_t)=host_callback;
+      assert(!pthread_mutex_unlock(&host_lock));
+      fn(context,i);
+      assert(!pthread_mutex_lock(&host_lock));
+      if (!--host_remaining) assert(!pthread_cond_signal(&host_done));
+    }
+  }
+  assert(!pthread_mutex_unlock(&host_lock));
+  return NULL;
+}
+
+static void host_start(void) {
+  for(unsigned i=0;i<HostWorkers;++i) assert(!pthread_create(&host_threads[i],NULL,host_worker,NULL));
+}
+
+static void host_finish(void) {
+  assert(!pthread_mutex_lock(&host_lock));
+  assert(!host_remaining);
+  host_stop=true;
+  assert(!pthread_cond_broadcast(&host_work));
+  assert(!pthread_mutex_unlock(&host_lock));
+  for(unsigned i=0;i<HostWorkers;++i) assert(!pthread_join(host_threads[i],NULL));
+}
+
+static void dispatch_apply_f(size_t count,dispatch_queue_t queue,void *context,void (*fn)(void *,size_t)) {
+  (void)queue;
+  assert(count && count<=HostWorkers);
+  assert(!pthread_mutex_lock(&host_lock));
+  assert(!host_remaining);
+  host_context=context;host_callback=fn;
+  host_count=host_remaining=count;host_next=0;++host_generation;
+  assert(!pthread_cond_broadcast(&host_work));
+  while(host_remaining) assert(!pthread_cond_wait(&host_done,&host_lock));
+  assert(!pthread_mutex_unlock(&host_lock));
+}
+
 
 typedef struct MockPixel {
   unsigned w,h;
@@ -80,6 +148,69 @@ static void compare_plane(unsigned sw,unsigned sh,unsigned dw,unsigned dh,unsign
   free(src);free(v);free(s);
 }
 
+// Exact serial oracle uses the original per-plane scalar arithmetic and
+// independent destination strides. Include extended rows and row padding in
+// equality checks, then repeat with the vector and parallel combinations.
+static void compare_pair(unsigned sw,unsigned sh,unsigned dw,unsigned dh) {
+  size_t sY=sw+19,sUV=sw+37,dY=dw+33,dUV=dw+57;
+  size_t srcBytes=sY*sh+sUV*(sh/2),yBytes=dY*(dh+4),uvBytes=dUV*(dh/2+3);
+  uint8_t *src=malloc(srcBytes),*y=malloc(yBytes),*uv=malloc(uvBytes),*sy=malloc(yBytes),*suv=malloc(uvBytes);
+  assert(src&&y&&uv&&sy&&suv);
+  for(size_t i=0;i<srcBytes;++i) src[i]=next();
+  memset(sy,0x5a,yBytes);memset(suv,0x5a,uvBytes);
+  assert(oneios_guest_scale_plane(src,sw,sh,sY,sy,dw,dh,dY,1,false));
+  assert(oneios_guest_scale_plane(src+sY*sh,sw/2,sh/2,sUV,suv,dw/2,dh/2,dUV,2,false));
+  for(unsigned vector=0;vector<=1;++vector) for(unsigned jobs=0;jobs<=2;++jobs) {
+    memset(y,0x5a,yBytes);memset(uv,0x5a,uvBytes);
+    assert(oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,vector!=0,jobs));
+    assert(!memcmp(sy,y,yBytes)&&!memcmp(suv,uv,uvBytes));
+  }
+  // A bad geometry must run no strip and must not modify either plane.
+  assert(!oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dw-1,dUV,true,1));
+  assert(!oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dw-1,true,1));
+  assert(!oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,3));
+  assert(!memcmp(sy,y,yBytes)&&!memcmp(suv,uv,uvBytes));
+  free(src);free(y);free(uv);free(sy);free(suv);
+}
+
+static uint64_t benchmark_now(clockid_t clock) {
+  struct timespec ts;
+  assert(!clock_gettime(clock,&ts));
+  return (uint64_t)ts.tv_sec*1000000000u+(uint64_t)ts.tv_nsec;
+}
+static int benchmark_order(const void *a,const void *b) {
+  uint64_t x=*(const uint64_t *)a,y=*(const uint64_t *)b;
+  return (x>y)-(x<y);
+}
+
+static void benchmark_pair(void) {
+  enum { SW=3840,SH=2160,DW=2944,DH=1656,N=90 };
+  size_t yStride=DW+128,uvStride=DW+128;
+  size_t srcLen=(size_t)SW*SH*3/2;
+  uint8_t *src=malloc(srcLen),*y=malloc(yStride*DH),*uv=malloc(uvStride*DH/2);
+  assert(src&&y&&uv);
+  for(size_t i=0;i<srcLen;++i) src[i]=next();
+  uint64_t wall[3][N],cpu[3][N];
+  for(unsigned warm=0;warm<9;++warm)
+    assert(oneios_guest_scale_pair(src,SW,SH,SW,SW,y,uv,DW,DH,yStride,uvStride,true,warm%3));
+  // Interleave configurations to avoid comparing a cold run to a warm one.
+  for(unsigned i=0;i<N;++i) for(unsigned j=0;j<3;++j) {
+    unsigned jobs=(i+j)%3;
+    uint64_t c=benchmark_now(CLOCK_PROCESS_CPUTIME_ID),start=benchmark_now(CLOCK_MONOTONIC);
+    assert(oneios_guest_scale_pair(src,SW,SH,SW,SW,y,uv,DW,DH,yStride,uvStride,true,jobs));
+    wall[jobs][i]=benchmark_now(CLOCK_MONOTONIC)-start;
+    cpu[jobs][i]=benchmark_now(CLOCK_PROCESS_CPUTIME_ID)-c;
+  }
+  for(unsigned jobs=0;jobs<3;++jobs) {
+    qsort(wall[jobs],N,sizeof(uint64_t),benchmark_order);
+    qsort(cpu[jobs],N,sizeof(uint64_t),benchmark_order);
+    printf("workers=%u UHD->2944x1656 n=%u wall_ms p50=%.3f p95=%.3f cpu_ms p50=%.3f p95=%.3f\n",
+           jobs?3*jobs:1,N,wall[jobs][N/2]/1e6,wall[jobs][(95*N+99)/100-1]/1e6,
+           cpu[jobs][N/2]/1e6,cpu[jobs][(95*N+99)/100-1]/1e6);
+  }
+  free(src);free(y);free(uv);
+}
+
 static void test_scope(void) {
   const unsigned sw=3840,sh=2160,dw=2944,dh=1656;
   size_t srcBytes=(size_t)sw*sh*3/2,ds=dw+64;
@@ -120,7 +251,14 @@ static void test_scope(void) {
   free(src);free(y);free(uv);
 }
 
-int main(void) {
+int main(int argc,char **argv) {
+  host_start();
+  if(argc==2 && !strcmp(argv[1],"--benchmark")) {
+    benchmark_pair();
+    host_finish();
+    return 0;
+  }
+  assert(argc==1);
   assert(!oneios_area_geometry(3840,2160,1920,1080,3840,1920,1)); // ratio too large
   assert(!oneios_area_geometry(3840,2160,2944,1658,3840,2944,1)); // nonmatching aspect/crop
   assert(!oneios_area_geometry(3840,2160,3840,2160,3840,3840,1)); // primary exact
@@ -134,6 +272,12 @@ int main(void) {
   compare_plane(24,24,16,16,2);
   compare_plane(64,64,48,48,1);
   compare_plane(65,65,64,64,1); // near-unity normalized weights
+  compare_pair(3840,2160,2944,1656);
+  compare_pair(192,192,128,128); // all strip/row boundaries
+  compare_pair(192,96,128,64); // asymmetric heights
+  compare_pair(256,88,192,66); // uneven strip remainder in both planes
+  compare_pair(288,162,256,144); // near-unity
   test_scope();
+  host_finish();
   return 0;
 }

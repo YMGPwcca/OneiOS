@@ -6977,7 +6977,7 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         let exe = std::env::temp_dir().join(format!("oneios-camera-area-{}", std::process::id()));
         let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
         let mut cmd = Command::new(cc);
-        cmd.current_dir(dir).args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2"]);
+        cmd.current_dir(dir).args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-pthread"]);
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("ssse3") {
             cmd.arg("-mssse3");
