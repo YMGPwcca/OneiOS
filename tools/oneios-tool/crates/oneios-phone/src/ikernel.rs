@@ -2167,9 +2167,41 @@ else echo '@@REPLAYKIT_PREFS skip'; fi
     )
 }
 
+// A qualified S26 standby kit pins its installed ISP to the staged runtime.
+// Do not report success for a manual replacement the next prepare will undo.
+// Run before updating any item, for full sync as well as --camera-only.
+fn camera_provider_update_guard(candidate_sha: &str) -> String {
+    let member = format!("{}/{V54_CAMERA_PROVIDER}", pack::IKERNEL_GUEST);
+    let standby = oneios_fwprep::camera::CAMERA_STANDBY_VIDEO_MARKER;
+    format!(
+        r#"model=$(getprop ro.product.model)
+[ -n "$model" ] || {{ echo '@@REFUSED cannot identify camera host'; exit 1; }}
+case "$model" in
+SM-S948*)
+    m="$S/runtime.sha256"
+    f="$S/runtime/{member}"
+    if [ -e "$m" ] || [ -L "$m" ]; then
+        [ -f "$m" ] && [ ! -L "$m" ] || {{ echo '@@REFUSED invalid camera runtime manifest'; exit 1; }}
+        expected=$(awk -v p='{member}' '$2 == p {{print $1}}' "$m")
+        if [ -n "$expected" ]; then
+            [ -f "$f" ] && [ ! -L "$f" ] && [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$expected" ] || {{ echo '@@REFUSED staged ISP does not match the runtime manifest'; exit 1; }}
+        fi
+        if [ -f "$f" ] && [ ! -L "$f" ] && grep -aFq '{standby}' "$f"; then
+            [ "$expected" = '{candidate_sha}' ] || {{ echo '@@REFUSED this S26 standby kit pins the camera provider; stage the matching runtime before installing a different ISP'; exit 1; }}
+        fi
+    fi
+    ;;
+esac
+"#
+    )
+}
+
 fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> String {
     let mut s = format!("set -e\nS=/data/local/tmp/oneios\nP={PUSH}-upd\ncd \"$S\"\n");
     s += "if pidof xnuhost ikernel >/dev/null 2>&1; then echo '@@REFUSED iOS session is open: stop it before updating'; exit 1; fi\n";
+    if let Some(provider) = items.iter().find(|item| item.in_root && item.rel == V54_CAMERA_PROVIDER) {
+        s += &camera_provider_update_guard(&provider.sha256);
+    }
     // Only a targeted update supplies the original Island hash. sync-v54 also
     // supports first-time installation, including the launchd entry.
     if let Some((rel, hash)) = original_files.iter().find(|(rel, _)| rel == ISLAND_LIB.trim_start_matches('/')) {
@@ -3164,7 +3196,7 @@ pub fn sync_v54_extra_items(
         }
         items.push(UpdateItem {
             local: provider.to_path_buf(),
-            rel: "System/Library/MediaCapture/ISP.mediacapture".into(),
+            rel: V54_CAMERA_PROVIDER.into(),
             sha256: String::new(),
             mode: "0755",
             in_root: true,
@@ -3746,6 +3778,7 @@ fn camera_lens_map(
     Ok(lenses)
 }
 
+const V54_CAMERA_PROVIDER: &str = "System/Library/MediaCapture/ISP.mediacapture";
 const V54_CAMERA: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist";
 const CAMERA_AUDIO_DRIVER: &str = "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio";
 const CAMERA_MIC_FIFO: &str = "/dev/idroid-mic-pcm";
@@ -6085,6 +6118,37 @@ identity-udid-version=2
         }
         let invalid = marshal_binary(&dict([("iconLists", strs(&["not a page"]))])).unwrap();
         assert!(pin_bundle_in_icon_state(&invalid, ONEIOS_APP_BUNDLE_ID).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn camera_only_rejects_unpersistable_isp_before_writing() {
+        let dir = std::env::temp_dir().join(format!("oneios-isp-pinned-{}", std::process::id()));
+        let _guard = oneios_common::job::temp(&dir);
+        let rel = format!("{}/{V54_CAMERA_PROVIDER}", pack::IKERNEL_GUEST);
+        let file = dir.join("runtime").join(&rel);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, oneios_fwprep::camera::CAMERA_STANDBY_VIDEO_MARKER).unwrap();
+        let sha = sha256_file_local(&file).unwrap();
+        fs::write(dir.join("runtime.sha256"), format!("{sha}  {rel}\n")).unwrap();
+        let other = oneios_common::sha256_hex(b"new ISP");
+        let run = |model: &str, candidate: &str| {
+            let command = format!(
+                "set -e\nS=$PWD\ngetprop() {{ echo {model}; }}\n{}echo install",
+                camera_provider_update_guard(candidate)
+            );
+            std::process::Command::new("sh").current_dir(&dir).args(["-c", &command]).output().unwrap()
+        };
+        let refused = run("SM-S948B", &other);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stdout).contains("@@REFUSED"));
+        assert!(!String::from_utf8_lossy(&refused.stdout).lines().any(|line| line == "install"));
+        assert!(run("SM-S948B", &sha).status.success());
+        assert!(run("SM-S928B", &other).status.success());
+        fs::write(&file, b"stale runtime").unwrap();
+        assert!(!run("SM-S948B", &sha).status.success());
+        fs::remove_file(dir.join("runtime.sha256")).unwrap();
+        assert!(run("SM-S948B", &other).status.success(), "legacy unpinned kit");
     }
 
     #[test]

@@ -5531,6 +5531,9 @@ Add `--camera-only` on a stopped, previously synced root to update only the prov
 and V54 camera profile from the saved original. It requires `--camera-provider`
 and cannot be combined with non-camera payloads. Apply pending runtime updates with
 `phone ikernel prepare-v54` first, since guest refresh replaces the installed ISP.
+On an S26 Ultra with a manifest-pinned standby ISP, the supplied provider must match
+the staged kit. To try a different ISP, stage its matching runtime first. A mismatch
+is rejected before files are installed, rather than being reverted at the next prepare.
 The full sync also migrates preferences.
 A guest runtime update refreshes the camera profile from the saved original
 during preparation. If HAL inventory is unavailable, the current profile
