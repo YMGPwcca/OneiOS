@@ -2196,9 +2196,34 @@ esac
     )
 }
 
+// A manual V54 camera profile is generated from ordinary HAL inventory, not a
+// qualified PRIVATE receipt. Never leave its replacement paired with a "current"
+// discovery stamp. Opening one inode for the read and append preserves metadata
+// and cannot rewrite a newer release installed via rename during the operation.
+fn private_profile_sync_guard() -> String {
+    use prepare_v54::guest::{CAMERA_PENDING, CAMERA_PRIVATE_VIDEO_STAMP, PREVIOUS_PRIVATE_VIDEO_STAMP, STAMP};
+    format!(
+        r#"mark_private_camera_pending() (
+    f="$S/ikernel-root/{STAMP}"
+    if [ ! -e "$f" ]; then [ ! -L "$f" ]; return; fi
+    [ -f "$f" ] && [ ! -L "$f" ] && [ "$(realpath "$f")" = "$f" ] && [ "$(stat -c %s "$f")" -le 4096 ] || {{ echo '@@REFUSED invalid installed camera stamp'; return 1; }}
+    exec 8<>"$f" || return 1
+    old=$(cat <&8) || return 1
+    case "$old" in *'{CAMERA_PENDING}') return 0 ;; esac
+    case "$old:" in
+        *'{CAMERA_PRIVATE_VIDEO_STAMP}:'*|*'{PREVIOUS_PRIVATE_VIDEO_STAMP}:'*) printf %s '{CAMERA_PENDING}' >&8 ;;
+    esac
+)
+"#
+    )
+}
+
 fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> String {
     let mut s = format!("set -e\nS=/data/local/tmp/oneios\nP={PUSH}-upd\ncd \"$S\"\n");
     s += "if pidof xnuhost ikernel >/dev/null 2>&1; then echo '@@REFUSED iOS session is open: stop it before updating'; exit 1; fi\n";
+    if items.iter().any(|item| item.in_root && item.rel == V54_CAMERA) {
+        s += &private_profile_sync_guard();
+    }
     if let Some(provider) = items.iter().find(|item| item.in_root && item.rel == V54_CAMERA_PROVIDER) {
         s += &camera_provider_update_guard(&provider.sha256);
     }
@@ -2241,6 +2266,11 @@ expected=$(awk -v p='{rel}' '$2 == p {{print $1}}' runtime.sha256)
             sha = item.sha256,
             rel = item.rel,
         );
+        if item.in_root && item.rel == V54_CAMERA {
+            // A failed copy may cost one extra probe; the reverse ordering can
+            // leave a changed profile permanently certified after interruption.
+            s += "mark_private_camera_pending\n";
+        }
         if is_network_seed(item) {
             // fwprep generated defaults against an empty local directory. Existing
             // iOS Wi-Fi settings, DNS and interface IDs belong to the guest. Never
@@ -2321,9 +2351,14 @@ fi
         }
         s += &format!(
             "mkdir -p \"$(dirname \"{dst}\")\"\n\
-             cp \"{src}\" \"{dst}.part\" && chown root:root \"{dst}.part\" && chmod {mode} \"{dst}.part\" && mv -f \"{dst}.part\" \"{dst}\"\n",
+             cp \"{src}\" \"{dst}.part\" && chown root:root \"{dst}.part\" && chmod {mode} \"{dst}.part\" && mv -f \"{dst}.part\" \"{dst}\" || exit 1\n",
             mode = item.mode,
         );
+        if item.in_root && item.rel == V54_CAMERA {
+            // Recheck if a concurrent prepare renamed the stamped root file
+            // between marking and installing the ordinary profile.
+            s += "mark_private_camera_pending\n";
+        }
         if !item.in_root {
             s += &format!(
                 "id=$(stat -c '%d:%i:%s:%Y' \"{dst}\")\n\

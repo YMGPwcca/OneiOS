@@ -17,7 +17,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub(super) const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
+pub(in crate::ikernel) const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
 // Profile generation also depends on fwprep, even when the runtime and CameraUI shim bytes are unchanged.
 const S26_ZOOM_PROFILE: &str = ":s26-zoom-v11=";
 const PREVIOUS_S26_ZOOM_PROFILES: [&str; 8] = [
@@ -31,8 +31,8 @@ const PREVIOUS_S26_ZOOM_PROFILES: [&str; 8] = [
     ":s26-zoom-v10=",
 ];
 const CAMERA_PROVIDER: &str = "System/Library/MediaCapture/ISP.mediacapture";
-const PREVIOUS_PRIVATE_VIDEO_STAMP: &str = ":camera-private-video=v1";
-const CAMERA_PRIVATE_VIDEO_STAMP: &str = ":camera-private-video=v2";
+pub(in crate::ikernel) const PREVIOUS_PRIVATE_VIDEO_STAMP: &str = ":camera-private-video=v1";
+pub(in crate::ikernel) const CAMERA_PRIVATE_VIDEO_STAMP: &str = ":camera-private-video=v2";
 const CAMERA_STANDBY_PROFILE_KEY: &[u8] = b"iDroidStandbyVideoModes";
 const CAMERA_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v4";
 const CAMERA_NATIVE_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v3";
@@ -50,7 +50,7 @@ const STOCK_MOVIE_PICKER_MARKER: &[u8] = b"oneios-camera-stock-movie-picker-v1";
 const MOVIE_MODES_MARKER: &[u8] = b"oneios-camera-movie-modes-v1";
 const MOVIE_PICKER_MARKER: &[u8] = b"oneios-camera-pal-picker-v1";
 const SYSTEM_VERSION: &str = "System/Library/CoreServices/SystemVersion.plist";
-const CAMERA_PENDING: &str = ":camera-pending";
+pub(in crate::ikernel) const CAMERA_PENDING: &str = ":camera-pending";
 pub(super) const TREE: &str = "System/Library/Caches/idroid/DeviceTree";
 const LAUNCHD: &str = "System/Library/xpc/launchd.plist";
 const UICACHE: &str = "/var/jb/usr/bin/uicache";
@@ -1172,6 +1172,9 @@ fn same_camera_release(actual: &str, expected: &str) -> bool {
             .or_else(|| LEGACY_CAMERA_VIDEO_PROBE_STAMPS.into_iter().find_map(|old| stamp.strip_suffix(old)))
             .unwrap_or(stamp)
     }
+    // A pending PRIVATE discovery on an older tool remains a profile-only
+    // migration when package, build, UI and the other settings still match.
+    let actual = actual.strip_suffix(CAMERA_PENDING).unwrap_or(actual);
     if actual.ends_with(":uicache") != expected.ends_with(":uicache") {
         return false;
     }
@@ -1911,6 +1914,10 @@ mod tests {
             &enabled.replace(CAMERA_PRIVATE_VIDEO_STAMP, PREVIOUS_PRIVATE_VIDEO_STAMP),
             &enabled
         ));
+        assert!(same_camera_release(
+            &format!("{}{CAMERA_PENDING}", enabled.replace(CAMERA_PRIVATE_VIDEO_STAMP, PREVIOUS_PRIVATE_VIDEO_STAMP)),
+            &enabled
+        ));
         assert!(same_camera_release(&enabled, &base));
         assert!(same_camera_release(&base, &enabled));
         assert!(same_camera_release(&format!("{base}:uicache"), &format!("{enabled}:uicache")));
@@ -1923,7 +1930,7 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         let (stage, _guard) = super::super::tests::fixture();
         let guest = legacy_kit(&stage);
-        let root = stage.join("root");
+        let root = stage.join("ikernel-root");
         system_version(&root, "iPhone OS", "27.3", "24C69");
         let marker = camera::CAMERA_PRIVATE_VIDEO_MARKER;
         let provider = [camera::CAMERA_STANDBY_VIDEO_MARKER, marker].join(" ");
@@ -1950,7 +1957,66 @@ mod tests {
             fs::set_permissions(root.join(path), Permissions::from_mode(0o755)).unwrap();
         }
         member(&root, NATIVEMETAL_PUBLISH, b"1\n");
-        member(&root, CAM, STOCK_PROFILE);
+        use oneios_fwprep::plistx::{dict, marshal_binary, s, strs};
+        let mut devices = strs(&[]);
+        devices.as_array_mut().unwrap().extend(
+            ["Back Camera", "Front Camera", "Back Ultra Wide Camera", "Back Telephoto Camera", "Back Triple Camera"]
+                .into_iter()
+                .map(|name| dict([("uniqueName", s(name))])),
+        );
+        let stock = marshal_binary(&dict([("AVCaptureDevices", devices)])).unwrap();
+        member(&root, CAM, &stock);
+        let mut inventory = INVENTORY.to_owned();
+        for (role, id, parent, equivalent) in
+            [("ultrawide", "32", "-", 14), ("tele3", "36", "30", 61), ("tele5", "37", "30", 113)]
+        {
+            inventory.push_str(&format!("oneios-camera-v1 role={role} id_hex={id} parent_hex={parent} facing=back logical=0 orientation=90 still_w=4000 still_h=3000 min_focus_d=5 equiv35_mm={equivalent} pixel_um=1.4 focal_mm=8 aperture=2.4 videoModes=- fpsRanges=-\n"));
+        }
+        let manual_sync = |with_provider: bool| {
+            use crate::ikernel::{update_script, UpdateItem, PUSH};
+            let upload = stage.join("upload");
+            fs::create_dir(&upload).unwrap();
+            let normal = camera::configure_camera_profile_with_standby_video(
+                &stock,
+                &camera_lens_map("SM-S948B", CameraLenses::Auto, Some(&inventory)).unwrap(),
+                "SM-S948B",
+                camera::CameraMicrophone::idroid_pcm(true),
+                true,
+            )
+            .unwrap();
+            assert!(camera::s26_private_movie_profile_allowed(&normal, false));
+            let mut items = Vec::new();
+            let mut add = |rel: &str, mode: &'static str, bytes: &[u8]| {
+                let local = upload.join(format!("f{}", items.len()));
+                fs::write(&local, bytes).unwrap();
+                items.push(UpdateItem {
+                    local,
+                    rel: rel.into(),
+                    mode,
+                    in_root: true,
+                    sha256: oneios_common::sha256_hex(bytes),
+                });
+            };
+            if with_provider {
+                add(CAMERA_PROVIDER, "0755", provider.as_bytes());
+            }
+            add(CAM, "0644", &normal);
+            let script = update_script(&items, &[])
+                .replace(&format!("{PUSH}-upd"), "$PWD/upload")
+                .replace("/data/local/tmp/oneios", "$PWD");
+            let output = Command::new("sh")
+                .current_dir(&stage)
+                .args([
+                    "-c",
+                    &format!(
+                "getprop() {{ echo SM-S948B; }}\npidof() {{ return 1; }}\nchown() {{ :; }}\nsync() {{ :; }}\n{script}"
+            ),
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(fs::read(root.join(CAM)).unwrap(), normal);
+        };
         let valid = format!("{marker} parent_hex=30 roles=3a mode=3840x2160@60 eligibility=static");
         let run = |code: i32, response: &str, expected_mask: u8, retry: bool| {
             let payload = Payload::for_root(&stage, config, "SM-S948B", "24C69", &root).unwrap();
@@ -1964,7 +2030,7 @@ mod tests {
             }));
             let outcome = stage_discovered_camera(receipt, |mask| {
                 assert_eq!(mask, expected_mask);
-                stage_camera_profile_with_private(&root, &tmp, "SM-S948B", INVENTORY, true, true, mask)
+                stage_camera_profile_with_private(&root, &tmp, "SM-S948B", &inventory, true, true, mask)
             });
             let mut changes = Vec::new();
             payload.stage_camera_result(&root, &tmp, &mut changes, true, outcome).unwrap();
@@ -1977,7 +2043,20 @@ mod tests {
         run(124, &valid, 0, true); // Ignore even plausible stdout after a timeout.
         run(0, "malformed", 0, true);
         run(0, &valid, 8, false);
+        assert!(!camera::s26_private_movie_profile_allowed(&fs::read(root.join(CAM)).unwrap(), false));
+        manual_sync(true); // camera-only: even a matching ISP entails an ordinary profile write
+        manual_sync(false); // a full sync can replace the profile without an explicit provider
+        assert_eq!(fs::read_to_string(root.join(STAMP)).unwrap(), format!("{release}{CAMERA_PENDING}"));
+        assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::CameraPending);
+        run(0, &valid, 8, false);
+        assert!(!camera::s26_private_movie_profile_allowed(&fs::read(root.join(CAM)).unwrap(), false));
         run(0, &format!("{marker} result=none"), 0, false);
+        let disabled = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
+        assert!(!disabled.stamp.contains(CAMERA_PRIVATE_VIDEO_STAMP));
+        member(&root, STAMP, disabled.stamp.as_bytes());
+        manual_sync(true);
+        assert_eq!(fs::read_to_string(root.join(STAMP)).unwrap(), disabled.stamp);
+        assert!(disabled.installed_guest(&root).unwrap() == InstalledGuest::Current);
     }
 
     #[test]
