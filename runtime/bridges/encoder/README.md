@@ -831,9 +831,7 @@ arena descriptor, queueing the codec buffer or releasing the input lease. The
 packed geometry uses large nonoverlapping byte copies; padded layouts preserve
 luma/chroma edge extension, row gaps and the plane boundary. A missing worker
 falls back to caller-side copying. Other sizes/rates and P010 keep their
-original paths; UHD30 retains the ordinary MediaCodec input buffer copy. The opt-in host release benchmark
-`copy_pool::tests::uhd60_serial_vs_persistent_copy` compares byte-identical
-packed and padded frames; it is not a handset frame-rate claim.
+original paths; UHD30 retains the ordinary MediaCodec input buffer copy.
 
 The same negotiated native UHD30/60 RAW1 owner can accept an incomplete OCDC
 encoder packet directly into a reserved free arena slot. The fixed header and
