@@ -7,11 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
-#include <stdio.h>
-#include <time.h>
 
 // Model dispatch_apply_f with a real reusable six-worker host pool. This
-// verifies concurrent independent strips and measures steady-state overhead;
+// verifies concurrent independent strips in arbitrary order;
 // it is not a timing claim for iOS Grand Central Dispatch.
 typedef int dispatch_queue_t;
 #define DISPATCH_QUEUE_PRIORITY_DEFAULT 0
@@ -299,52 +297,6 @@ static void test_half_scope(void) {
   free(src);free(y);free(uv);
 }
 
-static uint64_t benchmark_now(clockid_t clock) {
-  struct timespec ts;
-  assert(!clock_gettime(clock,&ts));
-  return (uint64_t)ts.tv_sec*1000000000u+(uint64_t)ts.tv_nsec;
-}
-static int benchmark_order(const void *a,const void *b) {
-  uint64_t x=*(const uint64_t *)a,y=*(const uint64_t *)b;
-  return (x>y)-(x<y);
-}
-
-static void benchmark_pair(void) {
-  enum { SW=3840,SH=2160,DW=2944,DH=1656,HW=1920,HH=1080,N=90 };
-  size_t yStride=DW+128,uvStride=DW+128,halfStride=HW+128;
-  size_t srcLen=(size_t)SW*SH*3/2;
-  uint8_t *src=malloc(srcLen),*y=malloc(yStride*DH),*uv=malloc(uvStride*DH/2);
-  uint8_t *hy=malloc(halfStride*HH),*huv=malloc(halfStride*HH/2);
-  assert(src&&y&&uv&&hy&&huv);
-  for(size_t i=0;i<srcLen;++i) src[i]=next();
-  uint64_t wall[4][N],cpu[4][N];
-  for(unsigned warm=0;warm<12;++warm) {
-    unsigned config=warm%4;
-    if(config==3) assert(oneios_guest_half_pair(src,SW,SH,SW,SW,hy,huv,HW,HH,halfStride,halfStride,true));
-    else assert(oneios_guest_scale_pair(src,SW,SH,SW,SW,y,uv,DW,DH,yStride,uvStride,true,config));
-  }
-  // Interleave the existing 2944x1656 route with the experimental actual
-  // FHD pool. This is a deliberate resolution/workload comparison, not an
-  // equal-output or handset FPS claim.
-  for(unsigned i=0;i<N;++i) for(unsigned j=0;j<4;++j) {
-    unsigned config=(i+j)%4;
-    uint64_t c=benchmark_now(CLOCK_PROCESS_CPUTIME_ID),start=benchmark_now(CLOCK_MONOTONIC);
-    if(config==3) assert(oneios_guest_half_pair(src,SW,SH,SW,SW,hy,huv,HW,HH,halfStride,halfStride,true));
-    else assert(oneios_guest_scale_pair(src,SW,SH,SW,SW,y,uv,DW,DH,yStride,uvStride,true,config));
-    wall[config][i]=benchmark_now(CLOCK_MONOTONIC)-start;
-    cpu[config][i]=benchmark_now(CLOCK_PROCESS_CPUTIME_ID)-c;
-  }
-  for(unsigned config=0;config<4;++config) {
-    qsort(wall[config],N,sizeof(uint64_t),benchmark_order);
-    qsort(cpu[config],N,sizeof(uint64_t),benchmark_order);
-    printf("path=%s workers=%u UHD->%ux%u n=%u wall_ms p50=%.3f p95=%.3f cpu_ms p50=%.3f p95=%.3f\n",
-           config==3?"half-q7":"area-q7",config==3?1:config?3*config:1,
-           config==3?HW:DW,config==3?HH:DH,N,wall[config][N/2]/1e6,wall[config][(95*N+99)/100-1]/1e6,
-           cpu[config][N/2]/1e6,cpu[config][(95*N+99)/100-1]/1e6);
-  }
-  free(src);free(y);free(uv);free(hy);free(huv);
-}
-
 static void test_scope(void) {
   const unsigned sw=3840,sh=2160,dw=2944,dh=1656;
   size_t srcBytes=(size_t)sw*sh*3/2,ds=dw+64;
@@ -385,14 +337,8 @@ static void test_scope(void) {
   free(src);free(y);free(uv);
 }
 
-int main(int argc,char **argv) {
+int main(void) {
   host_start();
-  if(argc==2 && !strcmp(argv[1],"--benchmark")) {
-    benchmark_pair();
-    host_finish();
-    return 0;
-  }
-  assert(argc==1);
   assert(!oneios_area_geometry(3840,2160,1920,1080,3840,1920,1)); // ratio too large
   assert(!oneios_area_geometry(3840,2160,2944,1658,3840,2944,1)); // nonmatching aspect/crop
   assert(!oneios_area_geometry(3840,2160,3840,2160,3840,3840,1)); // primary exact
