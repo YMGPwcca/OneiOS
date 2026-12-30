@@ -2,6 +2,39 @@
 //! Picture conversion for the camera helper: Android's three-plane YUV 4:2:0 to NV12 (what the guest gets), NV12 to
 //! RGB and BGRA, and a PNG writer for camctl (stored blocks: no zlib on the phone side).
 use std::io::{self, Write};
+use std::sync::LazyLock;
+use xh_core::strips::Strips;
+
+static YUV_STRIPS: LazyLock<Strips> = LazyLock::new(|| {
+    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+    Strips::for_cpus("camera-yuv", cpus.max(2))
+});
+
+// Run both planes in one dispatch. The last strip may have an unpaired
+// luma row for odd heights. Never expose destination padding past the frame.
+fn nv12_strips(dst: &mut [u8], h: usize, stride: usize, fill: &(impl Fn(usize, &mut [u8], usize, &mut [u8]) + Sync)) {
+    let ch = h.div_ceil(2);
+    let (y, uv) = dst.split_at_mut(h.checked_mul(stride).unwrap());
+    let uv = &mut uv[..ch.checked_mul(stride).unwrap()];
+    if h < 64 {
+        return fill(0, y, 0, uv);
+    }
+    let (y_base, uv_base) = (y.as_mut_ptr() as usize, uv.as_mut_ptr() as usize);
+    YUV_STRIPS.run(ch, &|rows| {
+        let begin = rows.start.saturating_mul(2).min(h);
+        let end = rows.end.saturating_mul(2).min(h);
+        // SAFETY: the slices above bound both planes including stride. run partitions
+        // chroma rows (and their corresponding luma rows) into disjoint ranges and
+        // joins all workers before dst can be reused.
+        let (out_y, out_uv) = unsafe {
+            (
+                std::slice::from_raw_parts_mut((y_base as *mut u8).add(begin * stride), (end - begin) * stride),
+                std::slice::from_raw_parts_mut((uv_base as *mut u8).add(rows.start * stride), rows.len() * stride),
+            )
+        };
+        fill(begin, out_y, rows.start, out_uv);
+    });
+}
 
 /// A YUV 4:2:0 picture as Android gives it: three planes with their own strides. `c_step` is the distance between
 /// two samples of one chroma plane in a row (1 planar, 2 interleaved). The planes may overlap (NV12, NV21).
@@ -109,56 +142,34 @@ fn try_copy_packed_nv12(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize) -> boo
     let Some(&uv_tail) = src.cr.get(uv_bytes - 2) else { return false };
     let Some(out) = dst.get_mut(..total_bytes) else { return false };
 
-    let (out_y, out_uv) = out.split_at_mut(y_bytes);
-    out_y.copy_from_slice(y);
-    out_uv[..uv_bytes - 1].copy_from_slice(uv_head);
-    out_uv[uv_bytes - 1] = uv_tail;
+    nv12_strips(out, h, w, &|start_y, out_y, start_uv, out_uv| {
+        let offset = start_y * w;
+        out_y.copy_from_slice(&y[offset..offset + out_y.len()]);
+        let offset = start_uv * w;
+        let len = out_uv.len().min(uv_head.len() - offset);
+        out_uv[..len].copy_from_slice(&uv_head[offset..offset + len]);
+        if len < out_uv.len() {
+            out_uv[len] = uv_tail;
+        }
+    });
     true
 }
 
 /// Into `dst` as NV12 with rows `dst_stride` apart (`cam_yuv_to_nv12`). The padding of a wider stride is not written.
-/// Packed NV12 uses bulk copies; otherwise large frames use parallel CPU row strips.
+/// Packed NV12 uses bulk copies per strip; all large frames reuse the same workers.
 pub fn yuv_to_nv12(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize) {
     let (w, h) = (src.width, src.height);
-    let ch = h.div_ceil(2);
     if w == 0 || h == 0 {
         return;
     }
-    // Do not spawn per-frame strip workers just to copy a packed NV12 image.
     if try_copy_packed_nv12(src, dst, dst_stride) {
         return;
     }
-    // Interleaved CbCr already (the usual gralloc layout): whole rows. The last sample of the last row of such a
-    // plane may be one byte short of 2*cw, so that row is copied by samples.
+    // The Cb view can stop one byte short of the final interleaved row.
     let nv12 = src.c_step == 2 && std::ptr::eq(src.cr.as_ptr(), src.cb.as_ptr().wrapping_add(1));
-    let (dst_y, dst_uv) = dst.split_at_mut(dst_stride * h);
-    let workers = if h >= 64 && ch >= 32 {
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 4).min(ch)
-    } else {
-        1
-    };
-    if workers <= 1 {
-        copy_y_rows(src, dst_y, dst_stride, 0, h);
-        copy_uv_rows(src, dst_uv, dst_stride, 0, ch, nv12);
-        return;
-    }
-    let uv_rows_per = ch.div_ceil(workers);
-    let y_chunk_bytes = uv_rows_per * 2 * dst_stride;
-    let uv_chunk_bytes = uv_rows_per * dst_stride;
-    let dst_uv_used = &mut dst_uv[..ch * dst_stride];
-    std::thread::scope(|scope| {
-        for (idx, (y_strip, uv_strip)) in
-            dst_y.chunks_mut(y_chunk_bytes).zip(dst_uv_used.chunks_mut(uv_chunk_bytes)).enumerate()
-        {
-            let start_uv = idx * uv_rows_per;
-            let uv_count = (ch - start_uv).min(uv_rows_per);
-            let start_y = start_uv * 2;
-            let y_count = (h - start_y).min(uv_rows_per * 2);
-            scope.spawn(move || {
-                copy_y_rows(src, y_strip, dst_stride, start_y, y_count);
-                copy_uv_rows(src, uv_strip, dst_stride, start_uv, uv_count, nv12);
-            });
-        }
+    nv12_strips(dst, h, dst_stride, &|start_y, y, start_uv, uv| {
+        copy_y_rows(src, y, dst_stride, start_y, y.len() / dst_stride);
+        copy_uv_rows(src, uv, dst_stride, start_uv, uv.len() / dst_stride, nv12);
     });
 }
 
@@ -286,7 +297,7 @@ mod tests {
     fn packed_nv12_bulk_copy_matches_rows_with_exact_plane_spans() {
         // Include the minimum chroma pair, single row, odd height, a multi-row
         // image large enough for the strip path, and the native UHD geometry.
-        for (w, h) in [(2usize, 1usize), (2, 2), (6, 3), (128, 96), (3840, 2160)] {
+        for (w, h) in [(2usize, 1usize), (2, 2), (6, 3), (128, 96), (130, 97), (3840, 2160)] {
             let y_len = w * h;
             let uv_len = w * h.div_ceil(2);
             let y: Vec<u8> = (0..y_len).map(|i| (i * 3 % 251) as u8).collect();
