@@ -264,11 +264,11 @@ install alone does not establish that a new camera profile was activated.
 ### Experimental PRIVATE rear-group Video (S26 Ultra)
 
 `ikernel-camera-private-video=1` opts into an experiment; the default is off.
-The independent optional `ikernel-camera-private-companion=1` setting
-(default 0) enables the V3 FHD companion only for exact PRIVATE UHD60 on
-S26 Ultra and only when both peers negotiate it. Existing V2 primary with
-guest-derived FHD preview remains the default; handset recordings showed lower
-cadence with the companion despite successful delivery.
+The native FHD companion experiment was retired after handset recordings
+showed lower cadence despite successful delivery. The former
+`ikernel-camera-private-companion` option remains accepted as a deprecated
+no-op for existing image sets, and old guests requesting it receive the
+ordinary V2 primary and guest-derived FHD preview.
 Guest preparation requires matching staged camera-provider and camctl capability
 markers and a metadata-only, no-camera-open `query-private-video` eligibility
 receipt per eligible exact tuple (1920×1080 or 3840×2160 at 30 or 60 FPS).
