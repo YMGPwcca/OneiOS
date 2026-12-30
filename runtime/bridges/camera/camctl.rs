@@ -1127,7 +1127,7 @@ pub fn main() -> i32 {
         #[cfg(target_os = "android")]
         {
             use crate::core::Backend;
-            let mut backend = crate::backend_hal::HalBackend::default().for_inventory();
+            let mut backend = crate::backend_hal::HalBackend::default().for_private_inventory();
             let Ok(mut cameras) = backend.list(crate::meta::CAM_MAX_LIST) else { return 1 };
             crate::meta::assign_roles(&mut cameras);
             let Some(wide) = cameras.iter().find(|c| c.role == Role::Wide) else { return 1 };
@@ -1151,7 +1151,12 @@ pub fn main() -> i32 {
                     modes.push((w, h, fps));
                 }
             }
-            let Some(parent) = parent else { return 1 };
+            let Some(parent) = parent else {
+                // Enumeration completed but found no supported tuples. An older
+                // caller still falls back to mask 0 for this unknown receipt.
+                println!("oneios-camera-private-video-v1 result=none");
+                return 0;
+            };
             let parent_hex: String = parent.bytes().map(|b| format!("{b:02x}")).collect();
             for (w, h, fps) in modes {
                 println!("oneios-camera-private-video-v1 parent_hex={parent_hex} roles=3a mode={w}x{h}@{fps} eligibility=static");

@@ -2056,6 +2056,7 @@ pub struct HalBackend {
     private_progress: Option<private_capture::LiveProgress>,
     ready: bool,
     inventory_only: bool,
+    strict_private_inventory: bool,
     /// Standalone opt-in camctl audit must never take over platform services.
     probe_only: bool,
     probe_members: probe::Members,
@@ -2115,6 +2116,13 @@ impl HalBackend {
     pub(crate) fn for_inventory(mut self) -> Self {
         self.inventory_only = true;
         self
+    }
+
+    /// PRIVATE publication must distinguish an unsupported tuple from a partial
+    /// provider inventory. Legacy enumeration may still return available cameras.
+    pub(crate) fn for_private_inventory(mut self) -> Self {
+        self.strict_private_inventory = true;
+        self.for_inventory()
     }
 
     pub(crate) fn for_probe(mut self) -> Self {
@@ -3186,11 +3194,13 @@ impl Backend for HalBackend {
                     .is_some_and(|id| logical_topology::representable_id(id) && seen.insert(id))
             })
         };
+        let mut complete = true;
         let mut out = Vec::new();
         let mut logical_parents: Vec<(String, *mut AIBinder, Vec<String>)> = Vec::new();
         let limit = max.min(CAM_MAX_LIST);
         for name in names.names.iter().take(names.count) {
             if out.len() >= limit {
+                complete = false;
                 break;
             }
             let name = xh_core::text::nul_text(name);
@@ -3200,15 +3210,20 @@ impl Backend for HalBackend {
                     p.write_string(&name)
                 })
             else {
+                complete = false;
                 continue;
             };
             let device = AParcelRef(reply.0 .0).read_binder();
             drop(reply);
-            let Some(device) = device else { continue };
+            let Some(device) = device else {
+                complete = false;
+                continue;
+            };
             // SAFETY: a live binder and our class.
             if !unsafe { AIBinder_associateClass(device, self.device_class as *const AIBinderClass) } {
                 // SAFETY: our reference, given back.
                 unsafe { AIBinder_decStrong(device) };
+                complete = false;
                 continue;
             }
             let meta = call(device, DEVICE_GET_CHARACTERISTICS, "getCameraCharacteristics", |_| {})
@@ -3216,6 +3231,7 @@ impl Backend for HalBackend {
             let Some(meta) = meta else {
                 // SAFETY: as above.
                 unsafe { AIBinder_decStrong(device) };
+                complete = false;
                 continue;
             };
             let mut c = CamInfo::named(&id, "");
@@ -3276,7 +3292,12 @@ impl Backend for HalBackend {
                     p.write_string(&phys_id)
                 })
                 .and_then(|reply| get_metadata(&mut AParcelRef(reply.0 .0)));
-                let Some(meta) = meta else { continue };
+                let Some(meta) = meta else {
+                    if need_edge {
+                        complete = false;
+                    }
+                    continue;
+                };
                 let mut c = CamInfo::named(&phys_id, &parent);
                 c.read(&meta[..]);
                 if need_edge {
@@ -3353,6 +3374,9 @@ impl Backend for HalBackend {
                 cam_log!("probe-logical: target changed during inventory refresh");
                 return Err(libc::ENODEV);
             }
+        }
+        if self.strict_private_inventory && (!complete || out.is_empty()) {
+            return Err(libc::EAGAIN);
         }
         Ok(out)
     }

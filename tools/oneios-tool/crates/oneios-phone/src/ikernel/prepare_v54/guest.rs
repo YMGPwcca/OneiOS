@@ -31,7 +31,8 @@ const PREVIOUS_S26_ZOOM_PROFILES: [&str; 8] = [
     ":s26-zoom-v10=",
 ];
 const CAMERA_PROVIDER: &str = "System/Library/MediaCapture/ISP.mediacapture";
-const CAMERA_PRIVATE_VIDEO_STAMP: &str = ":camera-private-video=v1";
+const PREVIOUS_PRIVATE_VIDEO_STAMP: &str = ":camera-private-video=v1";
+const CAMERA_PRIVATE_VIDEO_STAMP: &str = ":camera-private-video=v2";
 const CAMERA_STANDBY_PROFILE_KEY: &[u8] = b"iDroidStandbyVideoModes";
 const CAMERA_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v4";
 const CAMERA_NATIVE_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v3";
@@ -929,11 +930,14 @@ impl Payload {
         tmp: &Path,
         updates: &mut Vec<(&str, u32)>,
         profile_only_refresh: bool,
-        prepared: Result<()>,
+        prepared: Result<PreparedCamera>,
     ) -> Result<()> {
         let mut stamp = self.stamp.clone();
         match prepared {
-            Ok(()) => {
+            Ok(outcome) => {
+                if outcome == PreparedCamera::RetryPrivate {
+                    stamp.push_str(CAMERA_PENDING);
+                }
                 if tmp.join(CAM_ORIG).is_file() {
                     updates.push((CAM_ORIG, 0o644));
                 }
@@ -1159,7 +1163,10 @@ fn camera_probe_policy(model: &str, config: &str, camctl: &Path) -> Result<Camer
 fn same_camera_release(actual: &str, expected: &str) -> bool {
     fn strip_profile_options(stamp: &str) -> &str {
         let stamp = stamp.strip_suffix(CAMERA_FHD25_ALIAS_STAMP).unwrap_or(stamp);
-        let stamp = stamp.strip_suffix(CAMERA_PRIVATE_VIDEO_STAMP).unwrap_or(stamp);
+        let stamp = stamp
+            .strip_suffix(CAMERA_PRIVATE_VIDEO_STAMP)
+            .or_else(|| stamp.strip_suffix(PREVIOUS_PRIVATE_VIDEO_STAMP))
+            .unwrap_or(stamp);
         stamp
             .strip_suffix(CAMERA_VIDEO_PROBE_STAMP)
             .or_else(|| LEGACY_CAMERA_VIDEO_PROBE_STAMPS.into_iter().find_map(|old| stamp.strip_suffix(old)))
@@ -1188,7 +1195,11 @@ fn private_video_markers(provider: &Path, camctl: &Path) -> Result<bool> {
 // A static, typed eligibility receipt is separate from YUV inventory and from
 // the user-provided handset diagnostic logs. IDs select current HAL parent only;
 // no persistent Samsung ID, no measurement assertion, and no image is requested.
-fn private_video_receipt(output: &str) -> u8 {
+fn private_video_receipt(output: &str) -> Option<u8> {
+    let output = output.trim();
+    if output == "oneios-camera-private-video-v1 result=none" {
+        return Some(0);
+    }
     fn parse(line: &str) -> Option<(&str, usize)> {
         let mut words = line.split_ascii_whitespace();
         if words.next() != Some(camera::CAMERA_PRIVATE_VIDEO_MARKER) {
@@ -1218,29 +1229,43 @@ fn private_video_receipt(output: &str) -> u8 {
     }
     let mut parent = None;
     let mut mask = 0u8;
-    for line in output.trim().lines() {
-        let Some((id, i)) = parse(line) else { return 0 };
+    for line in output.lines() {
+        let (id, i) = parse(line)?;
         if parent.is_some_and(|expected| expected != id) || mask & (1 << i) != 0 {
-            return 0;
+            return None;
         }
         parent = Some(id);
         mask |= 1 << i;
     }
-    mask
+    parent.map(|_| mask)
 }
 
-fn query_private_video(camctl: &Path) -> u8 {
+fn private_discovery_result(result: std::io::Result<std::process::Output>) -> Option<u8> {
+    let output = result.ok()?;
+    output.status.success().then_some(())?;
+    private_video_receipt(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+fn query_private_video(camctl: &Path) -> Option<u8> {
     let result = Command::new("/system/bin/toybox")
         .args(["timeout", "-k", "1", "12"])
         .arg(camctl)
         .args(["--backend", "hal", "query-private-video"])
         .output();
-    match result {
-        Ok(output) if output.status.success() => {
-            std::str::from_utf8(&output.stdout).map(private_video_receipt).unwrap_or(0)
-        }
-        _ => 0,
-    }
+    private_discovery_result(result)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreparedCamera {
+    Complete,
+    RetryPrivate,
+}
+
+fn stage_discovered_camera(discovery: Option<u8>, stage: impl FnOnce(u8) -> Result<()>) -> Result<PreparedCamera> {
+    // An inconclusive static query cannot advertise PRIVATE, but should not veto
+    // the independently validated ordinary modes or certify that the device lacks it.
+    stage(discovery.unwrap_or(0))?;
+    Ok(if discovery.is_some() { PreparedCamera::Complete } else { PreparedCamera::RetryPrivate })
 }
 
 fn prepare_camera(
@@ -1250,7 +1275,7 @@ fn prepare_camera(
     config: &str,
     camera_standby: bool,
     private_video_capable: bool,
-) -> Result<()> {
+) -> Result<PreparedCamera> {
     let product = android_model()?;
     let model = product.as_str();
     let camctl = stage.join("runtime/bin/camctl");
@@ -1315,14 +1340,19 @@ fn prepare_camera(
     let driver = stage.join("runtime").join(pack::IKERNEL_GUEST).join(super::super::CAMERA_AUDIO_DRIVER);
     let microphone = std::env::var("ONEIOS_IKERNEL_MIC").as_deref() != Ok("0")
         && fs::read(driver).is_ok_and(|bytes| super::super::driver_has_microphone(&bytes));
-    let private_video =
-        if private_video_capable && private_video_requested(model, config)? { query_private_video(&camctl) } else { 0 };
+    let private_video = if private_video_capable && private_video_requested(model, config)? {
+        query_private_video(&camctl)
+    } else {
+        Some(0)
+    };
     if private_video_capable {
         eprintln!(
-            "iKernel: experimental unbound PRIVATE rear-group mode mask = {private_video:#x} (static only, not an encoder measurement)"
+            "iKernel: experimental unbound PRIVATE rear-group discovery = {private_video:?} (static only, not an encoder measurement)"
         );
     }
-    stage_camera_profile_with_private(root, tmp, model, &records, microphone, camera_standby, private_video)
+    stage_discovered_camera(private_video, |mask| {
+        stage_camera_profile_with_private(root, tmp, model, &records, microphone, camera_standby, mask)
+    })
 }
 
 fn run_uhd60_probe(
@@ -1841,19 +1871,24 @@ mod tests {
 
     #[test]
     fn camera_private_video_uses_exact_static_receipt_never_measurement_or_hardcoded_parent() {
+        assert_eq!(private_video_receipt(""), None);
+        assert_eq!(private_video_receipt("oneios-camera-private-video-v1 result=none"), Some(0));
         let valid = "oneios-camera-private-video-v1 parent_hex=30 roles=3a mode=3840x2160@60 eligibility=static";
-        assert_eq!(private_video_receipt(valid), 8);
-        assert_eq!(private_video_receipt(&valid.replace("parent_hex=30", "parent_hex=3230")), 8);
+        assert_eq!(private_video_receipt(valid), Some(8));
+        assert_eq!(private_video_receipt(&valid.replace("parent_hex=30", "parent_hex=3230")), Some(8));
         let all = camera::PRIVATE_VIDEO_RECEIPT_MODES
             .iter()
             .map(|m| valid.replace("3840x2160@60", m))
             .collect::<Vec<_>>()
             .join("\n");
-        assert_eq!(private_video_receipt(&all), 15);
+        assert_eq!(private_video_receipt(&all), Some(15));
         let subset = valid.replace("3840x2160@60", "1920x1080@30");
-        assert_eq!(private_video_receipt(&subset), 1);
-        assert_eq!(private_video_receipt(&format!("{valid}\n{subset}")), 9);
-        assert_eq!(private_video_receipt(&format!("{valid}\n{}", subset.replace("parent_hex=30", "parent_hex=31"))), 0);
+        assert_eq!(private_video_receipt(&subset), Some(1));
+        assert_eq!(private_video_receipt(&format!("{valid}\n{subset}")), Some(9));
+        assert_eq!(
+            private_video_receipt(&format!("{valid}\n{}", subset.replace("parent_hex=30", "parent_hex=31"))),
+            None
+        );
         for bad in [
             valid.replace("eligibility=static", "eligibility=measured"),
             valid.replace("parent_hex=30", "parent_hex=00"),
@@ -1864,7 +1899,7 @@ mod tests {
             format!("{valid} extra=1"),
             format!("{valid}\n{valid}"),
         ] {
-            assert_eq!(private_video_receipt(&bad), 0, "{bad}");
+            assert_eq!(private_video_receipt(&bad), None, "{bad}");
         }
         assert!(private_video_requested("SM-S948B", "ikernel-camera-private-video=1\n").unwrap());
         assert!(!private_video_requested("SM-S928B", "ikernel-camera-private-video=1\n").unwrap());
@@ -1872,11 +1907,77 @@ mod tests {
         assert!(!private_video_requested("SM-S948B", "ikernel-camera-private-video=0\n").unwrap());
         let base = format!("digest{S26_ZOOM_PROFILE}24C69{CAMERA_VIDEO_PROBE_STAMP}");
         let enabled = format!("{base}{CAMERA_PRIVATE_VIDEO_STAMP}");
+        assert!(same_camera_release(
+            &enabled.replace(CAMERA_PRIVATE_VIDEO_STAMP, PREVIOUS_PRIVATE_VIDEO_STAMP),
+            &enabled
+        ));
         assert!(same_camera_release(&enabled, &base));
         assert!(same_camera_release(&base, &enabled));
         assert!(same_camera_release(&format!("{base}:uicache"), &format!("{enabled}:uicache")));
         assert!(!same_camera_release(&base, &format!("{enabled}:uicache")));
         assert!(!same_camera_release(&enabled, &base.replace("24C69", "24B156")));
+    }
+
+    #[test]
+    fn camera_private_timeout_then_success_retries_on_the_same_release() {
+        use std::os::unix::process::ExitStatusExt;
+        let (stage, _guard) = super::super::tests::fixture();
+        let guest = legacy_kit(&stage);
+        let root = stage.join("root");
+        system_version(&root, "iPhone OS", "27.3", "24C69");
+        let marker = camera::CAMERA_PRIVATE_VIDEO_MARKER;
+        let provider = [camera::CAMERA_STANDBY_VIDEO_MARKER, marker].join(" ");
+        member(&guest, CAMERA_PROVIDER, provider.as_bytes());
+        member(&stage, "runtime/bin/camctl", marker.as_bytes());
+        let rel = format!("{}/{CAMERA_PROVIDER}", pack::IKERNEL_GUEST);
+        fs::write(
+            stage.join("runtime.sha256"),
+            format!(
+                "{}  {rel}\n{}  bin/camctl\n",
+                oneios_common::sha256_hex(provider.as_bytes()),
+                oneios_common::sha256_hex(marker.as_bytes()),
+            ),
+        )
+        .unwrap();
+        let config = "ikernel-camera-private-video=1";
+        let payload = Payload::for_root(&stage, config, "SM-S948B", "24C69", &root).unwrap();
+        assert!(payload.stamp.contains(CAMERA_PRIVATE_VIDEO_STAMP));
+        let release = payload.stamp.clone();
+        let metal = "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal";
+        member(&root, metal, b"macho");
+        member(&root, CAMERA_PROVIDER, provider.as_bytes());
+        for path in [metal, CAMERA_PROVIDER] {
+            fs::set_permissions(root.join(path), Permissions::from_mode(0o755)).unwrap();
+        }
+        member(&root, NATIVEMETAL_PUBLISH, b"1\n");
+        member(&root, CAM, STOCK_PROFILE);
+        let valid = format!("{marker} parent_hex=30 roles=3a mode=3840x2160@60 eligibility=static");
+        let run = |code: i32, response: &str, expected_mask: u8, retry: bool| {
+            let payload = Payload::for_root(&stage, config, "SM-S948B", "24C69", &root).unwrap();
+            assert_eq!(payload.stamp, release);
+            let work = setup_work(&stage);
+            let tmp = work.path().join("new");
+            let receipt = private_discovery_result(Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: response.as_bytes().to_vec(),
+                stderr: Vec::new(),
+            }));
+            let outcome = stage_discovered_camera(receipt, |mask| {
+                assert_eq!(mask, expected_mask);
+                stage_camera_profile_with_private(&root, &tmp, "SM-S948B", INVENTORY, true, true, mask)
+            });
+            let mut changes = Vec::new();
+            payload.stage_camera_result(&root, &tmp, &mut changes, true, outcome).unwrap();
+            publish(work, &root, &changes, &[]).unwrap();
+            let state = payload.installed_guest(&root).unwrap();
+            assert!(state.ready(true), "a completed ordinary profile may be used immediately");
+            assert_eq!(state.ready(false), !retry);
+            assert_eq!(fs::read_to_string(root.join(STAMP)).unwrap().ends_with(CAMERA_PENDING), retry);
+        };
+        run(124, &valid, 0, true); // Ignore even plausible stdout after a timeout.
+        run(0, "malformed", 0, true);
+        run(0, &valid, 8, false);
+        run(0, &format!("{marker} result=none"), 0, false);
     }
 
     #[test]
@@ -2311,7 +2412,7 @@ exec "$@"
         let tmp = retry.path().join("new");
         member(&tmp, CAM, &valid_profile());
         let mut changes = Vec::new();
-        payload.stage_camera_result(&root, &tmp, &mut changes, true, Ok(())).unwrap();
+        payload.stage_camera_result(&root, &tmp, &mut changes, true, Ok(PreparedCamera::Complete)).unwrap();
         assert_eq!(changes, [(CAM, 0o644), (STAMP, 0o600)]);
         publish(retry, &root, &changes, &[]).unwrap();
         assert!(payload.installed_guest(&root).unwrap().ready(false));
@@ -2388,7 +2489,7 @@ exec "$@"
             .is_err());
         assert!(changes.is_empty() && !tmp.join(STAMP).exists());
         stage_camera_profile(&root, &tmp, "SM-S948B", INVENTORY, false, true).unwrap();
-        payload.stage_camera_result(&root, &tmp, &mut changes, true, Ok(())).unwrap();
+        payload.stage_camera_result(&root, &tmp, &mut changes, true, Ok(PreparedCamera::Complete)).unwrap();
         assert_eq!(changes, [(CAM, 0o644), (STAMP, 0o600)]);
         publish(work, &root, &changes, &[]).unwrap();
         assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::Current);
