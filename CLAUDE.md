@@ -130,6 +130,12 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > display hot path. Compute it directly on the GPU (Vulkan/KGSL/Metal) whenever possible, or split it across
 > multithreaded CPU workers (e.g. `COPY_POOL` / parallel strips) when CPU work is unavoidable — never single-threaded.
 
+> **Always use the direct GPU screenshot tool, never the in-iOS Photos chord (2026-12-30).** When capturing the
+> live iOS display from the host or inside `oneios-phone` tools/benchmarks, always use the direct GPU framebuffer
+> snapshot (`oneios-tool phone screenshot --out PATH`, backed by `oneios_phone::snapshot::run`). Never pass `--photos`
+> or call `oneios_phone::screenshot::run` (which injects the in-iOS screenshot button chord, flashes the screen, and
+> saves copies into iOS Photos) unless explicitly testing iOS's own screenshot/Photos workflow.
+
 - **Guard XNU diagnostic hooks before any dereference (2026-11-29).** In `kernel/patches/oneios-hosted/`, every
   diagnostic or optional hook must check its boot-arg/enabled gate *before* evaluating caller arguments or casting or
   dereferencing any IOKit/XNU pointer (never pass `((IODataQueueInternal *) ...)->...` or `OSDynamicCast(...)` inside
@@ -243,6 +249,9 @@ runtime|runtime-asis|image`, `manifest DIR --stage`, `conf show|push|set|unset|c
 `display-restart`, `touch`, `pen`, `backlight`, `cpu`, `hw`, `procs`), `oneios-tool app` and `cycle`. Use adb only where the CLI has
 no command yet (say so, and add the command).
 
+- **Screenshots:** always use the direct GPU snapshot (`oneios-tool phone screenshot --out PATH`, i.e. `snapshot::run`
+  in Rust); never use `--photos` / `screenshot::run` (in-iOS button chord + Photos copy) unless specifically testing
+  iOS's screenshot UI.
 - **Logs:** `oneios-tool phone pull-log DIR` (iOS's log of a boot in seconds, beside an open session, with
   `ioslog health`, `ioslog keyboard` and `ioslog haptics`); `phone log --save FILE` for `xnuhost.log`; then `oneios-tool log summary`,
   `log stacks`, `log gpu|cpu|display|perf|pen`. `phone pull-data` (the whole store) only when the store itself is needed.
@@ -298,19 +307,3 @@ the owner. The `/track` skill (`.claude/skills/track/SKILL.md`) has the commands
   run. No email address, no personal detail, no Apple file in anything sent to the tracker.
 - Not signed in on this machine (`whoami` gives 401): skip the update and tell the owner to run `/track` once.
 - A contributor who ports a phone (CONTRIBUTING.md "Add a device") is pointed at `/track` for their own fork and phone.
-
-## iOSOnAnd tracker
-
-In this fork the section above about `akshaynexus/OneiOS` / `s24-ultra` is upstream's; use the target below.
-
-This port's per-phone status is on the iOSOnAnd tracker (https://hackios.appaiproxy.com/device/s23), repo julfy-0/OneiOS-S23, phone s23.
-Follow the iosonand-tracker skill (.claude/skills/iosonand-tracker/SKILL.md; latest at https://hackios.appaiproxy.com/SKILL.md):
-   * CLI: TRACKER_URL=https://hackios.appaiproxy.com node ~/.local/share/iosonand/cli.mjs (keep it outside the repo; read and check its sha256 when downloaded or updated)
-   * first use: ask the user once how tracker updates and release posts should go (auto, ask or off) and save the answers in ~/.config/iosonand/agent-prefs.json (never committed)
-   * read first: <CLI> status-get --device s23; the area slugs: <CLI> areas
-   * record after a phone boot: <CLI> status-set s23 <area> works|in-progress|broken --detail "<phone model, build, date, log line>" --source "<public commit, doc or issue URL>" --os ios|macos|tvos --version "<e.g. iOS 27.2>"
-   * GPU acceleration and issues: <CLI> gpu-set s23 ... and <CLI> gpu-issue-add s23 ...; notable extra hardware: <CLI> feature-add s23 ...
-   * release updates (per posts pref): <CLI> update s23 --text "<release summary and URL>" (post-add is for Reddit links only)
-   * images and videos: always ask and show the exact file and caption before any --photo, media-upload or update with files, even when updates are set to auto
-   * no personal data, no vendor files, no keys in git; only claim what a log, capture or pushed doc shows; unproven stays unknown
-   * tracker unreachable: <CLI> queue status-set ..., then <CLI> flush later

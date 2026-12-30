@@ -11,6 +11,7 @@
 #   oneios_switch.sh            the session (preflight, stop, start xnuhost)
 #   oneios_switch.sh --check    the preflight only; changes nothing
 # The first iKernel switch prepares an absent V54 root while One UI still runs.
+# Pending Android label checks get one attempt before the switch repeats preflight.
 # --check only validates an installed root or the inputs for that preparation.
 # An installed 24B156 or 24C69 iKernel root can run after hosted image removal.
 # macOS roots under /data are checked inside the stage that replaces /data at takeover.
@@ -629,7 +630,8 @@ check_list() {
 # Ultra, 2026-11-12; OneiOS docs/hardware.md 7d). These nodes are saved while One
 # UI is whole (clocks_save, into control/base/clocks: node, One UI's value, the
 # session's) and the hardware's range is written once system_server is gone
-# (clocks_tops); the return writes One UI's values back before its zygote starts,
+# (clocks_tops); before its zygote starts, the return releases the floors (and with
+# clocks-top=hardware the ceilings too; clocks-top=oneui writes One UI's saved ceilings back),
 # on every path that stopped One UI, a killed xnuhost's too. The kernel's thermal
 # zones, trips and cooling devices are never written: they, LMh and xnuhost's own
 # thermal step (OneiOS runtime/bridges/thermal) cap the session. Nothing under
@@ -676,7 +678,11 @@ cpufreq_limit_pick() { # <want kHz>: highest frequency in Samsung's cpufreq_tabl
 clocks_save() {
     out="$CTL/base/clocks"
     true > "$out"
-    rm -f "$CTL/base/ikernel-boot-pace"
+    rm -f "$CTL/base/ikernel-boot-pace" "$CTL/base/clocks-release"
+    # What One UI's ceilings read here can be a passing limit (heat, Power saving): scaling_max_freq reads the
+    # effective one. Where the session runs to the hardware's top the return releases them to it as well
+    # (oneios_return.sh, clocks_value); clocks-top=oneui keeps One UI's.
+    [ "$CLOCKS_TOP" != hardware ] || [ "${S26_SOC_POLICY:-0}" = 1 ] || echo 1 > "$CTL/base/clocks-release"
     if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
         echo 1 > "$CTL/base/s26-soc-policy"
     elif [ "${ENGINE:-xnu}" = ikernel ] && [ "${ONEIOS_BOOT_CPU_CAP:-1}" != 0 ]; then
@@ -733,7 +739,7 @@ clocks_save() {
     echo "Clocks of One UI: $(awk '{ printf "%s %s, ", $1, $2 }' "$out" | sed 's/, $//')$pl"
 }
 clocks_tops() {
-    # The mark first: from here the return writes One UI's values back.
+    # The mark first: from here the return restores/releases the clock limits.
     echo "$(date +%s)" > "$CTL/clocks.set"
     rm -f "$CTL/base/s26-cpufreq-limit"
     s26_soc=0
@@ -958,7 +964,10 @@ native_v54_status() { # <command> <step>
     native_tool="$STAGE/runtime/bin/oneios-tool"
     [ -f "$native_tool" ] && [ -x "$native_tool" ] && root_only "$native_tool" ||
         refuse "iKernel needs the matching runtime's bin/oneios-tool"
-    native_result=$("$native_tool" phone ikernel "$1" --local "$STAGE" --check </dev/null 2>&1) ||
+    # Only the switch's first preflight (0) asks about optional label work.
+    # The post-preparation check (1) must still verify the guest after a failed attempt.
+    native_result=$(ONEIOS_NATIVE_PREPARED=${ONEIOS_NATIVE_PREPARED:-0} \
+        "$native_tool" phone ikernel "$1" --local "$STAGE" --check </dev/null 2>&1) ||
         native_root_failure "$?" "$2"
     native_result=$(printf '%s\n' "$native_result" | awk '
         !/^WARNING: linker: / { count++; result = $0 }
@@ -1074,6 +1083,7 @@ native_root_check() {
                 # Only refreshes reached after the installed root's loader check.
                 case "$native_result" in
                     'iKernel root needs preparation before takeover (V54 guest update)'|\
+                    'iKernel root needs preparation before takeover (refresh Android labels)'|\
                     'iKernel root needs preparation before takeover (refresh iOS storage)') ;;
                     *) refuse "without a hosted image, iKernel requires an existing, verified iOS root" ;;
                 esac
@@ -1085,7 +1095,7 @@ native_root_check() {
             # Stream preparation progress to switch.log. Collect stderr for
             # the same single-line refusal as --check and retain it in full.
             {
-                native_result=$("$native_tool" phone ikernel prepare-v54 --local "$STAGE" </dev/null 2>&1 >&3)
+                native_result=$(ONEIOS_NATIVE_PREPARED=0 "$native_tool" phone ikernel prepare-v54 --local "$STAGE" </dev/null 2>&1 >&3)
                 native_status=$?
             } 3>&1
             [ -z "$native_result" ] || printf '%s\n' "$native_result" >&2
@@ -1809,6 +1819,17 @@ usb_cable() {
             case "$_ac" in ''|0|*[!0-9]*) _ac="" ;; *) cable=1; _ac=" (ac $_ac)" ;; esac ;;
         *) cable=1 ;;
     esac
+    # Samsung's charging supply may report offline even with a configured
+    # USB data connection. The UDC is authoritative for enumeration.
+    if [ "$cable" != 1 ] && [ -n "${CTRL:-}" ]; then
+        usb_udc_state "$CTRL"
+        case "$udc_state" in
+            configured|addressed|default|powered) cable=1; _ac=" (UDC $udc_state)" ;;
+            *)
+                _present=""; IFS= read -r _present 2>/dev/null < "$T/sys/class/power_supply/usb/present" || :
+                case "$_present" in ''|0|*[!0-9]*) ;; *) cable=1; _ac=" (USB present)" ;; esac ;;
+        esac
+    fi
 }
 usb_now() { # full sample, also used by this tick's repair checks
     _uc=$(usb_name "$(getprop sys.usb.controller)")
@@ -2292,8 +2313,16 @@ case "$MODE" in
             tries=$((tries + 1)); fix=$n
             usay "$1: re-armed (sys.usb.config none, then $CFG; $tries of 2 for this plug-in)$OFF"
             act setprop sys.usb.config none
+            if [ "${2:-}" = restart-adbd ]; then
+                # A running adbd can retain the old FunctionFS endpoints after
+                # unplugging. Stop it before init recreates the ADB function.
+                act setprop ctl.stop adbd
+            fi
             sleep 1
             act setprop sys.usb.config "$CFG"
+            if [ "${2:-}" = restart-adbd ]; then
+                act setprop ctl.start adbd
+            fi
             sleep 2
             usb_binding
             if [ -n "$CTRL" ] && [ -z "$b" ] && usb_ffs_ready; then
@@ -2306,6 +2335,7 @@ case "$MODE" in
         }
         usay "watching every ${EVERY} s: keeps config $CFG, adbd and UDC ${CTRL:-?} (bound '${BOUND}' at the switch), repairs $([ "$REPAIR" = 1 ] && echo on || echo off)"
         last=""; was_cable=-; n=0; fix=-100; plug=0; tries=0; offline=1; online_samples=0; failed_bind=0
+        unplugged=0; reconnect_adbd=0; last_udc=""
         while [ ! -e "$CTL/usb-watch.off" ]; do
             st=""; IFS= read -r st 2>/dev/null < "$CTL/state" || :
             case "$st" in returning|returned|failed) usay "the session is over: the watcher ends"; exit 0 ;; esac
@@ -2321,15 +2351,28 @@ case "$MODE" in
             # (SuperManzDev/oneios-s25u-bringup 109c3bce, thermalsafe4).
             if [ "$cable" != 1 ]; then
                 [ "$offline" = 1 ] || usay "cable is '${cable_raw:-unreadable}': offline immediately; USB repairs suspended"
-                offline=1; online_samples=0
+                unplugged=1
+                offline=1; online_samples=0; last_udc=""
             elif [ "$offline" = 1 ]; then
                 online_samples=$((online_samples + 1))
                 if [ "$online_samples" -ge 2 ]; then
                     offline=0; plug=$n; tries=0; failed_bind=0
+                    if [ "$unplugged" = 1 ]; then reconnect_adbd=1; unplugged=0; fi
                     usay "cable=1 for two samples in a row: online after debounce; USB repairs may resume"
                 else
                     usay "cable=1 once: still offline (1 of 2 samples)"
                 fi
+            fi
+            # Some USB-C reconnects leave VBUS online. Detect the controller
+            # losing its configured host even when the power sensor never falls.
+            if [ "$offline" = 0 ] && [ -n "$CTRL" ]; then
+                usb_udc_state "$CTRL"
+                if [ "$last_udc" = configured ] && [ "$tries" -lt 2 ] && [ $((n - fix)) -ge 7 ]; then
+                    case "$udc_state" in
+                        "not attached"|attached|powered) reconnect_adbd=1 ;;
+                    esac
+                fi
+                last_udc=$udc_state
             fi
             if [ "$offline" = 0 ] && [ $((n - fix)) -ge 7 ]; then
                 if [ "$full" = 0 ]; then
@@ -2337,7 +2380,13 @@ case "$MODE" in
                     adbd=$(getprop init.svc.adbd)
                 fi
                 [ -z "$b" ] || failed_bind=0
-                if [ "$TAKEOVER_USB" = 1 ] && usb_has_accessory "$cfg"; then
+                if [ "$reconnect_adbd" = 1 ]; then
+                    reconnect_adbd=0
+                    usb_rearm_gadget "USB reconnected: restart adbd on fresh FunctionFS endpoints" restart-adbd
+                    if [ "$REPAIR" = 1 ] && [ "$(getprop init.svc.adbd)" != running ]; then
+                        act setprop ctl.start adbd
+                    fi
+                elif [ "$TAKEOVER_USB" = 1 ] && usb_has_accessory "$cfg"; then
                     if [ $tries -lt 2 ]; then
                         usb_rearm_gadget "Android Open Accessory in sys.usb.config '$cfg'"
                     fi

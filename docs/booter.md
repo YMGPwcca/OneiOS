@@ -2805,6 +2805,15 @@ One UI. A hosted image is unnecessary for this engine. See [Gunyah setup](gunyah
 
 ### 2.10 ikernel mode (`engine=ikernel`, `--mode ikernel`)
 
+In runtime 0.1.127, iKernel could stall at “Loading kernel” while publishing FairPlayIOKit
+([Galaxy S25 report #680](https://github.com/akshaynexus/OneiOS/issues/680)). The registry builder
+called `load()` again and waited on its own `REGISTRY_LOCK`. It now reads the Data store identity
+directly from `IODeviceTree:/arm-io/data-store` in the tree under construction, with the same
+`ONEIOS_DATASTORE_UUID` and `ONEIOS_DATASTORE_SHA256` fallback. Other readers still wait for
+the complete registry. A runtime update suffices without an image rebuild or settings change.
+To verify a phone boot with FairPlay enabled, check `xnuhost.log` for
+`oneios-fairplay: FairPlayIOKit started in software` followed by `guest ready: first frame (it has content)`.
+
 The [native GNSS link](hardware.md#native-gnss-availability) retires pending
 fixes when its last reader disconnects or the HAL dies. The next reader
 starts a fresh session. The OGNS accuracy hint is independent of interval.
@@ -2965,6 +2974,11 @@ valve do not exist in this mode; iOS's processes allocate and free like any Linu
 whole phone, like OneOS's Android GSI). The panel is DRM takeover at its own mode (`display=drm` is forced unless
 given; `display=shm` is refused).
 
+For iKernel processes running as mobile (UID 501) without an explicit persona,
+the runtime supplies the mobile bank persona (ID 1000). Bank voucher queries return
+the original holder and the most recent sender separately, even after either
+process exits. Explicit personas retain their assigned value.
+
 | Key | Default | What |
 |---|---|---|
 | `engine` | `xnu` | `ikernel` selects this mode |
@@ -2980,7 +2994,7 @@ given; `display=shm` is refused).
 | `ikernel-panel-port` | `27042` | the panel link's TCP port on 127.0.0.1; the audio link is the next one |
 | `ikernel-ppi` | `505` | the panel density iOS is told |
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
-| `ikernel-log` | empty | ikernel's own `--log` mask; `mach` and `launch` enable Mach IPC and process-launch traces |
+| `ikernel-log` | empty | ikernel's own `--log` mask; `mach`, `launch` and `memorystatus` enable Mach IPC, process-launch and guest memory-status traces |
 | `ikernel-features` | empty | Changes taken over from iDroid: `name` turns one on, `-name` off, separated by commas. See "iDroid features" below |
 | `ikernel-os` | `auto` | `auto\|ios\|macos`: guest OS selection for `ikernel-root` (`auto` checks `SystemVersion.plist` for `macOS` or `Caches/idroid/identity` for `machine=Mac`; see [macos-ikernel.md](macos-ikernel.md), host-tested only) |
 | `ikernel-panel` | `auto` | optional guest desktop resolution override `WxH` (`320..=7680` x `240..=4320`, or `auto`); on macOS over portrait S24 Ultra `1440x3120`, `auto` rotates 270 degrees to `2560x1182@416` |
@@ -2999,6 +3013,8 @@ from the same runtime. Host-tested only, phone not booted.
 Set `ikernel-log=mach,launch` in the session configuration to enable both traces on the next boot.
 `mach` records Mach messages and port ownership with a shared limit of 24,000 entries. `launch` records
 image entry and process spawn. Both are off by default and respect `--only` when supplied.
+The `memorystatus` category records memory-status command results and confirmed JETSAM exits for
+[guest priority-query diagnosis](../runtime/ikernel/PORTING.md#guest-memory-priority-queries).
 
 ikernel's command line: `ikernel --root R --scratch S --panel-port P --panel WxH@PPI --refresh HZ --battery-socket
 S/battery.sock --torch-socket S/torch.sock [--gpu @oneios-ikernel-gpu | --gpu-engine nativemetal] [--log M] /sbin/launchd`; no RAM size, CPU set
@@ -3096,7 +3112,9 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   `display::scanout_write` so software `IDFB` frames never contend for KMS planes. Otherwise each `IDFB` frame's RGBA is
   read into one buffer kept for the session and written into the panel's next DRM buffer by `display::scanout_write`,
   converted to B,G,R,X on a persistent strip pool
-  (`strips.rs`: one worker per CPU less the caller, at most 3, plus the caller; never one thread per frame). A frame of
+  in `runtime/core/src/strips.rs`. The panel uses up to three workers plus the caller.
+  Each worker computes its own row range without allocating a list of strips.
+  A failed strip still joins the frame before the caller can release its buffers. A frame of
   another size is drawn at the top left, cut to the panel. Every 10 s: `ikernel: panel frames N in 10 s (seq S, D not
   shown), convert avg/max A/M ms on T threads`. `IDPW`: `ikernel: panel power on|aod|off, refresh N Hz`, forwarded to
   `onebridges::brightness` (backlight + touch IC power, restored on exit; a power-key press wakes the touch IC). Writes
@@ -3202,6 +3220,51 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   The [native resolver](port-handoff/native-dns.md) uses an explicit `IDROID_RESOLV_CONF` or
   the atomically published takeover file. The file contains up to four distinct resolvers from
   the primary network. Offline it contains only a comment.
+- Dual-stack Wi-Fi IPv6 and DHCP stability (host-tested and phone-booted on Galaxy S24 Ultra,
+  SM-S928B, iOS 27.3 `24C69`, 2026-12-30: `mDNSResponder` reports `interface properties: {ipv4, ipv6}`,
+  `attributes: {a-ok, aaaa-ok}`, and zero `SO_NOAPNFALLBK`/`SO_RANDOMPORT` errors):
+  `net_uplink.rs` (`parse_ip6_routes`, `plan_ip6_commands_with_routes`) mirrors learned
+  global/ULA IPv6 on-link prefixes and default routes on `wlan0` into table 208 alongside
+  `fe80::/64` and `ff00::/8` (refreshed non-disruptively as SLAAC Router Advertisements
+  arrive, and torn down cleanly on leave/return; IPv4-only links are unchanged).
+  `bsd_if.rs` (`NecpRoutes`, `net_necp_interfaces`, `netsrc_source`) and `bsd_net.rs`
+  (`necp_result`, `NecpSocketPath::sample`, `necp_socket_result`, `COPY_INTERFACE`) align
+  `HAS_IPV6` (`0x2c`), `NECP_INTERFACE_FLAG_IPV6_ROUTABLE` (`0x2000`), `netsrc_source`, and
+  native `AF_INET6` NECP flow assignment (`sockaddr_in6` TLVs 200/201 and viability),
+  assigning `EVFILT_SOCK`-connected TCP flows on `getsockname`, `getpeername`, and
+  `TCP_CONNECTION_INFO`/`TCP_INFO` as well as `SO_ERROR` and `IP_OUT_IF` so connected TCP
+  flows report a local endpoint and viable state; `refresh_route` (`necp_uplink_ready`) holds
+  NECP primary satisfaction while a live `network-dns.lock` publisher has not yet matched
+  `network-v4` to the active uplink IP so early boot clients do not race ahead of DNS
+  publication; `socket_option` also accepts verified Darwin options `SO_NOADDRERR` (`0x1023`),
+  `SO_RANDOMPORT` (`0x1082`), `SO_DEFUNCTOK` (`0x1100`), `SO_NECP_LISTENUUID` (`0x1120`),
+  `SO_WANT_KEV_SOCKET_CLOSED` (`0x1124`), `SO_NOWAKEFROMSLEEP` (`0x10000`),
+  `SO_NOAPNFALLBK` (`0x20000`), and maps `IPV6_USE_MIN_MTU` (`42` -> Linux `63`).
+  Native `net_uplink.rs` also honors `wifi-joined-scan` (`cache` reuses the last good wildcard
+  scan for 120 s while `LINK_UP` and passes `NL80211_SCAN_FLAG_LOW_PRIORITY | LOW_SPAN` with
+  fallback on active scans; `low` keeps the 8 s reuse window with low-impact flags; `plain`
+  omits scan flags; host-tested and phone-verified on Galaxy S24 Ultra SM-S928B, iOS 27.3
+  `24C69`, 2026-12-30), preventing `locationd`'s 6 s scans from forcing 5+ s off-channel
+  full-band active scans every ~17.5 s while associated.
+  In `userland/ikernel-dns/lease.inc`, when `idroid-dns` mirrors the routed Wi-Fi lease
+  onto `State:/Network/Service/dev.idroid.en0/IPv4`, it marks the configured DHCP UUID
+  service with `PrimaryRank=Never` while keeping its full address/router/DNS keys for
+  `wifid` and Settings (and dropping `PrimaryRank` whenever user custom DNS or foreign
+  services take over), preventing `configd`'s 127 s DHCP `'no server'` timeout from
+  flipping `IPMonitor`'s `PrimaryService` and broadcasting global Network Configuration
+  Changes.
+- `AppleCredentialManager` OOL and host MIG buffer handling (host-tested and phone-booted on
+  Galaxy S24 Ultra, SM-S928B, iOS 27.3 `24C69`, 2026-12-30: zero `acm: reject` lines in
+  `xnuhost.log` and zero `ACMContextCreate failed: -536870206` errors in `ioslog.txt`):
+  `runtime/ikernel/src/iokit/acm.rs` (`acm::call`, `acm::respond`) reads host MIG request
+  buffers directly (only calling `copy_in` for guest-range pointers) and supports out-of-line
+  input and output buffers (`ool_in`/`ool_out`, up to 64 KiB via `copy_in`/`copy_out`) for
+  `io_connect_method` (MIG 2865) instead of rejecting real `mig::dispatch` requests and
+  `> 4096`-byte `IOConnectCallStructMethod` replies with `kIOReturnBadArgument`
+  (`-536870206`), unblocking `coreauthd` (`ACMContextCreateWithFlags`, `SEPControl`,
+  `GetEnvironmentVariable`), `ctkd`, `akd`, and `devicecheckd`, with a bounded (first 8)
+  diagnostic line on remaining rejected ACM wire shapes (headers/sizes only, never
+  credential payloads).
   On a legal 5 GHz AWDL home channel the [native idle scheduler](port-handoff/boot39-awdl.md)
   splits duplicate wildcard visits across passes. On the S24 Ultra,
   [Wonder's station slots](airdrop.md#listening-on-the-station-channel) alternate with
@@ -3484,6 +3547,16 @@ In order. 1-3 are the kernel agent's with this ABI; the rest are split as noted.
 8. Then: the bridges' first run on the phone (network, sound, haptics, Bluetooth are wired and untested),
    battery, a guest-initiated shutdown on `SIGTERM`, the uid drop and trap batching.
 
+### Native iKernel route lookups
+
+The guest's PF_ROUTE `RTM_GET` replies include the selected interface, route
+prefix and source address. Scoped queries select the longest matching prefix
+on the requested interface. A split tunnel has no implicit default route.
+Wi-Fi and cellular report a default route only when the selected interface
+has one. Local-only Wi-Fi can still reach its connected subnet when the
+subnet mask is known. Missing routes return an error in the reply. These
+lookups leave Android's routes unchanged.
+
 ### Native iKernel VPN shutdown
 
 After the supervisor reaps the guest, it checks both IP families for orphan
@@ -3532,12 +3605,14 @@ profile's iKernel takeover and hardware Metal checks. Both advertise
 `engine=ikernel metal=required` in `--host-info`. Preflight rejects an
 incompatible engine or missing GPU host before stopping Android.
 
-For [S25 Ultra and S26 Ultra packet data](cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra),
-xnuhost checks the live board and selected host profile before passing
-`ONEIOS_S25_PDN=1` to iKernel. Despite its name, the flag also covers the
-matched S26 Ultra and both named and automatic REDMAGIC NX809J sessions (NX809J, canoe, SM8850, QTI)
-with explicit `native-cellular=1` (issue #642). `ONEIOS_S25_PDN=0` disables this
-bearer. Other launches receive zero. The two guest proxies share
+For [native packet data](cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra),
+xnuhost checks the live Android properties and selected profile before passing
+`ONEIOS_S25_PDN=1` to iKernel. In addition to the matched S25 Ultra and S26 Ultra,
+the flag covers the S23 Ultra, [S24 Ultra](cellular.md#s24-ultra-packet-data-in-ikernel)
+and named or automatic REDMAGIC NX809J sessions with explicit `native-cellular=1`.
+The S24 Ultra requires the `galaxy-s24-ultra` profile and live `SM-S928*` / `e3q` /
+`SM8650` together. It stays off by default. `ONEIOS_S25_PDN=0` disables the fallback
+while keeping the modem bridge available. Other launches receive zero. The two guest proxies share
 the backend session's bearer. Data and radio requests use the same worker
 queue as channel operations. The baseband server joins the worker and
 releases the bearer before the network manager stops.

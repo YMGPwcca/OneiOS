@@ -1547,6 +1547,38 @@ runtime and open, background and reopen Settings. Check for `bt: sk init ok` and
 Verify Bluetooth discovery, no repeating `guest-cmds 25` disconnects, no Preferences
 `WatchdogEvent: process-exit` and a working return to One UI.
 
+### Native BLE duplicate-filter bypass in `APPLE_VIRTUAL` mode
+
+In `ikernel` sessions, `bluetoothd` sees `kern.hv_vmm_present -> 1` and selects the
+`APPLE_VIRTUAL` profile (`chipset 6000`) with an empty vendor-specific command table.
+Hardware scan-filter offload calls (`addScanFilterByUUID` for `0xFE25`/`0xFEAA`,
+`Failed to add rule`, `ADV Buffers: NO (0 buffers)`) return unsupported locally inside
+`bluetoothd` without sending HCI VSCs, and `bluetoothd` falls back to unfiltered passive
+LE scanning with software filtering.
+
+Because `APPLE_VIRTUAL` has no Broadcom VSCs, `bluetoothd` never sends `0xfce2` sub-op
+`0x1e` (`_BCM_OlympicAdvDuplicateFilterBypassConfig`) or per-RPA duplicate-cache eviction
+VSCs, so `HciShim::dup_bypass` stayed false and `LE Set [Extended] Scan Enable`
+(`0x200c`/`0x2042`) always forwarded `Filter_Duplicates = 1` to WCN785x. Strict
+Bluetooth 5.x controllers deduplicate strictly by `(BD_ADDR, AdvEventType)` without
+checking AD payload changes: once a nearby Apple device's `NearbyInfo`/`AirPlayTarget`
+beacon was cached on an RPA, subsequent Continuity AirDrop (`0x05`) wake beacons on that
+same RPA were dropped by the controller, causing `sharingd` to drop `AirDrop Bonjour Server`
+with `Lost BLE device`, and Find My (`0x004C` type `0x12`) updates were similarly suppressed.
+
+`runtime/ikernel/src/bt.rs` now clears `Filter_Duplicates` on `0x200c`/`0x2042` scan-enable
+commands whenever `vsc_empty` (BTVC/VM mode) or legacy `dup_bypass` is active, letting
+`bluetoothd` handle payload-aware deduplication in software. Both `runtime/ikernel/src/bt.rs`
+(`SkShared::push_rx`) and `runtime/xnuhost/src/ikernel_host/bt_link.rs` (`push_rx_bounded`)
+also drop LE advertising reports (`0x3e` subevents `0x02`/`0x0b`/`0x0d`) first when their
+512-frame RX queues fill so advertising bursts cannot evict HCI command completions,
+connection events, or ACL frames.
+
+Host-tested only (`bt` and `bt_link` unit tests), not yet booted on the phone. Stage updated
+`ikernel` and `xnuhost`, verify `bluetoothd` receives continuous AirDrop (`0x05`) and Find My
+(`0x12`) advertisements across scan restarts without `Lost BLE device`, and verify AirDrop
+discovery under Contacts Only and Everyone alongside `awdl0`.
+
 ### The phone [F]
 
 - Controller: Qualcomm WCN785x, SoC name `hamilton`; DT node `bt_kiwi`, `compatible = "qcom,kiwi"` with reset and
@@ -2031,6 +2063,25 @@ PowerState|restarting"`) which of the two it was.
   `docs/laurel_sprout/bluetooth.md`, last section) are not done: they matter for headsets.
 - SCO audio goes through the HAL as HCI; A2DP is iOS's own stack over ACL. LE Audio (ISO) only with a 1.1 HAL.
 - UniXNU QcaBluetooth is a radio driver for a bare-metal WCN7850: not needed here.
+- **Native iKernel Spatial Audio & Smart Routing (2026-12-30, 24C69):**
+  - `runtime/ikernel/src/loader.rs` `guard_spatial_audio_support`: 24C69 `/usr/sbin/bluetoothd` checks `isPhone()` then
+    rejects `ControllerChipset` outside `[12, 2000)`, `[3000, 4000)`, and `[5000, 6000)` for Spatial Audio (feature 1);
+    virtual HCI mode (`vsc_empty`) selects `APPLE_VIRTUAL` (`6000`), making `SpatialSupport`/`SpatialAllowed`/CloudKit
+    Spatial Profile load and `BTAccessoryManagerGetSpatialAudioPlatformSupport` return unsupported (error 108) for AirPods
+    Max. The SHA-256-verified 6-instruction guard NOPs that chipset branch for 24C69 `bluetoothd` when `bt::is_available()`,
+    enabling Spatial Audio, Personalized Spatial Audio, Head Tracking, and Dolby Atmos over AirPods (alongside the
+    already-active 16-channel `SpatializationManager` path for built-in speakers).
+  - `runtime/ikernel/src/loader.rs` `guard_smart_routing_support`: 24C69 `/usr/libexec/audioaccessoryd` gates Phase 3 Smart
+    Routing (`SmartRoutingEnabledPhase3` and `srCapable` sent to `bluetoothd`) on `_totalCloudDeviceCount > 1` in addition
+    to `_isHSA2Account` and `_pairedDeviceSupportsSmartRouting`; without hardware NAC for IDS device enumeration,
+    `_totalCloudDeviceCount` stays at 1 even when AirPods TiPi AACP sees both the Mac and phone connected. The SHA-256-verified
+    guard relaxes both `cmp x8, #1` checks to `cmp x8, #0` while preserving the `>= 1` cloud device, HSA2, and paired-device
+    checks.
+  - Host tests: `spatial_audio_support_requires_exact_check` and `smart_routing_support_requires_exact_checks` pass against
+    the real 24C69 `bluetoothd` and `audioaccessoryd` binaries. Phone-verified on Galaxy S24 Ultra (SM-S928B, iOS 27.3
+    `24C69`, 2026-12-30): `BTAudioCloudSyncMonitor: fetched Spatial Profile:Error: (null)`,
+    `StackManager Get Spatial Mode with Bundle ID: global=>1,1`, `AccessibilityHeadtracking: headTrackStatus:3, newHT:1`,
+    and `Sending CK XPC message: (smartRoutingCapable)`.
 
 ## 4a. AirDrop (airdrop, 2026-11-22; corrected by quick-share-airdrop, 2026-11-23)
 
@@ -4419,6 +4470,31 @@ and `cargo test --locked -p xnuhost --lib audio`. **Phone proof (not booted; sta
 audio services` then `opening again` and `speaker open:` once they appear; `audio link ended` with few or no
 rejected frames. On the S24 Ultra the speaker's lines should be unchanged (its open returns within 500 ms).
 
+### iKernel Voice Memos stops immediately on 24C69
+
+On the Galaxy S24 Ultra (SM-S928B, 2026-12-30), Voice Memos still reported
+`CaptureSessionRecorderError Code=5` less than a second after the recording UI started.
+The V54 `DigitalMic` input duplicates one 48 kHz channel to stereo. It cannot provide
+the four microphones required for first-order ambisonics. Firmware preparation disables
+`cinematicAudioCaptureSupported` in `V54/AVCaptureSession.plist` to keep that audio
+graph from crashing `cameracaptured`. Removing `/product/supports-spatial-audio-capture`
+and invalidating the MobileGestalt cache alone left Voice Memos selecting spatial capture.
+
+For `/Applications/VoiceMemos.app/VoiceMemos` on `iPhone18,2` build `24C69` only, the
+[iKernel loader](../runtime/ikernel/src/loader.rs) makes both calls to
+`_RCSpatialAudioCaptureIsAvailable` report false so the app can use standard capture.
+It checks the SHA-256 of both five-instruction sequences at the preference and session
+setup calls (`0x8918c` and `0x89b58`) before changing either call in the private mapping.
+The installed executable, other apps and spatial playback stay unchanged.
+
+**Host-tested, not booted.** `runtime/ikernel/test-host.sh --bin ikernel -- voice_memos_spatial_capture sanitize_audio_capture`
+checks the app, model and build. It verifies that only the two calls change and that
+truncated, modified or already patched sequences stay untouched.
+The same tests passed with `ONEIOS_TEST_VOICEMEMOS_24C69` set to a local copy of the stock executable.
+Stage the updated `bin/ikernel` and look for `ikernel: audio: VoiceMemos spatial capture unavailable (24C69)`,
+`ikernel: mic: iOS started recording` and a positive `frames to iOS` count. Verify that a short
+memo saves and plays back audibly without `CaptureSessionRecorderError Code=5`.
+
 ### Missing, unknown
 
 - **Confirmed broken in Batch 12 (2026-12-03):** do NOT add `audiomxd` or `mediaplaybackd` to `owner-hide-vmm`
@@ -5710,6 +5786,16 @@ session baseline target is `-1` and no thermal cap or battery safeguard is activ
 latches `cpufreq_max_limit` after camera open; issue #444, host-tested in `runtime/scripts/test-cpu-cap.sh`). The
 55 C battery safeguard and active thermal caps remain untouched. xnuhost itself writes none of them.
 
+The return no longer writes every saved value back. `scaling_max_freq` and `scaling_min_freq` read the effective limits,
+so a switch from a throttled or boosted One UI saved a passing value and the return made it One UI's limit until a
+reboot (SM-S918B, One UI 9, 2026-12-29: `policy0/3/7/scaling_max_freq` back at 1555200/1286400/1593600 of
+2016000/2803200/3360000, and the floors at the same values). The return now releases the floors
+(`cpuinfo_min_freq`, `cpufreq_min_limit` -1) on every phone. With `clocks-top=hardware` it also releases the
+ceilings (`cpuinfo_max_freq`, `cpufreq_max_limit` -1, the top of the GPU tables; marker
+`control/base/clocks-release`), and One UI's own services limit again from there. `clocks-top=oneui` keeps One UI's saved
+ceilings. Host-tested in `runtime/scripts/test-cpu-cap.sh`. Run on the SM-S918B:
+boosted floors were released and the limits moved again; a throttled ceiling is not yet proven on a phone.
+
 ### Missing, unknown
 
 - Run on the phone: the thermal bridge in xnuhost (`thermal: on: 29 zones; case 32.7 C (lrp), SoC 48.1 C (cpu-1-2-0),
@@ -6357,7 +6443,11 @@ decoder"):
 - The helper writes each picture **straight into the guest's CAPTURE buffer**, in the media pool, which it maps from
   xnuhost's RAM memfd (sent by SCM_RIGHTS after the HELLO).
 - The guest copies it once into the IOSurface.
-- No thread polls: MediaCodec's callbacks drive the copy, and the device's worker is woken by each result.
+- MediaCodec's callbacks drive the copy. The decoder and one reusable worker
+  divide the luma and chroma rows between them by default. The worker blocks
+  between pictures. The helper releases the output buffer after both finish.
+  The host tests compare the visible bytes with the serial reference at two,
+  three, four and eight threads. See the [decoder switches](../runtime/bridges/encoder/README.md#switches-2026-11-23-docsswitchesmd).
 
 **The lines.**
 - xnuhost: `decoder: on: mediacodec-helper backend, H.264, HEVC, VP9, AV1 (decoder-codecs=)`,
@@ -6402,6 +6492,17 @@ stream's header and preserves any temporal delimiter. After a drain it reinserts
 header after the delimiter when the next sample lacks a header.
 The `galaxy-s25-ultra` profile selects `decoder-av1-seq=1` before either engine starts.
 Explicit settings win. No image change is needed.
+
+### Native iKernel VP9/AV1 WebM, odd display dimensions, and `vtpv` capability alignment (2026-12-30)
+
+`runtime/ikernel/src/codec.rs` accepts WebM `vp09` (no `vpcC` atom), `vpcC` v0 (8-byte), WebM `av01`
+(no `av1C` atom), and in-band `avc3` streams in `decodable_format` / `accept_format` / `handle_dsta`,
+includes `VTDecoderCapabilities` in `handle_decs` and `,ver = 6` + `VTIsHDRAllowedOnDevice` in `handle_dcap`,
+and logs refused `dsta` opens via `ikernel: codec: decode refused (...)`. `handle_dsta` also accepts odd
+display dimensions within `96..=4096` (e.g. Find My `hvc1 1125x1100` at 3x scale), aligning the host
+MediaCodec open up to even coded dimensions (`(dim + 1) & !1`, e.g. `1126x1100`) while preserving the
+requested display dimensions in `Dpba` and `Session` and copying full `ceil(width / 2) * 2` NV12 chroma
+rows in `copy_nv12_to_surface`. Verified by host `ikernel` `codec::` unit tests; not booted on phone yet.
 
 From `runtime/`, `cargo test --locked -p xnuhost --lib s25_ultra_av1` checks the profile and
 rollback. `cargo test --locked -p oneencoder` checks the helper input and restart order.
@@ -6819,7 +6920,9 @@ rules, addresses and link settings. The contributor reported Safari over cellula
 on an earlier S25 Ultra build; the revised cleanup and Android connectivity after
 return still need an S25 Ultra test. On S26 Ultra with iOS 27.3, the host bearer
 and DNS publication were observed across Wi-Fi transitions; Safari page loads,
-calls and SMS remain unverified. The S24 Ultra keeps its existing modem path.
+calls and SMS remain unverified. On the S24 Ultra (SM-S928* / e3q / SM8650),
+iKernel enables [the packet-data fallback](cellular.md#s24-ultra-packet-data-in-ikernel)
+only with `native-cellular=1`. The S24 Ultra change has passed host tests only.
 
 ### S26 Ultra baseband experiment
 

@@ -151,6 +151,10 @@ impl Default for NetIfInfo {
 }
 
 impl NetIfInfo {
+    fn has_ipv4_default(&self) -> bool {
+        self.addr != 0 && self.has_default
+    }
+
     fn wifi_link_local(&self) -> Option<([u8; 16], [u8; 16])> {
         (self.addr != 0 && self.has_ipv6_ll).then_some((self.ipv6_ll, MASK_IPV6_64))
     }
@@ -746,9 +750,18 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
 
                 if family == libc::AF_INET6 && up && name != b"lo" && !is_cell_linux_name(name) {
                     let addr6 = (*(ia.ifa_addr as *const libc::sockaddr_in6)).sin6_addr.s6_addr;
-                    if include_aliases {
+                    if addr6[0] == 0xfe && (addr6[1] & 0xc0) == 0x80 {
+                        let prefer = is_wifi_linux_name(name);
+                        if wifi_ipv6_ll.is_none() || prefer {
+                            let mut lname = [0u8; 16];
+                            copy_linux_name(&mut lname, name);
+                            wifi_ipv6_ll = Some((lname, addr6));
+                        }
+                    } else if include_aliases || is_wifi_linux_name(name) {
                         // getifaddrs need not list IPv4 first. Keep owned copies until
                         // we know which Linux interface backs en0, including on roam.
+                        // Always collect Wi-Fi unicast IPv6 so NECP HAS_IPV6 and flow
+                        // sampling stay aligned with NET_RT_IFLIST and netsrc_source.
                         let mut lname = [0u8; 16];
                         copy_linux_name(&mut lname, name);
                         let mask = if ia.ifa_netmask.is_null() {
@@ -757,13 +770,6 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
                             (*ia.ifa_netmask.cast::<libc::sockaddr_in6>()).sin6_addr.s6_addr
                         };
                         aliases.push((lname, addr6, mask));
-                    } else if addr6[0] == 0xfe && (addr6[1] & 0xc0) == 0x80 {
-                        let prefer = is_wifi_linux_name(name);
-                        if wifi_ipv6_ll.is_none() || prefer {
-                            let mut lname = [0u8; 16];
-                            copy_linux_name(&mut lname, name);
-                            wifi_ipv6_ll = Some((lname, addr6));
-                        }
                     }
                     continue;
                 }
@@ -1236,6 +1242,22 @@ pub(crate) fn interface_index(name: &[u8]) -> Option<u32> {
     }
 }
 
+/// Darwin interface flags used by both interface queries and NECP.
+pub(crate) fn policy_interface_flags(name: &[u8]) -> [u32; 3] {
+    match name {
+        b"lo0" => [0x8049, 0, 0],
+        b"en0" => {
+            let mut ifaces = net_interfaces();
+            let powered = ifaces.refresh_en0();
+            [en0_flags(&ifaces, powered) as u32, 0, 0]
+        }
+        b"pdp_ip0" => [net_interfaces().cell.cell_flags() as u32, 0, 0],
+        b"awdl0" => [net_interfaces().awdl.map_or(0, |i| i.flags as u32), 0x0010_0000, 0],
+        _ => crate::bsd_net::utun::interface_named(name)
+            .map_or([0; 3], |i| [i.flags, 0, if i.is_vpn { 0x0001_0000 } else { 0 }]),
+    }
+}
+
 pub(crate) fn interface_exists(name: &[u8]) -> bool {
     interface_index(name).is_some()
 }
@@ -1294,7 +1316,7 @@ fn encode_rt_dump_v4(ifaces: &NetInterfaces, af: c_int, op: c_int, flags_arg: c_
         return out;
     }
     let append_default = |out: &mut Vec<u8>, idx: u16, iftype: u8, info: &NetIfInfo| {
-        if info.addr == 0 || !info.has_default {
+        if !info.has_ipv4_default() {
             return;
         }
         let flags: i32 = 0x1 | 0x40 | 0x800 | if info.gateway != 0 { 0x2 } else { 0 }; // UP, DONE, STATIC, [GATEWAY]
@@ -1471,6 +1493,11 @@ pub struct NecpRoutes {
     /// Actual Linux link backing that default; distinct PDNs may reuse an IPv4 address.
     pub cell_route_device: [u8; 16],
     pub wifi_ipv6_ll: [u8; 16],
+    /// Global/ULA unicast IPv6 addresses currently exposed on `en0` (network order, up to 4).
+    pub wifi_ipv6_addrs: [[u8; 16]; 4],
+    pub wifi_ipv6_count: u8,
+    /// True when `en0` has a global/ULA IPv6 address and Linux routes global IPv6 out that address.
+    pub wifi_ipv6_routable: bool,
     pub awdl_ready: bool,
     pub tunnel_families: (u16, u16),
     pub tunnel_route_generation: u64,
@@ -1478,6 +1505,15 @@ pub struct NecpRoutes {
 }
 
 impl NecpRoutes {
+    pub fn wifi_ipv6_addrs(&self) -> &[[u8; 16]] {
+        let n = usize::from(self.wifi_ipv6_count).min(self.wifi_ipv6_addrs.len());
+        &self.wifi_ipv6_addrs[..n]
+    }
+
+    pub fn has_wifi_ipv6(&self, addr: [u8; 16]) -> bool {
+        self.wifi_ipv6_addrs().contains(&addr)
+    }
+
     pub fn tunnel_ipv4_address(&self, index: u32) -> Option<u32> {
         let slot = index.checked_sub(crate::bsd_net::utun::IFINDEX_BASE)?;
         self.tunnel_ipv4.get(slot as usize).copied().filter(|&address| address != 0)
@@ -1492,9 +1528,47 @@ impl NecpRoutes {
     }
 }
 
+/// Probes Linux's IPv6 FIB for `dest` without sending a packet and accepts only a source address
+/// currently exposed on `en0`. Shared by `net_necp_interfaces` (`HAS_IPV6`) and `netsrc_source`
+/// so NECP path flags and `getaddrinfo` source selection stay consistent.
+fn probe_wifi_ipv6_source(dest: std::net::Ipv6Addr, wifi_unicast: &[AddressV6]) -> Option<([u8; 16], [u8; 16])> {
+    if wifi_unicast.is_empty() {
+        return None;
+    }
+    let socket = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((dest, 443)).ok()?;
+    let std::net::IpAddr::V6(source) = socket.local_addr().ok()?.ip() else { return None };
+    let octets = source.octets();
+    let (_, mask) = wifi_unicast.iter().find(|(address, _)| *address == octets)?;
+    Some((octets, *mask))
+}
+
+fn wifi_ipv6_is_routable(ifaces: &NetInterfaces) -> bool {
+    if ifaces.wifi.addr == 0 || !ifaces.wifi.has_default || ifaces.wifi_unicast.is_empty() {
+        return false;
+    }
+    // Pure kernel route lookup (no packet transmitted) to a well-known global IPv6 destination.
+    const GLOBAL_PROBE: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888);
+    probe_wifi_ipv6_source(GLOBAL_PROBE, &ifaces.wifi_unicast).is_some()
+}
+
+/// COPY_INTERFACE only needs en0. Read the MTU and route from one snapshot so
+/// a link change cannot pair the previous route with a new interface's MTU.
+pub fn necp_wifi_details() -> (u32, bool) {
+    let ifaces = net_interfaces();
+    (ifaces.wifi.mtu, wifi_ipv6_is_routable(&ifaces))
+}
+
 pub fn net_necp_interfaces() -> NecpRoutes {
     let ifaces = net_interfaces();
     let (tunnel_families, tunnel_route_generation, tunnel_ipv4) = crate::bsd_net::utun::necp_routes();
+    let mut wifi_ipv6_addrs = [[0u8; 16]; 4];
+    let mut wifi_ipv6_count = 0u8;
+    for &(addr, _) in ifaces.wifi_unicast.iter().take(wifi_ipv6_addrs.len()) {
+        wifi_ipv6_addrs[usize::from(wifi_ipv6_count)] = addr;
+        wifi_ipv6_count += 1;
+    }
+    let wifi_ipv6_routable = wifi_ipv6_is_routable(&ifaces);
     NecpRoutes {
         primary: ifaces.primary_index,
         wifi_addr: ifaces.wifi.addr,
@@ -1503,6 +1577,9 @@ pub fn net_necp_interfaces() -> NecpRoutes {
         cell_route_device: if ifaces.cell.has_default { ifaces.cell.linux_name } else { [0; 16] },
         // Match the addresses published by NET_RT_IFLIST, including late link-local assignment.
         wifi_ipv6_ll: ifaces.wifi.ipv6_ll,
+        wifi_ipv6_addrs,
+        wifi_ipv6_count,
+        wifi_ipv6_routable,
         awdl_ready: ifaces.awdl.is_some_and(|info| info.ipv6_ll.is_some()),
         tunnel_families,
         tunnel_route_generation,
@@ -1725,7 +1802,201 @@ pub fn net_mib(name: &[c_int], oldp: u64, oldlenp: u64) -> Sys {
     Sys::fail(d::ENOENT_)
 }
 
-/// Declared in bsd.cpp.
+#[derive(Clone, Copy)]
+struct RouteAnswer {
+    index: u32,
+    prefix: u8,
+    destination: std::net::IpAddr,
+    source: std::net::IpAddr,
+    gateway: Option<std::net::IpAddr>,
+    name: [u8; 16],
+    iftype: u8,
+}
+
+fn route_answer(ip: std::net::IpAddr, scope: u32, ifaces: &NetInterfaces) -> Option<RouteAnswer> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let recorded = crate::bsd_net::utun::lookup_guest_route(ip, scope);
+    let (index, prefix, destination) = if ip.is_loopback() {
+        (
+            IFINDEX_LO,
+            if ip.is_ipv4() { 8 } else { 128 },
+            if ip.is_ipv4() { IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)) } else { IpAddr::V6(Ipv6Addr::LOCALHOST) },
+        )
+    } else if let Some(route) = recorded {
+        route
+    } else if let IpAddr::V4(v4) = ip {
+        let bits = u32::from_be_bytes(ifaces.wifi.mask.to_ne_bytes());
+        let wifi_network = ifaces.wifi.addr & ifaces.wifi.mask;
+        if ifaces.wifi.addr != 0
+            && ifaces.wifi.mask != 0
+            && (scope == 0 || scope == IFINDEX_WIFI)
+            && u32::from_ne_bytes(v4.octets()) & ifaces.wifi.mask == wifi_network
+        {
+            (IFINDEX_WIFI, bits.count_ones() as u8, IpAddr::from(wifi_network.to_ne_bytes()))
+        } else {
+            let index = if scope != 0 { scope } else { ifaces.primary_index };
+            // Match the route dump even when a local-only link has a lease.
+            let uplink = match index {
+                IFINDEX_WIFI => &ifaces.wifi,
+                IFINDEX_CELL => &ifaces.cell,
+                _ => return None,
+            };
+            if !uplink.has_ipv4_default() {
+                return None;
+            }
+            (index, 0, IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        }
+    } else {
+        return None;
+    };
+    if scope != 0 && scope != index {
+        return None;
+    }
+    let mut name = [0; 16];
+    let (ifname, iftype, source, gateway) = match index {
+        IFINDEX_LO => (
+            b"lo0".as_slice(),
+            IFT_LOOP,
+            if ip.is_ipv4() { IpAddr::from([127, 0, 0, 1]) } else { IpAddr::V6(Ipv6Addr::LOCALHOST) },
+            None,
+        ),
+        IFINDEX_WIFI if ifaces.wifi.addr != 0 && ip.is_ipv4() => (
+            b"en0".as_slice(),
+            IFT_ETHER,
+            IpAddr::from(ifaces.wifi.addr.to_ne_bytes()),
+            (prefix == 0 && ifaces.wifi.gateway != 0).then(|| IpAddr::from(ifaces.wifi.gateway.to_ne_bytes())),
+        ),
+        IFINDEX_CELL if ifaces.cell.addr != 0 && ip.is_ipv4() => (
+            b"pdp_ip0".as_slice(),
+            IFT_CELLULAR,
+            IpAddr::from(ifaces.cell.addr.to_ne_bytes()),
+            (prefix == 0 && ifaces.cell.gateway != 0).then(|| IpAddr::from(ifaces.cell.gateway.to_ne_bytes())),
+        ),
+        _ => {
+            let tun = crate::bsd_net::utun::interface(index)?;
+            let source = if ip.is_ipv4() && tun.addr != 0 {
+                IpAddr::from(tun.addr.to_ne_bytes())
+            } else if ip.is_ipv6() && tun.addr6 != [0; 16] {
+                IpAddr::from(tun.addr6)
+            } else {
+                return None;
+            };
+            let len = tun.name.iter().position(|&b| b == 0).unwrap_or(16);
+            name[..len].copy_from_slice(&tun.name[..len]);
+            return Some(RouteAnswer { index, prefix, destination, source, gateway: None, name, iftype: 1 });
+        }
+    };
+    name[..ifname.len()].copy_from_slice(ifname);
+    Some(RouteAnswer { index, prefix, destination, source, gateway, name, iftype })
+}
+
+/// Source, Darwin interface and directness for libinfo's destination comparison.
+/// Reuse one physical snapshot for a burst of address comparisons. Guest tunnel
+/// routes are looked up on every request, including scoped requests.
+pub(crate) fn netsrc_source(ip: std::net::IpAddr, scope: u32) -> Option<(std::net::IpAddr, u32, bool)> {
+    use std::cell::RefCell;
+    use std::net::{IpAddr, Ipv6Addr};
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static SNAPSHOT: RefCell<Option<(Instant, NetInterfaces)>> = const { RefCell::new(None) };
+    }
+    if ip.is_loopback() {
+        let route = route_answer(ip, scope, &NetInterfaces::default())?;
+        return Some((route.source, route.index, true));
+    }
+    SNAPSHOT.with(|slot| {
+        let mut snapshot = slot.borrow_mut();
+        if snapshot.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_millis(20)) {
+            *snapshot = Some((Instant::now(), interface_snapshot(true)));
+        }
+        let (_, ifaces) = snapshot.as_ref()?;
+        if let Some(route) = route_answer(ip, scope, ifaces) {
+            let direct = route.iftype == IFT_ETHER && route.gateway.is_none() && route.prefix != 0;
+            return Some((route.source, route.index, direct));
+        }
+        let IpAddr::V6(v6) = ip else { return None };
+        if v6.is_unicast_link_local() {
+            let (addr, _) = match scope {
+                IFINDEX_AWDL => ifaces.awdl?.ipv6_ll?,
+                IFINDEX_WIFI => ifaces.wifi.wifi_link_local()?,
+                _ => return None,
+            };
+            return Some((IpAddr::from(addr), scope, true));
+        }
+        // Ask Linux which source it would use without sending a packet. Only accept
+        // an address actually exposed on `en0`, and require `en0` to be default-routed
+        // (unless explicitly scoped to `en0`) so `netsrc_source` stays aligned with NECP `HAS_IPV6`.
+        if !matches!(scope, 0 | IFINDEX_WIFI)
+            || (scope == 0 && !ifaces.wifi.has_default)
+            || ifaces.wifi_unicast.is_empty()
+            || crate::bsd_net::utun::lookup_guest_route(ip, scope).is_some()
+        {
+            return None;
+        }
+        let (source_bytes, mask) = probe_wifi_ipv6_source(v6, &ifaces.wifi_unicast)?;
+        let source = Ipv6Addr::from(source_bytes);
+        let direct = (u128::from(source) ^ u128::from(v6)) & u128::from_be_bytes(mask) == 0;
+        Some((IpAddr::V6(source), IFINDEX_WIFI, direct))
+    })
+}
+
+fn route_sockaddr(ip: std::net::IpAddr) -> Vec<u8> {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            let mut out = vec![0; 16];
+            put_sin(&mut out, u32::from_ne_bytes(ip.octets()));
+            out
+        }
+        std::net::IpAddr::V6(ip) => {
+            let mut out = vec![0; 28];
+            put_sin6(&mut out, ip.octets(), 0);
+            out
+        }
+    }
+}
+
+fn route_get_reply(packet: &[u8], answer: Option<RouteAnswer>) -> Vec<u8> {
+    let mut out = packet[..92].to_vec();
+    let Some(route) = answer else {
+        out[24..28].copy_from_slice(&3i32.to_ne_bytes()); // ESRCH
+        out[12..16].fill(0);
+        out[..2].copy_from_slice(&92u16.to_ne_bytes());
+        return out;
+    };
+    let name_len = route.name.iter().position(|&b| b == 0).unwrap_or(16);
+    let mut link = vec![0; (8 + name_len + 3) & !3];
+    link[0] = (8 + name_len) as u8;
+    link[1] = 18; // AF_LINK
+    link[2..4].copy_from_slice(&(route.index as u16).to_ne_bytes());
+    link[4] = route.iftype;
+    link[5] = name_len as u8;
+    link[8..8 + name_len].copy_from_slice(&route.name[..name_len]);
+    let mask = match route.destination {
+        std::net::IpAddr::V4(_) => {
+            let bits = if route.prefix == 0 { 0 } else { u32::MAX << (32 - route.prefix) };
+            std::net::IpAddr::from(bits.to_be_bytes())
+        }
+        std::net::IpAddr::V6(_) => {
+            let bits = if route.prefix == 0 { 0 } else { u128::MAX << (128 - route.prefix) };
+            std::net::IpAddr::from(bits.to_be_bytes())
+        }
+    };
+    out.extend(route_sockaddr(route.destination));
+    out.extend(route.gateway.map(route_sockaddr).unwrap_or_else(|| link.clone()));
+    out.extend(route_sockaddr(mask));
+    out.extend(link);
+    out.extend(route_sockaddr(route.source));
+    let flags: i32 = 0x841
+        | if route.gateway.is_some() { 2 } else { 0 }
+        | if route.prefix == if route.destination.is_ipv4() { 32 } else { 128 } { 4 } else { 0 };
+    let len = out.len() as u16;
+    out[..2].copy_from_slice(&len.to_ne_bytes());
+    out[4..6].copy_from_slice(&(route.index as u16).to_ne_bytes());
+    out[8..12].copy_from_slice(&flags.to_ne_bytes());
+    out[12..16].copy_from_slice(&0x37i32.to_ne_bytes()); // DST, GATEWAY, NETMASK, IFP, IFA
+    out
+}
+
 // Guest routes are recorded separately. Android's routing tables remain unchanged.
 pub fn net_route_write(fd: c_int, buf: u64, len: usize) -> Sys {
     if len < 92 || len > u16::MAX as usize {
@@ -1739,19 +2010,34 @@ pub fn net_route_write(fd: c_int, buf: u64, len: usize) -> Sys {
     if size as usize != len || packet[2] != 5 {
         return Sys::fail(d::EINVAL_);
     }
-    if let Err(e) = crate::bsd_net::utun::route_write(&packet) {
+    if packet[3] == 4 {
+        let ip = if len >= 108 && packet[12] & 1 != 0 && packet[93] == 2 {
+            Some(std::net::IpAddr::from(<[u8; 4]>::try_from(&packet[96..100]).unwrap()))
+        } else if len >= 120 && packet[12] & 1 != 0 && packet[93] == 30 {
+            Some(std::net::IpAddr::from(<[u8; 16]>::try_from(&packet[100..116]).unwrap()))
+        } else {
+            None
+        };
+        let Some(ip) = ip else { return Sys::fail(d::EINVAL_) };
+        let flags = i32::from_ne_bytes(packet[8..12].try_into().unwrap());
+        let scope =
+            if flags & 0x0100_0000 != 0 { u16::from_ne_bytes(packet[4..6].try_into().unwrap()) as u32 } else { 0 };
+        packet = route_get_reply(&packet, route_answer(ip, scope, &net_interfaces()));
+    } else if let Err(e) = crate::bsd_net::utun::route_write(&packet) {
         return Sys::fail(e);
     }
     packet[8] |= 0x40; // RTF_DONE
     let pid: i32 = proc::self_pid();
     packet[16..20].copy_from_slice(&pid.to_ne_bytes());
-    packet[24..28].fill(0);
-    // SAFETY: send from a buffer of len bytes.
-    let n = unsafe { libc::send(fd, packet.as_ptr().cast(), len, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+    if packet[3] != 4 {
+        packet[24..28].fill(0);
+    }
+    // The reply can be larger than the request.
+    let n = unsafe { libc::send(fd, packet.as_ptr().cast(), packet.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
     if n < 0 {
         Sys::fail(d::err(errno()))
     } else {
-        Sys::ok(n as u64)
+        Sys::ok(len as u64)
     }
 }
 
@@ -2393,6 +2679,96 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn route_get_filters_by_scope_before_ranking_split_tunnel_routes() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::bsd_net::utun::install_test_split_tunnel();
+        let tunnel = crate::bsd_net::utun::IFINDEX_BASE;
+        let mut ifaces = NetInterfaces::default();
+        ifaces.wifi.addr = u32::from_ne_bytes([192, 168, 1, 6]);
+        let ip = std::net::IpAddr::from([10, 0, 0, 1]);
+        assert_eq!(route_answer(ip, 0, &ifaces).unwrap().index, IFINDEX_WIFI);
+        let scoped = route_answer(ip, tunnel, &ifaces).unwrap();
+        assert_eq!((scoped.index, scoped.prefix), (tunnel, 8));
+        assert!(route_answer(std::net::IpAddr::from([203, 0, 113, 1]), tunnel, &ifaces).is_none());
+    }
+
+    #[test]
+    fn route_get_requires_a_default_for_off_link_physical_destinations() {
+        use std::net::IpAddr;
+        let mut ifaces = NetInterfaces {
+            wifi: NetIfInfo {
+                addr: u32::from_ne_bytes([192, 168, 1, 6]),
+                mask: u32::from_ne_bytes([255, 255, 255, 0]),
+                ..Default::default()
+            },
+            cell: NetIfInfo { addr: u32::from_ne_bytes([10, 1, 0, 2]), has_default: true, ..Default::default() },
+            primary_index: IFINDEX_CELL,
+            ..Default::default()
+        };
+        let remote = IpAddr::from([203, 0, 113, 1]);
+        let lan = IpAddr::from([192, 168, 1, 9]);
+        assert_eq!(route_answer(lan, IFINDEX_WIFI, &ifaces).unwrap().prefix, 24);
+        assert!(route_answer(remote, IFINDEX_WIFI, &ifaces).is_none());
+        assert_eq!(route_answer(remote, 0, &ifaces).unwrap().index, IFINDEX_CELL);
+
+        // Without a mask, en0 must not claim every address as a LAN peer.
+        ifaces.wifi.mask = 0;
+        assert!(route_answer(remote, IFINDEX_WIFI, &ifaces).is_none());
+        assert_eq!(route_answer(remote, 0, &ifaces).unwrap().index, IFINDEX_CELL);
+        ifaces.cell.has_default = false;
+        assert!(route_answer(remote, IFINDEX_CELL, &ifaces).is_none());
+        assert!(route_answer(remote, 0, &ifaces).is_none());
+    }
+
+    #[test]
+    fn route_get_reports_interface_source_and_mask() {
+        use std::net::IpAddr;
+        let mut request = [0u8; 108];
+        request[2] = 5;
+        request[3] = 4;
+        request[20] = 7; // sequence
+        let mut name = [0; 16];
+        name[..5].copy_from_slice(b"utun0");
+        let route = RouteAnswer {
+            index: 20,
+            prefix: 24,
+            destination: "192.0.2.0".parse().unwrap(),
+            source: "198.18.0.1".parse().unwrap(),
+            gateway: None,
+            name,
+            iftype: 1,
+        };
+        let reply = route_get_reply(&request, Some(route));
+        assert_eq!(u16::from_ne_bytes(reply[..2].try_into().unwrap()) as usize, reply.len());
+        assert_eq!(u16::from_ne_bytes(reply[4..6].try_into().unwrap()), 20);
+        assert_eq!(reply[20], 7);
+        assert_eq!(u32::from_ne_bytes(reply[12..16].try_into().unwrap()), 0x37);
+        assert_eq!(&reply[96..100], &[192, 0, 2, 0]);
+        let link_len = 16;
+        assert_eq!(&reply[108..110], &[13, 18]);
+        assert_eq!(&reply[128..132], &[255, 255, 255, 0]);
+        assert_eq!(&reply[148..153], b"utun0");
+        assert_eq!(&reply[108 + 2 * link_len + 16 + 4..][..4], &[198, 18, 0, 1]);
+        let missing = route_get_reply(&request, None);
+        assert_eq!(i32::from_ne_bytes(missing[24..28].try_into().unwrap()), 3);
+        assert_eq!(missing.len(), 92);
+
+        let mut ifaces = NetInterfaces::default();
+        ifaces.wifi.addr = u32::from_ne_bytes([192, 168, 1, 6]);
+        ifaces.wifi.mask = u32::from_ne_bytes([255, 255, 255, 0]);
+        ifaces.wifi.gateway = u32::from_ne_bytes([192, 168, 1, 1]);
+        ifaces.wifi.has_default = true;
+        ifaces.primary_index = IFINDEX_WIFI;
+        let lan = route_answer(IpAddr::from([192, 168, 1, 1]), 0, &ifaces).unwrap();
+        assert_eq!((lan.index, lan.prefix, lan.gateway), (IFINDEX_WIFI, 24, None));
+        let default = route_answer(IpAddr::from([203, 0, 113, 1]), 0, &ifaces).unwrap();
+        assert_eq!(default.gateway, Some(IpAddr::from([192, 168, 1, 1])));
+    }
+
     fn fixture_rt_iflist(
         ifaces: &NetInterfaces,
         en0_powered: bool,
@@ -2957,5 +3333,37 @@ mod tests {
         assert_eq!(net_if_darwin_index_for_linux(lo_linux), Some(IFINDEX_LO));
         assert_eq!(net_if_ipv4(IFINDEX_LO), Some(htonl(0x7f00_0001)));
         assert_eq!(net_if_darwin_index_for_linux(0), None);
+    }
+
+    #[test]
+    fn necp_routes_and_wifi_ipv6_routable_align_with_wifi_unicast() {
+        let g1 = "2401:4900:1c20:3a00::1".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let g2 = "2401:4900:1c20:3a00::2".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let other = "2001:db8::9".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let routes = NecpRoutes {
+            primary: IFINDEX_WIFI,
+            wifi_addr: u32::from_ne_bytes([192, 168, 1, 39]),
+            wifi_ipv6_addrs: [g1, g2, [0; 16], [0; 16]],
+            wifi_ipv6_count: 2,
+            wifi_ipv6_routable: true,
+            ..Default::default()
+        };
+        assert_eq!(routes.wifi_ipv6_addrs(), &[g1, g2]);
+        assert!(routes.has_wifi_ipv6(g1));
+        assert!(routes.has_wifi_ipv6(g2));
+        assert!(!routes.has_wifi_ipv6(other));
+        assert!(!routes.has_wifi_ipv6([0; 16]));
+
+        // Without IPv4 address, without default route, or without Wi-Fi unicast IPv6, wifi_ipv6_is_routable is false.
+        let mut ifaces = NetInterfaces::default();
+        assert!(!wifi_ipv6_is_routable(&ifaces));
+        copy_linux_name(&mut ifaces.wifi.linux_name, b"wlan0");
+        ifaces.wifi.addr = u32::from_ne_bytes([192, 168, 1, 39]);
+        ifaces.add_wifi_v6(b"wlan0", g1, MASK_IPV6_64);
+        assert_eq!(ifaces.wifi_unicast, vec![(g1, MASK_IPV6_64)]);
+        assert!(!wifi_ipv6_is_routable(&ifaces), "non-default Wi-Fi must not advertise routable global IPv6");
+        ifaces.wifi.has_default = true;
+        ifaces.wifi_unicast.clear();
+        assert!(!wifi_ipv6_is_routable(&ifaces), "IPv4-only Wi-Fi must not advertise routable global IPv6");
     }
 }

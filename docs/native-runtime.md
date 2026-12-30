@@ -1,5 +1,14 @@
 # Native iOS runtime: Rust ikernel
 
+## Dyld image information
+
+On exec, iKernel records the address and size of dyld's `__all_image_info`
+section. `TASK_DYLD_INFO` returns this task's anchor and the 64-bit format.
+When dyld enters the shared cache, `PROC_INFO_CALL_SET_DYLD_IMAGES` replaces
+the disk anchor with the live in-cache anchor once. Fork inherits the anchor
+until the child executes a new image. Clients such as Sentry can then read
+the live image information during startup.
+
 On V54, guest updates restore the seven parked wallpaper apps for Settings.
 See [wallpaper testing and IOSurface ownership](port-handoff/wallpaper-guest.md)
 for the memory-pressure report and verification steps.
@@ -149,6 +158,32 @@ Free space alone does not establish support for installing an iOS update in
 Settings. This native port targets a verified 24B156 image. The size check in
 `softwareupdateservicesd` runs separately from that installer.
 
+### File-reference URLs
+
+iKernel shares its bounded inode-to-path cache across guest processes. A file
+reference obtained by one process can therefore be resolved by another through
+`fsgetpath` or `openbyid_np`. Entries are checked against the requested volume
+and inode, and callers still validate the resolved file. Cache misses use the
+existing bounded directory search. Paths longer than 511 bytes are uncached.
+
+The Safari photo-picker investigation on a Galaxy S25 Ultra found a registered
+PNG whose file-provider handoff failed with Cocoa error 256 and item-provider
+error -1000. Cross-process cache coverage is tested on the host.
+
+Bank vouchers snapshot the original holder's identity when created. Forwarding
+updates the immediate sender in the transmitted copy and leaves the retained
+voucher unchanged. Persona tokens and PID queries can report both identities
+after either process exits. Modifying the bank persona leaves both identities
+intact. On Mach message receive, iKernel also applies
+XNU's bank persona adoption rule. A task in a default persona retains its own
+persona when it cannot adopt the sender's. System and system-proxy personas
+can adopt a compatible persona. The receive path retains the original holder.
+
+**Galaxy S25 Ultra, 2026-12-29.** The owner confirmed that selecting a photo
+and confirming it in Safari attached it to the Google AI composer on the
+updated iKernel. The earlier filesystem change alone did not resolve the
+failure. The voucher and receive-path regression tests passed on Linux.
+
 **S24 Ultra verification, 2026-12-16.** The OneOS root command and host CLI
 shared a 32 → 36 → 32 GiB limit. Both 1 and 999 GiB were rejected. Automatic
 was restored before switching. The v22 boot logged 27,177,525,248 bytes used
@@ -184,7 +219,38 @@ These totals do not confirm that every app appeared in Settings.
 
 ## Native iPhone passcode state
 
-The native software guest has no device passcode facility. Its read-only
+An experimental, opt-in native iKernel screen passcode library is built with
+`oneios-tool build ikernel guest --guest-parts passcode --out out/ikernel-passcode`.
+It stores a salted software verifier under
+`/private/var/mobile/Library/Preferences/org.oneios.passcode` and injects into
+SpringBoard and Settings on iPhone iOS 27. On 2× notched profiles, SpringBoard
+keeps its split status bar when passcode or Face ID support is installed.
+An explicit library override still takes precedence over the split bar.
+The guest's AppleKeyStore remains
+passcode-free. Its private method compatibility, repeated lock, Settings flow,
+and notification delivery have not been independently verified on a phone.
+The owner reported that passcode use works on the Galaxy S25 Ultra. With the iOS
+session stopped, `oneios-tool phone passcode reset` removes the verifier from
+the default native guest root. Do not rely on this experimental build to secure data.
+
+The opt-in `face-id` guest part builds a Settings/SpringBoard library and
+`oneios-faceunlockd`. It adapts ios-hyper's enrollment and lock-screen hooks
+and uses AVFoundation's front camera with Vision faceprints. The daemon runs
+only when both files are installed. A launchd job updates the MobileGestalt
+cache's `PearlIDCapability` answer when the cache is created or replaced, as
+Settings selects its pane from that cached answer. Build it together with `passcode` using
+`oneios-tool build ikernel guest --guest-parts passcode,face-id`.
+The passcode shim explicitly starts the Face ID hooks on the main queue.
+This avoids relying on initialization of an early inserted library.
+For a complete local runtime package, use
+`oneios-tool build all --with-ikernel --with-ikernel-passcode --with-ikernel-face-id`.
+Face unlock requires a successful passcode unlock since SpringBoard started.
+This is experimental camera-based matching, without TrueDepth or a verified
+liveness check. Camera access, enrollment and repeated unlock require phone
+validation. The front camera working in Camera.app alone does not establish
+daemon access or Vision faceprint availability.
+
+Without the experimental library, the native software guest has no device passcode facility. Its read-only
 AppleKeyStore device state and extended state now report the same configuration
 as its existing lock-state query. The structured queries previously returned
 zero-filled buffers. On the S24 Ultra v24, SpringBoard reported
@@ -398,6 +464,29 @@ hosted XNU continues to use its virtio input adapter.
 
 ## `xnuhost --mode ikernel`: supervisor, driver bridge, and zero-copy scanout
 
+### Ordering DNS answers
+
+When libinfo compares destination addresses, iKernel answers
+[`com.apple.netsrc` queries](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/netsrc.c)
+on the connected Darwin control socket. The reply includes the selected source,
+interface and address preference. Version 2 reports an unreachable candidate
+with its routable flag clear. Version 1 returns `EHOSTUNREACH`. Physical
+interface information is reused for up to 20 ms per thread during a burst of
+comparisons. Guest tunnel routes are checked for each destination.
+
+Run `bash runtime/ikernel/test-host.sh netsrc` on Linux. The socket test
+reproduces the former error 57 on the first send after a successful connect.
+On the S24 Ultra running 24C69, the affected YouTube launch logged
+`si_destination_compare` with `send failed: Socket is not connected` 32 times.
+On the same phone after the update, the decoded YouTube launch had no such
+errors. The player initially showed 0 KB of activity and 0.00 seconds buffered.
+All 29 early `FigVideoQueueGMStats` entries reported zero frames enqueued.
+After about seven minutes the hardware decoder opened AV1 at 1280×720.
+The first attempt ended with an error. On retry the active queue displayed
+360 frames in six seconds with zero drops, then YouTube set the playback
+rate to zero at 65.110 seconds and showed an error again. Neither the long
+startup nor the interruption has an established cause.
+
 ### Network Extension tunnel support
 
 iKernel implements the Darwin netagent control socket and NECP policy-session
@@ -442,11 +531,41 @@ The connected socket also takes `recvmsg_x` and `sendmsg_x`: NetworkExtension re
 tunnel only with `recvmsg_x`, and packets it cannot read keep the socket readable, so
 `identityservicesd` spins on its read event.
 
+On 2026-12-28, a Galaxy S25 Ultra (SM-S938B) running iOS 27.2.1 and Happ
+loaded `apple.com` and `example.com` in Safari with the tunnel active. The
+previous repeating `identityservicesd` high-rate events were absent during
+the check. The two tunnel batch regression tests passed on Android ARM64.
+This was a short device check; extended stability was not measured.
+
 An explicit NECP `utun` scope follows the tunnel's configured address families.
 NECP `COPY_INTERFACE` returns the live tunnel's name, index, MTU, delegate,
 multicast capability and scoped default routes. Unbound remote endpoint
 queries use the same longest-prefix tunnel selection as guest sockets.
-Route changes invalidate those results even when the addresses stay the same.
+Wi-Fi-scoped NECP flows also follow that selection when the destination
+routes through the tunnel. The tunnel provider itself keeps its physical
+route so its upstream connection cannot loop back into the tunnel.
+NECP policy sessions support account and XNU's generic or named entitlement
+conditions for socket flows. Socket evaluation uses the registered client's
+account and domain along with the actual socket endpoints. A session is still
+rejected if it contains an unsupported result or condition.
+Bound-interface conditions evaluate Darwin interface flags, extended flags and
+extra flags using XNU's per-word overlap rules, including negated conditions.
+Delegated socket policies distinguish the effective process from the process
+using the socket and evaluate the delegate platform-binary condition.
+IP tunnel results read the interface name after the four-byte secondary result.
+This keeps sockets already bound to the tunnel, including the system resolver's
+UDP sockets, on the interface named by the VPN policy.
+On 2026-12-29, a Galaxy S25 Ultra (SM-S938B) with Happ connected showed
+`utun1` as the primary interface. A live UDP DNS query sourced from
+`198.18.0.1` received two answers, and Safari loaded example.org and
+wikipedia.org. The owner also confirmed YouTube worked. This check does not
+establish long-term stability.
+On 2026-12-29, the owner confirmed Safari loaded with Happ connected on a
+Galaxy S25 Ultra (SM-S938B), after the iKernel update. Telegram had remained
+usable during the failure. Long-term stability was not measured in this check.
+When a tunnel changes, each Wi-Fi-scoped TCP stream and connected UDP flow
+(including QUIC) gets its own NECP update even if Wi-Fi and DNS stay the same.
+Reading one flow's result leaves the others pending.
 NECP reports tunnel policy parameters and delegated interfaces separately.
 Connected IPv4 flow viability checks the tunnel's current source address.
 For global IPv6 destinations, `sendto`, `sendmsg` and `sendmsg_x` select
@@ -537,6 +656,35 @@ Android-only guest formatter. No S25 Ultra boot was performed. On the phone,
 verify `iKernel root prepared` followed by a new `Preflight passed`, launchd
 survival, first scanout and a successful return to One UI. The next switch
 must reuse the root without extracting the image again.
+
+### Android boot and SELinux labels
+
+On the SM-S918B in [#681](https://github.com/akshaynexus/OneiOS/issues/681),
+Android's `post-fs-data` step spent over two minutes walking `/data` before
+zygote started. During [iKernel preparation](building.md#android-boot-after-ikernel-installation),
+the phone tool runs Android's `/system/bin/restorecon -R` separately on the verified
+default V54 root and verified copies in private firmware slots. This lets each
+tree finish independently of errors elsewhere under `/data`.
+[Android's SELinux library](https://android.googlesource.com/platform/external/selinux/+/refs/heads/main/libselinux/src/android/android_device.c)
+records a `security.sehash` digest of the matching file context rules. A matching
+digest lets `init` skip the directory and its descendants even if it still scans
+the rest of `/data`. A policy change can require a new scan.
+
+OneiOS keeps a separate `.oneios-restorecon` retry record beside each root.
+Only Android writes `security.sehash` and checks whether it still matches.
+The next switch, even without a hosted image, checks a root again if its record
+is missing, its digest was lost, the Android build fingerprint changed or the
+guest stamp changed. It skips roots already covered. After a failure each root
+gets one automatic retry.
+
+Host-tested only. The preparation log reports `security.sehash present`
+when the command succeeds and the directory has a 20-byte digest. The message
+alone cannot confirm a match. On failure the tool reports the command status
+and recognized system errors without logging guest filenames. On successive
+Android boots, look for a shorter
+`restorecon --recursive --skip-ce /data` step and no further `Could not stat`
+lines beneath `ikernel-root`. Android may also log `Skipping restorecon on directory`
+for the root or one of its parents.
 
 ### Full resources and bounded realtime
 
@@ -794,7 +942,9 @@ every ten seconds with `Unexpected aks_key_type 0`. CommCenter waited for `ident
 
 AppleKeyStore selector 43 carries every operation on a SEP reference key. iKernel answered it with success and an
 empty reply, so CryptoTokenKit got a key of type 0. There is no SEP here, so on the phone profiles iKernel now
-answers `kIOReturnUnsupported`. This supplies no hardware key and does not establish Apple Account sign-in.
+answers `kIOReturnUnsupported`; the hosted kernel's AppleKeyStoreState (`25b0619`) answers selector 43 with
+symmetric software reference keys keyed by its per-device software `deviceKey()`, with no SEP attestation and no
+asymmetric keys. This supplies no hardware key and does not establish Apple Account sign-in.
 
 The contributor reported on the SM-S918B with the v0.1.114-based branch: no `aks_key_type` abort in the first two
 minutes, and the Phone app drew its keypad. This backport has not been booted on a phone. The
@@ -982,6 +1132,11 @@ The native VideoToolbox bridge accepts packed BGRA compositor frames for 8-bit s
 It converts the visible area to video-range NV12 on the existing parallel workers and locks the
 surface only when the worker needs pixels. A host H.264 round trip verifies the NV12 input and
 guest reply. AirPlay mirroring still needs a compatible receiver test.
+
+On decode, iKernel copies the luma and chroma planes into the guest IOSurface
+in a single dispatch to its persistent workers. Each tightly packed strip
+uses a bulk copy. Padded rows retain their original stride. The host tests
+cover odd heights, gaps between planes and rejection of overlapping planes.
 
 ### iDroid backports
 
@@ -1259,3 +1414,35 @@ process slot reuse. The S24 Ultra v24 log resolved the names and executable
 messages of `akd`, `adid` and `spaceattributiond`. Existing traces retain their old
 UUIDs. This change supplies executable metadata only and leaves Apple Account
 verification unchanged.
+
+## Native kevent delivery rates
+
+The native collector synchronizes a delivered knote once, when it finishes
+the busy operation. This also handles a knote deleted while delivery released
+the queue lock. Synchronizing it before and after that step repeated the
+readiness bookkeeping on every delivery.
+
+For sustained rates above 4096 deliveries per second, iKernel reports the
+guest PID, sampled filter, last identifier and flags in `xnuhost.log` as
+`ikernel: kevent high rate:`. Reports are limited to one per process per
+30 seconds. The identifier belongs to the last delivery and may differ from
+the most common sampled filter. This diagnostic does not establish that a
+high rate is erroneous.
+
+## IPv4-mapped Network.framework connections
+
+Network.framework can set `SO_NECP_CLIENTUUID` before `connectx` on both
+IPv4 and IPv6 TCP and UDP sockets. The registration records socket ownership.
+Assignment still requires a connected socket. iKernel normalizes IPv4-mapped
+endpoints before checking the selected interface and publishing the flow.
+For native IPv6 flows, iKernel publishes 28-byte Darwin `sockaddr_in6`
+endpoints. On Wi-Fi, the local address must still belong to `en0` and have a
+routable IPv6 path. NECP's `COPY_INTERFACE` reads the Wi-Fi MTU and IPv6
+route from one interface snapshot. The host tests check the exact Wi-Fi flags
+both with and without an IPv6 route, so they also run on dual-stack hosts.
+
+Run `bash runtime/ikernel/test-host.sh necp_` on Linux. The dual-stack tests
+register the socket, connect to an IPv4 loopback peer and read back the
+assigned endpoints. Before the fix, registration failed with Darwin error 42.
+The tests also cover refused connections, recycled descriptors, fileports
+and pending updates after a short read.

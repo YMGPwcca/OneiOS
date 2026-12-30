@@ -385,7 +385,8 @@ below):
   - selectors **7** keyseed and **8** verify identity: the OneiOS numbers are kept [U] — their shapes (a
     32-byte per-device per-label key out; a whole presented blob in for verification) fit none of the
     recovered frames and no recovered immediate contradicts the small numbers;
-  - every other selector `0xe00002c7` "not answered by this service", logged once per selector and
+  - every other selector: the 4-byte OneiOS version/status word and no key material, logged once per selector and
+    process (since 2026-12-10; `0xe00002c7` "not answered by this service" before that),
     process (`oneios-fairplay: selector N from NAME: 0x...`) so the channel completes instead of
     hanging and the boot log maps what remains (the first table's provisional 6/9/10 are retired there —
     the bridge never booted, so no client ever used them). **Never `0xE00002BD`** on any path: a
@@ -412,7 +413,8 @@ below):
   instead of hanging or restart-looping. **No content decryption, no playback-license emulation, no App Store
   purchase bypass**: the DRM key/attestation operations (content keys, playback licenses, the SEP/attestation)
   need Apple's server-issued keys for a recognized device — per-device key material sealed in a Secure Enclave
-  this phone has no path to — so they are not claimed and answer `0xe00002c7`, logged. The device certificate
+  this phone has no path to — so they are not claimed and answer the 4-byte version/status word with no key material,
+  logged (`0xe00002c7` until 2026-12-10). The device certificate
   is self-signed, not Apple-issued, and there is no RSA keypair (kernel `rsa.h` is pub-only).
 
 **Chain state on the store of 2026-12-04 (the owner's live Data store, image 27.2.1 24B156).** What runs
@@ -563,7 +565,8 @@ value. Two more things of ours are in the same log and are **not** fixed by this
   `Error A14: 2` (right after its own `container_system_path_for_identifier`), `Error A9: 0`,
   `Error A4`/`A5`/`A25: 4294922244` (`-45052`), then `A26`, `A27 - 1`, `A28`, `A30`, `A30 - 0`, `A33` between the
   start and the end. `akd` still ended `ADIProvisioningEnd failed. Error: -43004` with `AKAnisetteError Code=-8004`
-  and `AKUnderlyingADIErrors Code=-43004`. `fairplayd.H2` still got `selector 21 -> 0xe00002c7` and exited after
+  and `AKUnderlyingADIErrors Code=-43004`. `fairplayd.H2` still got `selector 21 -> 0xe00002c7` in that boot (the
+  bridge refused it until 2026-12-10; since then such a frame is answered in place) and exited after
   about 257 ms, which is shorter than any exit recorded with the bridge present (2.7 to 5.5 s); the fast-fail stub
   of `tools/sapd/fairplay_serve.c` then serves `com.apple.fairplayd*` with `KERN_FAILURE`. The kernel line
   `Failed to handle the new encryption key. Error 0xe00002d8` is Apple's stock XNU (`bsd/kern/sys_generic.c`, the
@@ -647,9 +650,9 @@ tracker's bundle does not carry, and native iKernel wrote nothing of the chain.
 storefront jobs" below) Apple's server accepts Anisette provisioning start (HTTP 200), and CoreADI's
 `ADIProvisioningEnd` then fails on the device with -43004, so AuthKit ends with `AKAuthenticationError` -7018 over
 `AKAnisetteError` -8004. Provisioning end is where the device's FairPlay part of ADI runs. On hosted XNU adid opens
-the 0118 software FairPlayIOKit bridge (selector 100). Native iKernel has no FairPlayIOKit service at all
-(`runtime/ikernel/src/iokit.rs` registers none), so on native adid's lookup fails, which the new `fairplay` step
-shows as the first stop. The bridge's answers are self-signed: they are not the FairPlay key operations that
+the 0118 software FairPlayIOKit bridge (selector 100). Native iKernel publishes its software `FairPlayIOKit`
+(`runtime/ikernel/src/iokit/fairplay.rs`, attached in `iokit.rs`); selector 40 (`fairplaydeviceidentityd`, 32-byte
+in/out) now answers a stable per-device derived value instead of `0xe00002c7`. The bridge's answers are self-signed: they are not the FairPlay key operations that
 Apple's provisioning answer is sealed for, so neither engine is expected to pass -43004 with them [U]. The keychain
 step (`ACMContextCreate failed: -5`, -26276) needs the Secure Enclave and fails after it. No change here supplies
 Apple's device keys, and sign-in still fails; the report makes the stopping step and its codes readable in one
@@ -671,13 +674,25 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   `-[AKAnisetteProvisioningService attestationDataForRequestData:completion:]` and the iOS 27 internal
   `_attestationDataForRequestData:completion:` (both return an `AKBAAAttestationData` built from the provider's
   `X-Apple-I-MD`/`-M`/`-RINFO`), plus `attestationDataForDevice:withRequest:completion:`,
-  `fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:`, the `AKNativeAnisetteService`
-  `fetchAnisetteDataAndProvisionIfNecessary:withCompletion:` / `fetchAttestationDataForRequestData:completion:`, and the
-  client-side `AKAnisetteProvisioningController` `anisetteDataWithCompletion:` / `anisetteDataForURLRequest:completion:`.
+  `fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:`,
+  `fetchAnisetteDataAndProvisionIfNecessary:device:completion:`,
+  the `AKNativeAnisetteService` `fetchAnisetteDataAndProvisionIfNecessary:withCompletion:` /
+  `fetchAttestationDataForRequestData:completion:`, and the client-side `AKAnisetteProvisioningController` sync and
+  async getters (`anisetteDataWithError:`, `anisetteDataForURLRequest:error:`,
+  `fetchAnisetteDataAndProvisionIfNecessary:error:`, `_fetchAnisetteDataAndProvisionIfNecessary:error:`,
+  `anisetteDataWithCompletion:`, `anisetteDataForURLRequest:completion:`,
+  `fetchAnisetteDataAndProvisionIfNecessary:withCompletion:`,
+  `_fetchAnisetteDataAndProvisionIfNecessary:withCompletion:`). It also relays provision, sync, erase, reset and
+  legacy-DSID methods across `AKAnisetteProvisioningService`, `AKNativeAnisetteService` and
+  `AKAnisetteProvisioningController` so when GSA returns `433` (Anisette reprovisioning required), AuthKit's
+  erase/reset triggers `oneios-anisetted`'s `GET /reprovision` (rate-limited to once per 15 s via
+  `oneios_anisette_reprov_cooldown_allow` in `oneios_anisette_http.h`, resetting the account backoff and refreshing
+  cached web identity) instead of falling through to `adid` (`AKUnderlyingADIErrors -45062` / `AKAnisetteError -8004`).
   Every hook goes through OneiOS's ABI check (`oneios_replace_method`): a method whose encoding does not match is
   refused once with its encoding logged, never force-patched. Config: `ONEIOS_ANISETTE_URL` (default
   `http://127.0.0.1:6969`); Type-2 store AMD (`X-Apple-AMD`/`-M`, injected into `+[AMSAnisette
   _headersForRequest:account:type:]` for `type == 2`) from `ONEIOS_AMD_URL` (default `<base>/store`).
+  Proof line on reprovision: `OneiOSAppleID: Anisette /reprovision (<reason>) -> status=200 ok=1`.
 - **iCloud web sign-in.** The [AppleAuthStore callback fix](https://github.com/UniXNU/AppleAuthStore/pull/10)
   applies to `AKAppleIDServerResourceLoadDelegate signRequest:withCompletionHandler:`. The delegate receives
   a block taking `BOOL` and `NSError *`. The shim forwards both values on the original queue and leaves a
@@ -735,15 +750,27 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   tri-state, so a transient IOKit miss at `fairplayd` startup no longer sends it into the fast-fail loop (it passes
   through with the 15 s exit-fallback armed) and a genuinely absent kext still fast-fails.
 - **One machine per sign-in request (`OneiOSGsaIdentity.mm`).** The one-time password belongs to the machine the provider
-  provisioned (its client info, device id and local user hash, returned as `X-Redwood-GSA-*` and `X-Apple-I-MD-LU`).
-  Without this, AuthKit sent that password beside the iPhone's own description, which Apple's server can refuse with
-  `ec -22410` (`AKAuthenticationServerError`, shown in Settings as an unknown error). The hooks on
-  `-[AIASSession requestWithURL:data:clientInfo:...]` (the SRP requests: headers and the body's `cpd`) and on
-  `-[NSMutableURLRequest ak_add...]` (the sign-in web pages) replace the description, only for `gsa.apple.com`,
-  `gsas.apple.com` and `idmsa.apple.com` (`oneios_is_gsa_host_c`); App Store requests keep iOS's own headers. Proof line,
-  from akd: `OneiOSGsaIdentity: sign-in request uses the provider's machine (cpd=1)`. Adapted from
-  `UniXNU/AppleAuthStore`. A provider that does not return `X-Redwood-GSA-*` leaves the requests unchanged. On an
-  SM-S928B (native iKernel, iOS 27.3 `24C69`, 2026-12-26) the password and the two-factor code were accepted.
+  provisioned (its client info, device id, local user hash, serial number and OTP triplet, returned as `X-Redwood-GSA-*`,
+  `X-Apple-I-MD*` and `X-Apple-I-SRL-NO`). Without this, AuthKit sent that password beside the iPhone's own description
+  or `sapd`'s differently hashed NAC serial, which Apple's server can refuse with `ec -22410` or `433`
+  (`AKAuthenticationServerError`, shown in Settings as an unknown error). The hooks on
+  `-[AIASSession requestWithURL:data:clientInfo:...]` (the SRP requests: headers and the body's `cpd`, requiring
+  `X-Apple-I-MD`, `X-Apple-I-MD-M` and `X-Apple-I-MD-RINFO` as well as client info/device id/local user hash), on
+  `-[NSMutableURLRequest ak_add...]` (the sign-in web pages) and on
+  `-[AKAppleIDSession URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:]` replace the description
+  for `gsa.apple.com`, `gsas.apple.com` and `idmsa.apple.com` (`oneios_is_gsa_host_c`); App Store requests keep iOS's own
+  headers, and GSA requests prefer `oneios-anisetted`'s `X-Apple-I-SRL-NO` while iCloud token-exchange requests keep
+  `sapd`'s NAC serial. `-[AKAuthenticationServerResponse initWithSRPContext:]` and `initWithServerRepresentation:` also
+  emit a zero-PII numeric status line via `oneios_signin_note` (`OneiOSSignIn: GSA srp: ec=... sub=... reprov=...
+  retry=...`) so GSA error codes are visible without `<private>` redaction. Proof lines from akd:
+  `OneiOSGsaIdentity: sign-in request uses the provider's machine (op=init cpd=1)` and
+  `OneiOSSignIn: GSA srp: ec=...`. Adapted from `UniXNU/AppleAuthStore`. A provider that does not return
+  `X-Redwood-GSA-*` leaves the requests unchanged. On an SM-S928B (native iKernel, iOS 27.3 `24C69`, 2026-12-26) the
+  password and the two-factor code were accepted; on the same phone (2026-12-29), a stale Mac ADI profile
+  auto-reprovisioned on GSA `433` (`OneiOSAppleID: Anisette /reprovision (apc_erase) -> status=200 ok=1`), auth mode
+  fetch succeeded (`Fetched auth mode 1`), and SRP reached Apple's genuine account verdict
+  (`OneiOSSignIn: GSA srp: ec=-20209(1) sub=0(1) reprov=0 retry=0`, Settings displayed "Apple Account Locked" instead of
+  "Verification Failed -- An unknown error occurred.").
 - **The iCloud token exchange (`OneiOSICloudSignIn.mm`).** After the code, AppleAccount trades the sign-in token for an
   iCloud one at `setup.icloud.com/setup/signin/v2/login`. In the same session that request got HTTP 400, twice, and
   Settings showed "could not communicate with the server": it described the iPhone although the token belongs to the
@@ -788,9 +815,17 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   exchange: ...` and `note: store sign-in: ...`): `HTTP <n> bytes=<n> reason=<code> nac=<code> keys=[...] codes=[...]
   error=<domain/code < ...>`. Only the names of the body's keys and its error codes are written
   (`oneios_answer_code_is_loggable_c`), never another value.
-- **Keychain downgrade roster.** The `akpu`->`cku` keychain downgrade (4c, the passcode-free guest) now also covers
-  `cdpd`, `cloudd` and `apsd` (keychain-only role, no store/bag/FairPlay work), matching the vendored
-  `rw_proc_needs_kc_compat` roster.
+- **Keychain and Store on-demand activation.** Beyond the explicit core daemon roster (`akd`, `adid`, `accountsd`,
+  `cdpd`, `cloudd`, `apsd`, `com.apple.sbd`, `ProtectedCloudKeySyncing`, `TrustedPeersHelper`, `bird`, `cloudphotod`,
+  `photolibraryd`, `dataaccessd`, `calaccessd`, `ckdiscretionaryd`, `fileproviderd`, `identityservicesd`, `Passwords`,
+  `appleaccountd`, `Preferences`, `searchpartyd`, `audioaccessoryd`, `cloudpaird`, `appstored`, `itunesstored`,
+  `itunescloudd`, `AppStore`, `Music`, `amsaccountsd`, `amsengagementd`, `storekitd`), native `ikernel` (`proc.rs`)
+  inspects the Mach-O `LC_LOAD_*DYLIB` commands of system binaries at launch (excluding core boot/media/radio daemons
+  and user-installed third-party apps) and injects `libhakios-mescal.dylib` / `liboneios-appleid.dylib` automatically
+  when a binary links Apple Store, Media, Account, iCloud, Find My, or AirPods frameworks (covering Podcasts, AppleTV,
+  Books, News, Fitness, Maps, Freeform, Journal, Mail, Health, Notes, Reminders, Home, and system view services).
+  Inside `OneiOSAppleID.mm`, hooks activate on demand through `_dyld_register_func_for_add_image` only when those
+  Objective-C framework classes are loaded.
 
 Host-tested only, not phone-booted: `tools/sapd/compat/tests/test_compat_policy.c` and `test_compat_logic.c`
 (`gcc -Wall -Wextra -Werror`, also ASan/UBSan; run by `kernel/tests/host.sh`); `OneiOSAppleID.mm`,
@@ -798,6 +833,26 @@ Host-tested only, not phone-booted: `tools/sapd/compat/tests/test_compat_policy.
 (`clang -target arm64-apple-ios17.0 -isysroot iPhoneOS26.5.sdk -fsyntax-only -fobjc-arc -Wall -Wextra -Werror`); the
 Darwin XPC regression test `test_fp_dead_xpc.m` syntax-checks against the SDK but must be run on a macOS host (it needs
 libxpc at runtime).
+
+**Offline FairPlay install (2026-12-29, host-tested only).** `oneios-fairplayd` (`userland/fairplay/`,
+loopback `127.0.0.1:6968`, state `/private/var/oneios/fairplay`, log `/private/var/tmp/oneios-fairplayd.log`;
+port of `tiann/iauth`'s `idroid_fairplayd`, GPL-3.0-or-later, on the MIT iOSStore FairPlay engine submodule)
+imports an `IPATFPA1` `.fpauth` or a 16-byte credential, injects SINF, decrypts a downloaded IPA with the
+`fairplay` engine, serves it as a Range asset and registers each decrypted Mach-O's SHA-256 for 15 minutes
+(`docs/sapd.md`, "Offline FairPlay decryption"). `OneiOSFairPlayCompat.mm` (GPL-3.0-or-later, separate from the
+BSD shim) hooks `appstored`'s `AppInstallDownloadTask`/`AppInstallInstallTask` to point the download at that
+asset and `installd`'s `+[MICodeSigningVerifier _validateSignatureAndCopyInfoForURL:withOptions:error:]` to accept
+a daemon-verified binary whose own signature check failed. `OneiOSAppleID.mm` (`oneios_store_finish_answer`) caches
+the `songList` `sinfs` from `buyProduct` / `volumeStoreDownloadProduct` via `oneios_fairplay_cache_song_list` (sorted
+by numeric `id` to match `SC_Info/Manifest.plist`'s `SinfPaths`) so `AppInstallDownloadTask` hands them to
+`oneios-fairplayd` even when iOS 27.3 `appstored` omits `sinf` from `_package._propertyValues` (which previously
+logged `sinfs=0` and failed with `decrypt: SINF manifest source is missing`). `installd` now has its own role
+(`kOneiOSAppleIDRoleInstall`); without an imported key the hooks leave the old path unchanged. `fpdec`'s kernel
+device path is now `/dev/oneios_fp` (matching the hosted pager patch); the native iKernel emulates that device and
+decrypts registered `cryptid=1` pages in the loader, and answers `FairPlayIOKit` selector 40 with a stable
+per-device value. Host tests: `sh userland/anisette/tests/host-test.sh` (now also runs
+`userland/fairplay/tests/host-test.sh`) and `test_compat_logic.c`; the arm64 iOS cross-compile of
+`oneios-fairplayd` passed. Not booted on a phone.
 
 ### 4f. The iOS-27 clean sign-in / sign-out hooks (`tools/sapd/compat/OneiOSSignInCompat.mm`; 2026-12-25)
 
@@ -831,9 +886,11 @@ method's return type, since it does not change the calling convention: iOS 27.3 
   `AKNativeAnisetteService _isProcessExemptedFromVMBAA` → YES, `AKBAAAttestationData`
   `updateFromAnisetteData:`/`encodeWithCoder:`/`allHeaders` (filled from the provider), and the
   `refreshBAADeviceTokenWithCompletion:` no-ops on `AKAnisetteProvisioningService`/`Controller`.
-- **cdpd repair-loop prevention** — `CDPDClientHandler` `handleCloudDataProtectionState…`/`repairCloudDataProtectionState…`/`repairPDPState…`
-  short-circuit when interactive, `shouldPerform{,Authenticated,SilentEscrowRecord}Repair…` → NO,
-  `CDPDStateMachine shouldAllowCDPEnrollment` → NO.
+- **cdpd repair-loop prevention (opt-in rollback: `ONEIOS_APPLEID_SKIP_CDP=1`)** — off by default so real CoreCDP
+  Octagon / iCloud E2EE enrollment (Settings > Resume Data Sync, trusted-device passcode / recovery key) runs instead
+  of leaving CKKS stuck in `waitfortrust`. Setting `ONEIOS_APPLEID_SKIP_CDP=1` re-enables the `CDPDClientHandler`
+  short-circuits (`handleCloudDataProtectionState…`/`repairCloudDataProtectionState…`/`repairPDPState…` -> success,
+  `shouldPerform{,Authenticated,SilentEscrowRecord}Repair…` -> NO) and `CDPDStateMachine shouldAllowCDPEnrollment` -> NO.
 - **APNs stall kill** — `IDSSignInController signInTimeout` capped at ≤5 s, and the two `signInUsername:…waitUntilRegistered:…`
   entry points forced to `waitUntilRegistered=NO`.
 - **Find-My veto override** — `ACDAccountNotifier canRemoveAccount:inStore:error:` turns a Find-My
@@ -1696,6 +1753,51 @@ The migration reads the firmware's original launchd cache, retains local job edi
 leaves Watch and macOS policy unchanged. The fresh and migrated
 job tests passed. An enabled local [SAPD kit](sapd.md#native-ikernel) adds a session-only
 `org.oneios.sapd` job on native iPhone takeover. The installed launchd cache stays unchanged.
+
+**Version 35 (`p1-2-v35`, 2026-12-30).** Keeps the stock
+`com.apple.fairplayd.H2` job in the native launchd cache on demand instead of
+deleting it on fresh roots and v24/v25 upgrades. The job registers
+`com.apple.fairplayd.versioned` and `.xpc`; the injected
+`liboneios-fairplay.dylib` companion already handles an early H2 exit and
+serves the Mach service. An explicit `disabled.plist` entry for
+`com.apple.fairplayd.H2` is preserved, and local H2 job replacements are left
+alone. `com.apple.lskdd` stays disabled because it exits 92 in a one-second
+loop without SEP. Host-tested only, no protected playback claim: the
+installed-app on-the-fly decryptor (`fpdec` and `oneios-anisetted`) decrypts
+Mach-O pages from SINF/SUPF through `/dev/oneios_fp`; it has no FairPlay
+Streaming/CKC key path, so this restores the Apple Music/AMS FairPlay service
+and device-identity reachability rather than streaming key decryption.
+
+**Version 34 (`p1-2-v34`, 2026-12-30).** Restores `com.apple.findmy.findmylocated`,
+`com.apple.icloud.findmydeviced`, `com.apple.icloud.searchpartyd` (AirTags / Find My items), and
+`com.apple.cloudpaird` (`audioaccessoryd`, hosting `com.apple.BTServer.cloudpairing`,
+`com.apple.AudioAccessoryServices`, and `com.apple.HearingModeService` for AirPods MagicPairing and LE proximity)
+strictly on demand via `RESTORE_ONCE` (no `RunAtLoad`, `KeepAlive`, or `LaunchEvents`; kept disabled on Watch OS,
+while `com.apple.accessibility.heard` stays disabled). Existing iPhone roots migrate automatically on
+`fwprep job` or `sync_ikernel_daemons`. Host-tested in `oneios-fwprep` (`54 passed`); phone boot pending.
+
+#### Apple Music subscription lookup on the S24 Ultra
+
+On 24C69 on 2026-12-30, separate sessions showed different failures. In an
+earlier session Music received HTTP 403 responses. A subsequent session
+reported no network route (`NSURLErrorDomain -1009`). Neither observation
+identifies a specific track or license request.
+
+In the last captured session, at 03:00:13 UTC, `itunescloudd` reported an
+expired token and declined a repeat silent sign-in after a recent attempt
+(`ICError -7402`). At 03:00:17 it could not determine cloud capabilities
+(`-7901`). At 03:01:20 and 03:02:25, subscription status failed with
+`ICError -7403` and underlying `AMSErrorDomain 100` (authentication failed).
+The same entries list two related errors. The account state did not allow
+password reuse (AMS 2), and authentication failed for an unspecified reason
+(AMS 0). At 03:01:20 `appstored` reported no cached subscriptions and
+returned zero entitlements after the error. That result cannot establish
+whether the account has a subscription.
+
+Run `oneios-tool ioslog appleid ioslog.txt xnuhost.log` on one capture at a
+time. The last capture has no Music process records. It establishes a failure
+during subscription lookup and leaves the cause of the rejected session open.
+It cannot confirm a missing request header or a FairPlay playback failure.
 
 ### Chrono startup on V54
 

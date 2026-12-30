@@ -14,6 +14,7 @@
 
 #[macro_use]
 mod log;
+mod aks_soft;
 mod appleid;
 mod baseband;
 mod battery;
@@ -38,6 +39,8 @@ mod darwin;
 mod device_id;
 mod diskimage;
 mod exec_target;
+mod fairplay_keys;
+mod fairplay_relay;
 mod features;
 mod fsevents;
 mod gen;
@@ -251,7 +254,7 @@ mod main_cpp {
     }
 
     fn usage() -> ! {
-        let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path,mach,launch] [-e KEY=VALUE]... [--guest-env K=V]... [--system-env K=V]... \
+        let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path,mach,launch,memorystatus] [-e KEY=VALUE]... [--guest-env K=V]... [--system-env K=V]... \
 [--phone-display WxH@SCALE] [--device-model iPhoneN,M|iPadN,M|iPodN,M] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] \
 [--gpu SOCKET | --gpu-record FILE | --gpu-engine reims|nativemetal] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... \
 [--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] \
@@ -268,7 +271,7 @@ mod main_cpp {
 
     fn parse_log(s: &CStr) -> u32 {
         let mut m = 0u32;
-        let kNames: [(&[u8], Log); 10] = [
+        let kNames: [(&[u8], Log); 11] = [
             (b"trap", Log::kTrap),
             (b"missing", Log::kMissing),
             (b"load", Log::kLoad),
@@ -279,6 +282,7 @@ mod main_cpp {
             (b"frames", Log::kFrames),
             (b"mach", Log::kMach),
             (b"launch", Log::kLaunch),
+            (b"memorystatus", Log::kMemorystatus),
         ];
         // snprintf(buf, sizeof buf, "%s", s) into char buf[256], then strtok(buf, ","): empty tokens are skipped.
         let s = s.to_bytes();
@@ -298,6 +302,7 @@ mod main_cpp {
         assert_eq!(parse_log(c""), 0);
         assert_eq!(parse_log(c"mach"), Log::kMach.0);
         assert_eq!(parse_log(c"launch"), Log::kLaunch.0);
+        assert_eq!(parse_log(c"memorystatus"), Log::kMemorystatus.0);
         assert_eq!(parse_log(c"trap,mach,launch"), Log::kTrap.0 | Log::kMach.0 | Log::kLaunch.0);
     }
 
@@ -752,6 +757,7 @@ mod main_cpp {
             crate::features::init();
             shm::init();
             path::init_cache_epoch();
+            bsd_fs::init_inode_cache();
             crate::bsd_net::utun::init();
             bsd::sandbox::init();
             bsd_fs::init_volumes();

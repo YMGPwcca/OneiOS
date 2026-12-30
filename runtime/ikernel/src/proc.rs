@@ -30,7 +30,9 @@ use crate::{
 mod memory;
 mod retention;
 mod spawn;
-pub(crate) use memory::{control as memorystatus_control, dirty_control};
+pub(crate) use memory::{
+    control as memorystatus_control, dirty_control, GET_PRIORITY_LIST as MEMORYSTATUS_GET_PRIORITY_LIST,
+};
 
 const kMaxProcs: usize = 512;
 
@@ -119,6 +121,7 @@ pub const kAuthIdNone: u32 = u32::MAX - 100; // Darwin KAUTH_UID_NONE / KAUTH_GI
 /// for every caller, persona(2) and the task's bank voucher alike.
 pub const kNoPersona: u32 = 0xffffffff;
 pub const kSystemPersona: u32 = 99; // PERSONA_SYSTEM_UID
+pub const kMobilePersona: u32 = 1000;
 
 /// Process metadata for KERN_PROC_PID and proc_info, read in one table lookup.
 /// An exited one stays in the table until its parent reaps it.
@@ -347,6 +350,8 @@ struct Proc {
     host_pid: i32,
     host_pgid: i32,
     task: i32,
+    dyld_info: (u64, u64), // address and size of this task's dyld image info
+    dyld_info_final: bool,
     status: i32,
     kill_request: KillRequest, // pending until waitid confirms SIGKILL, cleared with the slot
     suspend_count: AtomicI32,  // > 0: held before entering guest code
@@ -654,6 +659,8 @@ fn publish_exec(path: &CStr, uuid: [u8; 16], args: ExecArgs, replacing: bool) {
             (*s).args = args;
             set_comm(s, path);
             (*s).uuid = uuid;
+            (*s).dyld_info = (0, 0);
+            (*s).dyld_info_final = false;
             (*s).memorystatus_entitled = entitled;
             // XNU's exec_handle_sugid: every exec clears the taint. No image here is run set-ID, so none sets it again.
             (*s).cred.sugid = false;
@@ -853,11 +860,17 @@ fn wants_ca_disable_apt(path: &[u8], vsync_on: bool) -> bool {
 const kUltraIslandDylibPath: &CStr = c"/usr/local/lib/liboneios-ultra-island.dylib";
 const kVpnAuthDylibPath: &CStr = c"/usr/local/lib/liboneios-vpn-auth.dylib";
 const kBootGuardPath: &CStr = c"/usr/local/lib/liboneios-boot-guard.dylib";
+const kPasscodeDylibPath: &CStr = c"/usr/local/lib/liboneios-passcode.dylib";
+const kFaceIdDylibPath: &CStr = c"/usr/local/lib/liboneios-faceid.dylib";
 const STATUS_BAR_PATH: &CStr = c"/usr/libexec/idroid-status-bar.dylib";
 // Managed Camera.app zoom shim; only supported-model preparation installs this file.
 const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
+// SpringBoard can load Ultra Island, the startup guard and the passcode shim together.
+const kServiceDylibSlots: usize = 4;
 static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
+static HAVE_PASSCODE: AtomicBool = AtomicBool::new(false);
+static HAVE_FACE_ID: AtomicBool = AtomicBool::new(false);
 
 // xnuhost publishes this only with both session mounts in place. Resolve it once before fork.
 // Keep the catalog client separate from account authentication, provisioning and protected media.
@@ -964,7 +977,7 @@ fn classify_service_dylibs(
     sapd_on: bool,
     compat_on: bool,
     avail: CompatAvail,
-    out: &mut [&'static [u8]; 2],
+    out: &mut [&'static [u8]; kServiceDylibSlots],
 ) -> usize {
     let mut n = 0usize;
     if sapd_on && is_system_guest_binary(path) {
@@ -1002,10 +1015,15 @@ fn classify_service_dylibs(
                     | b"calaccessd"
                     | b"com.apple.sbd"
                     | b"ProtectedCloudKeySyncing"
+                    | b"TrustedPeersHelper"
                     | b"ckdiscretionaryd"
                     | b"fileproviderd"
                     | b"apsd"
                     | b"identityservicesd"
+                    // Find My / AirPods MagicPairing keychain sync
+                    | b"searchpartyd"
+                    | b"audioaccessoryd"
+                    | b"cloudpaird"
                     // App Store / StoreKit / AMS / FairPlay installd / Passwords (hosted 0124 + 0136 parity)
                     | b"appstored"
                     | b"itunesstored"
@@ -1014,6 +1032,7 @@ fn classify_service_dylibs(
                     | b"amsengagementd"
                     | b"storekitd"
                     | b"AppStore"
+                    | b"Music"
                     | b"Stocks"
                     | b"StocksWidget"
                     | b"installd"
@@ -1057,7 +1076,208 @@ fn classify_service_dylibs(
     0
 }
 
-fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 2]) -> usize {
+/// Core system infrastructure daemons that never participate in Apple Account / Store / Media
+/// framework flows and must stay untouched by on-demand Mach-O compat scanning.
+fn is_core_compat_excluded(leaf: &[u8]) -> bool {
+    matches!(
+        leaf,
+        b"launchd"
+            | b"xpcproxy"
+            | b"SpringBoard"
+            | b"backboardd"
+            | b"runningboardd"
+            | b"logd"
+            | b"syslogd"
+            | b"securityd"
+            | b"tccd"
+            | b"audiomxd"
+            | b"mediaplaybackd"
+            | b"mediaparserd"
+            | b"videocodecd"
+            | b"cameracaptured"
+            | b"bluetoothd"
+            | b"wifid"
+            | b"configd"
+            | b"mDNSResponder"
+            | b"CommCenter"
+            | b"powerd"
+            | b"timed"
+            | b"distnoted"
+            | b"UserEventAgent"
+            | b"containermanagerd"
+            | b"lsd"
+            | b"pkd"
+            | b"locationd"
+            | b"fairplayd.H2"
+            | b"sapd-ios"
+            | b"oneios-anisetted"
+            | b"oneios-fairplayd"
+    )
+}
+
+/// Classifies a Mach-O `LC_LOAD_*DYLIB` path into `(needs_mescal, needs_appleid)` for on-demand
+/// injection of `libhakios-mescal.dylib` and `liboneios-appleid.dylib` into any Apple system app
+/// or daemon that links Store / Media / Account / iCloud / Find My / AirPods frameworks.
+fn classify_framework_dep(dep: &[u8]) -> (bool, bool) {
+    // Store / Media / Commerce frameworks (direct or umbrella): need Mescal + AppleID store alignment.
+    const STORE_FRAMEWORKS: &[&[u8]] = &[
+        b"/AppleMediaServices.framework/",
+        b"/AppleMediaServicesUI.framework/",
+        b"/AppleMediaServicesKitInternal.framework/",
+        b"/AppleMediaServicesDynamic.framework/",
+        b"/iTunesCloud.framework/",
+        b"/iTunesStore.framework/",
+        b"/StoreServices.framework/",
+        b"/StoreKit.framework/",
+        b"/AppStoreDaemon.framework/",
+        b"/AppStoreComponents.framework/",
+        b"/AppStoreKit.framework/",
+        b"/MediaPlaybackCore.framework/",
+        b"/MusicLibrary.framework/",
+        b"/MusicCoreUI.framework/",
+        b"/PodcastsFoundation.framework/",
+        b"/VideosUI.framework/",
+        b"/VideosUICore.framework/",
+        b"/BookLibrary.framework/",
+        b"/BookLibraryCore.framework/",
+        b"/NewsCore.framework/",
+        b"/Seymour",
+        b"/WeatherKit.framework/",
+        b"/StocksKit.framework/",
+        b"/JetEngine.framework/",
+    ];
+    for fw in STORE_FRAMEWORKS {
+        if dep.windows(fw.len()).any(|w| w == *fw) {
+            return (true, true);
+        }
+    }
+    // Account / Auth / iCloud / Keychain / Find My / AirPods MagicPairing frameworks: need AppleID compat.
+    const ACCOUNT_FRAMEWORKS: &[&[u8]] = &[
+        b"/AuthKit.framework/",
+        b"/AuthKitUI.framework/",
+        b"/Accounts.framework/",
+        b"/AccountsUI.framework/",
+        b"/AccountsDaemon.framework/",
+        b"/AppleAccount.framework/",
+        b"/AppleAccountUI.framework/",
+        b"/CoreCDP.framework/",
+        b"/CoreCDPUI.framework/",
+        b"/CloudKit.framework/",
+        b"/ProtectedCloudStorage.framework/",
+        b"/CloudDocs.framework/",
+        b"/CloudPhotoLibrary.framework/",
+        b"/ApplePushService.framework/",
+        b"/IDS.framework/",
+        b"/FindMy",
+        b"/SPOwner.framework/",
+        b"/SearchParty",
+        b"/AudioAccessoryServices.framework/",
+        b"/PasswordManagerUI.framework/",
+    ];
+    for fw in ACCOUNT_FRAMEWORKS {
+        if dep.windows(fw.len()).any(|w| w == *fw) {
+            return (false, true);
+        }
+    }
+    (false, false)
+}
+
+/// Inspects a 64-bit ARM64 Mach-O (thin or fat) header's load commands for Store/Media/Account
+/// framework dependencies and returns `(needs_mescal, needs_appleid)`. Pure; reads only `buf`.
+fn detect_macho_compat_needs(buf: &[u8]) -> (bool, bool) {
+    use crate::macho;
+
+    let slice = if buf.len() >= 8 {
+        let magic = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        if magic == 0xCAFE_BABE {
+            let nfat = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+            let mut found = None;
+            for i in 0..nfat.min(16) {
+                let off = 8 + i * 20;
+                let Some(ent) = buf.get(off..off + 20) else { break };
+                let cputype = u32::from_be_bytes([ent[0], ent[1], ent[2], ent[3]]);
+                let file_off = u32::from_be_bytes([ent[8], ent[9], ent[10], ent[11]]) as usize;
+                if cputype == macho::kCpuTypeArm64 {
+                    found = buf.get(file_off..);
+                    break;
+                }
+            }
+            match found {
+                Some(s) => s,
+                None => return (false, false),
+            }
+        } else {
+            buf
+        }
+    } else {
+        return (false, false);
+    };
+
+    if slice.len() < macho::kHeaderSize as usize {
+        return (false, false);
+    }
+    let h = macho::parse_header(slice);
+    if h.magic != macho::kMagic64 || h.cputype != macho::kCpuTypeArm64 {
+        return (false, false);
+    }
+    let cmds = &slice[macho::kHeaderSize as usize..];
+    let limit = (h.sizeofcmds as usize).min(cmds.len()) as u32;
+    let mut off = 0u32;
+    let mut needs_mescal = false;
+    let mut needs_appleid = false;
+    for _ in 0..h.ncmds.min(4096) {
+        let mut cmd = 0u32;
+        let sz = macho::command_at(cmds, limit, off, &mut cmd);
+        if sz == 0 {
+            break;
+        }
+        // LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LAZY_LOAD_DYLIB, LC_LOAD_UPWARD_DYLIB.
+        if matches!(cmd, 0x0c | 0x20 | 0x8000_0018 | 0x8000_001f | 0x8000_0023) && sz >= 24 {
+            let entry = &cmds[off as usize..(off + sz) as usize];
+            let name_off = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+            if name_off >= 24 && name_off < entry.len() {
+                let tail = &entry[name_off..];
+                let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+                let (m, a) = classify_framework_dep(&tail[..end]);
+                needs_mescal |= m;
+                needs_appleid |= a;
+                if needs_mescal && needs_appleid {
+                    break;
+                }
+            }
+        }
+        off += sz;
+    }
+    (needs_mescal, needs_appleid)
+}
+
+/// Reads up to 64 KiB of a system guest binary's Mach-O header/load commands to determine
+/// on-demand Mescal / AppleID shim injection without hardcoding every Apple app.
+fn probe_macho_compat_needs(program: &CStr) -> (bool, bool) {
+    let mut hp = [0u8; path::kMax];
+    if path::resolve(program, true, &mut hp, None, None) != 0 {
+        return (false, false);
+    }
+    // SAFETY: hp is NUL-terminated by path::resolve.
+    let fd = unsafe { libc::open(hp.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return (false, false);
+    }
+    let mut buf = [0u8; 65536];
+    let mut got = 0usize;
+    while got < buf.len() {
+        // SAFETY: fd is open and buf[got..] is valid writable memory.
+        let r = unsafe { libc::read(fd, buf[got..].as_mut_ptr().cast(), buf.len() - got) };
+        if r <= 0 {
+            break;
+        }
+        got += r as usize;
+    }
+    unsafe { libc::close(fd) };
+    detect_macho_compat_needs(&buf[..got])
+}
+
+fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; kServiceDylibSlots]) -> usize {
     let path = program.to_bytes();
     let sapd_on = NATIVE_SAPD.load(Ordering::Relaxed);
     let compat_on = APPLEID_COMPAT.load(Ordering::Relaxed);
@@ -1074,6 +1294,26 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 2]) -> usize {
         ultra_island: is_program_base(path, b"SpringBoard") && ultra_island_dylib_exists(),
     };
     let mut n = classify_service_dylibs(path, sapd_on, compat_on, avail, out);
+    // On-demand Mach-O dependency scan for any Apple system app/daemon not already fully covered
+    // by the fast path (e.g., Podcasts, AppleTV, Books, News, Fitness, Maps, Freeform, Mail, FindMy,
+    // Notes, Reminders, Home, Health, and Store/Auth view services).
+    if sapd_on && is_system_guest_binary(path) && !is_core_compat_excluded(program_base(path)) {
+        let has_mescal = out[..n].contains(&kMescalDylibPath.to_bytes());
+        let has_appleid = out[..n].contains(&kAppleIdDylibPath.to_bytes());
+        let want_more_mescal = avail.mescal && !has_mescal;
+        let want_more_appleid = avail.appleid && !has_appleid;
+        if (want_more_mescal || want_more_appleid) && n < out.len() {
+            let (needs_mescal, needs_appleid) = probe_macho_compat_needs(program);
+            if needs_mescal && want_more_mescal && n < out.len() {
+                out[n] = kMescalDylibPath.to_bytes();
+                n += 1;
+            }
+            if needs_appleid && want_more_appleid && n < out.len() {
+                out[n] = kAppleIdDylibPath.to_bytes();
+                n += 1;
+            }
+        }
+    }
     // nehelper needs the VPN authentication shim independently of Apple ID compatibility.
     if path == b"/usr/libexec/nehelper" && n < out.len() {
         if let Some(shim) = wants_vpn_auth_dylib(path, guest_regular_file_exists(kVpnAuthDylibPath)) {
@@ -1099,6 +1339,15 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 2]) -> usize {
     n
 }
 
+fn wants_passcode_dylib(path: &[u8], installed: bool) -> Option<&'static [u8]> {
+    (installed
+        && matches!(
+            strip_cryptex_prefix(path),
+            crate::home_cores::kSpringBoard | b"/Applications/Preferences.app/Preferences"
+        ))
+    .then_some(kPasscodeDylibPath.to_bytes())
+}
+
 fn claim_springboard_guard(ticket: &AtomicU32, program: &[u8], build: &CStr) -> bool {
     program == crate::home_cores::kSpringBoard
         && build == c"24C69"
@@ -1113,21 +1362,36 @@ fn status_bar_selected(path: &[u8], notch: bool, scale: u32, explicit: bool) -> 
     path == crate::home_cores::kSpringBoard && notch && scale == 2 && !explicit
 }
 
-fn image_dylibs(program: &CStr, env: &[CString], added: &[*const c_char], out: &mut [&'static [u8]; 2]) -> usize {
-    let n = service_dylibs(program, out);
-    // The existing profile-specific SpringBoard helpers take precedence.
-    if n != 0 || program.to_bytes() != crate::home_cores::kSpringBoard {
-        return n;
+fn image_dylibs(
+    program: &CStr,
+    env: &[CString],
+    added: &[*const c_char],
+    out: &mut [&'static [u8]; kServiceDylibSlots],
+) -> usize {
+    let path = program.to_bytes();
+    let mut n = service_dylibs(program, out);
+    // Resolve the profile before appending optional UI libraries.
+    if n == 0 && path == crate::home_cores::kSpringBoard {
+        let explicit =
+            env_has_key(added, kDyldInsertPrefix) || env.iter().any(|s| s.to_bytes().starts_with(kDyldInsertPrefix));
+        if status_bar_selected(path, crate::iokit::phone_notch(), identity::display_scale(), explicit)
+            && guest_regular_file_exists(STATUS_BAR_PATH)
+        {
+            out[0] = STATUS_BAR_PATH.to_bytes();
+            n = 1;
+        }
     }
-    let explicit =
-        env_has_key(added, kDyldInsertPrefix) || env.iter().any(|s| s.to_bytes().starts_with(kDyldInsertPrefix));
-    if status_bar_selected(program.to_bytes(), crate::iokit::phone_notch(), identity::display_scale(), explicit)
-        && guest_regular_file_exists(STATUS_BAR_PATH)
-    {
-        out[0] = STATUS_BAR_PATH.to_bytes();
-        return 1;
+    if n < out.len() {
+        if let Some(shim) = wants_passcode_dylib(path, HAVE_PASSCODE.load(Ordering::Relaxed)) {
+            out[n] = shim;
+            n += 1;
+            if n < out.len() && HAVE_FACE_ID.load(Ordering::Relaxed) {
+                out[n] = kFaceIdDylibPath.to_bytes();
+                n += 1;
+            }
+        }
     }
-    0
+    n
 }
 
 fn ultra_island_dylib_exists() -> bool {
@@ -1378,6 +1642,20 @@ pub fn init_first(pid: i32) {
         HAVE_LOCATION.store(guest_regular_file_exists(kLocationDylibPath), Ordering::Relaxed);
         HAVE_FAIRPLAY.store(guest_regular_file_exists(kFairPlayDylibPath), Ordering::Relaxed);
     }
+    // The opt-in guest component is staged before launchd and uses the iPhone iOS 27 UI ABI.
+    HAVE_PASSCODE.store(
+        pid == 1
+            && identity::phone()
+            && identity::get().os_version().to_bytes().starts_with(b"27.")
+            && guest_regular_file_exists(kPasscodeDylibPath),
+        Ordering::Relaxed,
+    );
+    HAVE_FACE_ID.store(
+        HAVE_PASSCODE.load(Ordering::Relaxed)
+            && guest_regular_file_exists(kFaceIdDylibPath)
+            && guest_regular_file_exists(c"/usr/libexec/oneios-faceunlockd"),
+        Ordering::Relaxed,
+    );
     crate::bsd_fs::revision::init();
     let guard = pid == 1
         && std::env::var("ONEIOS_S25_FE_BOOT_GUARD").as_deref() == Ok("1")
@@ -1398,6 +1676,9 @@ pub fn init_first(pid: i32) {
         (*p).used = true;
         (*p).started_us = start_time_us();
         (*p).pid = pid;
+        if pid != 1 {
+            (*p).memstat.begin_priority_band();
+        }
         (*p).ppid = 0;
         (*p).pgid = pid;
         (*p).sid = pid;
@@ -1523,6 +1804,49 @@ pub fn task_of_pid(pid: i32) -> c_int {
             (*p).task
         } else {
             -1
+        }
+    }
+}
+
+/// Publish the dyld anchor for this process after mapping the dynamic linker.
+fn set_dyld_info(info: (u64, u64)) {
+    let t = table_ptr();
+    // SAFETY: the table lock protects the live process slot.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        (*self_ptr()).dyld_info = info;
+    }
+}
+
+/// dyld may replace the disk image's anchor with the in-cache anchor once.
+pub fn register_dyld_info(addr: u64, size: u64) -> bool {
+    if addr == 0 || addr.checked_add(size).is_none() {
+        return false;
+    }
+    let t = table_ptr();
+    // SAFETY: the table lock protects the live process slot.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = self_ptr();
+        if (*p).dyld_info_final {
+            return false;
+        }
+        (*p).dyld_info_final = (*p).dyld_info != (0, 0);
+        (*p).dyld_info = (addr, size);
+        true
+    }
+}
+
+pub fn dyld_info_of_pid(pid: i32) -> Option<(u64, u64)> {
+    let t = table_ptr();
+    // SAFETY: the table lock protects the process slot and its lifetime.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if p.is_null() || (*p).exited {
+            None
+        } else {
+            Some((*p).dyld_info)
         }
     }
 }
@@ -2168,6 +2492,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     if de != 0 {
         fatal!("cannot load dyld: errno %d", de);
     }
+    set_dyld_info(dyld.all_image_info);
     crate::home_cores::on_exec(path_cstr.to_bytes());
 
     // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
@@ -2761,6 +3086,17 @@ pub fn poll_children() -> bool {
                 (take_task(p), pid, path_copy, (*p).kill_request, Wakes::of(p, self_ptr()))
             };
             if code == libc::CLD_KILLED && st == libc::SIGKILL && request.sender != 0 {
+                if request.namespace == 1 {
+                    ilog!(
+                        kMemorystatus,
+                        "ikernel: jetsam exit pid %d sender %d namespace %u code %#llx level %d",
+                        pid,
+                        request.sender,
+                        request.namespace,
+                        request.code,
+                        memorystatus_level()
+                    );
+                }
                 // The pressure path already logged the victim and available memory.
                 if request.sender > 0 {
                     logf!(
@@ -2957,13 +3293,13 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     drop(values);
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
+    let mut dylib_slots = [b"".as_slice(); kServiceDylibSlots];
     let ndylibs = image_dylibs(effective_gpath, &env, &added[..nadded], &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: added contains live host strings.
     let envp = unsafe { copy_env_strings(&env, &added[..nadded], inserts) };
     drop(env);
-    if inserts == [kUltraIslandDylibPath.to_bytes()] && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+    if inserts.contains(&kUltraIslandDylibPath.to_bytes()) && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -3076,6 +3412,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             ptr::write_bytes(p, 0, 1);
             (*p).used = true;
             (*p).pid = new_pid;
+            (*p).memstat.begin_priority_band();
             (*p).memstat.apply_spawn(&args, (*p).dirty, steady_now_ns());
             (*p).started_us = start_time_us();
             (*p).ppid = (*s).pid;
@@ -3405,6 +3742,7 @@ pub fn fork() -> Sys {
         ptr::write_bytes(p, 0, 1);
         (*p).used = true;
         (*p).pid = pid;
+        (*p).memstat.begin_priority_band();
         (*p).ppid = (*s).pid;
         (*p).started_us = start_time_us();
         (*p).pgid = if (*s).pgid != 0 { (*s).pgid } else { kProcessGroup };
@@ -3421,6 +3759,8 @@ pub fn fork() -> Sys {
         (*p).container = (*s).container;
         (*p).container_from_env = (*s).container_from_env;
         (*p).task = slot;
+        (*p).dyld_info = (*s).dyld_info;
+        (*p).dyld_info_final = (*s).dyld_info_final;
         copy_cstr(&mut (*p).path, cbuf(&(*s).path).to_bytes());
         (*p).args = (*s).args;
         (*p).comm = (*s).comm;
@@ -3499,13 +3839,13 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     drop(values);
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
+    let mut dylib_slots = [b"".as_slice(); kServiceDylibSlots];
     let ndylibs = image_dylibs(effective_gpath, &env, &added[..nadded], &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: added contains live host strings.
     let envp = unsafe { copy_env_strings(&env, &added[..nadded], inserts) };
     drop(env);
-    if inserts == [kUltraIslandDylibPath.to_bytes()] && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+    if inserts.contains(&kUltraIslandDylibPath.to_bytes()) && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -3796,17 +4136,48 @@ pub fn container_of_pid(pid: i32, out: &mut [u8]) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BankIdentity {
+    pub pid: i32,
+    pub persona: u32,
+    pub euid: u32,
+    pub egid: u32,
+    pub uuid: [u8; 16],
+}
+
+/// Snapshot the current bank task without a PID scan or a nested IPC lock.
+pub(crate) fn bank_identity() -> BankIdentity {
+    // SAFETY: the current process is live, and the table lock protects its credentials and executable identity.
+    let mut task = unsafe {
+        let _h = shm::Hold::new(&(*table_ptr()).lock);
+        let p = &*self_ptr();
+        BankIdentity { pid: p.pid, persona: p.persona, euid: p.cred.euid, egid: p.cred.egid, uuid: p.uuid }
+    };
+    task.persona = effective_persona(task.persona, task.euid);
+    task
+}
+
 pub fn persona_of_pid(pid: i32) -> u32 {
     let t = table_ptr();
     // SAFETY: lock guards procs.
-    let persona = unsafe {
+    let (persona, uid) = unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = by_pid(t, pid);
         if p.is_null() {
             return kNoPersona;
         }
-        (*p).persona
+        ((*p).persona, (*p).cred.euid)
     };
+    effective_persona(persona, uid)
+}
+
+fn effective_persona(persona: u32, uid: u32) -> u32 {
+    // Mobile applications need a bank persona when XPC sends their identity to
+    // containermanagerd. launchd can spawn them with uid 501 without explicit
+    // persona attributes; an absent bank persona makes group lookups fail.
+    if persona == kNoPersona && uid == 501 {
+        return kMobilePersona;
+    }
     if persona == kNoPersona && identity::watch() {
         return kSystemPersona;
     }
@@ -5546,7 +5917,7 @@ pub(crate) mod tests {
             camera_zoom: false,
             ultra_island: false,
         };
-        let mut slots: [&'static [u8]; 2] = [b"", b""];
+        let mut slots = [b"".as_slice(); kServiceDylibSlots];
 
         // Store + Apple ID daemons get colon-joined Mescal + AppleID shims, and the opt-in store-download env.
         for path in [
@@ -5575,8 +5946,12 @@ pub(crate) mod tests {
             b"/System/Library/PrivateFrameworks/CloudDocsDaemon.framework/Support/bird",
             b"/System/Library/PrivateFrameworks/CloudPhotoLibrary.framework/Support/cloudphotod",
             b"/System/Library/PrivateFrameworks/ProtectedCloudStorage.framework/Helpers/ProtectedCloudKeySyncing",
+            b"/System/Library/Frameworks/Security.framework/Versions/A/XPCServices/TrustedPeersHelper.xpc/TrustedPeersHelper",
             b"/System/Library/PrivateFrameworks/ApplePushService.framework/apsd",
             b"/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/identityservicesd",
+            b"/usr/libexec/searchpartyd",
+            b"/System/Library/CoreServices/audioaccessoryd",
+            b"/System/Library/PrivateFrameworks/CoreBluetooth.framework/cloudpaird",
             b"/Applications/Preferences.app/Preferences",
             b"/Applications/Setup.app/Setup",
             b"/Applications/Passwords.app/Passwords",
@@ -5590,10 +5965,11 @@ pub(crate) mod tests {
             assert_eq!(slots[0], kAppleIdDylibPath.to_bytes());
             assert!(!wants_store_download_env(path, true, true, true));
         }
-        // storekitd, itunescloudd, and Stocks get both Mescal and AppleID shims.
+        // storekitd, itunescloudd, Music, and Stocks get both Mescal and AppleID shims.
         for path in [
             b"/System/Library/Frameworks/StoreKit.framework/Support/storekitd".as_slice(),
             b"/System/Library/PrivateFrameworks/iTunesCloud.framework/Support/itunescloudd",
+            b"/Applications/Music.app/Music",
             b"/Applications/Stocks.app/Stocks",
         ] {
             assert_eq!(classify_service_dylibs(path, true, true, all, &mut slots), 2);
@@ -5637,6 +6013,58 @@ pub(crate) mod tests {
 
         // sapd off: no SAPD shims at all.
         assert_eq!(classify_service_dylibs(b"/usr/libexec/adid", false, true, all, &mut slots), 0);
+    }
+
+    #[test]
+    fn macho_compat_scanner_detects_store_and_account_frameworks_on_demand() {
+        fn build_macho_with_dylibs(dylibs: &[&[u8]]) -> Vec<u8> {
+            let mut cmds = Vec::new();
+            for dep in dylibs {
+                let raw_len = 24 + dep.len() + 1;
+                let cmdsize = (raw_len + 7) & !7;
+                cmds.extend_from_slice(&0x0cu32.to_le_bytes()); // LC_LOAD_DYLIB
+                cmds.extend_from_slice(&(cmdsize as u32).to_le_bytes());
+                cmds.extend_from_slice(&24u32.to_le_bytes()); // name offset
+                cmds.extend_from_slice(&[0u8; 12]);
+                cmds.extend_from_slice(dep);
+                cmds.push(0);
+                cmds.resize(cmds.len() + (cmdsize - raw_len), 0);
+            }
+            let mut out = vec![0u8; 32];
+            out[0..4].copy_from_slice(&crate::macho::kMagic64.to_le_bytes());
+            out[4..8].copy_from_slice(&crate::macho::kCpuTypeArm64.to_le_bytes());
+            out[16..20].copy_from_slice(&(dylibs.len() as u32).to_le_bytes());
+            out[20..24].copy_from_slice(&(cmds.len() as u32).to_le_bytes());
+            out.extend_from_slice(&cmds);
+            out
+        }
+
+        let podcasts = build_macho_with_dylibs(&[
+            b"/System/Library/Frameworks/Foundation.framework/Foundation",
+            b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/AppleMediaServices",
+            b"/System/Library/PrivateFrameworks/iTunesCloud.framework/iTunesCloud",
+        ]);
+        assert_eq!(detect_macho_compat_needs(&podcasts), (true, true));
+
+        let appletv = build_macho_with_dylibs(&[b"/System/Library/PrivateFrameworks/VideosUI.framework/VideosUI"]);
+        assert_eq!(detect_macho_compat_needs(&appletv), (true, true));
+
+        let findmy = build_macho_with_dylibs(&[
+            b"/System/Library/Frameworks/CloudKit.framework/CloudKit",
+            b"/System/Library/PrivateFrameworks/CoreCDP.framework/CoreCDP",
+        ]);
+        assert_eq!(detect_macho_compat_needs(&findmy), (false, true));
+
+        let calculator = build_macho_with_dylibs(&[
+            b"/System/Library/Frameworks/UIKit.framework/UIKit",
+            b"/System/Library/Frameworks/SwiftUI.framework/SwiftUI",
+        ]);
+        assert_eq!(detect_macho_compat_needs(&calculator), (false, false));
+
+        assert!(is_core_compat_excluded(b"SpringBoard"));
+        assert!(is_core_compat_excluded(b"securityd"));
+        assert!(!is_core_compat_excluded(b"Podcasts"));
+        assert!(!is_core_compat_excluded(b"AppleTV"));
     }
 
     // set_root changes process-wide state. Keep each fixture that replaces it
@@ -5797,6 +6225,90 @@ pub(crate) mod tests {
         assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nehelper", false), None);
         assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nesessionmanager", true), None);
         assert_eq!(wants_vpn_auth_dylib(b"/tmp/nehelper", true), None);
+    }
+
+    #[test]
+    fn passcode_shim_targets_only_the_stock_phone_ui() {
+        let shim = Some(kPasscodeDylibPath.to_bytes());
+        for path in [
+            crate::home_cores::kSpringBoard,
+            b"/Applications/Preferences.app/Preferences",
+            b"/private/preboot/Cryptexes/OS/Applications/Preferences.app/Preferences",
+            b"/System/Cryptexes/OS/Applications/Preferences.app/Preferences",
+        ] {
+            assert_eq!(wants_passcode_dylib(path, true), shim);
+            assert_eq!(wants_passcode_dylib(path, false), None);
+        }
+        for path in [
+            b"/System/Library/CoreServices/SpringBoard.app/SpringBoardHelper".as_slice(),
+            b"/private/var/containers/Bundle/Application/UUID/Preferences.app/Preferences",
+            b"/Applications/Other.app/Preferences",
+            b"/usr/sbin/securityd",
+        ] {
+            assert_eq!(wants_passcode_dylib(path, true), None);
+        }
+    }
+
+    #[test]
+    fn passcode_shim_preserves_other_springboard_and_settings_inserts() {
+        if !isolated_guest_root("proc::tests::passcode_shim_preserves_other_springboard_and_settings_inserts") {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("oneios-passcode-test-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("usr/local/lib")).unwrap();
+        std::fs::create_dir_all(base.join("System/Library/Caches/idroid")).unwrap();
+        std::fs::write(
+            base.join("System/Library/Caches/idroid/identity"),
+            b"machine=iPhone18,2\nos_build=24C69\nos_version=27.3\n",
+        )
+        .unwrap();
+        for lib in [kPasscodeDylibPath, kUltraIslandDylibPath] {
+            std::fs::write(base.join(lib.to_str().unwrap().trim_start_matches('/')), b"fixture").unwrap();
+        }
+        path::set_root(&CString::new(base.to_str().unwrap()).unwrap());
+        shm::init();
+        init_first(1);
+        // SAFETY: init_first installed the table in this isolated test process.
+        unsafe { (*table_ptr()).springboard_guard.store(1, Ordering::Relaxed) };
+        let mut slots = [b"".as_slice(); kServiceDylibSlots];
+        let springboard = c"/System/Library/CoreServices/SpringBoard.app/SpringBoard";
+        assert_eq!(image_dylibs(springboard, &[], &[], &mut slots), 3);
+        assert_eq!(&slots[..3], &[kUltraIslandDylibPath, kBootGuardPath, kPasscodeDylibPath].map(CStr::to_bytes));
+
+        std::fs::remove_file(base.join(kUltraIslandDylibPath.to_str().unwrap().trim_start_matches('/'))).unwrap();
+        std::fs::create_dir_all(base.join("usr/libexec")).unwrap();
+        std::fs::write(base.join(STATUS_BAR_PATH.to_str().unwrap().trim_start_matches('/')), b"fixture").unwrap();
+        // SAFETY: the isolated test owns the guest identity and has no other guest threads.
+        assert!(unsafe { identity::configure_display(c"720x1560@2") });
+        crate::iokit::set_phone_notch(true);
+        HAVE_FACE_ID.store(true, Ordering::Relaxed);
+        assert_eq!(image_dylibs(springboard, &[], &[], &mut slots), 3);
+        assert_eq!(&slots[..3], &[STATUS_BAR_PATH, kPasscodeDylibPath, kFaceIdDylibPath].map(CStr::to_bytes));
+        let explicit = [c"DYLD_INSERT_LIBRARIES=/usr/lib/libfixture.dylib".to_owned()];
+        assert_eq!(image_dylibs(springboard, &explicit, &[], &mut slots), 2);
+        assert_eq!(&slots[..2], &[kPasscodeDylibPath, kFaceIdDylibPath].map(CStr::to_bytes));
+        HAVE_FACE_ID.store(false, Ordering::Relaxed);
+
+        NATIVE_SAPD.store(true, Ordering::Relaxed);
+        APPLEID_COMPAT.store(true, Ordering::Relaxed);
+        HAVE_APPLEID.store(true, Ordering::Relaxed);
+        let count = image_dylibs(c"/Applications/Preferences.app/Preferences", &[], &[], &mut slots);
+        assert_eq!(&slots[..count], &[kAppleIdDylibPath.to_bytes(), kPasscodeDylibPath.to_bytes()]);
+        // SAFETY: the snapshot and slots stay live through the copy, and envp is freed once.
+        unsafe {
+            let envp = copy_env_strings(
+                &[c"DYLD_INSERT_LIBRARIES=/usr/lib/libfixture.dylib".to_owned()],
+                &[],
+                &slots[..count],
+            );
+            let value = CStr::from_ptr(find_env_value(envp, kDyldInsertPrefix).unwrap());
+            assert_eq!(
+                value.to_bytes().split(|&b| b == b':').collect::<Vec<_>>(),
+                [b"/usr/lib/libfixture.dylib".as_slice(), kAppleIdDylibPath.to_bytes(), kPasscodeDylibPath.to_bytes()]
+            );
+            free_strings(envp);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

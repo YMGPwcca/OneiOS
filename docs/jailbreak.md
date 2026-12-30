@@ -41,6 +41,12 @@ Start the native iKernel iOS guest once and return to Android. In the full OneOS
 The app streams its bundled archive to the staged runtime. Installation creates the jailbreak marker
 and respects an explicit Off. Loading tweaks requires its own setting and a compatible installed loader.
 
+If setup reports `/data/adb/ksu/bin/busybox: inaccessible or not found` followed by a SHA-256
+mismatch, update the staged OneiOS runtime and retry. The app runs that runtime's `oneios-tool`.
+Both the app and computer installers try BusyBox from KernelSU, APatch and Magisk in that order,
+then Android's `/system/bin/toybox`. They report a failed checksum command separately from a
+mismatch and only extract the staged archive when its SHA-256 matches the original.
+
 Start iOS and open **OneiOS → Apps**. Use **+** to select a local IPA or an HTTPS download, then confirm.
 The tab shows user apps successfully installed from here. Use the Home Screen to delete them.
 Use only unencrypted apps you trust and have permission to install. The importer accepts a single app
@@ -66,6 +72,13 @@ An unmanaged or linked root is refused. The first-install and ownership changes 
 
 The next guest preparation updates the registration job when the effective jailbreak setting or the
 installed `uicache` executable changes, even if the runtime version stays the same.
+
+Native iKernel guest preparation installs a root launchd job that creates
+missing `/var/jb/etc/pwd.db` and `spwd.db` from the bootstrap's
+`master.passwd`. Procursus tools linked to the prefixed-root version of
+libiosexec use these databases for account lookups. Existing databases are
+preserved. The job runs when the jailbreak and its registration helper are
+enabled during guest preparation.
 
 The build's Rust tar extractor (`tools/oneios-tool/crates/oneios-tool/src/jailbreak.rs`) enforces:
 
@@ -119,6 +132,8 @@ Setup does not install OneInstaller or remove an existing copy. For compatibilit
 and Objective-C UI is compiled locally. The checksum-pinned 2.1.3 release supplies resources and the
 signed helper. Theos remains the fallback without a configured xtool SDK. This standalone app needs
 guest ldid and its dependencies.
+
+The standalone OneInstaller CLI is linked at `/var/jb/bin/oneinstaller` when installed with `phone ikernel install-guest-app`. Run `oneinstaller --help` in the guest. The helper also requires guest `ldid` and its dependencies.
 
 ## ElleKit Tweak Injection and Automatic SpringBoard Safe Mode
 

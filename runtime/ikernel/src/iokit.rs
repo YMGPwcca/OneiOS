@@ -15,7 +15,7 @@ use crate::shm;
 mod acm;
 mod awdl;
 mod car_touch;
-mod fairplay;
+pub(crate) mod fairplay;
 mod pointer;
 mod time_sync;
 
@@ -235,6 +235,7 @@ pub fn init() {
     }
     g_io_stats.store(shm::make::<IoStats>(1), Ordering::Release);
     fairplay::init_shm();
+    crate::fairplay_keys::init_shm();
     crate::bsd_fs::storage::init();
     prepare_registry();
 }
@@ -451,10 +452,12 @@ fn prepare_registry() {
             }
         }
     }
-    // Older V54AP registries carry a 270 degree camera rotation. Force MobileGestalt to
-    // refresh once after sanitize_camera_orientation strips it from the in-memory tree.
-    const NEEDLE: &[u8] = b"front-cam-rotation-isp";
-    if !buf.windows(NEEDLE.len()).any(|w| w == NEEDLE) {
+    // Older V54AP registries carry a 270 degree camera rotation and advertise 4-mic
+    // spatial audio capture that is disabled in V54/AVCaptureSession.plist because
+    // /dev/idroid-mic-pcm is a single 48 kHz input. Force MobileGestalt to refresh
+    // once after sanitize_camera_orientation / sanitize_audio_capture strip them.
+    const NEEDLES: &[&[u8]] = &[b"front-cam-rotation-isp", b"supports-spatial-audio-capture"];
+    if !NEEDLES.iter().any(|needle| buf.windows(needle.len()).any(|w| w == *needle)) {
         return;
     }
     let mut cache_hp = [0u8; path::kMax];
@@ -467,7 +470,7 @@ fn prepare_registry() {
     );
     // SAFETY: NUL-terminated host path inside the guest root.
     if unsafe { libc::unlink(cache_hp.as_ptr().cast()) } == 0 {
-        logf!("ikernel: camera: cleared MobileGestalt cache for stripped /product/front-cam-rotation-isp");
+        logf!("ikernel: audio/camera: cleared MobileGestalt cache for stripped /product capture keys");
     }
 }
 
@@ -485,6 +488,10 @@ const kIOReturnNoDevice: i32 = 0xe00002c0_u32 as i32;
 const kIOReturnNotPrivileged: i32 = 0xe00002c1_u32 as i32;
 const kIOReturnNoMemory: i32 = 0xe00002bd_u32 as i32;
 const kIOReturnNoSpace: i32 = 0xe00002db_u32 as i32;
+const kIOReturnTimeout: i32 = 0xe00002d6_u32 as i32;
+const kIOReturnNotReady: i32 = 0xe00002d8_u32 as i32;
+const kIOReturnBusy: i32 = 0xe00002d5_u32 as i32;
+const kIOReturnNotPermitted: i32 = 0xe00002e2_u32 as i32;
 const kAksRefKeyOperation: u32 = 43; // AppleKeyStore: an operation on a SEP reference key
 const kWrappedKeyMagic: u32 = 0x574b4449; // 'IDKW': AppleKeyStore wrapped keys
 
@@ -2215,6 +2222,28 @@ fn sanitize_camera_orientation() {
     }
 }
 
+// V54AP DeviceTrees set `/product/supports-spatial-audio-capture` for the 4-mic iPhone array,
+// making MobileGestalt report `DeviceSupportsSpatialAudioCapture = YES`. `oneios-fwprep`
+// disables `cinematicAudioCaptureSupported` in `V54/AVCaptureSession.plist` because
+// `/dev/idroid-mic-pcm` carries a single 48 kHz input duplicated to stereo and the 4-mic
+// BNNS Audio Remix graph crashes `cameracaptured`. Leaving `/product/supports-spatial-audio-capture`
+// set makes Voice Memos enter `CaptureSessionRecorder` and immediately fail with
+// `CaptureSessionRecorderError Code=5` (`multichannelAudioModeNotSupported`) when
+// `-[AVCaptureDeviceInput isMultichannelAudioModeSupported:FirstOrderAmbisonics]` returns NO.
+// Strip it at load time so MobileGestalt stays consistent with `V54/AVCaptureSession.plist`
+// (does not affect Spatial Audio / Dolby Atmos playback on speakers or AirPods).
+fn sanitize_audio_capture() {
+    let mut stripped = 0usize;
+    for n in building_nodes().iter_mut() {
+        if n.name == b"product" && del_prop(&mut n.props, b"supports-spatial-audio-capture") {
+            stripped += 1;
+        }
+    }
+    if stripped != 0 {
+        ilog!(kLoad, "audio: stripped /product/supports-spatial-audio-capture from %zu node(s)", stripped);
+    }
+}
+
 fn load() {
     load_registry_once(build_registry);
 }
@@ -2332,6 +2361,7 @@ fn build_registry() {
     }
     sanitize_display_services(identity::get().machine().to_bytes());
     sanitize_camera_orientation();
+    sanitize_audio_capture();
     sync_display_timing();
     prune_unbacked_display_subsystems();
     if identity::mac() {
@@ -2350,7 +2380,7 @@ fn build_registry() {
         // The software FairPlayIOKit device-identity service (oneios-fairplay=, default on): adid/fairplayd then get
         // device-identity and Anisette provisioning selectors keyed to the persistent OneiOS identity; content-key DRM
         // is never faked. Device-tree healing (udid-version, production fuses) stays in the loader (machine.rs), gated.
-        fairplay::publish(building_nodes(), platform_id.as_ref(), identity::get().machine().to_bytes());
+        fairplay::publish(identity::get().machine().to_bytes());
         if identity::phone() && GUEST_LOCK_STATE == GUEST_NO_PASSCODE | GUEST_UNLOCKED_SINCE_BOOT {
             acm::publish(building_nodes());
         }
@@ -7269,6 +7299,149 @@ fn button_method(cn: &mut ConnectionState, selector: u32, scalars: &[u64], input
 // User clients: services that accept io_connect_method without doing anything need a
 // class name here; the rest answer kIOReturnUnsupported.
 // Accepting clients answer success with zeroed outputs of the sizes asked for.
+static g_aks_ref_key_fail_logs: AtomicU32 = AtomicU32::new(0);
+
+/// A selector 43 failure (bounded to avoid a noisy loop); successful calls log nothing.
+fn log_aks_ref_key_failure(result: i32, inband_len: usize, reply_len: usize, out_cap: usize) {
+    const MAX_LOGS: u32 = 8;
+    let n = g_aks_ref_key_fail_logs.fetch_add(1, Ordering::Relaxed);
+    if n < MAX_LOGS {
+        logf!(
+            "ikernel: AppleKeyStore selector %u failed: result=%#x in=%zu reply=%zu out=%zu",
+            kAksRefKeyOperation as c_uint,
+            result as c_uint,
+            inband_len,
+            reply_len,
+            out_cap
+        );
+    } else if n == MAX_LOGS {
+        logf!("ikernel: AppleKeyStore selector %u: further failure logs suppressed", kAksRefKeyOperation as c_uint);
+    }
+}
+
+/// Selector dispatch for AppleKeyStore (native iKernel, no SEP): returns (inband bytes, scalar outputs).
+/// `out_cap` is the reply capacity: the OOL output descriptor size when one was given
+/// (`structureOutputDescriptor`), else the inline structure output size.
+fn aks_selector(
+    selector: u32,
+    scalars: &[u64],
+    inband: &[u8],
+    out_cap: usize,
+    scalar_out: usize,
+) -> Result<(Vec<u8>, Vec<u64>, u64), i32> {
+    use crate::aks_soft;
+    let mut oscal = vec![0u64; scalar_out];
+    match selector {
+        0 | 4 | 5 | 12 | 13 | 26 | 27 | 55 | 101 | 102 | 160 | 8 | 32 => Ok((Vec::new(), oscal, 0)),
+        7 => {
+            if scalar_out < 1 {
+                return Err(kIOReturnBadArgument);
+            }
+            // Hosted AppleKeyStoreState: unlocked since boot (4), no passcode bits on the phone.
+            oscal[0] = if identity::phone() { 4 } else { GUEST_LOCK_STATE };
+            Ok((Vec::new(), oscal, 0))
+        }
+        17 | 35 if identity::phone() => {
+            if scalars.len() > 1 || scalar_out != 0 || !inband.is_empty() {
+                return Err(kIOReturnBadArgument);
+            }
+            // Hosted OneiOSKeyStore answers device state for handle 0, -1..-3 and -6
+            // (systemKeychain); per-user not-found stays off. Positive bag ids are not here.
+            if scalars.first().is_some_and(|&h| h != 0 && (h as i64) > 0) {
+                return Err(kIOReturnNotFound);
+            }
+            let state = guest_device_state(GUEST_LOCK_STATE)?;
+            Ok((state, oscal, 0))
+        }
+        10 => {
+            // aks_wrap_key: scalars {handle, class}, key in, wrapped out, class as scalar out.
+            let cls = scalars.get(1).copied().unwrap_or(0) as u32;
+            let key = inband;
+            if key.is_empty() || key.len() > 512 {
+                return Err(kIOReturnBadArgument);
+            }
+            let wrapped = aks_soft::wrap_key(&aks_soft::class_key(cls), key).ok_or(kIOReturnError)?;
+            if out_cap < wrapped.len() {
+                return Err(kIOReturnNoSpace);
+            }
+            if scalar_out >= 1 {
+                oscal[0] = cls as u64;
+            }
+            Ok((wrapped, oscal, 0))
+        }
+        11 => {
+            // aks_unwrap_key: scalars {handle, class}, wrapped in, key out. Accept legacy 'IDKW' too.
+            let cls = scalars.get(1).copied().unwrap_or(0) as u32;
+            if inband.len() > 8 && u32::from_le_bytes(inband[0..4].try_into().unwrap()) == kWrappedKeyMagic {
+                let env_cls = u32::from_le_bytes(inband[4..8].try_into().unwrap());
+                if env_cls != cls || out_cap < inband.len() - 8 {
+                    return Err(kIOReturnBadArgument);
+                }
+                return Ok((inband[8..].to_vec(), oscal, 0));
+            }
+            let key = aks_soft::unwrap_key(&aks_soft::class_key(cls), inband).ok_or(kIOReturnError)?;
+            if out_cap < key.len() {
+                return Err(kIOReturnNoSpace);
+            }
+            Ok((key, oscal, 0))
+        }
+        23 => {
+            // aks_get_bag_uuid: handle 0 -> stable RFC 9562 v8 UUID; other handles NotFound.
+            if scalars.len() != 1 || scalar_out != 0 {
+                return Err(kIOReturnBadArgument);
+            }
+            if scalars[0] != 0 {
+                return Err(kIOReturnNotFound);
+            }
+            let uuid = aks_soft::system_bag_uuid();
+            if out_cap < 16 {
+                return Err(kIOReturnNoSpace);
+            }
+            Ok((uuid.to_vec(), oscal, 0))
+        }
+        31 => {
+            // aks_get_configuration: optional single bag scalar, DER set out.
+            if scalars.len() > 1 || scalar_out != 0 {
+                return Err(kIOReturnBadArgument);
+            }
+            let cfg = aks_soft::encode_config();
+            if out_cap < cfg.len() {
+                return Err(kIOReturnNoSpace);
+            }
+            Ok((cfg, oscal, 0))
+        }
+        40 => {
+            // aks_generation: scalars {bag, operation}, scalar out generation 0.
+            if scalars.len() != 2 || scalar_out != 1 {
+                return Err(kIOReturnBadArgument);
+            }
+            Ok((Vec::new(), oscal, 0))
+        }
+        43 if identity::phone() => {
+            // aks_ref_key_*: scalar_in {bag}, DER request in, DER reply out, or an error code.
+            if scalars.len() != 1 || scalar_out != 0 || inband.is_empty() {
+                log_aks_ref_key_failure(kIOReturnBadArgument, inband.len(), 0, out_cap);
+                return Err(kIOReturnBadArgument);
+            }
+            let reply = match aks_soft::ref_key_method(inband) {
+                Ok(reply) => reply,
+                Err(err) => {
+                    log_aks_ref_key_failure(err, inband.len(), 0, out_cap);
+                    return Err(err);
+                }
+            };
+            if out_cap < reply.len() {
+                log_aks_ref_key_failure(kIOReturnNoSpace, inband.len(), reply.len(), out_cap);
+                return Err(kIOReturnNoSpace);
+            }
+            Ok((reply, oscal, 0))
+        }
+        57 => Err(kIOReturnNotReady),
+        139 => Err(kIOReturnNotFound),
+        _ => Ok((Vec::new(), oscal, 0)),
+    }
+}
+
 fn accepting(cls: &[u8]) -> bool {
     matches!(
         cls,
@@ -7348,6 +7521,35 @@ fn num_of(d: &Value, key: &[u8]) -> u64 {
     }
 }
 
+// Plane extended-pixel counts are non-negative 32-bit values; reject negative or out-of-range
+// numbers before narrowing so upper bits are never silently truncated.
+fn ext_pixels_of(d: &Value, key: &[u8], out: &mut u32) -> bool {
+    let Some(v) = d.get(key) else { return true };
+    if v.t != T::kNumber {
+        return true;
+    }
+    if v.is_float() {
+        let r = v.real();
+        if !r.is_finite() || r < 0.0 || r > i32::MAX as f64 {
+            return false;
+        }
+        *out = r as u32;
+        return true;
+    }
+    if v.num > i32::MAX as u64 {
+        return false;
+    }
+    *out = v.num as u32;
+    true
+}
+
+fn extended_pixels(d: &Value, plane: &mut iosurface::Plane) -> bool {
+    ext_pixels_of(d, b"IOSurfacePlaneExtendedPixelsOnLeft", &mut plane.ext_left)
+        && ext_pixels_of(d, b"IOSurfacePlaneExtendedPixelsOnRight", &mut plane.ext_right)
+        && ext_pixels_of(d, b"IOSurfacePlaneExtendedPixelsOnTop", &mut plane.ext_top)
+        && ext_pixels_of(d, b"IOSurfacePlaneExtendedPixelsOnBottom", &mut plane.ext_bottom)
+}
+
 fn surface_props(ser: &[u8], p: &mut iosurface::Props) -> bool {
     let mut d = Value::default();
     if !parse_matching(ser, &mut d) || d.t != T::kDict {
@@ -7375,19 +7577,22 @@ fn surface_props(ser: &[u8], p: &mut iosurface::Props) -> bool {
                 o.width = num_of(pl, b"IOSurfacePlaneWidth");
                 o.height = num_of(pl, b"IOSurfacePlaneHeight");
                 o.base = pl.get(b"IOSurfacePlaneBase").filter(|v| v.t == T::kNumber).map(Value::integer);
-                o.offset = pl
-                    .get(b"IOSurfacePlaneOffset")
-                    .filter(|v| v.t == T::kNumber)
-                    .map_or(o.base.unwrap_or(0), Value::integer);
+                if let Some(ov) = pl.get(b"IOSurfacePlaneOffset").filter(|v| v.t == T::kNumber) {
+                    o.offset = ov.integer();
+                    o.has_offset = true;
+                }
                 o.bytes_per_row = num_of(pl, b"IOSurfacePlaneBytesPerRow");
                 o.size = num_of(pl, b"IOSurfacePlaneSize");
                 o.bytes_per_element = num_of(pl, b"IOSurfacePlaneBytesPerElement") as u16;
                 o.element_width = num_of(pl, b"IOSurfacePlaneElementWidth") as u8;
                 o.element_height = num_of(pl, b"IOSurfacePlaneElementHeight") as u8;
+                if !extended_pixels(pl, o) {
+                    return false;
+                }
             }
         }
     }
-    true
+    p.plane_count != 0 || extended_pixels(&d, &mut p.planes[0])
 }
 
 fn nul_terminated(s: &[u8]) -> Vec<u8> {
@@ -8722,9 +8927,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     return true;
                 }
                 if fairplay::handles(node) {
-                    if async_ || cn.type_ != 0 {
+                    if async_ {
                         out.ret = kIOReturnUnsupported;
-                    } else if let Err(err) = fairplay::call(&rd, out) {
+                    } else if let Err(err) = fairplay::call(&rd, cn.type_, out) {
                         out.ret = err;
                     }
                     return true;
@@ -9210,91 +9415,47 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     let command = inband[kCommand];
                     obytes[kResult] = if command == kGetKeyFromIndex { kKeyIndexRangeError } else { kKeyNotFound };
                 }
-            } else if cls == b"AppleKeyStore" && selector == 7 && scalar_out >= 1 {
-                // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
-                // has been unlocked since boot 4. A phone without a passcode: its keybag is open
-                // from boot on (what waits for "first unlock" goes ahead).
-                oscal[0] = GUEST_LOCK_STATE;
-            } else if cls == b"AppleKeyStore" && matches!(selector, 17 | 35) && identity::phone() {
-                // Device state and extended device state, read-only. The
-                // native phone models just the system bag (handle zero).
-                if scalars.len() > 1 || scalar_out != 0 || !inband.is_empty() {
-                    out.ret = kIOReturnBadArgument;
-                    return true;
-                }
-                if scalars.first().is_some_and(|&handle| handle != 0) {
-                    out.ret = kIOReturnNotFound;
-                    return true;
-                }
-                let state = match guest_device_state(GUEST_LOCK_STATE) {
-                    Ok(state) => state,
+            } else if cls == b"AppleKeyStore" {
+                // The software AppleKeyStore, at parity with hosted OneiOSKeyStore.cpp + AppleKeyStoreState 25b0619:
+                // lock state 4 (unlocked since boot), device state DER (17/35), RFC 5649 per-class wrap (10/11),
+                // v8 bag UUID (23), configuration DER (31), generation (40), symmetric ref keys (43), remote peer
+                // NotReady (57) and the handshake/bookkeeping selectors. No keybag and no SEP.
+                // libaks passes structureOutputDescriptor (the MIG OOL output): its capacity, not
+                // the zero inline count, sizes the reply.
+                let aks_out_cap =
+                    if ool_out != 0 { ool_out.min(usize::MAX as u64) as usize } else { inband_out as usize };
+                let result = aks_selector(selector, &scalars, &inband, aks_out_cap, scalar_out as usize);
+                match result {
                     Err(err) => {
                         out.ret = err;
                         return true;
                     }
-                };
-                if ool_out != 0 {
-                    if ool_out < state.len() as u64 {
-                        out.ret = kIOReturnNoSpace;
-                        return true;
+                    Ok((reply, oscal_out, ool_len)) => {
+                        let mut reply = reply;
+                        if ool_out != 0 {
+                            if reply.len() as u64 > ool_out {
+                                out.ret = kIOReturnNoSpace;
+                                return true;
+                            }
+                            if !guest_output(ool_addr, &reply) {
+                                out.ret = kIOReturnBadArgument;
+                                return true;
+                            }
+                            ool_written = reply.len() as u64;
+                            inband_out = 0;
+                            reply = Vec::new();
+                        } else if reply.len() > inband_out as usize {
+                            out.ret = kIOReturnNoSpace;
+                            return true;
+                        }
+                        obytes = reply;
+                        inband_out = obytes.len() as u32;
+                        for (i, v) in oscal_out.iter().enumerate().take(oscal.len()) {
+                            oscal[i] = *v;
+                        }
+                        let _ = ool_len;
                     }
-                    if !crate::trap::copy_out(ool_addr, state.as_ptr().cast(), state.len()) {
-                        out.ret = kIOReturnBadArgument;
-                        return true;
-                    }
-                    ool_written = state.len() as u64;
-                    inband_out = 0;
-                } else if state.len() > inband_out as usize {
-                    out.ret = kIOReturnNoSpace;
-                    return true;
-                } else {
-                    inband_out = state.len() as u32;
-                    obytes = state;
                 }
-            } else if cls == b"AppleKeyStore" && selector == 10 && !inband.is_empty() && inband.len() <= 64 {
-                // aks_wrap_key(key, class, handle) -> wrapped key, class. On the phone the keybag's
-                // class keys live in the SEP and wrap with AES; there is no SEP here, and nothing
-                // that keeps a secret from whoever holds the files: a wrapped key is the key in an
-                // envelope (magic, class, then the key: 8 bytes longer, as AES key wrap makes it)
-                // that only unwraps as the class it was wrapped for.
-                let cls_id = if scalars.len() > 1 { scalars[1] as u32 } else { 0 };
-                if (inband_out as usize) < 8 + inband.len() {
-                    out.ret = kIOReturnNoSpace;
-                    return true;
-                }
-                inband_out = (8 + inband.len()) as u32;
-                obytes.resize(inband_out as usize, 0);
-                obytes[0..4].copy_from_slice(&kWrappedKeyMagic.to_le_bytes());
-                obytes[4..8].copy_from_slice(&cls_id.to_le_bytes());
-                obytes[8..8 + inband.len()].copy_from_slice(&inband);
-                if scalar_out >= 1 {
-                    oscal[0] = cls_id as u64;
-                }
-            } else if cls == b"AppleKeyStore" && selector == 11 {
-                // aks_unwrap_key(wrapped, class, handle) -> key
-                let mut env = [0u32; 2];
-                if inband.len() >= 8 {
-                    env[0] = u32::from_le_bytes(inband[0..4].try_into().unwrap());
-                    env[1] = u32::from_le_bytes(inband[4..8].try_into().unwrap());
-                }
-                let cls_wanted = if scalars.len() > 1 { scalars[1] as u32 } else { 0 };
-                if inband.len() <= 8
-                    || env[0] != kWrappedKeyMagic
-                    || env[1] != cls_wanted
-                    || (inband_out as usize) < inband.len() - 8
-                {
-                    out.ret = kIOReturnBadArgument; // not a key wrapped here, or for another class
-                    return true;
-                }
-                inband_out = (inband.len() - 8) as u32;
-                obytes = inband[8..].to_vec();
-            } else if cls == b"AppleKeyStore" && selector == kAksRefKeyOperation && identity::phone() {
-                // Every reference key operation (create, sign, key agreement): the key lives in the
-                // SEP, and there is none here. A success with an empty reply gave ctkd a key of type 0,
-                // which aborts it ("Unexpected aks_key_type 0"). Its clients then wait for ever:
-                // identityservicesd, CommCenter, callservicesd and with them the Phone app.
-                out.ret = kIOReturnUnsupported;
-                return true;
             } else if cls == b"IOPMrootDomain" && selector == 17 && scalar_out >= 1 {
                 // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
                 // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;
@@ -9785,6 +9946,78 @@ mod tests {
         assert_eq!(value[size], 0x55);
         *building_registry() = saved;
         REGISTRY_READY.store(loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn boot_smoke_loads_native_registry() {
+        use std::os::unix::ffi::OsStrExt;
+
+        // Start with fresh globals, as launchd does. The parent owns cleanup even if the child hangs.
+        const CHILD_ROOT: &str = "IKERNEL_BOOT_SMOKE_ROOT";
+        let Some(root) = std::env::var_os(CHILD_ROOT) else {
+            let root = std::env::temp_dir().join(format!("ikernel-boot-smoke-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD_ROOT, &root)
+                .env_remove("ONEIOS_IKERNEL_FAIRPLAY")
+                .output();
+            std::fs::remove_dir_all(&root).unwrap();
+            let output = output.unwrap();
+            let trace = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && trace.contains("boot smoke: registry ready"),
+                "{}\n{trace}",
+                output.status
+            );
+            return;
+        };
+
+        fn node(name: &[u8], class: &[u8], id: u64, children: Vec<Value>) -> Value {
+            let mut value = Value::default();
+            set_prop(&mut value, b"name", vstr(name));
+            set_prop(&mut value, b"class", vstr(class));
+            set_prop(&mut value, b"id", make_num(id, 64));
+            set_prop(&mut value, b"planes", make_num(3, 32));
+            set_prop(&mut value, b"children", Value { t: T::kArray, arr: children, ..Default::default() });
+            value
+        }
+
+        let cache = std::path::Path::new(&root).join("System/Library/Caches/idroid");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("identity"), b"machine=iPhone18,2\nos_build=24C69\n").unwrap();
+        let display = node(b"disp0", b"IOMobileFramebufferShim", 3, vec![]);
+        let platform = node(b"device-tree", b"AppleARMPE", 2, vec![display]);
+        let resources = node(b"IOResources", b"IOResources", 4, vec![]);
+        let registry = node(b"Root", b"IORegistryEntry", 1, vec![platform, resources]);
+        std::fs::write(cache.join("registry.bin"), serialize(&registry)).unwrap();
+
+        // SAFETY: this alarm bounds only the isolated process, including any futex wait.
+        unsafe { libc::alarm(15) };
+        // Capture native startup and lock diagnostics in the parent's failure message.
+        crate::log::log_init();
+        path::set_root(&std::ffi::CString::new(root.as_bytes()).unwrap());
+        hostlink::g_refresh_hz.store(60, Ordering::Relaxed);
+        crate::features::init();
+        shm::init();
+        path::init_cache_epoch();
+        crate::battery::init();
+        crate::baseband::init();
+        brightness::init();
+        init();
+        hostlink::init();
+        crate::ipc::init(1);
+        assert_eq!(identity::get().os_build().to_bytes(), b"24C69");
+        let mut out = ReplySpec::default();
+        assert!(serve(Kobj::kIoMain, &Request { id: 2877, ..Default::default() }, &mut out));
+        assert_eq!(out.ret, 0);
+        assert_eq!(out.payload, 0x13480000u64.to_ne_bytes());
+        assert!(REGISTRY_READY.load(Ordering::Acquire));
+        let display = g_nodes().iter().find(|n| n.name == b"disp0").unwrap();
+        assert!(display.props.get(b"IOMFBDisplayRefresh").is_some());
+        assert!(g_nodes().iter().any(fairplay::handles));
+        assert_eq!(fairplay::open(0), Ok(()));
+        eprintln!("boot smoke: registry ready");
     }
 
     #[test]
@@ -10488,16 +10721,89 @@ mod tests {
         let mut explicit_zero = Value { t: T::kDict, ..Default::default() };
         set_prop(&mut explicit_zero, b"IOSurfacePlaneBase", make_num(0, 32));
         set_prop(&mut explicit_zero, b"IOSurfacePlaneOffset", make_num(256, 32));
+        set_prop(&mut explicit_zero, b"IOSurfacePlaneExtendedPixelsOnLeft", make_num(2, 32));
+        set_prop(&mut explicit_zero, b"IOSurfacePlaneExtendedPixelsOnRight", make_num(6, 32));
+        set_prop(&mut explicit_zero, b"IOSurfacePlaneExtendedPixelsOnTop", make_num(1, 32));
+        set_prop(&mut explicit_zero, b"IOSurfacePlaneExtendedPixelsOnBottom", make_num(6, 32));
         let mut default_origin = Value { t: T::kDict, ..Default::default() };
         set_prop(&mut default_origin, b"IOSurfacePlaneBase", make_num(1024, 32));
+        set_prop(&mut default_origin, b"IOSurfacePlaneExtendedPixelsOnBottom", make_num(3, 32));
         set_prop(
             &mut d,
             b"IOSurfacePlaneInfo",
             Value { t: T::kArray, arr: vec![explicit_zero, default_origin], ..Default::default() },
         );
         assert!(surface_props(&serialize(&d), &mut props));
-        assert_eq!((props.planes[0].base, props.planes[0].offset), (Some(0), 256));
-        assert_eq!((props.planes[1].base, props.planes[1].offset), (Some(1024), 1024));
+        assert_eq!((props.planes[0].base, props.planes[0].offset, props.planes[0].has_offset), (Some(0), 256, true));
+        assert_eq!(
+            (props.planes[0].ext_left, props.planes[0].ext_right, props.planes[0].ext_top, props.planes[0].ext_bottom),
+            (2, 6, 1, 6)
+        );
+        assert_eq!((props.planes[1].base, props.planes[1].offset, props.planes[1].has_offset), (Some(1024), 0, false));
+        assert_eq!(
+            (props.planes[1].ext_left, props.planes[1].ext_right, props.planes[1].ext_top, props.planes[1].ext_bottom),
+            (0, 0, 0, 3)
+        );
+
+        // Explicit IOSurfacePlaneOffset = 0 sets has_offset = true.
+        let mut zero_off = Value { t: T::kDict, ..Default::default() };
+        let mut zero_plane = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut zero_plane, b"IOSurfacePlaneOffset", make_num(0, 32));
+        set_prop(&mut zero_plane, b"IOSurfacePlaneExtendedPixelsOnTop", make_num(1, 32));
+        set_prop(
+            &mut zero_off,
+            b"IOSurfacePlaneInfo",
+            Value { t: T::kArray, arr: vec![zero_plane], ..Default::default() },
+        );
+        assert!(surface_props(&serialize(&zero_off), &mut props));
+        assert!(props.planes[0].has_offset);
+        assert_eq!(props.planes[0].offset, 0);
+        assert_eq!(props.planes[0].ext_top, 1);
+
+        // Non-planar top-level extended pixels are stored in planes[0] with plane_count == 0.
+        let mut flat = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut flat, b"IOSurfaceWidth", make_num(124, 32));
+        set_prop(&mut flat, b"IOSurfaceHeight", make_num(156, 32));
+        set_prop(&mut flat, b"IOSurfacePlaneExtendedPixelsOnLeft", make_num(2, 32));
+        set_prop(&mut flat, b"IOSurfacePlaneExtendedPixelsOnRight", make_num(34, 32));
+        set_prop(&mut flat, b"IOSurfacePlaneExtendedPixelsOnTop", make_num(1, 32));
+        set_prop(&mut flat, b"IOSurfacePlaneExtendedPixelsOnBottom", make_num(3, 32));
+        assert!(surface_props(&serialize(&flat), &mut props));
+        assert_eq!(props.plane_count, 0);
+        assert_eq!(
+            (props.planes[0].ext_left, props.planes[0].ext_right, props.planes[0].ext_top, props.planes[0].ext_bottom),
+            (2, 34, 1, 3)
+        );
+
+        // Negative, NaN, and > i32::MAX extended pixel counts are rejected on both planes and top-level dicts.
+        for key in [
+            &b"IOSurfacePlaneExtendedPixelsOnLeft"[..],
+            b"IOSurfacePlaneExtendedPixelsOnRight",
+            b"IOSurfacePlaneExtendedPixelsOnTop",
+            b"IOSurfacePlaneExtendedPixelsOnBottom",
+        ] {
+            for bad_val in [
+                make_num((-1i64) as u64, 64),
+                make_num(i32::MAX as u64 + 1, 64),
+                Value { t: T::kNumber, num: (-1.0_f64).to_bits(), bits: 63, ..Default::default() },
+                Value { t: T::kNumber, num: f64::NAN.to_bits(), bits: 63, ..Default::default() },
+                Value { t: T::kNumber, num: ((i32::MAX as f64) + 1.0).to_bits(), bits: 63, ..Default::default() },
+            ] {
+                let mut top_bad = Value { t: T::kDict, ..Default::default() };
+                set_prop(&mut top_bad, key, bad_val.clone());
+                assert!(!surface_props(&serialize(&top_bad), &mut props));
+
+                let mut pl_bad = Value { t: T::kDict, ..Default::default() };
+                set_prop(&mut pl_bad, key, bad_val);
+                let mut wrap_bad = Value { t: T::kDict, ..Default::default() };
+                set_prop(
+                    &mut wrap_bad,
+                    b"IOSurfacePlaneInfo",
+                    Value { t: T::kArray, arr: vec![pl_bad], ..Default::default() },
+                );
+                assert!(!surface_props(&serialize(&wrap_bad), &mut props));
+            }
+        }
     }
 
     #[test]
@@ -10692,7 +10998,7 @@ mod tests {
         let lock = aks_query(&build_method_req(7, &[0], &[], 0, 1));
         assert_eq!(lock.ret, 0);
         let flags = u64::from_ne_bytes(lock.payload[8..16].try_into().unwrap());
-        assert_eq!(flags, GUEST_LOCK_STATE);
+        assert_eq!(flags, 4); // hosted AppleKeyStoreState: unlocked since boot
         assert_eq!(guest_device_state(flags & !GUEST_NO_PASSCODE), Err(kIOReturnUnsupported));
         assert_eq!(guest_device_state(flags | 1), Err(kIOReturnUnsupported));
         for selector in [17, 35] {
@@ -10707,6 +11013,12 @@ mod tests {
             assert_eq!(aks_query(&build_method_req(selector, &[], &[], size, 0)).payload, state.payload);
             assert_eq!(aks_query(&build_method_req(selector, &[], &[], size - 1, 0)).ret, kIOReturnNoSpace);
             assert_eq!(aks_query(&build_method_req(selector, &[1], &[], size, 0)).ret, kIOReturnNotFound);
+            // Session/device/systemKeychain handles all read the same unlocked device state.
+            for handle in [-1i64, -3, -6, -501] {
+                let r = aks_query(&build_method_req(selector, &[handle as u64], &[], size, 0));
+                assert_eq!(r.ret, 0);
+                assert_eq!(r.payload, state.payload);
+            }
             assert_eq!(aks_query(&build_method_req(selector, &[0, 0], &[], size, 0)).ret, kIOReturnBadArgument);
             assert_eq!(aks_query(&build_method_req(selector, &[], &[], size, 1)).ret, kIOReturnBadArgument);
             let mut indirect = build_method_req(selector, &[0], &[], 0, 0);
@@ -10715,12 +11027,33 @@ mod tests {
             assert_eq!(aks_query(&indirect).ret, kIOReturnBadArgument);
         }
 
-        // A reference key operation (43) must fail: there is no SEP to hold the key.
-        let denied = aks_query(&build_method_req(kAksRefKeyOperation, &[], &[0x31, 0], 64, 0));
+        // A reference key operation (43) is a DER request: an empty dict asks for an unknown op (Unsupported).
+        let unknown_op = [0x31, 0x07, 0x30, 0x05, 0x0c, 0x01, b'o', 0x0c, 0x00];
+        let denied = aks_query(&build_method_req(kAksRefKeyOperation, &[0], &unknown_op, 64, 0));
         assert_eq!(denied.ret, kIOReturnUnsupported);
         assert!(denied.payload.is_empty());
 
-        // AppleKeyStore wrap (10) & unwrap (11)
+        // AppleKeyStore replies written through an OOL output descriptor use the descriptor's
+        // capacity even when the inline structureOutputSize is 0, as libaks's calls do.
+        let aks_page = vm::test_guest_page();
+        let ool_req = |selector: u32, inband: &[u8], ool_out: u64| {
+            let mut b = build_method_req(selector, &[0], inband, 0, 0);
+            let n = b.len();
+            b[n - 16..n - 8].copy_from_slice(&aks_page.to_ne_bytes());
+            b[n - 8..].copy_from_slice(&ool_out.to_ne_bytes());
+            aks_query(&b)
+        };
+        let ool = ool_req(31, &[], 8192);
+        assert_eq!(ool.ret, 0);
+        let ool_written = u64::from_ne_bytes(ool.payload[ool.payload.len() - 8..].try_into().unwrap());
+        assert_eq!(ool_written, crate::aks_soft::encode_config().len() as u64);
+        let mut der = vec![0u8; ool_written as usize];
+        assert!(crate::bsd_sysctl::copy_in(der.as_mut_ptr().cast(), aks_page, der.len()));
+        assert_eq!(der[0], 0x31);
+        assert_eq!(ool_req(31, &[], 8).ret, kIOReturnNoSpace);
+        assert_eq!(ool_req(23, &[], 0).ret, kIOReturnNoSpace); // no OOL capacity and no inline room
+
+        // AppleKeyStore wrap (10) & unwrap (11): RFC 5649 under the per-class key (24 bytes for this 16-byte key).
         let key = b"0123456789abcdef";
         let body = build_method_req(10, &[0, 4], key, 64, 1);
         let rq = Request {
@@ -10734,7 +11067,7 @@ mod tests {
         assert!(serve(Kobj::kIoConnect, &rq, &mut out));
         assert_eq!(out.ret, 0);
         let wrapped_len = u32::from_ne_bytes(out.payload[0..4].try_into().unwrap()) as usize;
-        assert_eq!(wrapped_len, 8 + key.len());
+        assert_eq!(wrapped_len, 24);
         let wrapped = out.payload[4..4 + wrapped_len].to_vec();
 
         // Unwrap with matching class succeeds
@@ -10763,7 +11096,7 @@ mod tests {
         };
         let mut out3 = ReplySpec::default();
         assert!(serve(Kobj::kIoConnect, &rq3, &mut out3));
-        assert_eq!(out3.ret, kIOReturnBadArgument);
+        assert_eq!(out3.ret, kIOReturnError);
 
         // AppleSMC selector 2 (kGetKeyFromIndex -> 0xb8, other -> 0x84)
         let smc_conn = conns().add(Connection::new(base + 1, 0)) as u64;
@@ -11475,6 +11808,26 @@ mod tests {
         check(1, b"oled-display", 1);
         check(2, b"aot-mode", 9);
         assert!(g_nodes()[3].props.dict.is_empty());
+        building_registry().g_nodes = saved_nodes;
+        building_registry().g_dt_root = saved_root;
+    }
+
+    #[test]
+    fn sanitize_audio_capture_strips_spatial_capture_from_product_only() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let saved_root = reg().g_dt_root;
+        let mut product = Node::default();
+        product.name = b"product".to_vec();
+        set_prop(&mut product.props, b"supports-spatial-audio-capture", vbytes(&1u32.to_le_bytes()));
+        set_prop(&mut product.props, b"oled-display", vbytes(&1u32.to_le_bytes()));
+        let mut other = Node::default();
+        other.name = b"audio".to_vec();
+        set_prop(&mut other.props, b"supports-spatial-audio-capture", vbytes(&1u32.to_le_bytes()));
+        let saved_nodes = std::mem::replace(&mut building_registry().g_nodes, vec![product, other]);
+        sanitize_audio_capture();
+        assert!(g_nodes()[0].props.get(b"supports-spatial-audio-capture").is_none());
+        assert!(g_nodes()[0].props.get(b"oled-display").is_some());
+        assert!(g_nodes()[1].props.get(b"supports-spatial-audio-capture").is_some());
         building_registry().g_nodes = saved_nodes;
         building_registry().g_dt_root = saved_root;
     }

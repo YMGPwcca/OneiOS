@@ -7,6 +7,7 @@
 //! and 1 for wrong arguments, everything else exits 2.
 
 use clap::{Parser, Subcommand};
+use std::ffi::OsString;
 use std::io::IsTerminal;
 
 mod build_all;
@@ -83,7 +84,8 @@ enum Tool {
         command: BuildCommand,
     },
     /// Name user addresses of a boot log in the image's dyld shared cache (scripts/debug/dsc.py); `sym kernel`
-    /// names the kernel addresses of a panic in kernel.kc and xnu.macho (`oneios-tool sym kernel --help`)
+    /// names the kernel addresses of a panic in kernel.kc and xnu.macho (`oneios-tool sym kernel --help`);
+    /// `sym macho` inspects standalone arm64/arm64e Mach-O binaries (`oneios-tool sym macho --help`)
     Sym(oneios_sym::Cli),
     /// Build, verify, and optionally publish a full OneiOS release
     Release(release::Args),
@@ -237,7 +239,36 @@ fn own_options(args: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Build scripts using `std::env::vars()` panic on non-UTF-8 entries. Preserve
+/// the original key for removal, since a lossy name can shadow a valid key.
+fn env_repairs(entries: impl Iterator<Item = (OsString, OsString)>) -> Vec<(OsString, Option<String>)> {
+    entries
+        .filter_map(|(key, value)| {
+            if key.to_str().is_none() {
+                Some((key, None))
+            } else if value.to_str().is_none() {
+                Some((key, Some(value.to_string_lossy().into_owned())))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn sanitize_env() {
+    for (key, value) in env_repairs(std::env::vars_os()) {
+        // SAFETY: main has not spawned threads and the environment iterator has been dropped.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
 fn main() {
+    sanitize_env();
     let mut args: Vec<String> = std::env::args().collect();
     if let Err(text) = own_options(&mut args) {
         eprintln!("oneios-tool: {text}");
@@ -339,6 +370,10 @@ fn main() {
     // negative, as in dsc.py), so clap would hand every option after `kernel` over as a word.
     if args.get(1).map(String::as_str) == Some("sym") && args.get(2).map(String::as_str) == Some("kernel") {
         std::process::exit(oneios_ksym::run(&args[3..]));
+    }
+    // `sym macho` has its own clap subcommands (sections, strings, imports, xref, dis, read).
+    if args.get(1).map(String::as_str) == Some("sym") && args.get(2).map(String::as_str) == Some("macho") {
+        std::process::exit(oneios_sym::macho::run(&args[3..]));
     }
     // `image tweaks` (the root tweaks, oneios-tweaks) has its own command line, beside imagetool.py's commands
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("tweaks") {
@@ -539,6 +574,24 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn env_repairs_drop_invalid_keys_without_overwriting_valid_names() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let invalid = OsString::from_vec(b"NAME_\xff".to_vec());
+        let entries = [
+            ("NAME_\u{fffd}".into(), "keep".into()),
+            (invalid.clone(), "discard".into()),
+            ("PATH_HINT".into(), OsString::from_vec(b"dir/\xfe".to_vec())),
+            ("LANG".into(), "en_US.UTF-8".into()),
+        ];
+        assert_eq!(
+            env_repairs(entries.into_iter()),
+            [(invalid, None), ("PATH_HINT".into(), Some("dir/\u{fffd}".into()))]
+        );
+    }
+
     #[test]
     fn cli_wires_ikernel_build_and_phone_diff() {
         assert!(Top::try_parse_from(["oneios-tool", "build", "ikernel", "ref"]).is_ok());
@@ -583,5 +636,29 @@ mod tests {
         ])
         .is_ok());
         assert!(Top::try_parse_from(["oneios-tool", "phone", "gsi", "standalone", "start"]).is_ok());
+        assert!(Top::try_parse_from(["oneios-tool", "phone", "benchmark", "voice-memos", "--analyze", "out/mic-vm",])
+            .is_ok());
+        assert!(Top::try_parse_from([
+            "oneios-tool",
+            "phone",
+            "benchmark",
+            "siri",
+            "out/mic-siri",
+            "--listen-secs",
+            "5",
+            "--trigger",
+            "side-button",
+        ])
+        .is_ok());
+        assert!(Top::try_parse_from([
+            "oneios-tool",
+            "phone",
+            "benchmark",
+            "mic-suite",
+            "--analyze",
+            "out/mic-suite",
+            "--json",
+        ])
+        .is_ok());
     }
 }

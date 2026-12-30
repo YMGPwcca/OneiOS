@@ -13,6 +13,28 @@ The runtime ships the updated OneiOS app and signed `usr/libexec/idroid-installd
 Installing the APK alone leaves the guest unchanged. The Android setup and recovery changes
 adapt [#631](https://github.com/akshaynexus/OneiOS/pull/631) in the existing app.
 
+## v0.1.128
+
+[OneiOS 0.1.128](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.128) · [Android app 0.5.273](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.128/OneiOS-0.5.273-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.128)
+
+The [runtime update](changelogs/v0.1.128.md) fixes the iKernel startup hang from 0.1.127 and
+the Galaxy S24 Exynos macOS display stride. It also adds lock waits to log summaries.
+The [Android revision](https://github.com/akshaynexus/OneOS/commit/df989b08) bumps the app to
+version code 402. The [SAPD kit](changelogs/sapd-kit-0.1.128.md) has no functional changes.
+
+## v0.1.127
+
+[OneiOS 0.1.127](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.127) · [Android app 0.5.272](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.127/OneiOS-0.5.272-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.127)
+
+The [main changelog](changelogs/v0.1.127.md) covers Android update prompts, the FairPlay and Apple ID stack, native iKernel identity and VPN updates, and video and camera fixes. The [kit changelog](changelogs/sapd-kit-0.1.127.md) covers Anisette and FairPlay. Android revision [`a0415b96`](https://github.com/akshaynexus/OneOS/commit/a0415b96) has version code 401.
+
+## v0.1.126
+
+[OneiOS 0.1.126](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.126) · [Android app 0.5.271](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.126/OneiOS-0.5.271-debug.apk)
+
+This [Android-only release](changelogs/v0.1.126.md) updates the [app](https://github.com/akshaynexus/OneOS/commit/88a2a6779d94af0ceab11839ccba689bd189ba59)
+to version code 400. The runtime and SAPD kit stay at 0.1.125.
+
 ## v0.1.125
 
 [OneiOS 0.1.125](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.125) · [Android app 0.5.270](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.125/OneiOS-0.5.270-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.125)
@@ -1040,16 +1062,13 @@ OneiOS-<versionName>-debug.apk.sha256              one sha256sum line
 
 A tag push releases both. A dispatch can release the runtime only or the APK only; a release without the runtime is
 never marked latest, because the app's runtime download reads `releases/latest` and refuses a release that has no
-`oneios-runtime-*-arm64.tar.zst` (the fork's `OneiosReleases.parse`). The APK's names match none of the app's
-runtime patterns, so the app ignores them. A local OneiOS release has
-only a changelog in its notes: every commit since the last `v` tag, each linked, plus the full-diff link. A line is
-added only when the release is unusual: no runtime, no APK, no Metal plug-in, or the legacy `624bab3` Metal runtime.
-The asset descriptions, CDHashes and the APK's SHA-256 and signing key are no longer repeated there: GitHub lists
-the assets beside their `.sha256` files, and `runtime.json` holds the rest. After publishing, the commit list is
-rewritten by hand into a categorised changelog that says for each item whether it was phone-booted (and on which
-phone) or host-tested only (CLAUDE.md). A release made by CI still writes the older, longer notes.
+`oneios-runtime-*-arm64.tar.zst` (the fork's `OneiosReleases.parse`). The updater checks the APK separately
+using the app version in the [public release notes](building.md#public-release-notes). Both local releases
+and CI use `oneios-tool` to add that version line when an APK is present.
 
 OneOS checks the OneiOS releases for app and runtime updates and shows release notes in What's New.
+Starting with Android app 0.5.271, when both updates are available, the combined update prompt
+offers the app first. Automatic runtime updates wait for the app update or your choice of **Later**.
 In OneOS, open the iOS screen and choose Hardware options for supported switches and device defaults.
 The iKernel selection verifies both the kernel and GPU host against the staged artifact hashes.
 Starting in 0.1.85 the [first native switch](building.md#first-ikernel-switch-on-iphone182-24b156)
@@ -1194,6 +1213,7 @@ window) around a ustar archive of regular files, `runtime.json` first, no top fo
 | `runtime.json` | manifest, below |
 | iKernel GPU files in `bin/`, `lib/`, and `lib/guest/reims-graphics.bundle/` | With `--with-ikernel`, required Reims host library and shader compiler, Turnip, the Vulkan shim and four hooks, and the signed guest graphics bundle. Packaging checks the architecture and guest wire version and rejects an incomplete stack. Non-Adreno hosts use their vendor Vulkan driver. |
 | `bin/xnuhost`, `bin/ikernel`, `bin/ikernel-gpuhost`, other `bin/*` | the booter, native `ikernel` runtime binaries (GPL-3.0-or-later ports of `tiann/iDroid`, built and staged by default in `.github/workflows/release.yml` and `oneios-tool release` via `oneios-tool build package --with-ikernel`), and helpers, arm64 Android, built from `runtime/Cargo.toml`, `runtime/ikernel/Cargo.toml`, and `runtime/ikernel-gpuhost/Cargo.toml` by `oneios-tool build runtime --with-ikernel` (cargo, linked by NDK 28.2.13676358's clang; [runtime/RUST.md](../runtime/RUST.md)). Without a runtime workspace: a placeholder (`runtime/package/placeholder-xnuhost.rs`, built by rustc alone, 1104 bytes; the C one was 968) that prints `xnuhost: not built yet ...` and exits 2. `bin/oneios-gunyah` (static, built when `runtime/gunyah/Cargo.toml` is present or required with `oneios-tool build package --with-gunyah`, which `.github/workflows/release.yml` and `oneios-tool release` use by default, [gunyah.md](gunyah.md)) is included when staged and recorded as `"gunyah_runner": "bin/oneios-gunyah"` in `runtime.json` (omitted when absent) |
+| `lib/guest/ikernel/24B156/usr/local/lib/liboneios-passcode.dylib` | Optional native software passcode library for local packages. The native guest package checks the Mach-O type and signing identity before staging it. Use [the opt-in build](building.md#native-runtime-build-ikernel-and-phone-ikernel) to include it. |
 | `bin/gpuctl`, `bin/bridgectl`, `bin/wifictl`, `bin/brightctl`, `bin/batteryctl`, `bin/thermalctl`, `bin/sensorctl`, `bin/displayctl, `bin/camctl`, `bin/encctl` | the phone checks, each a tool of its own that runs as root with One UI up (`docs/gpu.md`, `runtime/bridges/README.md`, `runtime/bridges/brightness/README.md`, `runtime/bridges/battery/README.md`, `runtime/bridges/thermal/README.md`, `runtime/bridges/sensors/README.md`, `runtime/display/README.md`, `runtime/bridges/camera/README.md`, `runtime/bridges/encoder/README.md`). The fork's **Hardware checks** screen runs them from the staged runtime (`oneios_root.sh check <id>`, the fork's `docs/oneios.md`) |
 | `bin/oneios-tool` | the Rust tools (`tools/oneios-tool`) for `aarch64-linux-android`, linked for API 30 by the NDK's clang and stripped (`oneios-tool build package` step 1b, [building.md](building.md) section 4). The OneOS app runs it as root from the staged runtime, one `oneios-tool serve` per flow (`oneios_root.sh tool`, [../oneos/interface.md](../oneos/interface.md) section 9) |
 | `lib/profiles/*.toml` | this repository's IPSW profiles (`profiles/`: the members' names, sizes and hashes, no Apple file), and its host records (`profiles/host-*.toml`: what is known of each host phone, read by no code; the S24 Ultra's names every model number, the SM-S928W too), for the phone's `oneios-tool serve` `fetch`: the OneOS app's Make iOS image fetches the IPSW's members with `$STAGE/runtime/lib/profiles/ios-27.3-iPhone18-2.toml` by default (27.2.1 and 27.0.1 remain selectable), and on a Galaxy A56 with `ios-16.5-a56.toml` (iOS 16.5 20F66, Apple's pins since 2026-11-23; docs/a56.md; `runtime/package/test.sh` checks it is packed) (a package path has no comma; `oneios-tool build package` step 1c) |
@@ -1526,7 +1546,10 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   self-hosted ARC scale set (`vars.ONEIOS_LINUX_IOS_RUNNER`, `ONEIOS_ARC_CAPACITY`, default `8`) so neither pool sits
   idle while the other builds a backlog (owner `reims` uses ARC for instant 30s `xcode-27` -> Linux `clang-23`/`ld64`
   fallback; `ONEIOS_PREFER_ARC=true` routes all owner pools except Docker-requiring `gunyah-host` to ARC; external/fork
-  PRs always stay 100% on `ubuntu-24.04`). For a pull
+  PRs always stay 100% on `ubuntu-24.04`). If the ARC scale set appears unresponsive (queued ARC jobs waiting at least
+  `ARC_STALE_QUEUE_SECONDS`, default `300`, with zero running ARC jobs, or recent ARC jobs cancelled unstarted after
+  waiting that long with no newer ARC pickup within `ARC_COOLDOWN_SECONDS`, default `1800`), all Linux jobs including
+  `reims` fall back to `ubuntu-24.04` until ARC picks up jobs again or the cooldown elapses. For a pull
   request or a branch push, it
   path-filters both directions: docs-only (`docs/` and top-level `*.md`) skips both runtime and APK; runtime/kernel/tools
   changes skip APK jobs; `app/`-only changes skip `host-tests` and `runtime`. A release's version must be
@@ -1576,7 +1599,8 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   still runs everything in its original order. The ELF, kernel and other shell checks use a locally built debug host
   `oneios-tool`; the runtime release/Android build profile is unchanged. The CLI tests still validate the three pinned
   XnuPrelink fixtures, phone benchmarks, [KB pairing](port-handoff/kb-fixtures.md) and native upgrades. The iKernel
-  shard still uses [eight test threads](port-handoff/awdl-test-isolation.md) and the separate
+  shard covers [native IOKit startup](building.md#native-ikernel-host-tests) in its full suite with
+  [eight test threads](port-handoff/awdl-test-isolation.md) and retains the separate
   [1,024-descriptor fileport run](port-handoff/fileport-limits.md). Host shards restore separate Cargo caches and only
   trusted main pushes save them. A cold run does not establish the warm timing.
 - **runtime** uses the pinned NDK (`28.2.13676358`), Rust and pinned reference caches. The Ubuntu 24.04 jobs resolve
@@ -2225,8 +2249,9 @@ is there: the Metal bridge's build runs `cargo +1.98.0`, which only rustup's pro
 `/usr/bin/cargo` came first (v0.1.24's first run: "error: no such command: `+1.98.0`" in the runtime lane).
 
 Options:
-- `--runtime-only` and `--apk-only` are CI's "runtime only" and "apk only"; an APK-only release is not marked
-  latest.
+- Use `--apk-only --no-kit` for just the Android app and its checksum. The CLI passes `--latest=false`
+  when creating **and publishing** the draft so `releases/latest` keeps serving the runtime.
+  Use `--runtime-only` to omit the APK.
 - `--skip-tests` skips the host tests lane and Gradle unit tests. Package contents and APK signing checks still run.
 - By default the runtime lane builds the hosted Metal plug-in on `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`,
   `NativeAdrenoMetal.runtime = nativemetal`, zero `metal2vulkan`/Turnip linkage; see
