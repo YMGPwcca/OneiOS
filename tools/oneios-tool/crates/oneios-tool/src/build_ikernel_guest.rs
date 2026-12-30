@@ -1008,6 +1008,16 @@ static size_t oneios_private_primary_sample_bytes(CVPixelBufferRef pixel) {
             "// Return false when forwarding this request to BW would misrepresent a\n",
             "// physical stop as a crop. This preflight is independent of clientZoom: BW\n",
             "// may call its setter again after the master selector cached an earlier zoom.\n",
+            "static void oneios_physical_feedback_locked(struct StreamState *state, uint8_t actual, uint32_t meta) {\n",
+            "  state->feedbackRole = actual;\n",
+            "  uint32_t result=(meta>>12)&15u;\n",
+            "  // A frame already queued on the old optic is not a refusal. A stale refusal for a different target\n",
+            "  // (or any logical active-physical report) must not invalidate a newer selection.\n",
+            "  if (state->logicalRoles || state->front || !oneios_role_bit(actual) || actual==ONEIOS_ROLE_FRONT ||\n",
+            "      actual==state->role || result!=(8u | state->role)) return;\n",
+            "  state->role=actual; state->clientZoom=0; state->requestedDisplay=state->requestedOptical=0; state->zoomFactor=1;\n",
+            "  oneios_scope_movie_bounds(&state->movieRateBounds,actual,true);\n",
+            "}\n",
             "static bool oneios_set_client_zoom_locked(struct StreamState *st, int fd, float zoom,\n",
             "                                           float base, uint8_t declaredMembers) {\n",
             "  uint8_t saved = st->zoomGroupMask;\n",
@@ -1883,8 +1893,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "        if (!read_all(fd, record, sizeof(record))) break;\n",
             "        pthread_mutex_lock(&state->lock);\n",
             "        if (state->session == session) {\n",
-            "          state->feedbackRole = record[0];\n",
             "          memcpy(&state->previewFeedback, record + 1, 4);\n",
+            "          oneios_physical_feedback_locked(state, record[0], state->previewFeedback);\n",
             "          oneios_publish_mux_base_locked(state);\n",
             "        }\n",
             "        pthread_mutex_unlock(&state->lock);\n",
@@ -7616,6 +7626,18 @@ int main(void) {
       .physicalRole = ONEIOS_ROLE_WIDE, .zoomInventory = s26, .groupWideBase = 1.f/.6f,
       .zoomVideoMode = oneios_video_tuple(1920,1080,30)};
   g_oneios_active_stream = &primary;
+  struct StreamState refused = primary;
+  float retryBase=refused.groupWideBase;
+  assert(oneios_apply_rear_zoom_and_lens_locked(&refused,1,.6f*retryBase,retryBase));
+  refused.clientZoom=.6f*retryBase;
+  int beforeRetry=sends[ONEIOS_OP_SELECT_ROLE];
+  oneios_physical_feedback_locked(&refused,ONEIOS_ROLE_WIDE,0); // older frame, no refusal
+  oneios_physical_feedback_locked(&refused,ONEIOS_ROLE_WIDE,(8u | ONEIOS_ROLE_TELE3)<<12);
+  assert(refused.role==ONEIOS_ROLE_ULTRAWIDE && refused.clientZoom>0);
+  oneios_physical_feedback_locked(&refused,ONEIOS_ROLE_WIDE,(8u | ONEIOS_ROLE_ULTRAWIDE)<<12);
+  assert(refused.role==ONEIOS_ROLE_WIDE && !refused.clientZoom && refused.zoomFactor==1);
+  assert(oneios_set_client_zoom_locked(&refused,1,.7f*retryBase,retryBase,0));
+  assert(sends[ONEIOS_OP_SELECT_ROLE]==beforeRetry+1 && last[ONEIOS_OP_SELECT_ROLE]==ONEIOS_ROLE_ULTRAWIDE);
   const uint8_t sequence[] = {3,1,4,5,4,1,3};
   for (size_t i = 0; i < sizeof(sequence); ++i) {
     uint8_t role = sequence[i];

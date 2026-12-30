@@ -620,6 +620,8 @@ struct StreamTx {
     sending_raw: bool,
     pending_renders: u32,
     last_feedback: Option<(u32, u32)>,
+    // Target refused by the host; deliver the result alongside the next actual frame.
+    refused_physical: Option<u32>,
     /// Nonzero only after a negotiated, frame-proven logical Start.
     logical_roles: u8,
     prefix: Vec<u8>,
@@ -648,6 +650,7 @@ impl StreamTx {
             sending_raw: false,
             pending_renders: 0,
             last_feedback: None,
+            refused_physical: None,
             logical_roles: 0,
             raw: vec![0; OC_FRAME_BYTES_MAX as usize],
             packet: Vec::new(),
@@ -792,7 +795,16 @@ impl StreamTx {
             // Keep the ring role as the session identity. On a logical route
             // the physical lens is result metadata for THIS buffer, or unknown.
             let role = if self.logical_roles == 0 { frame.role } else { frame.logical_active_role().unwrap_or(0) };
-            let current = (role, frame.reserved[1]);
+            // Tagged feedback, not a new packet. Bits 12..15 of the physical
+            // metadata are never 9..13 (logical result roles are 0..5).
+            // Old guests use the focus/AE fields outside this nibble.
+            let mut metadata = frame.reserved[1];
+            if let Some(wanted) = self.refused_physical.take() {
+                if self.logical_roles == 0 && (1..=5).contains(&wanted) && wanted != role {
+                    metadata = (metadata & !0xf000) | ((8 | wanted) << 12);
+                }
+            }
+            let current = (role, metadata);
             if self.logical_roles != 0 && self.last_feedback.is_none_or(|(old, _)| old != role) {
                 logi!(
                     "ikernel: camera: logical active role={} frame={} timestamp_ns={}",
@@ -3144,6 +3156,7 @@ fn stream_peer(
                         active_rotation = sensor_to_guest_rotation(orientation);
                         tx.raw_still = raw;
                         tx.feedback |= opt.feedback;
+                        tx.refused_physical = None;
                         rejected_selector = false;
                         if restart {
                             candidate_frame = None;
@@ -3338,6 +3351,7 @@ fn stream_peer(
                         let _ = session.camera.set_torch(role, lvl);
                     }
                     GuestCommand::SelectRole(wanted_role) => {
+                        tx.refused_physical = None; // This selector supersedes undelivered feedback.
                         if wanted_role == requested_role {
                             rejected_selector = false;
                             continue;
@@ -3361,7 +3375,8 @@ fn stream_peer(
                                     wanted_role
                                 );
                                 rejected_selector = true;
-                                tx.last_feedback = None; // repeat actual lens feedback after an unsupported selector
+                                tx.refused_physical = Some(wanted_role);
+                                tx.last_feedback = None;
                                 continue;
                             }
                             rejected_selector = false;
@@ -3469,6 +3484,7 @@ fn stream_peer(
                             }
                         } else if native_zoom || requested_fps.video().is_some() {
                             logi!("ikernel: camera: keeping role {}: no physical role {}", role, wanted_role);
+                            tx.refused_physical = Some(wanted_role);
                             rejected_selector = true;
                             tx.last_feedback = None;
                         }
@@ -3563,6 +3579,7 @@ fn stream_peer(
             {
                 if let (Some(previous), Some(fps)) = (previous_video.take(), requested_fps.video()) {
                     logi!("ikernel: camera: reverting refused video role {} to {}", role, previous.role);
+                    tx.refused_physical = Some(requested_role);
                     requested_role = previous.requested_role;
                     role = previous.role;
                     active_rotation = previous.rotation;
@@ -5781,6 +5798,8 @@ mod tests {
                     let mut rest = [0; 5];
                     client.read_exact(&mut rest).unwrap();
                     assert_eq!(rest[0], OC_ROLE_WIDE as u8);
+                    let fields = u32::from_le_bytes(rest[1..].try_into().unwrap());
+                    assert_eq!((fields >> 12) & 15, 8 | OC_ROLE_ULTRAWIDE, "explicit refusal: {name}");
                     client.read_exact(&mut tag).unwrap();
                     assert_eq!(tag, [0]);
                     client.read_exact(&mut frame).unwrap();
