@@ -461,10 +461,11 @@ fn late_successful_opens_close_exact_orphans_and_live_open_keeps_ownership() {
 
 #[test]
 fn timed_out_drain_retires_route_before_reuse_and_ignores_late_eos_and_error() {
-    let f = DeliveryFixture::new();
+    let mut f = DeliveryFixture::new();
     let io = stability_mem_io();
     let uuid = [0x51; 16];
     let sid = 71;
+    f.session.host_session = sid;
     let shared = f.session.shared.clone();
     io.session_routes.lock().unwrap().insert(sid, (true, shared.clone()));
     assert!(f.queue.lock().unwrap().reserve_finish(&uuid, 9, cc(b"ecfr")));
@@ -507,7 +508,12 @@ fn timed_out_drain_retires_route_before_reuse_and_ignores_late_eos_and_error() {
     shared.1.notify_all();
     worker.join().unwrap();
 
-    let next = Session::new(cc(b"avc1"), true, f.session.next_host_req.clone());
+    // Same guest object/UUID, not an unrelated session. This is the actual
+    // retirement gate that ensure_encoder uses before opening a new epoch.
+    assert!(Client::retire_encoder(&io, &f.queue, &mut f.session, &uuid));
+    let next = &f.session;
+    assert_eq!(next.host_session, 0);
+    assert!(!Arc::ptr_eq(&next.shared, &shared));
     io.session_routes.lock().unwrap().insert(sid + 1, (true, next.shared.clone()));
     for kind in [MSG_ENC_EOS, MSG_ENC_ERROR] {
         dispatch_host_message(&io, OcdcHeader { kind, flags: 0, session: sid, len: 0 }, &[]);
