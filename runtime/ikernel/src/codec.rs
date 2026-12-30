@@ -2709,6 +2709,7 @@ impl Session {
 }
 
 struct PendingOpen {
+    kind: u16,
     result: Option<(u32, i32, u32)>,
 }
 
@@ -2724,7 +2725,8 @@ struct LinkIo {
     // never holds tx or this map while taking a session lock to notify it.
     tx_waiters: Mutex<HashMap<u32, Arc<(Mutex<SessionShared>, Condvar)>>>,
     next_tag: AtomicU32,
-    pending_opens: Mutex<HashMap<u32, Arc<(Mutex<PendingOpen>, Condvar)>>>,
+    pending_opens: Mutex<HashMap<u32, PendingOpen>>,
+    open_ready: Condvar,
     session_routes: Mutex<HashMap<u32, (bool, Arc<(Mutex<SessionShared>, Condvar)>)>>,
 }
 
@@ -2852,31 +2854,52 @@ impl LinkIo {
         Ok(charged)
     }
 
+    // One lock owns both reply publication and waiter removal. A reply can
+    // neither fall between those actions nor be left in a detached waiter.
+    fn open_sync(&self, kind: u16, payload: &[u8], timeout: Duration) -> Option<(u32, i32, u32)> {
+        let tag = self.next_tag.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+        let mut pending = self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.insert(tag, PendingOpen { kind, result: None });
+        if self.send(ocdc_message(kind, tag, payload)) {
+            pending = self
+                .open_ready
+                .wait_timeout_while(pending, timeout, |m| {
+                    m[&tag].result.is_none() && !self.dead.load(Ordering::Acquire)
+                })
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        pending.remove(&tag)?.result
+    }
+
+    fn opened(&self, tag: u32, kind: u16, sid: u32, err: i32, coding: u32) {
+        {
+            let mut pending = self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(w) = pending.get_mut(&tag).filter(|w| w.kind == kind) {
+                if w.result.is_none() {
+                    w.result = Some((sid, err, coding));
+                    self.open_ready.notify_all();
+                    return;
+                }
+                if w.result.is_some_and(|(owned, _, _)| owned == sid) {
+                    return;
+                }
+            }
+        }
+        if err == 0 && sid != 0 {
+            // Successful allocation but no caller to own it (e.g. a timeout).
+            let close = if kind == MSG_ENC_OPEN { MSG_ENC_CLOSE } else { MSG_CLOSE };
+            let _ = self.send(ocdc_message(close, sid, &[]));
+        }
+    }
+
     fn open_decode_sync(&self, codec_idx: u32, width: u32, height: u32) -> (u32, i32) {
-        let tag = self.next_tag.fetch_add(1, Ordering::Relaxed).max(1);
-        let waiter = Arc::new((Mutex::new(PendingOpen { result: None }), Condvar::new()));
-        self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).insert(tag, waiter.clone());
         let mut payload = [0u8; 12];
         payload[0..4].copy_from_slice(&codec_idx.to_le_bytes());
         payload[4..8].copy_from_slice(&width.to_le_bytes());
         payload[8..12].copy_from_slice(&height.to_le_bytes());
-        if !self.send(ocdc_message(MSG_OPEN, tag, &payload)) {
-            self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).remove(&tag);
-            return (0, VT_MALFUNCTION);
-        }
-        let (lock, cv) = &*waiter;
-        let deadline = Instant::now() + HOST_WAIT_TIMEOUT;
-        let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        while g.result.is_none() && !self.dead.load(Ordering::Acquire) {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
-            let (ng, _) = cv.wait_timeout(g, rem).unwrap_or_else(PoisonError::into_inner);
-            g = ng;
-        }
-        self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).remove(&tag);
-        match g.result {
-            Some((sess, err, _)) => (sess, err),
-            None => (0, VT_MALFUNCTION),
-        }
+        let (sid, err, _) = self.open_sync(MSG_OPEN, &payload, HOST_WAIT_TIMEOUT).unwrap_or((0, VT_MALFUNCTION, 1));
+        (sid, err)
     }
 
     fn open_encode_sync(
@@ -2887,29 +2910,13 @@ impl LinkIo {
         height: u32,
         controls: EncoderControls,
     ) -> (u32, i32, u32) {
-        let tag = self.next_tag.fetch_add(1, Ordering::Relaxed).max(1);
-        let waiter = Arc::new((Mutex::new(PendingOpen { result: None }), Condvar::new()));
-        self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).insert(tag, waiter.clone());
         let mut payload = [0u8; 36];
         let EncoderControls { bitrate, fps, gop, mode } = controls;
         let fields = [codec_idx, fourcc, width, height, bitrate, gop, fps, mode, 2];
         for (i, v) in fields.into_iter().enumerate() {
             payload[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
-        if !self.send(ocdc_message(MSG_ENC_OPEN, tag, &payload)) {
-            self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).remove(&tag);
-            return (0, VT_ENCODER_MALFUNCTION, 1);
-        }
-        let (lock, cv) = &*waiter;
-        let deadline = Instant::now() + HOST_WAIT_TIMEOUT;
-        let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        while g.result.is_none() && !self.dead.load(Ordering::Acquire) {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
-            let (ng, _) = cv.wait_timeout(g, rem).unwrap_or_else(PoisonError::into_inner);
-            g = ng;
-        }
-        self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).remove(&tag);
-        g.result.unwrap_or((0, VT_ENCODER_MALFUNCTION, 1))
+        self.open_sync(MSG_ENC_OPEN, &payload, HOST_WAIT_TIMEOUT).unwrap_or((0, VT_ENCODER_MALFUNCTION, 1))
     }
 
     fn wake_all_waiters(&self) {
@@ -2920,12 +2927,9 @@ impl LinkIo {
             self.dead.store(true, Ordering::Release);
         }
         self.wake_tx_waiters();
-        let opens: Vec<_> =
-            self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect();
-        for w in opens {
-            let (lock, cv) = &*w;
-            let _g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            cv.notify_all();
+        {
+            let _g = self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner);
+            self.open_ready.notify_all();
         }
         let routes: Vec<_> =
             self.session_routes.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect();
@@ -3046,12 +3050,7 @@ fn dispatch_host_message(io: &LinkIo, h: OcdcHeader, payload: &[u8]) {
             if payload.len() >= 8 {
                 let tag = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
                 let err = i32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                if let Some(w) = io.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).get(&tag).cloned() {
-                    let (lock, cv) = &*w;
-                    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    g.result = Some((h.session, err, 1));
-                    cv.notify_all();
-                }
+                io.opened(tag, MSG_OPEN, h.session, err, 1);
             }
         }
         MSG_ENC_OPENED => {
@@ -3059,12 +3058,7 @@ fn dispatch_host_message(io: &LinkIo, h: OcdcHeader, payload: &[u8]) {
                 let tag = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
                 let err = i32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
                 let coding = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
-                if let Some(w) = io.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).get(&tag).cloned() {
-                    let (lock, cv) = &*w;
-                    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    g.result = Some((h.session, err, coding));
-                    cv.notify_all();
-                }
+                io.opened(tag, MSG_ENC_OPEN, h.session, err, coding);
             }
         }
         MSG_FRAME => {
@@ -4192,6 +4186,7 @@ impl Client {
             tx_waiters: Mutex::new(HashMap::new()),
             next_tag: AtomicU32::new(1),
             pending_opens: Mutex::new(HashMap::new()),
+            open_ready: Condvar::new(),
             session_routes: Mutex::new(HashMap::new()),
         });
         let arg = Box::into_raw(Box::new(IoThreadArg { io: io.clone() }));

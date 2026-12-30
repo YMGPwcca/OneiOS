@@ -414,8 +414,49 @@ fn stability_mem_io() -> Arc<LinkIo> {
         tx_waiters: Mutex::new(HashMap::new()),
         next_tag: AtomicU32::new(1),
         pending_opens: Mutex::new(HashMap::new()),
+        open_ready: Condvar::new(),
         session_routes: Mutex::new(HashMap::new()),
     })
+}
+
+#[test]
+fn late_successful_opens_close_exact_orphans_and_live_open_keeps_ownership() {
+    let io = stability_mem_io();
+    let opened = |sid: u32, tag: u32, err: i32| {
+        let mut payload = [0; 12];
+        payload[..4].copy_from_slice(&tag.to_le_bytes());
+        payload[4..8].copy_from_slice(&err.to_le_bytes());
+        dispatch_host_message(&io, OcdcHeader { kind: MSG_ENC_OPENED, flags: 0, session: sid, len: 12 }, &payload);
+    };
+    for (tag, sid) in [(1, 71), (2, 72)] {
+        assert_eq!(io.open_sync(MSG_ENC_OPEN, &[], Duration::ZERO), None);
+        opened(sid, tag, 0);
+    }
+    // Failure allocated nothing; no close should appear. The subsequent live
+    // open claims its own successful reply, without closing an older session.
+    opened(0, 2, VT_ENCODER_MALFUNCTION);
+    std::thread::scope(|scope| {
+        let rx = scope.spawn(|| io.open_sync(MSG_ENC_OPEN, &[], Duration::from_secs(2)));
+        let until = Instant::now() + Duration::from_secs(2);
+        while !io.pending_opens.lock().unwrap().contains_key(&3) {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        opened(73, 3, 0);
+        assert_eq!(rx.join().unwrap(), Some((73, 0, 0)));
+    });
+    let tx = io.tx.lock().unwrap();
+    let msgs: Vec<_> = tx
+        .iter()
+        .map(|(buf, _)| {
+            let h = OcdcHeader::decode(buf).unwrap();
+            (h.kind, h.session)
+        })
+        .collect();
+    assert_eq!(
+        msgs,
+        [(MSG_ENC_OPEN, 1), (MSG_ENC_CLOSE, 71), (MSG_ENC_OPEN, 2), (MSG_ENC_CLOSE, 72), (MSG_ENC_OPEN, 3)]
+    );
 }
 
 #[test]
