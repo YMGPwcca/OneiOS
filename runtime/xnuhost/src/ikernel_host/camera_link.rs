@@ -1339,6 +1339,13 @@ pub fn select_camera(mode: u8, cameras: &[OcCamera]) -> Option<(u32, u32, u32, u
     select_camera_for_role(mode_role(mode)?, cameras)
 }
 
+// A shutter is an ordering barrier: keep it and all later commands queued
+// until this replacement has supplied pixels or the previous lens is restored.
+// In particular it must not acquire a deadline that precludes rollback.
+fn dispatchable_command(cmds: &[GuestCommand], unproven_replacement: bool) -> bool {
+    cmds.first().is_some_and(|cmd| !unproven_replacement || !matches!(cmd, GuestCommand::Still))
+}
+
 fn mode_role(mode: u8) -> Option<u32> {
     Some(match mode {
         MODE_BACK => OC_ROLE_WIDE,
@@ -2775,8 +2782,11 @@ fn stream_peer(
         // This deadline belongs to the current Start, not to the socket header.
         // In particular a rollback, or a post-header photo lens change, still needs pixels.
         let waiting_for_frame = header_deadline.is_some();
-        let queued_ready =
-            stream_started && pending_group == 0 && !restoring_video && still_deadline.is_none() && !cmds.is_empty();
+        let queued_ready = stream_started
+            && pending_group == 0
+            && !restoring_video
+            && still_deadline.is_none()
+            && dispatchable_command(&cmds, previous_video.is_some());
         let frame_timeout = stream_started
             && waiting_for_frame
             && frame_remaining == Some(Duration::ZERO)
@@ -3029,7 +3039,7 @@ fn stream_peer(
                 && still_deadline.is_none()
                 && notify.state().error == 0
                 && !session.camera.is_gone()
-                && !cmds.is_empty()
+                && dispatchable_command(&cmds, previous_video.is_some())
             {
                 coalesce_lens_bursts(&mut cmds, |wanted| {
                     select_stream_camera(wanted, &session.cameras, native_zoom || requested_fps.video().is_some())
@@ -3642,7 +3652,7 @@ fn stream_peer(
             // Late options and lens ramps that arrived while opening must be
             // processed before committing an obsolete header or showing an
             // intermediate lens. The next loop processes them without a wait.
-            if pending_group == 0 && !restoring_video && !cmds.is_empty() {
+            if pending_group == 0 && !restoring_video && dispatchable_command(&cmds, previous_video.is_some()) {
                 continue;
             }
         }
@@ -4563,6 +4573,12 @@ mod tests {
         )
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TestLensFault {
+        Refuse(u32),
+        Silent(u32),
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn spawn_inproc_helper_routes(
         hang_on_start: bool,
@@ -4575,7 +4591,7 @@ mod tests {
         frame_gate: Option<Arc<AtomicBool>>,
         state_override: Option<(u32, u32, u32)>,
         raw_starts: Option<Arc<Mutex<Vec<bool>>>>,
-        reject_fixed_role: Option<u32>,
+        fault: Option<TestLensFault>,
         first_start_gate: Option<StartGate>,
     ) -> Option<Camera> {
         use onecamera::core::Core;
@@ -4591,8 +4607,12 @@ mod tests {
         let live_t = live.clone();
         let handle = std::thread::spawn(move || {
             let fd = theirs.as_raw_fd();
+            let silent = Arc::new(AtomicBool::new(false));
+            let silent_frame = silent.clone();
             let on_frame = Box::new(move |seq: u64| {
-                if frame_gate.as_ref().is_some_and(|gate| !gate.load(Ordering::Acquire)) {
+                if silent_frame.load(Ordering::Acquire)
+                    || frame_gate.as_ref().is_some_and(|gate| !gate.load(Ordering::Acquire))
+                {
                     return;
                 }
                 // SAFETY: `theirs` stays alive until this helper thread returns after Core::stop().
@@ -4684,7 +4704,9 @@ mod tests {
                         } else {
                             None
                         };
-                        let rc = if reject_fixed_role == Some(m.a) && m.seq & msg::START_FLAG_EXACT_VIDEO != 0 {
+                        let fixed = m.seq & msg::START_FLAG_EXACT_VIDEO != 0;
+                        silent.store(fixed && fault == Some(TestLensFault::Silent(m.a)), Ordering::Release);
+                        let rc = if fixed && fault == Some(TestLensFault::Refuse(m.a)) {
                             core.stop();
                             Err(libc::ENOTSUP)
                         } else {
@@ -5717,7 +5739,7 @@ mod tests {
                     None,
                     None,
                     None,
-                    mode_fails_in_hal.then_some(OC_ROLE_ULTRAWIDE),
+                    mode_fails_in_hal.then_some(TestLensFault::Refuse(OC_ROLE_ULTRAWIDE)),
                     None,
                 )
             }));
@@ -5941,7 +5963,7 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(OC_ROLE_ULTRAWIDE),
+                Some(TestLensFault::Refuse(OC_ROLE_ULTRAWIDE)),
                 None,
             )
         }));
@@ -6040,6 +6062,90 @@ mod tests {
     }
 
     #[test]
+    fn shutter_on_acknowledged_silent_lens_survives_rollback_and_pairs_once() {
+        use std::io::{Read, Write};
+        let joins = Arc::new(Mutex::new(Vec::new()));
+        let joins_f = joins.clone();
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let starts_f = starts.clone();
+        let (mut peer, server) = paired_stream(Box::new(move || {
+            spawn_inproc_helper_routes(
+                false,
+                |_| true,
+                Arc::default(),
+                Arc::default(),
+                joins_f.clone(),
+                None,
+                None,
+                None,
+                None,
+                Some(starts_f.clone()),
+                Some(TestLensFault::Silent(OC_ROLE_ULTRAWIDE)),
+                None,
+            )
+        }));
+        let (w, h) = (1920, 1080);
+        let mut request = vec![MODE_BACK];
+        request.extend(profiled_start(OC_ROLE_WIDE, w, h, 30));
+        peer.write_all(&request).unwrap();
+        let mut header = [0; 16];
+        peer.read_exact(&mut header).unwrap();
+        let mut feedback = [0; 6];
+        peer.read_exact(&mut feedback).unwrap();
+        assert_eq!(&feedback[..2], &[2, OC_ROLE_WIDE as u8]);
+        let mut pixels = vec![0; (w * h * 3 / 2) as usize];
+        let mut first = [0; 9];
+        peer.read_exact(&mut first).unwrap();
+        assert_eq!(first[0], 0);
+        peer.read_exact(&mut pixels).unwrap();
+
+        let mut commands = Vec::new();
+        push_ext(&mut commands, OP_SELECT_ROLE, &[OC_ROLE_ULTRAWIDE as u8]);
+        commands.push(CMD_STILL);
+        peer.write_all(&commands).unwrap();
+        let mut last_movie = None;
+        let mut stills = 0;
+        let mut following = 0;
+        let mut movie_pixels = vec![0; pixels.len()];
+        let until = Instant::now() + Duration::from_secs(6);
+        while following < 2 {
+            assert!(Instant::now() < until, "shutter or movie not delivered after rollback");
+            let mut tag = [0];
+            peer.read_exact(&mut tag).unwrap();
+            if tag == [2] {
+                peer.read_exact(&mut feedback[1..]).unwrap();
+                assert_eq!(feedback[1], OC_ROLE_WIDE as u8, "never publish the silent lens");
+                continue;
+            }
+            let mut pts = [0; 8];
+            peer.read_exact(&mut pts).unwrap();
+            match tag[0] {
+                0 => {
+                    peer.read_exact(&mut movie_pixels).unwrap();
+                    last_movie = Some(pts);
+                    if stills > 0 {
+                        following += 1;
+                    }
+                }
+                1 => {
+                    peer.read_exact(&mut pixels).unwrap();
+                    assert_eq!(Some(pts), last_movie);
+                    assert_eq!(pixels.as_slice(), movie_pixels.as_slice(), "snapshot must keep the movie sample");
+                    stills += 1;
+                    assert_eq!(stills, 1);
+                }
+                t => panic!("unexpected tag {t}"),
+            }
+        }
+        assert_eq!(starts.lock().unwrap().len(), 3, "Wide → silent Ultra → restored Wide");
+        drop(peer);
+        server.join().unwrap();
+        for h in joins.lock().unwrap().drain(..) {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
     fn acknowledged_rollback_without_pixels_closes_the_peer_and_reaps_helper() {
         use std::io::{Read, Write};
         let joins = Arc::new(Mutex::new(Vec::new()));
@@ -6060,7 +6166,7 @@ mod tests {
                 Some(gate_f.clone()),
                 None,
                 None,
-                Some(OC_ROLE_ULTRAWIDE),
+                Some(TestLensFault::Refuse(OC_ROLE_ULTRAWIDE)),
                 None,
             )
         }));
