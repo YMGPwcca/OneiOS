@@ -2549,9 +2549,13 @@ struct EncodeFrameItem {
     area_h: u32,
 }
 
+#[derive(Default)]
 struct SessionShared {
     stopping: bool,
     encoder_fault: Option<i32>,
+    // The host is no longer owned after an incomplete finish. Only a fresh
+    // session may accept another input; keep hard codec errors non-retryable.
+    reopen_after_timeout: bool,
     // True while the worker owns an event outside the shared lock.
     encoder_working: bool,
     space_epoch: u64,
@@ -2682,23 +2686,7 @@ impl Session {
             config_record: Vec::new(),
             host_session: 0,
             next_host_req,
-            shared: Arc::new((
-                Mutex::new(SessionShared {
-                    stopping: false,
-                    encoder_fault: None,
-                    encoder_working: false,
-                    space_epoch: 0,
-                    events: VecDeque::new(),
-                    outstanding: Vec::new(),
-                    given_at: HashMap::new(),
-                    draining: false,
-                    finish_req: None,
-                    awaited_request: 0,
-                    reply: None,
-                    enc_frames: VecDeque::new(),
-                }),
-                Condvar::new(),
-            )),
+            shared: Arc::default(),
             worker: None,
         }
     }
@@ -2857,8 +2845,10 @@ impl LinkIo {
     // One lock owns both reply publication and waiter removal. A reply can
     // neither fall between those actions nor be left in a detached waiter.
     fn open_sync(&self, kind: u16, payload: &[u8], timeout: Duration) -> Option<(u32, i32, u32)> {
-        let tag = self.next_tag.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
         let mut pending = self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner);
+        // Never recycle tags on this connection: even a late reply has a unique owner.
+        let tag = self.next_tag.load(Ordering::Relaxed);
+        self.next_tag.store(tag.checked_add(1)?, Ordering::Relaxed);
         pending.insert(tag, PendingOpen { kind, result: None });
         if self.send(ocdc_message(kind, tag, payload)) {
             pending = self
@@ -2917,6 +2907,20 @@ impl LinkIo {
             payload[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
         self.open_sync(MSG_ENC_OPEN, &payload, HOST_WAIT_TIMEOUT).unwrap_or((0, VT_ENCODER_MALFUNCTION, 1))
+    }
+
+    fn close_route(&self, sid: u32, epoch: &Arc<(Mutex<SessionShared>, Condvar)>) {
+        let route = {
+            let mut routes = self.session_routes.lock().unwrap_or_else(PoisonError::into_inner);
+            if !routes.get(&sid).is_some_and(|(_, owner)| Arc::ptr_eq(owner, epoch)) {
+                return;
+            }
+            routes.remove(&sid)
+        };
+        if let Some((encoder, _)) = route {
+            let kind = if encoder { MSG_ENC_CLOSE } else { MSG_CLOSE };
+            let _ = self.send(ocdc_message(kind, sid, &[]));
+        }
     }
 
     fn wake_all_waiters(&self) {
@@ -3108,7 +3112,10 @@ fn dispatch_host_message(io: &LinkIo, h: OcdcHeader, payload: &[u8]) {
             {
                 let (lock, cv) = &*shared;
                 let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                if g.encoder_fault.is_none() {
+                // Claim the explicit drain once, before the worker sees it.
+                // A duplicate or an unsolicited EOS must not consume later frames.
+                if g.encoder_fault.is_none() && g.draining {
+                    g.draining = false;
                     g.events.push_back(SessionEvent::EncodeEos);
                     cv.notify_all();
                 }
@@ -3714,11 +3721,23 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                             }
                         });
                         request_sync |= !complete;
-                        let remaining: Vec<_> = g.enc_frames.drain(..).collect();
+                        let remaining = if complete {
+                            Vec::new()
+                        } else {
+                            // An uncertain drain (or outstanding inputs) cannot be
+                            // reused. Fence intake under this lock *before* close or
+                            // callbacks. Accepted items still get exactly one error.
+                            g.encoder_fault.get_or_insert(VT_ENCODER_MALFUNCTION);
+                            g.reopen_after_timeout = true;
+                            g.failed_encode_inputs()
+                        };
                         g.finish_req = None;
                         g.draining = false;
                         g.encoder_working = true;
                         drop(g);
+                        if !complete {
+                            arg.io.close_route(arg.host_session, &arg.shared);
+                        }
                         frame_stats.finish_timeout_frames += remaining.len() as u64;
                         for f in &remaining {
                             failed += 1;
@@ -4310,23 +4329,11 @@ impl Client {
         if s.host_session != 0 {
             let sid = s.host_session;
             s.host_session = 0;
-            io.session_routes.lock().unwrap_or_else(PoisonError::into_inner).remove(&sid);
-            let close_kind = if s.encoder { MSG_ENC_CLOSE } else { MSG_CLOSE };
-            let _ = io.send(ocdc_message(close_kind, sid, &[]));
+            io.close_route(sid, &s.shared);
         }
-        let (lock, _) = &*s.shared;
-        let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        g.stopping = false;
-        g.encoder_fault = None;
-        g.encoder_working = false;
-        g.events.clear();
-        g.outstanding.clear();
-        g.given_at.clear();
-        g.enc_frames.clear();
-        g.draining = false;
-        g.finish_req = None;
-        g.awaited_request = 0;
-        g.reply = None;
+        // A dispatcher that already looked up the removed route can still
+        // have a reference to that epoch. Never clear/reuse it for a reopen.
+        s.shared = Arc::default();
     }
 
     fn shutdown(&mut self) {
@@ -5246,8 +5253,14 @@ impl Client {
         let Some(s) = self.sessions.get(uuid) else {
             return VT_INVALID_SESSION;
         };
-        if let Some(err) = s.shared.0.lock().unwrap_or_else(PoisonError::into_inner).encoder_fault {
-            return err;
+        let (fault, reopen) = {
+            let g = s.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+            (g.encoder_fault, g.reopen_after_timeout)
+        };
+        if let Some(err) = fault {
+            // Reopen only when the old worker is idle and all guest
+            // callbacks have been acknowledged; otherwise refuse this input.
+            return if reopen { self.open_encoder_session(uuid, fmt) } else { err };
         }
         if s.host_session != 0 && (surface_sample_bytes(fmt) != 2 || s.ten_bit || s.tiles) {
             return 0;

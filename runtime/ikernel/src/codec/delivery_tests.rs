@@ -460,6 +460,77 @@ fn late_successful_opens_close_exact_orphans_and_live_open_keeps_ownership() {
 }
 
 #[test]
+fn timed_out_drain_retires_route_before_reuse_and_ignores_late_eos_and_error() {
+    let f = DeliveryFixture::new();
+    let io = stability_mem_io();
+    let uuid = [0x51; 16];
+    let sid = 71;
+    let shared = f.session.shared.clone();
+    io.session_routes.lock().unwrap().insert(sid, (true, shared.clone()));
+    assert!(f.queue.lock().unwrap().reserve_finish(&uuid, 9, cc(b"ecfr")));
+    {
+        let mut g = shared.0.lock().unwrap();
+        g.draining = true;
+        g.finish_req = Some((cc(b"ecfr"), 9, Instant::now()));
+    }
+    let arg = Box::new(EncodeWorkerArg {
+        camera_raw_tx_grace: false,
+        mirror_rate: None,
+        controls: f.session.properties.controls(),
+        uuid,
+        codec: cc(b"avc1"),
+        tiles: false,
+        width: 128,
+        height: 128,
+        coded_w: 128,
+        coded_h: 128,
+        output_sample_bytes: 1,
+        host_session: sid,
+        shared: shared.clone(),
+        queue: f.queue.clone(),
+        io: io.clone(),
+        next_req: f.session.next_host_req.clone(),
+    });
+    let worker = std::thread::spawn(move || {
+        encode_worker_entry(Box::into_raw(arg).cast());
+    });
+    let wire = dequeue_guest(f.addr);
+    assert_eq!(parse_vt_header(&wire).unwrap().request, 9);
+    assert_eq!(param_s32(&wire, cc(b",err")), Some(VT_ENCODER_MALFUNCTION));
+    assert!(!io.session_routes.lock().unwrap().contains_key(&sid));
+    {
+        let mut g = shared.0.lock().unwrap();
+        assert!(g.reopen_after_timeout);
+        assert!(!g.can_queue_encode());
+        g.stopping = true;
+    }
+    shared.1.notify_all();
+    worker.join().unwrap();
+
+    let next = Session::new(cc(b"avc1"), true, f.session.next_host_req.clone());
+    io.session_routes.lock().unwrap().insert(sid + 1, (true, next.shared.clone()));
+    for kind in [MSG_ENC_EOS, MSG_ENC_ERROR] {
+        dispatch_host_message(&io, OcdcHeader { kind, flags: 0, session: sid, len: 0 }, &[]);
+    }
+    assert!(next.shared.0.lock().unwrap().can_queue_encode());
+    // Two wire terminals for one valid drain must produce just one event in the next session.
+    next.shared.0.lock().unwrap().draining = true;
+    for _ in 0..2 {
+        dispatch_host_message(&io, OcdcHeader { kind: MSG_ENC_EOS, flags: 0, session: sid + 1, len: 0 }, &[]);
+    }
+    let mut g = next.shared.0.lock().unwrap();
+    assert!(matches!(g.events.pop_front(), Some(SessionEvent::EncodeEos)));
+    assert!(g.events.is_empty());
+    assert!(g.can_queue_encode());
+    drop(g);
+    io.close_route(sid, &shared);
+    let tx = io.tx.lock().unwrap();
+    assert_eq!(tx.len(), 1, "retiring and tearing down must not double-close");
+    let close = OcdcHeader::decode(&tx[0].0).unwrap();
+    assert_eq!((close.kind, close.session), (MSG_ENC_CLOSE, sid));
+}
+
+#[test]
 fn acknowledged_frame_error_still_fails_its_completion_only() {
     let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let f = DeliveryFixture::new();
