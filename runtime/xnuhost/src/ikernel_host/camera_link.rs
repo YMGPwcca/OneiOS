@@ -29,9 +29,9 @@ use onecamera::link::{Camera, Event};
 use onecamera::meta::{CAM_STILL_MAX_HEIGHT, CAM_STILL_MAX_WIDTH};
 use onecamera::msg::{CameraControl, ControlState, ManualFocus, MeteringRegion};
 use onecamera::proto::{
-    CAM_HELPER_PREVIEW_BYTES_MAX, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_RAW16, OC_FRAME_BYTES_MAX,
+    OcCamera, OcFrame, CAM_HELPER_PREVIEW_BYTES_MAX, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_RAW16, OC_FRAME_BYTES_MAX,
     OC_RAW_HEADER_BYTES, OC_RAW_STILL_BYTES_MAX, OC_ROLE_FRONT, OC_ROLE_TELE3, OC_ROLE_TELE5, OC_ROLE_ULTRAWIDE,
-    OC_ROLE_WIDE, OcCamera, OcFrame,
+    OC_ROLE_WIDE,
 };
 #[cfg(test)]
 use onecamera::proto::{OC_MAX_HEIGHT, OC_MAX_WIDTH};
@@ -375,11 +375,8 @@ impl ControlStreamParser {
                                 // experimental guest packet; it is not allowed on this video lane.
                                 loge!(
                                     "ikernel: camera: rejected PRIVATE startup raw={} feedback={} zoom={} size={} fps={} (no HAL start)",
-                                    start.raw,
-                                    start.feedback,
-                                    start.initial_group_zoom.is_some(),
-                                    start.size.is_some(),
-                                    start.fps.is_some()
+                                    start.raw, start.feedback, start.initial_group_zoom.is_some(),
+                                    start.size.is_some(), start.fps.is_some()
                                 );
                                 return Err(());
                             }
@@ -1008,7 +1005,11 @@ pub fn sensor_to_guest_rotation(sensor_orientation: u32) -> u32 {
 
 /// Output `(width, height)` after applying a clockwise `rotation` (`0`, `90`, `180`, `270`).
 pub fn rotated_dimensions(width: u32, height: u32, rotation: u32) -> (u32, u32) {
-    if rotation == 90 || rotation == 270 { (height, width) } else { (width, height) }
+    if rotation == 90 || rotation == 270 {
+        (height, width)
+    } else {
+        (width, height)
+    }
 }
 
 /// Selects the best camera role, target capture resolution, and initial sensor orientation for a requested
@@ -1105,7 +1106,11 @@ fn stream_still_request(
     cameras: &[OcCamera],
     requested_fps: Option<u32>,
 ) -> Option<(u32, u32)> {
-    if requested_fps.is_some() { None } else { camera_still_request(is_s26, role, cameras) }
+    if requested_fps.is_some() {
+        None
+    } else {
+        camera_still_request(is_s26, role, cameras)
+    }
 }
 
 /// The old peer did not publish a capability bitmap. It can still run legacy
@@ -1199,7 +1204,11 @@ fn zoom_scale(requested: u32, actual: u32, cameras: &[OcCamera]) -> f32 {
     let base = match actual {
         OC_ROLE_ULTRAWIDE => {
             let (wide, ultra) = (equiv(OC_ROLE_WIDE), equiv(OC_ROLE_ULTRAWIDE));
-            if wide > 0 && ultra > 0 { ultra as f32 / wide as f32 } else { nominal_zoom_tenths(actual) as f32 / 10.0 }
+            if wide > 0 && ultra > 0 {
+                ultra as f32 / wide as f32
+            } else {
+                nominal_zoom_tenths(actual) as f32 / 10.0
+            }
         }
         OC_ROLE_TELE3 | OC_ROLE_TELE5 => {
             onecamera::proto::Role::from_wire(actual).unwrap().tele_base_zoom(equiv(OC_ROLE_WIDE), equiv(actual))
@@ -1210,7 +1219,11 @@ fn zoom_scale(requested: u32, actual: u32, cameras: &[OcCamera]) -> f32 {
 }
 
 fn stream_zoom_scale(native_zoom: bool, requested: u32, actual: u32, cameras: &[OcCamera]) -> f32 {
-    if native_zoom && requested == actual { 1.0 } else { zoom_scale(requested, actual, cameras) }
+    if native_zoom && requested == actual {
+        1.0
+    } else {
+        zoom_scale(requested, actual, cameras)
+    }
 }
 
 fn routed_control(ctrl: CameraControl, ratio: f32) -> CameraControl {
@@ -2163,11 +2176,19 @@ fn note_raw_hang(raw_still: bool, forced: bool, raw_hung: &mut bool) -> bool {
 /// for the HAL preview and let the guest stream crop it to its unchanged 16:9 wire shape.
 fn camera_preview_request(is_s26: bool, raw_still: bool, fixed_rate: bool, width: u32, height: u32) -> (u32, u32) {
     // All fixed video formats describe the actual HAL stream. Only Photo needs the 4:3 workaround.
-    if is_s26 && !fixed_rate { onecamera::photo::s26u_preview(raw_still, width, height) } else { (width, height) }
+    if is_s26 && !fixed_rate {
+        onecamera::photo::s26u_preview(raw_still, width, height)
+    } else {
+        (width, height)
+    }
 }
 
 fn camera_preview_fps(is_s26: bool, raw_still: bool, role: u32) -> u32 {
-    if is_s26 { onecamera::photo::s26u_preview_fps(raw_still, role) } else { DEFAULT_FPS }
+    if is_s26 {
+        onecamera::photo::s26u_preview_fps(raw_still, role)
+    } else {
+        DEFAULT_FPS
+    }
 }
 
 /// How long a started stream waits for its first preview frame: after this a frame that misses the
@@ -2432,17 +2453,11 @@ impl PrivateTransportStats {
             "ikernel: camera: PRIVATE transport frame_notes={} frame_wakes={} local_rearms={} immediate_polls={} ring_read_attempts={} ring_read_mean_us={} ring_read_max_us={} peak_leases={} releases={} lease_hold_mean_us={} lease_hold_max_us={} pending_full_periods={} pending_full_observed_ms={}",
             notify.private_frame_notes.load(Ordering::Relaxed),
             notify.private_frame_wakes.load(Ordering::Relaxed),
-            self.local_rearms,
-            self.immediate_polls,
-            self.ring_read_attempts,
-            self.ring_read_sum.as_micros() / u128::from(self.ring_read_attempts.max(1)),
-            self.ring_read_max.as_micros(),
-            peak,
-            released,
-            lease_sum_us / u128::from(released.max(1)),
-            lease_max_us,
-            self.full_periods,
-            self.full_wait.as_millis()
+            self.local_rearms,self.immediate_polls,self.ring_read_attempts,
+            self.ring_read_sum.as_micros()/u128::from(self.ring_read_attempts.max(1)),
+            self.ring_read_max.as_micros(),peak,released,
+            lease_sum_us/u128::from(released.max(1)),lease_max_us,
+            self.full_periods,self.full_wait.as_millis()
         );
     }
 }
@@ -4607,7 +4622,7 @@ mod tests {
         use onecamera::core::Core;
         use onecamera::msg::{self, Kind, Msg};
         use onecamera::pod::Pod;
-        use onecamera::proto::{OC_MAX_CAMERAS, Role};
+        use onecamera::proto::{Role, OC_MAX_CAMERAS};
         use onecamera::ring::CAM_RING_VERSION;
 
         let (ours, theirs) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).ok()?;

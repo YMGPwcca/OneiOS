@@ -11,12 +11,12 @@ use crate::cam_log;
 use crate::convert::Yuv;
 use crate::core::{Backend, FrameSink, LogicalVideoGroup};
 use crate::meta::{
-    CAM_MAX_LIST, CAM_META_BYTE, CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_BUFFER_MANAGEMENT, CamInfo,
-    STREAM_USE_CASE_VIDEO_RECORD, find as meta_find, set_i32, torch_strength_level,
+    find as meta_find, set_i32, torch_strength_level, CamInfo, CAM_MAX_LIST, CAM_META_BYTE,
+    CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_BUFFER_MANAGEMENT, STREAM_USE_CASE_VIDEO_RECORD,
 };
 use crate::msg::{CameraControl, ControlState};
 use crate::util::verbose;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::Write;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -295,7 +295,7 @@ struct Reply(AParcelRef);
 impl Drop for Reply {
     fn drop(&mut self) {
         // SAFETY: the reply transact gave us, deleted once.
-        unsafe { AParcel_delete(self.0.0) };
+        unsafe { AParcel_delete(self.0 .0) };
     }
 }
 
@@ -794,7 +794,11 @@ fn with_raw_buffer(
     }
     // SAFETY: successful lock above, one synchronous unlock.
     unsafe { AHardwareBuffer_unlock(buffer, null_mut()) };
-    if ptr.is_null() { Err(libc::EIO) } else { Ok(()) }
+    if ptr.is_null() {
+        Err(libc::EIO)
+    } else {
+        Ok(())
+    }
 }
 
 /// A buffer came back: in a result (the request it belonged to is done) or unused (`buffer_done`).
@@ -1074,10 +1078,7 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
                             continue;
                         }
                         if st.split.is_some() {
-                            cam_log!(
-                                "hal: PRIVATE notify ERROR frame={frame} stream={error_stream} hal_error_code={code} (1 device, 2 request, 3 result, 4 buffer); next_frame={}",
-                                st.next_frame
-                            );
+                            cam_log!("hal: PRIVATE notify ERROR frame={frame} stream={error_stream} hal_error_code={code} (1 device, 2 request, 3 result, 4 buffer); next_frame={}", st.next_frame);
                             private_capture::fail(st, "provider notified a capture error", libc::EIO);
                             continue;
                         }
@@ -1349,7 +1350,7 @@ fn submit() {
         };
         st = stream();
         if st.logical_frames.is_some()
-            && reply.as_ref().is_some_and(|r| !accepted_single_request(&mut AParcelRef(r.0.0)))
+            && reply.as_ref().is_some_and(|r| !accepted_single_request(&mut AParcelRef(r.0 .0)))
         {
             // Binder success alone cannot confirm the settings or even the request.
             // A malformed count leaves ownership unclear: stop submitting, and hold
@@ -2244,8 +2245,8 @@ impl HalBackend {
                 return Err(libc::ENOMEM);
             }
             vintf(callback); // a vendor process may call it only with this
-            // A captured session needs the sensor service before the provider opens a stream.
-            // A metadata-only command must leave service and callback ownership alone.
+                             // A captured session needs the sensor service before the provider opens a stream.
+                             // A metadata-only command must leave service and callback ownership alone.
             if !self.inventory_only && !self.probe_only {
                 stand_in_sensor_manager(check, vintf);
             }
@@ -2329,10 +2330,8 @@ impl HalBackend {
                     let st = stream();
                     (st.active_id.clone(), st.physical_id.clone())
                 };
-                cam_log!(
-                    "hal: lens-close parent={parent:?} output_binding={bound:?} configured={configured} flush_us={} close_us={close_us}",
-                    flushed.duration_since(start).as_micros()
-                );
+                cam_log!("hal: lens-close parent={parent:?} output_binding={bound:?} configured={configured} flush_us={} close_us={close_us}",
+                         flushed.duration_since(start).as_micros());
             }
             // SAFETY: our reference to the session, given back once.
             unsafe { AIBinder_decStrong(session) };
@@ -2517,11 +2516,9 @@ impl HalBackend {
                 .ok_or((None, "lost logical probe query device"))?;
             let version = call_with_status(device, METHOD_INTERFACE_VERSION, "getInterfaceVersion(device)", |_| {})
                 .map_err(|e| (Some(e), "logical probe query device version"))?;
-            let version = AParcelRef(version.0.0).read_i32().ok_or((None, "invalid logical probe device version"))?;
+            let version = AParcelRef(version.0 .0).read_i32().ok_or((None, "invalid logical probe device version"))?;
             if version < 3 {
-                cam_log!(
-                    "probe-logical: standard duration does not guarantee requested cadence; device v{version} lacks settings-aware query"
-                );
+                cam_log!("probe-logical: standard duration does not guarantee requested cadence; device v{version} lacks settings-aware query");
                 return Err((None, "unsupported stream configuration"));
             }
             Some((device, target.case))
@@ -2575,16 +2572,8 @@ impl HalBackend {
                     )
                     .map_err(|err| (Some(err), "logical probe settings query"))?;
                     let supported =
-                        AParcelRef(r.0.0).read_bool().ok_or((None, "invalid logical probe settings query"))?;
-                    cam_log!(
-                        "probe-logical: {}x{} YUV [{},{}] settings query dataspace={} use_case={} supported={supported}",
-                        width,
-                        height,
-                        case.fps,
-                        case.fps,
-                        attempt.dataspace,
-                        attempt.use_case
-                    );
+                        AParcelRef(r.0 .0).read_bool().ok_or((None, "invalid logical probe settings query"))?;
+                    cam_log!("probe-logical: {}x{} YUV [{},{}] settings query dataspace={} use_case={} supported={supported}", width,height,case.fps,case.fps, attempt.dataspace, attempt.use_case);
                     queried.push((key, supported));
                     supported
                 };
@@ -2602,9 +2591,9 @@ impl HalBackend {
                         binding.expected_member()
                     };
                     let parsed = if attempt.use_v2 {
-                        read_configure_streams_ret_for(&mut AParcelRef(reply.0.0), expected_member)
+                        read_configure_streams_ret_for(&mut AParcelRef(reply.0 .0), expected_member)
                     } else {
-                        read_hal_streams_for(&mut AParcelRef(reply.0.0), expected_member)
+                        read_hal_streams_for(&mut AParcelRef(reply.0 .0), expected_member)
                     };
                     drop(reply);
                     let Some(streams) = parsed else {
@@ -2670,10 +2659,15 @@ impl HalBackend {
 
         let begin = (verbose() != 0).then(std::time::Instant::now);
         let callback = self.callback as *mut AIBinder;
-        let reply = call_with_status(device, DEVICE_OPEN, "open", |p| p.write_binder(callback))
-            .map_err(|f| if f.is_dead_object() { OpenErr::dead("") } else { OpenErr::step("") })?;
+        let reply = call_with_status(device, DEVICE_OPEN, "open", |p| p.write_binder(callback)).map_err(|f| {
+            if f.is_dead_object() {
+                OpenErr::dead("")
+            } else {
+                OpenErr::step("")
+            }
+        })?;
         let opened = begin.map(|_| std::time::Instant::now());
-        let session = AParcelRef(reply.0.0).read_binder().ok_or_else(|| OpenErr::step("open"))?;
+        let session = AParcelRef(reply.0 .0).read_binder().ok_or_else(|| OpenErr::step("open"))?;
         stream().session = session;
         drop(reply);
         // SAFETY: a live binder and our class.
@@ -2681,7 +2675,7 @@ impl HalBackend {
             return Err(OpenErr::step("open"));
         }
         let session_version = call(session, METHOD_INTERFACE_VERSION, "getInterfaceVersion", |_| {})
-            .and_then(|r| AParcelRef(r.0.0).read_i32())
+            .and_then(|r| AParcelRef(r.0 .0).read_i32())
             .unwrap_or(1);
         // Keep both FMQ reply parcels alive for the entire session lifetime (matching AOSP AidlCamera3Device) so
         // the underlying ashmem/memfd descriptors stay valid until SESSION_CLOSE.
@@ -2701,7 +2695,7 @@ impl HalBackend {
         })
         .map_err(|f| if f.is_dead_object() { OpenErr::dead(step) } else { OpenErr::step(step) })?;
         let mut settings =
-            get_metadata(&mut AParcelRef(reply.0.0)).filter(|s| s.len() >= 48).ok_or_else(|| OpenErr::step(step))?;
+            get_metadata(&mut AParcelRef(reply.0 .0)).filter(|s| s.len() >= 48).ok_or_else(|| OpenErr::step(step))?;
         drop(reply);
         if set_i32(&mut settings, CAM_TAG_AE_TARGET_FPS_RANGE, &fps).is_err() {
             if self.fixed_video {
@@ -2804,13 +2798,8 @@ impl HalBackend {
         let step = "configureStreams";
         let config_begin = begin.map(|_| std::time::Instant::now());
         let plan = if exact_query_plan {
-            cam_log!(
-                "hal: UHD60 config policy cam={} open_device={} fixed_fps_session_key={} video_record_use_case={} (normal CPU YUV; cadence still requires measurement)",
-                camera.id,
-                opened_id,
-                has_fixed_fps_session_key,
-                has_video_use_case
-            );
+            cam_log!("hal: UHD60 config policy cam={} open_device={} fixed_fps_session_key={} video_record_use_case={} (normal CPU YUV; cadence still requires measurement)",
+                camera.id, opened_id, has_fixed_fps_session_key, has_video_use_case);
             configure_uhd60_stream_plan(
                 session_version,
                 session_configurable,
@@ -2902,10 +2891,7 @@ impl HalBackend {
                         {
                             raw_config = Some((preview, Some((photo, sw, sh)), used));
                             raw_sensor = Some(raw::Sensor::new(calibration));
-                            cam_log!(
-                                "hal: camera {} RAW16 still {sw}x{sh} phys='{physical_id}' beside {width}x{height} preview",
-                                camera.id
-                            );
+                            cam_log!("hal: camera {} RAW16 still {sw}x{sh} phys='{physical_id}' beside {width}x{height} preview",camera.id);
                         } else {
                             for b in raw_buffers.drain(..) {
                                 // SAFETY: preflight has unlocked all buffers. None went to the HAL.
@@ -3058,7 +3044,7 @@ impl HalBackend {
                 call(session, SESSION_DEFAULT_SETTINGS, "constructDefaultRequestSettings(STILL_CAPTURE)", |p| {
                     p.write_i32(crate::backend_ndk::TEMPLATE_STILL_CAPTURE)
                 })?;
-            get_metadata(&mut AParcelRef(reply.0.0)).filter(|s| s.len() >= 48)
+            get_metadata(&mut AParcelRef(reply.0 .0)).filter(|s| s.len() >= 48)
         });
         let mut still_settings = still_settings.unwrap_or_default();
         if raw_sensor.is_some() {
@@ -3106,11 +3092,8 @@ impl HalBackend {
             // These phases stop BEFORE the first preview frame, and never enter its timestamps.
             cam_log!(
                 "hal: lens-open requested={:?} parent={open_id:?} device_open_us={} setup_us={} negotiate_us={} buffers_setup_us={}",
-                camera.id,
-                opened.duration_since(start).as_micros(),
-                config_begin.duration_since(opened).as_micros(),
-                config_end.duration_since(config_begin).as_micros(),
-                config_end.elapsed().as_micros()
+                camera.id, opened.duration_since(start).as_micros(), config_begin.duration_since(opened).as_micros(),
+                config_end.duration_since(config_begin).as_micros(), config_end.elapsed().as_micros()
             );
         }
         Ok(())
@@ -3170,7 +3153,7 @@ impl Backend for HalBackend {
         let mut names = Names::default();
         // SAFETY: the reply parcel; the allocators fill `names`.
         let status = unsafe {
-            AParcel_readStringArray(reply.0.0, (&mut names as *mut Names).cast(), names_allocator, name_allocator)
+            AParcel_readStringArray(reply.0 .0, (&mut names as *mut Names).cast(), names_allocator, name_allocator)
         };
         drop(reply);
         if status != STATUS_OK {
@@ -3219,7 +3202,7 @@ impl Backend for HalBackend {
             else {
                 continue;
             };
-            let device = AParcelRef(reply.0.0).read_binder();
+            let device = AParcelRef(reply.0 .0).read_binder();
             drop(reply);
             let Some(device) = device else { continue };
             // SAFETY: a live binder and our class.
@@ -3229,7 +3212,7 @@ impl Backend for HalBackend {
                 continue;
             }
             let meta = call(device, DEVICE_GET_CHARACTERISTICS, "getCameraCharacteristics", |_| {})
-                .and_then(|reply| get_metadata(&mut AParcelRef(reply.0.0)));
+                .and_then(|reply| get_metadata(&mut AParcelRef(reply.0 .0)));
             let Some(meta) = meta else {
                 // SAFETY: as above.
                 unsafe { AIBinder_decStrong(device) };
@@ -3292,7 +3275,7 @@ impl Backend for HalBackend {
                 let meta = call(device, DEVICE_GET_PHYSICAL_CHARACTERISTICS, "getPhysicalCameraCharacteristics", |p| {
                     p.write_string(&phys_id)
                 })
-                .and_then(|reply| get_metadata(&mut AParcelRef(reply.0.0)));
+                .and_then(|reply| get_metadata(&mut AParcelRef(reply.0 .0)));
                 let Some(meta) = meta else { continue };
                 let mut c = CamInfo::named(&phys_id, &parent);
                 c.read(&meta[..]);

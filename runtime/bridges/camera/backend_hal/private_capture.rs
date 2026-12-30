@@ -5,9 +5,9 @@
 use super::*;
 use crate::core::PackedWrite;
 use crate::proto::Role;
-use private_telemetry::{CallbackTelemetry, SHUTTER_BUCKETS_US, ShutterTelemetry};
-use private_video::{Allocation, PREVIEW_STREAM, RECORD_STREAM, SplitMode};
-use split_tracker::{LivePts, MAX_MANAGED_PENDING, PtsDecision, SubmitCompletion, SubmitLifecycle, Tracker};
+use private_telemetry::{CallbackTelemetry, ShutterTelemetry, SHUTTER_BUCKETS_US};
+use private_video::{Allocation, SplitMode, PREVIEW_STREAM, RECORD_STREAM};
+use split_tracker::{LivePts, PtsDecision, SubmitCompletion, SubmitLifecycle, Tracker, MAX_MANAGED_PENDING};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -191,33 +191,14 @@ impl Split {
     pub(super) fn log_timings(&self) {
         // Durations are CPU-observed stage elapsed times, not isolated sensor or GPU counters.
         // A successful whole-session standalone diagnostic still verifies every preview sample.
-        cam_log!(
-            "hal: PRIVATE stages live={} accepted={} preview_sampled={} preview_released_unread={} record_read={} direct_ring_reads={} stale_sensor_pts={} preview_lock_read_unlock_calls_avg_max_us={:?} gpu_readback_calls_avg_max_us={:?} sink_publish_calls_avg_max_us={:?} submit_rpc_calls_avg_max_us={:?} room_wait_calls_avg_max_us={:?} managed_pending_limit={:?} peak_pending_requests={}",
-            self.live,
-            self.accepted_requests,
-            self.preview_reads,
-            self.preview_released_unread,
-            self.record_reads,
-            self.direct_ring_reads,
-            self.pts.rejected(),
-            self.preview_timing.summary(),
-            self.readback_timing.summary(),
-            self.publish_timing.summary(),
-            self.submit_timing.summary(),
-            self.room_wait_timing.summary(),
-            self.tracker.managed_pending_limit(),
-            self.tracker.peak_pending()
-        );
+        cam_log!("hal: PRIVATE stages live={} accepted={} preview_sampled={} preview_released_unread={} record_read={} direct_ring_reads={} stale_sensor_pts={} preview_lock_read_unlock_calls_avg_max_us={:?} gpu_readback_calls_avg_max_us={:?} sink_publish_calls_avg_max_us={:?} submit_rpc_calls_avg_max_us={:?} room_wait_calls_avg_max_us={:?} managed_pending_limit={:?} peak_pending_requests={}",
+            self.live, self.accepted_requests, self.preview_reads, self.preview_released_unread,
+            self.record_reads, self.direct_ring_reads, self.pts.rejected(), self.preview_timing.summary(),
+            self.readback_timing.summary(), self.publish_timing.summary(), self.submit_timing.summary(), self.room_wait_timing.summary(), self.tracker.managed_pending_limit(), self.tracker.peak_pending());
         self.callback_telemetry.log();
         let shutters = &self.shutter_telemetry;
-        cam_log!(
-            "hal: PRIVATE shutter seen={} contiguous_count_avg_max_us={:?} out_of_order_or_duplicate={} skipped_on_arrival={} nonmonotonic={}",
-            shutters.seen,
-            shutters.summary(),
-            shutters.out_of_order,
-            shutters.skipped,
-            shutters.nonmonotonic
-        );
+        cam_log!("hal: PRIVATE shutter seen={} contiguous_count_avg_max_us={:?} out_of_order_or_duplicate={} skipped_on_arrival={} nonmonotonic={}",
+            shutters.seen, shutters.summary(), shutters.out_of_order, shutters.skipped, shutters.nonmonotonic);
         cam_log!("hal: PRIVATE shutter histogram={:?} bounds_us={SHUTTER_BUCKETS_US:?}", shutters.histogram);
         cam_log!(
             "hal: PRIVATE pending managed_limit={:?} peak_pending_requests={} credits_before_submit_histogram_0_to_{MAX_MANAGED_PENDING}={:?}",
@@ -344,11 +325,7 @@ impl HalBackend {
                 .filter(|c| c.parent.is_empty() && c.logical && c.facing == crate::proto::OC_FACING_BACK)
                 .map(|c| &c.id)
                 .collect::<Vec<_>>();
-            cam_log!(
-                "hal: PRIVATE candidate count={} calibrated_count={} enumerated_rear_logical={enumerated:?} requested_parent={selected_parent:?} requested_role={role:?} (static metadata, not proven capture)",
-                eligible,
-                candidates.len()
-            );
+            cam_log!("hal: PRIVATE candidate count={} calibrated_count={} enumerated_rear_logical={enumerated:?} requested_parent={selected_parent:?} requested_role={role:?} (static metadata, not proven capture)", eligible,candidates.len());
             for (parent, members) in &candidates {
                 cam_log!(
                     "hal: PRIVATE candidate parent={:?} exact_static_tuple={} calibrated_members={members:?}",
@@ -373,10 +350,7 @@ impl HalBackend {
             };
             (parent, Some(member), Some(zoom))
         };
-        cam_log!(
-            "hal: PRIVATE probe role={role:?} opened_device={:?} expected_active_physical={member:?} zoom_request={zoom:?}",
-            camera.id
-        );
+        cam_log!("hal: PRIVATE probe role={role:?} opened_device={:?} expected_active_physical={member:?} zoom_request={zoom:?}",camera.id);
         self.private_target = Some(Target { id: camera.id.clone(), member, zoom });
         Some(camera)
     }
@@ -400,7 +374,7 @@ impl HalBackend {
     ) -> Result<(), OpenErr> {
         let mode = self.private_mode().ok_or_else(|| OpenErr::step("PRIVATE mode missing"))?;
         let version = call(device, METHOD_INTERFACE_VERSION, "PRIVATE device version", |_| {})
-            .and_then(|r| AParcelRef(r.0.0).read_i32())
+            .and_then(|r| AParcelRef(r.0 .0).read_i32())
             .unwrap_or(0);
         if version < 3 {
             return Err(OpenErr::step("PRIVATE requires settings-aware query"));
@@ -416,7 +390,7 @@ impl HalBackend {
             "PRIVATE isStreamCombinationWithSettingsSupported",
             |p| cfg.write(p),
         )
-        .and_then(|r| AParcelRef(r.0.0).read_bool());
+        .and_then(|r| AParcelRef(r.0 .0).read_bool());
         if supported != Some(true) {
             return Err(OpenErr::step("PRIVATE exact split combination not accepted"));
         }
@@ -428,7 +402,7 @@ impl HalBackend {
         let reply = call(session, method, "PRIVATE configureStreams", |p| cfg.write(p))
             .ok_or_else(|| OpenErr::step("PRIVATE configureStreams"))?;
         self.streams_configured = true; // even if the reply fails validation, flush & close this configured session
-        let ret = private_video::read_reply(&mut AParcelRef(reply.0.0), v2)
+        let ret = private_video::read_reply(&mut AParcelRef(reply.0 .0), v2)
             .ok_or_else(|| OpenErr::step("malformed PRIVATE configure reply"))?;
         let [preview, record] =
             cfg.allocations(&ret).ok_or_else(|| OpenErr::step("unsupported PRIVATE allocation/usage"))?;
@@ -486,23 +460,7 @@ impl HalBackend {
             direct_ring_reads: 0,
             accepted_requests: 0,
         });
-        cam_log!(
-            "hal: PRIVATE config device={:?} device_v={version} session_v={session_version} configure_v2={v2} size={:?} fps={} preview(id=0 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) record(id=2 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) managed={managed:?} exact_query=true unbound=true both_targets_every_request=true pipeline_depth={:?} managed_pending_limit={managed_pending_limit:?}",
-            camera.id,
-            mode.record_size(),
-            mode.fps(),
-            preview.format,
-            preview.usage,
-            ret.preview_dataspace,
-            ret.preview.max_buffers,
-            preview.pool_len,
-            record.format,
-            record.usage,
-            ret.record_dataspace,
-            ret.record.max_buffers,
-            record.pool_len,
-            camera.modes.pipeline_max_depth
-        );
+        cam_log!("hal: PRIVATE config device={:?} device_v={version} session_v={session_version} configure_v2={v2} size={:?} fps={} preview(id=0 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) record(id=2 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) managed={managed:?} exact_query=true unbound=true both_targets_every_request=true pipeline_depth={:?} managed_pending_limit={managed_pending_limit:?}",camera.id,mode.record_size(),mode.fps(),preview.format,preview.usage,ret.preview_dataspace,ret.preview.max_buffers,preview.pool_len,record.format,record.usage,ret.record_dataspace,ret.record.max_buffers,record.pool_len,camera.modes.pipeline_max_depth);
         Ok(())
     }
     /// START must not acknowledge a merely accepted configuration: wait for a correlated real
@@ -521,9 +479,7 @@ impl HalBackend {
                 }
                 split.progress = Some(monitor.pulses());
                 self.private_progress = Some(monitor);
-                cam_log!(
-                    "hal: PRIVATE live first paired sink frame={frame} sensor_ns={stamp}; actual member present; experimental capture only"
-                );
+                cam_log!("hal: PRIVATE live first paired sink frame={frame} sensor_ns={stamp}; actual member present; experimental capture only");
                 return Ok(());
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -619,16 +575,7 @@ pub(super) fn fail(mut st: MutexGuard<'_, Stream>, why: &'static str, err: i32) 
     WAKE.notify_all();
     // Raw notify context is logged at the callback (HAL codes are not POSIX errno).
     let split = st.split.as_ref().unwrap();
-    cam_log!(
-        "hal: PRIVATE probe aborted: {why} ({err}); next_frame={} accepted={} loans={} returned={} preview_reads={} record_reads={} pool={:?}; slots held until flush/close",
-        st.next_frame,
-        split.accepted_requests,
-        split.loan_requests,
-        split.returned_buffers,
-        split.preview_reads,
-        split.record_reads,
-        pool_counts(&st)
-    );
+    cam_log!("hal: PRIVATE probe aborted: {why} ({err}); next_frame={} accepted={} loans={} returned={} preview_reads={} record_reads={} pool={:?}; slots held until flush/close", st.next_frame, split.accepted_requests, split.loan_requests, split.returned_buffers, split.preview_reads, split.record_reads, pool_counts(&st));
     stream_error(st, err.saturating_abs().max(1));
 }
 
@@ -758,11 +705,7 @@ pub(super) fn note_loans(st: &mut Stream, req: &[(i32, i32)], states: &[BufferSt
         }
     }
     if seq <= 8 || (!complete && st.running) {
-        cam_log!(
-            "hal: PRIVATE loan seq={seq} request={req:?} granted={given:?} complete={complete} aidl_status={status} request_active={running} next_frame={} pool_len_free_reading={:?}",
-            st.next_frame,
-            pool_counts(st)
-        );
+        cam_log!("hal: PRIVATE loan seq={seq} request={req:?} granted={given:?} complete={complete} aidl_status={status} request_active={running} next_frame={} pool_len_free_reading={:?}", st.next_frame, pool_counts(st));
     }
 }
 
@@ -1016,10 +959,7 @@ pub(super) fn publish() {
                         // No GPU read or synthetic timestamp; free precisely this unused record.
                         st.buffers[job.index].state.held = false;
                         WAKE.notify_all();
-                        cam_log!(
-                            "hal: PRIVATE stale sensor timestamp frame={} sensor_time={stamp} previous={previous} consecutive={streak}",
-                            job.frame
-                        );
+                        cam_log!("hal: PRIVATE stale sensor timestamp frame={} sensor_time={stamp} previous={previous} consecutive={streak}", job.frame);
                         if decision == PtsDecision::Fail {
                             return fail(st, "persistent non-monotonic PRIVATE sensor timestamp", libc::EPROTO);
                         }
@@ -1074,11 +1014,7 @@ pub(super) fn publish() {
                         feedback |= (role as u32) << 12;
                         if Some(role) != st.last_reported_role {
                             st.last_reported_role = Some(role);
-                            cam_log!(
-                                "hal: PRIVATE logical member returned frame={} sensor_ns={stamp} parent={:?} actual_role={role:?}",
-                                job.frame,
-                                st.active_id
-                            );
+                            cam_log!("hal: PRIVATE logical member returned frame={} sensor_ns={stamp} parent={:?} actual_role={role:?}", job.frame, st.active_id);
                         }
                     }
                     // The destination is caller-owned packed CPU pixels: the
@@ -1274,11 +1210,7 @@ pub(super) fn submit_split() {
                 note_meta(&st, "request-metadata", frame, None, None, &settings);
             }
             let ids = loans.each_ref().map(|loan| loan.as_ref().map_or(0, |l| l.idx + 1));
-            cam_log!(
-                "hal: PRIVATE submit frame={frame} targets={streams:?} buffered_ids={ids:?} settings_bytes={} pool={:?}",
-                settings.len(),
-                pool_counts(&st)
-            );
+            cam_log!("hal: PRIVATE submit frame={frame} targets={streams:?} buffered_ids={ids:?} settings_bytes={} pool={:?}", settings.len(), pool_counts(&st));
         }
         let session = st.session;
         // Register this sole committed invocation before releasing STREAM.
@@ -1295,7 +1227,7 @@ pub(super) fn submit_split() {
         if let Some(s) = st.split.as_mut() {
             s.submit_timing.record(elapsed);
         }
-        let accepted = reply.is_some_and(|r| accepted_single_request(&mut AParcelRef(r.0.0)));
+        let accepted = reply.is_some_and(|r| accepted_single_request(&mut AParcelRef(r.0 .0)));
         let stopping = !st.running && !st.submitting;
         let s = st.split.as_mut().unwrap();
         match s.submit_lifecycle.finish(accepted, stopping) {

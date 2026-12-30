@@ -7,7 +7,7 @@ mod logical_integration {
         msg::{self, Kind, Msg},
         pod::Pod,
         proto::{self, FIXED_VIDEO_MAP_V1, OC_FMT_NV12, OC_FRAME_MAGIC},
-        ring::{CAM_RING_VERSION, RingWriter},
+        ring::{RingWriter, CAM_RING_VERSION},
     };
     use std::{
         io::{Read, Write},
@@ -35,17 +35,15 @@ mod logical_integration {
             // Exclusive creation: do not follow an existing path supplied by another process.
             std::fs::create_dir(&dir).unwrap();
             let guest = Self(dir);
-            assert!(
-                Command::new("cc")
-                    .args(["-std=c11", "-O1"])
-                    .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/camera_logical_guest_wire.c"))
-                    .arg("-lm")
-                    .arg("-o")
-                    .arg(guest.0.join("guest"))
-                    .status()
-                    .unwrap()
-                    .success()
-            );
+            assert!(Command::new("cc")
+                .args(["-std=c11", "-O1"])
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/camera_logical_guest_wire.c"))
+                .arg("-lm")
+                .arg("-o")
+                .arg(guest.0.join("guest"))
+                .status()
+                .unwrap()
+                .success());
             guest
         }
         fn bytes(&self, args: &[&str]) -> Vec<u8> {

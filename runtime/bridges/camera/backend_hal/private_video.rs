@@ -3,10 +3,10 @@
 //! No private manufacturer tags, no constrained-high-speed or CPU mapping of PRIVATE.
 //! Tuple preflight and a positive v3 query are not proof of delivered video/cadence.
 use super::{
-    DATASPACE_JFIF, FORMAT_YCBCR_420_888, HalStream, Parcel, RequestBuffer, USAGE_CPU_READ_OFTEN, get_begin,
-    only_fps_session_params, put_begin, put_end, put_metadata, put_output_stream, write_request_outputs,
+    get_begin, only_fps_session_params, put_begin, put_end, put_metadata, put_output_stream, write_request_outputs,
+    HalStream, Parcel, RequestBuffer, DATASPACE_JFIF, FORMAT_YCBCR_420_888, USAGE_CPU_READ_OFTEN,
 };
-use crate::meta::{CAM_TAG_AE_TARGET_FPS_RANGE, CamInfo, FORMAT_IMPLEMENTATION_DEFINED, STREAM_USE_CASE_VIDEO_RECORD};
+use crate::meta::{CamInfo, CAM_TAG_AE_TARGET_FPS_RANGE, FORMAT_IMPLEMENTATION_DEFINED, STREAM_USE_CASE_VIDEO_RECORD};
 
 pub const PREVIEW_STREAM: i32 = 0;
 // Stream 1 belongs to the existing dedicated still path.
@@ -288,8 +288,8 @@ pub fn write_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend_hal::{NativeHandle, get_metadata, put_handle, skip_parcelable, tests::Fake};
-    use crate::meta::{CAM_META_INT32, CameraModes, find};
+    use crate::backend_hal::{get_metadata, put_handle, skip_parcelable, tests::Fake, NativeHandle};
+    use crate::meta::{find, CameraModes, CAM_META_INT32};
 
     fn camera() -> CamInfo {
         let tag = CAM_TAG_AE_TARGET_FPS_RANGE as i32;

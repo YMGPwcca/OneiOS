@@ -20,12 +20,12 @@ use crate::cam_log;
 use crate::core::Core;
 use crate::msg::{self, Kind, Msg};
 use crate::pod::Pod;
-use crate::proto::{OC_MAX_CAMERAS, OcCamera, Role};
+use crate::proto::{OcCamera, Role, OC_MAX_CAMERAS};
 use crate::ring::CAM_RING_VERSION;
 use crate::util::{atoi, set_verbose, strerror};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
 
 static QUIT: AtomicBool = AtomicBool::new(false);
 
