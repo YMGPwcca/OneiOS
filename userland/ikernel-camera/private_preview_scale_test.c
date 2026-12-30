@@ -148,7 +148,56 @@ static void compare_plane(unsigned sw,unsigned sh,unsigned dw,unsigned dh,unsign
   free(src);free(v);free(s);
 }
 
-// Exact serial oracle uses the original per-plane scalar arithmetic and
+// Compare the two- and three-row paths against the original three-tap Q7
+// expression for all normalized coefficient triples, including 128 and 0.
+// Padded destination and NULL unused third input exercise the no-read path.
+static void compare_vertical(void) {
+  enum { Bytes=64,Padding=19 };
+  uint8_t input[3][Bytes],expected[Bytes+Padding],out[Bytes+Padding];
+  for(unsigned i=0;i<3;++i) for(unsigned x=0;x<Bytes;++x)
+    input[i][x]=x%4==0?0:x%4==1?255:next();
+  for(unsigned wa=0;wa<=128;++wa) for(unsigned wb=0;wb<=128-wa;++wb) {
+    unsigned wc=128-wa-wb;
+    struct OneIOSAreaTap p={{0,1,2},{(uint8_t)wa,(uint8_t)wb,(uint8_t)wc}};
+    memset(expected,0x5a,sizeof(expected));
+    for(unsigned x=0;x<Bytes;++x)
+      expected[x]=(uint8_t)((input[0][x]*wa+input[1][x]*wb+input[2][x]*wc+64)/128);
+    for(unsigned vector=0;vector<=1;++vector) {
+      memset(out,0x5a,sizeof(out));
+      oneios_area_vertical(input[0],input[1],wc?input[2]:NULL,out,Bytes,&p,vector!=0);
+      assert(!memcmp(out,expected,sizeof(out)));
+    }
+  }
+}
+
+// Preserve the original exact Q7 computation as a fixture-only oracle.
+// This independently selects all three vertical rows (even zero weights)
+// and applies the previous arithmetic to every destination byte.
+static void original_q7_plane(const uint8_t *src,unsigned sw,unsigned sh,size_t ss,
+                               uint8_t *dst,unsigned dw,unsigned dh,size_t ds,unsigned channels) {
+  struct OneIOSAreaPlane p;
+  assert(oneios_area_prepare(&p,src,sw,sh,ss,dst,dw,dh,ds,channels));
+  uint8_t rows[ONEIOS_AREA_TAPS][ONEIOS_AREA_MAX_ROW];
+  unsigned cached[ONEIOS_AREA_TAPS]={UINT_MAX,UINT_MAX,UINT_MAX};
+  for(unsigned y=0;y<dh;++y) {
+    struct OneIOSAreaTap t=oneios_area_tap(sh,dh,y);
+    const uint8_t *row[ONEIOS_AREA_TAPS];
+    for(unsigned i=0;i<ONEIOS_AREA_TAPS;++i) {
+      unsigned from=t.index[i],slot=from%ONEIOS_AREA_TAPS;
+      if(cached[slot]!=from) {
+        oneios_area_horizontal(src+(size_t)from*ss,rows[slot],p.blocks,p.bytes,false);
+        cached[slot]=from;
+      }
+      row[i]=rows[slot];
+    }
+    for(unsigned x=0;x<p.bytes;++x) {
+      unsigned sum=row[0][x]*t.weight[0]+row[1][x]*t.weight[1]+row[2][x]*t.weight[2];
+      dst[(size_t)y*ds+x]=(uint8_t)((sum+64)/128);
+    }
+  }
+}
+
+// Compare against the original serial per-plane scalar arithmetic and
 // independent destination strides. Include extended rows and row padding in
 // equality checks, then repeat with the vector and parallel combinations.
 static void compare_pair(unsigned sw,unsigned sh,unsigned dw,unsigned dh) {
@@ -158,8 +207,8 @@ static void compare_pair(unsigned sw,unsigned sh,unsigned dw,unsigned dh) {
   assert(src&&y&&uv&&sy&&suv);
   for(size_t i=0;i<srcBytes;++i) src[i]=next();
   memset(sy,0x5a,yBytes);memset(suv,0x5a,uvBytes);
-  assert(oneios_guest_scale_plane(src,sw,sh,sY,sy,dw,dh,dY,1,false));
-  assert(oneios_guest_scale_plane(src+sY*sh,sw/2,sh/2,sUV,suv,dw/2,dh/2,dUV,2,false));
+  original_q7_plane(src,sw,sh,sY,sy,dw,dh,dY,1);
+  original_q7_plane(src+sY*sh,sw/2,sh/2,sUV,suv,dw/2,dh/2,dUV,2);
   for(unsigned vector=0;vector<=1;++vector) for(unsigned jobs=0;jobs<=2;++jobs) {
     memset(y,0x5a,yBytes);memset(uv,0x5a,uvBytes);
     assert(oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,vector!=0,jobs));
@@ -266,6 +315,7 @@ int main(int argc,char **argv) {
   assert(!oneios_area_geometry(3840,2160,2944,1656,3840,2943,1));
   assert(!oneios_area_geometry(31,31,24,24,31,24,1)); // vector row too short
   assert(!oneios_area_geometry(64,64,50,50,64,50,1)); // non-vector tail fallback
+  compare_vertical();
   compare_plane(3840,2160,2944,1656,1);
   compare_plane(1920,1080,1472,828,2);
   compare_plane(48,48,32,32,1); // ratio bound and right-edge table clamping

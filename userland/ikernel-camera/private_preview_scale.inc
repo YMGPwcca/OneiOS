@@ -91,6 +91,14 @@ static uint8_t oneios_area_mix_scalar(unsigned a,unsigned b,unsigned c,
 }
 
 #if defined(ONEIOS_AREA_NEON)
+static uint8x16_t oneios_area_mix2_vector(uint8x16_t a,uint8x16_t b,
+                                          uint8x16_t wa,uint8x16_t wb) {
+  uint16x8_t lo=vmull_u8(vget_low_u8(a),vget_low_u8(wa));
+  uint16x8_t hi=vmull_u8(vget_high_u8(a),vget_high_u8(wa));
+  lo=vmlal_u8(lo,vget_low_u8(b),vget_low_u8(wb));
+  hi=vmlal_u8(hi,vget_high_u8(b),vget_high_u8(wb));
+  return vcombine_u8(vrshrn_n_u16(lo,ONEIOS_AREA_Q),vrshrn_n_u16(hi,ONEIOS_AREA_Q));
+}
 static uint8x16_t oneios_area_mix_vector(uint8x16_t a,uint8x16_t b,uint8x16_t c,
                                          uint8x16_t wa,uint8x16_t wb,uint8x16_t wc) {
   uint16x8_t lo=vmull_u8(vget_low_u8(a),vget_low_u8(wa));
@@ -106,6 +114,16 @@ static __m128i oneios_area_gather(__m128i lo,__m128i hi,__m128i idx) {
   __m128i highMask=_mm_cmpgt_epi8(idx,_mm_set1_epi8(15));
   return _mm_or_si128(_mm_shuffle_epi8(lo,_mm_or_si128(idx,highMask)),
                      _mm_shuffle_epi8(hi,_mm_sub_epi8(idx,_mm_set1_epi8(16))));
+}
+static __m128i oneios_area_mix2_vector(__m128i a,__m128i b,__m128i wa,__m128i wb) {
+  __m128i z=_mm_setzero_si128();
+  __m128i lo=_mm_mullo_epi16(_mm_unpacklo_epi8(a,z),_mm_unpacklo_epi8(wa,z));
+  __m128i hi=_mm_mullo_epi16(_mm_unpackhi_epi8(a,z),_mm_unpackhi_epi8(wa,z));
+  lo=_mm_add_epi16(lo,_mm_mullo_epi16(_mm_unpacklo_epi8(b,z),_mm_unpacklo_epi8(wb,z)));
+  hi=_mm_add_epi16(hi,_mm_mullo_epi16(_mm_unpackhi_epi8(b,z),_mm_unpackhi_epi8(wb,z)));
+  __m128i round=_mm_set1_epi16(ONEIOS_AREA_ONE/2);
+  return _mm_packus_epi16(_mm_srli_epi16(_mm_add_epi16(lo,round),ONEIOS_AREA_Q),
+                          _mm_srli_epi16(_mm_add_epi16(hi,round),ONEIOS_AREA_Q));
 }
 static __m128i oneios_area_mix_vector(__m128i a,__m128i b,__m128i c,
                                       __m128i wa,__m128i wb,__m128i wc) {
@@ -160,6 +178,30 @@ static void oneios_area_horizontal(const uint8_t *src,uint8_t *dst,
 
 static void oneios_area_vertical(const uint8_t *a,const uint8_t *b,const uint8_t *c,
                                   uint8_t *dst,unsigned bytes,const struct OneIOSAreaTap *p,bool vector) {
+  // Most rows in the UHD -> 2944x1656 preview touch only two samples. Use
+  // the quantized Q7 weights, not a geometry shortcut: a zero third weight
+  // has no influence on the rounded result. Such rows need no third buffer.
+  if (!p->weight[2]) {
+#if defined(ONEIOS_AREA_NEON)
+    if (vector) {
+      uint8x16_t wa=vdupq_n_u8(p->weight[0]),wb=vdupq_n_u8(p->weight[1]);
+      for (unsigned x=0;x<bytes;x+=ONEIOS_AREA_VECTOR_BYTES)
+        vst1q_u8(dst+x,oneios_area_mix2_vector(vld1q_u8(a+x),vld1q_u8(b+x),wa,wb));
+      return;
+    }
+#elif defined(ONEIOS_AREA_SSSE3)
+    if (vector) {
+      __m128i wa=_mm_set1_epi8((char)p->weight[0]),wb=_mm_set1_epi8((char)p->weight[1]);
+      for (unsigned x=0;x<bytes;x+=ONEIOS_AREA_VECTOR_BYTES)
+        _mm_storeu_si128((__m128i *)(dst+x),oneios_area_mix2_vector(
+            _mm_loadu_si128((const __m128i *)(a+x)),_mm_loadu_si128((const __m128i *)(b+x)),wa,wb));
+      return;
+    }
+#endif
+    for (unsigned x=0;x<bytes;++x)
+      dst[x]=oneios_area_mix_scalar(a[x],b[x],0,p->weight[0],p->weight[1],0);
+    return;
+  }
 #if defined(ONEIOS_AREA_NEON)
   if (vector) {
     uint8x16_t wa=vdupq_n_u8(p->weight[0]),wb=vdupq_n_u8(p->weight[1]),wc=vdupq_n_u8(p->weight[2]);
@@ -214,8 +256,9 @@ static void oneios_area_rows(const struct OneIOSAreaPlane *plane,unsigned begin,
   unsigned cached[ONEIOS_AREA_TAPS]={UINT_MAX,UINT_MAX,UINT_MAX};
   for (unsigned y=begin;y<end;++y) {
     struct OneIOSAreaTap p=oneios_area_tap(plane->srcH,plane->dstH,y);
-    const uint8_t *row[ONEIOS_AREA_TAPS];
-    for (unsigned i=0;i<ONEIOS_AREA_TAPS;++i) {
+    const uint8_t *row[ONEIOS_AREA_TAPS]={NULL};
+    unsigned taps=p.weight[2]?ONEIOS_AREA_TAPS:2u;
+    for (unsigned i=0;i<taps;++i) {
       unsigned from=p.index[i],slot=from%ONEIOS_AREA_TAPS;
       if (cached[slot]!=from) {
         oneios_area_horizontal(plane->src+(size_t)from*plane->srcStride,rows[slot],
