@@ -51,46 +51,7 @@ static void test_private_scope(void) {
   free(src);free(dst);
 }
 
-static void test_companion_scope(void) {
-  const size_t w=1920,h=1080,n=w*h*3/2;
-  uint8_t *src=malloc(n);assert(src);
-  for(size_t i=0;i<n;++i)src[i]=(uint8_t)((i*23u)^(i>>7));
-  for(unsigned padded=0;padded<=1;++padded) {
-    size_t ys=w+(padded?47:0),uvs=w+(padded?31:0);
-    size_t yn=ys*h,un=uvs*(h/2);
-    uint8_t *y=malloc(yn+2),*uv=malloc(un+2);assert(y&&uv);
-    memset(y,0x5a,yn+2);memset(uv,0x5a,un+2);
-    struct MockPixel p={w,h,{ys,uvs},{y+1,uv+1},true,false,0,0};
-    assert(!oneios_guest_fill_private_companion(&p,NULL,true));
-    assert(!oneios_guest_fill_private_companion(&p,src,false));
-    p.width=3840;assert(!oneios_guest_fill_private_companion(&p,src,true));p.width=w;
-    p.nv12=false;assert(!oneios_guest_fill_private_companion(&p,src,true));p.nv12=true;
-    p.strides[1]=w-1;assert(!oneios_guest_fill_private_companion(&p,src,true));p.strides[1]=uvs;
-    assert(!p.locks&&!p.unlocks);
-    p.lockFails=true;assert(!oneios_guest_fill_private_companion(&p,src,true));
-    assert(p.locks==1&&p.unlocks==0);
-    p.lockFails=false;p.planes[1]=NULL;assert(!oneios_guest_fill_private_companion(&p,src,true));
-    assert(p.locks==2&&p.unlocks==1);
-    for(size_t i=0;i<yn+2;++i)assert(y[i]==0x5a);
-    for(size_t i=0;i<un+2;++i)assert(uv[i]==0x5a);
-    p.planes[1]=uv+1;assert(oneios_guest_fill_private_companion(&p,src,true));
-    assert(p.locks==3&&p.unlocks==2);
-    for(size_t r=0;r<h;++r) {
-      assert(!memcmp(y+1+r*ys,src+r*w,w));
-      for(size_t x=w;x<ys;++x)assert(y[1+r*ys+x]==0x5a);
-    }
-    for(size_t r=0;r<h/2;++r) {
-      assert(!memcmp(uv+1+r*uvs,src+w*h+r*w,w));
-      for(size_t x=w;x<uvs;++x)assert(uv[1+r*uvs+x]==0x5a);
-    }
-    assert(y[0]==0x5a&&y[yn+1]==0x5a&&uv[0]==0x5a&&uv[un+1]==0x5a);
-    free(y);free(uv);
-  }
-  free(src);
-}
-
 int main(void) {
-  test_companion_scope();
   // Exercise full-size UHD luma and chroma, smaller FHD, and one-row edge.
   const size_t pairs[][2] = {{3840,2160},{3840,1080},{1920,1080},{1920,540},{2,1}};
   for (size_t i=0; i<sizeof(pairs)/sizeof(pairs[0]); ++i) {

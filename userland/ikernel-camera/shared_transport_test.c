@@ -110,6 +110,14 @@ static void check_mapping(uint32_t w, uint32_t h) {
   send_tag(sv[0], OneIOSSharedFrame, &ro, 1);
   assert(!oneios_shared_read_tag(sv[1], &tag, &fd) && fd < 0);
 
+  // Removed V3 tags must close any attached descriptor and fail; even a
+  // peer that sends them without SCM_RIGHTS must not advance the protocol.
+  for (uint8_t retired=9; retired<=10; ++retired) {
+    send_tag(sv[0], retired, &ro, 1);
+    assert(!oneios_shared_read_tag(sv[1], &tag, &fd) && fd < 0);
+    send_tag(sv[0], retired, NULL, 0);
+    assert(!oneios_shared_read_tag(sv[1], &tag, &fd) && fd < 0);
+  }
   uint8_t offer[OneIOSSharedOfferBytes] = {0};
   put64(offer, 17); put32(offer + 8, (uint32_t)slotBytes); put32(offer + 12, OneIOSSharedSlots);
   struct OneIOSSharedArena arena = {0};
@@ -163,67 +171,8 @@ static void check_mapping(uint32_t w, uint32_t h) {
   close(ro); close(writable); close(sv[0]); close(sv[1]);
 }
 
-static void check_companion_mapping(void) {
-  const size_t bytes=(size_t)OneIOSSharedPairBytes*OneIOSSharedSlots;
-  char path[]="/tmp/oneios-camera-companion-XXXXXX";
-  int rw=mkstemp(path);assert(rw>=0&&!ftruncate(rw,(off_t)bytes));
-  int ro=open(path,O_RDONLY);assert(ro>=0&&!unlink(path));
-  uint8_t *producer=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_SHARED,rw,0);assert(producer!=MAP_FAILED);
-  int sv[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,sv));
-  int fd=-1;uint8_t tag=0;
-  send_tag(sv[0],OneIOSSharedCompanionOffer,NULL,0);
-  assert(!oneios_shared_read_tag(sv[1],&tag,&fd)&&fd<0);
-  send_tag(sv[0],OneIOSSharedCompanionOffer,(int[]){ro,ro},2);
-  assert(!oneios_shared_read_tag(sv[1],&tag,&fd)&&fd<0);
-  send_tag(sv[0],OneIOSSharedCompanionFrame,&ro,1);
-  assert(!oneios_shared_read_tag(sv[1],&tag,&fd)&&fd<0);
-  uint8_t offer[OneIOSSharedOfferBytes]={0};
-  put64(offer,33);put32(offer+8,OneIOSSharedPairBytes);put32(offer+12,OneIOSSharedSlots);
-  struct OneIOSSharedArena a={0};
-  int declined=dup(ro);
-  assert(oneios_shared_map_companion(&a,declined,offer,OneIOSSharedUHDBytes,false)==OneIOSSharedInvalid);
-  assert(fcntl(declined,F_GETFL)==-1&&errno==EBADF);
-  assert(oneios_shared_map_companion(&a,dup(ro),offer,OneIOSSharedFHDBytes,true)==OneIOSSharedInvalid);
-  assert(oneios_shared_map_companion(&a,dup(rw),offer,OneIOSSharedUHDBytes,true)==OneIOSSharedInvalid);
-  assert(oneios_shared_map(&a,dup(ro),offer,OneIOSSharedUHDBytes)==OneIOSSharedInvalid);
-  put32(offer+8,OneIOSSharedPairBytes-6);
-  assert(oneios_shared_map_companion(&a,dup(ro),offer,OneIOSSharedUHDBytes,true)==OneIOSSharedInvalid);
-  put32(offer+8,OneIOSSharedPairBytes);
-  send_tag(sv[0],OneIOSSharedCompanionOffer,&ro,1);
-  assert(oneios_shared_read_tag(sv[1],&tag,&fd)&&tag==OneIOSSharedCompanionOffer);
-  assert(oneios_shared_map_companion(&a,fd,offer,OneIOSSharedUHDBytes,true)==OneIOSSharedMapped);
-  assert(a.paired&&a.slotBytes==OneIOSSharedPairBytes);
-  uint8_t desc[OneIOSSharedCompanionFrameBytes]={0};
-  put64(desc,33);put64(desc+8,1);put32(desc+16,3);put64(desc+20,111);
-  size_t start=(size_t)3*OneIOSSharedPairBytes;
-  producer[start]=0x53;producer[start+OneIOSSharedUHDBytes-1]=0x64;
-  producer[start+OneIOSSharedUHDBytes]=0x72;producer[bytes-1]=0x93;
-  const uint8_t *aux=(const uint8_t*)1;int64_t pts=0;
-  assert(!oneios_shared_frame(&a,desc,&pts)); // V2 label cannot address paired arena.
-  desc[28]=2;
-  assert(!oneios_shared_companion_frame(&a,desc,&pts,&aux)&&!aux&&a.lastSeq==0);
-  desc[28]=1;
-  uint8_t *primary=oneios_shared_companion_frame(&a,desc,&pts,&aux);
-  assert(primary&&aux&&pts==111&&aux==primary+OneIOSSharedUHDBytes);
-  assert(primary[0]==0x53&&primary[OneIOSSharedUHDBytes-1]==0x64&&aux[0]==0x72&&aux[OneIOSSharedFHDBytes-1]==0x93);
-  assert(!oneios_shared_companion_frame(&a,desc,&pts,&aux)&&!aux);
-  put64(desc+8,2);put64(desc+20,112);desc[28]=0; // slot reused, old tail must not be exposed
-  primary=oneios_shared_companion_frame(&a,desc,&pts,&aux);
-  assert(primary&&pts==112&&!aux&&primary[0]==0x53);
-  put64(desc+8,3);put32(desc+16,4);desc[28]=1;
-  assert(!oneios_shared_companion_frame(&a,desc,&pts,&aux)&&!aux&&a.lastSeq==2);
-  put32(desc+16,1);put64(desc,32);
-  assert(!oneios_shared_companion_frame(&a,desc,&pts,&aux)&&!aux);
-  put64(desc,33);put64(desc+20,0);
-  assert(!oneios_shared_companion_frame(&a,desc,&pts,&aux)&&!aux);
-  oneios_shared_unmap(&a);
-  assert(!oneios_shared_companion_frame(&a,desc,&pts,&aux)&&!aux);
-  munmap(producer,bytes);close(ro);close(rw);close(sv[0]);close(sv[1]);
-}
-
 int main(void) {
   check_startup();
-  check_companion_mapping();
   static const uint32_t valid[][2] = {
     {2,2}, {640,480}, {1280,720}, {1920,1080}, {1080,1920},
     {3840,2160}, {4000,3000}, {4096,3072}, {3072,4096},
