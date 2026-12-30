@@ -31,7 +31,7 @@
 //! helper writes the decoded pictures straight into the guest's CAPTURE buffers there, and says each one
 //! (DEC_MSG_FRAME), which the receive thread hands to the session's [`DecodeSink`]; the frames go over the socket
 //! (they are small).
-use crate::backend::{uhd60_nv12_timing, Backend, Coding, EncoderConfig, Polled, Refusal, Session, Wakeup};
+use crate::backend::{uhd_nv12_transport, Backend, Coding, EncoderConfig, Polled, Refusal, Session, Wakeup};
 use crate::decoder::{CapLayout, DecEvent, DecodeBackend, DecodeSink, Decoder};
 use crate::link::*;
 use crate::pod::Pod;
@@ -74,6 +74,7 @@ struct Slot {
     open_done: bool,
     /// how the helper opened it (the OPEN_REPLY's b)
     coding: Coding,
+    raw_uhd30: bool, // affirmative tag for this exact OPEN; not implied by the HELLO
     ring: VecDeque<Coded>,
     got_eos: bool,
     // Sticky terminal encoder fault: no old reference pictures may follow it.
@@ -87,6 +88,19 @@ struct Slot {
 }
 
 impl Slot {
+    fn note_open_reply(&mut self, m: EncMsg) {
+        let first = !self.open_done;
+        (self.open_ok, self.open_done, self.coding) = (m.session != 0 && m.a != 0, true, Coding::from_u32(m.b));
+        self.raw_uhd30 = first
+            && self.terminal_errors
+            && self.sink.is_none()
+            && m.session == self.id
+            && m.a == 1
+            && m.len == 0
+            && m.pts == 0
+            && m.c == ENC_OPEN_REPLY_RAW_UHD30;
+    }
+
     fn fail(&mut self, err: i32) -> bool {
         if self.fault.is_some() {
             return false;
@@ -126,6 +140,7 @@ pub struct PoolFd {
 
 struct RawInput {
     owner: u32,
+    fps: u32,
     ready: bool,
     closing: bool,
     arena: raw_arena::Writer,
@@ -255,15 +270,16 @@ impl Shared {
 
     // Optional only before the first feed. One exact session can own the arena
     // per helper, so mixed or concurrent ordinary encoders allocate no extra memory.
-    fn offer_raw(&self, id: u32) -> Result<bool, i32> {
+    fn offer_raw(&self, id: u32, fps: u32) -> Result<bool, i32> {
         let fd = {
             let mut st = self.lock();
             let deadline = Instant::now() + Duration::from_millis(u64::from(HELPER_IO_MS));
             loop {
-                if !st.alive() || st.slot_of(id).is_none() {
+                if !st.alive() {
                     return Err(libc::EPIPE);
                 }
-                if !st.raw_capable {
+                let tag = st.slot_of(id).ok_or(libc::EPIPE)?.raw_uhd30;
+                if !st.raw_capable || !(fps == 60 || (fps == 30 && tag)) {
                     return Ok(false);
                 }
                 match st.raw.as_ref() {
@@ -281,12 +297,12 @@ impl Shared {
             let arena = match raw_arena::Writer::create() {
                 Ok(a) => a,
                 Err(e) => {
-                    logi!("encoder: native UHD60 raw arena unavailable: {e}");
+                    logi!("encoder: native UHD{fps} raw arena unavailable: {e}");
                     return Ok(false);
                 }
             };
             let fd = arena.fd().try_clone_to_owned().map_err(|e| errno(&e))?;
-            st.raw = Some(RawInput { owner: id, ready: false, closing: false, arena });
+            st.raw = Some(RawInput { owner: id, fps, ready: false, closing: false, arena });
             fd
         };
         let header = EncMsg::new(ENC_MSG_RAW_OFFER, id);
@@ -444,7 +460,8 @@ impl Shared {
                 if m.a == 1 {
                     r.ready = true;
                     logi!(
-                        "encoder: native UHD60 helper session {} raw arena accepted slots={} bytes={}",
+                        "encoder: native UHD{} helper session {} raw arena accepted slots={} bytes={}",
+                        r.fps,
                         m.session,
                         raw_arena::SLOTS,
                         raw_arena::FRAME_BYTES
@@ -458,7 +475,7 @@ impl Shared {
                 r.arena.release(raw_arena::Token { session: m.session, slot: m.a, sequence: m.b })
             }
             ENC_MSG_RAW_CLOSED if r.ready && r.closing && m.a == 0 && m.b == 0 && r.arena.all_released() => {
-                logi!("encoder: native UHD60 helper session {} raw arena closed sent={} released={} peak_slots={} copy_calls_avg_max_us={:?} lease_calls_avg_max_us={:?} direct_frames={} direct_prefix_bytes={} direct_reads={} direct_aborted={}",m.session,r.arena.sent,r.arena.released,r.arena.peak,r.arena.copy.summary(),r.arena.hold.summary(),r.arena.direct_frames,r.arena.direct_prefix_bytes,r.arena.direct_reads,r.arena.direct_aborted);
+                logi!("encoder: native UHD{} helper session {} raw arena closed sent={} released={} peak_slots={} copy_calls_avg_max_us={:?} lease_calls_avg_max_us={:?} direct_frames={} direct_prefix_bytes={} direct_reads={} direct_aborted={}",r.fps,m.session,r.arena.sent,r.arena.released,r.arena.peak,r.arena.copy.summary(),r.arena.hold.summary(),r.arena.direct_frames,r.arena.direct_prefix_bytes,r.arena.direct_reads,r.arena.direct_aborted);
                 st.raw = None;
                 true
             }
@@ -521,7 +538,7 @@ impl Shared {
             if let Some(s) = st.slot_of(m.session) {
                 match m.type_ {
                     ENC_MSG_OPEN_REPLY => {
-                        (s.open_ok, s.open_done, s.coding) = (m.session != 0 && m.a != 0, true, Coding::from_u32(m.b));
+                        s.note_open_reply(m);
                     }
                     ENC_MSG_CODED if !payload.is_empty() && s.fault.is_none() => {
                         match s.push_coded(Coded {
@@ -994,8 +1011,8 @@ impl HelperBackend {
             terminal_errors,
             raw_input: false,
         };
-        if terminal_errors && uhd60_nv12_timing(input, width, height, config) {
-            session.raw_input = self.shared.offer_raw(id).map_err(|_| Refusal::Hung)?;
+        if terminal_errors && uhd_nv12_transport(input, width, height, config) {
+            session.raw_input = self.shared.offer_raw(id, config.fps).map_err(|_| Refusal::Hung)?;
         }
         Ok(Box::new(session))
     }
@@ -1160,8 +1177,13 @@ mod failure_tests {
             let mut st = shared.lock();
             st.started = true;
             st.slots[0] = Slot { used: true, id: 7, open_ok: true, terminal_errors: true, ..Default::default() };
-            st.raw =
-                Some(RawInput { owner: 7, ready: true, closing: false, arena: raw_arena::Writer::create().unwrap() });
+            st.raw = Some(RawInput {
+                owner: 7,
+                fps: 60,
+                ready: true,
+                closing: false,
+                arena: raw_arena::Writer::create().unwrap(),
+            });
         }
         let mut session = HelperSession {
             shared: shared.clone(),
@@ -1243,7 +1265,7 @@ mod failure_tests {
                 st.slots[0] = Slot { used: true, id: 7, open_ok: true, terminal_errors: true, ..Default::default() };
                 let arena = raw_arena::Writer::create().unwrap();
                 let reader = raw_arena::Reader::attach(arena.fd().try_clone_to_owned().unwrap()).unwrap();
-                st.raw = Some(RawInput { owner: 7, ready: true, closing: false, arena });
+                st.raw = Some(RawInput { owner: 7, fps: 60, ready: true, closing: false, arena });
                 reader
             };
             let (mut tx, mut rx) = UnixStream::pair().unwrap();
@@ -1335,6 +1357,88 @@ mod failure_tests {
     }
 
     #[test]
+    fn uhd30_requires_affirmative_open_reply_even_with_legacy_raw1_hello() {
+        let backend = HelperBackend::new("unused-in-this-fixture");
+        let shared = backend.shared.clone();
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        *lock(&shared.writer) = Some(host);
+        let reply = EncMsg { a: 1, ..EncMsg::new(ENC_MSG_OPEN_REPLY, 8) };
+        {
+            let mut st = shared.lock();
+            st.started = true;
+            st.raw_capable = true; // RAW1 HELLO from the old UHD60-only helper.
+            st.slots[0] = Slot { used: true, id: 8, terminal_errors: true, ..Default::default() };
+            st.slots[0].note_open_reply(reply);
+        }
+        assert_eq!(shared.offer_raw(8, 30), Ok(false));
+        assert!(shared.lock().raw.is_none());
+        // A successful OPEN from this old helper remains compatible with ordinary FEED.
+        let old = HelperSession {
+            shared: shared.clone(),
+            id: 8,
+            coding: Coding::Eight,
+            fault_reported: false,
+            terminal_errors: true,
+            raw_input: false,
+        };
+        let mut enc = old;
+        let data = vec![0; 32];
+        enc.feed(&data, 29, true).unwrap();
+        let m = EncMsg::receive(&mut peer).unwrap();
+        assert_eq!((m.type_, m.session, m.pts, m.a, m.len), (ENC_MSG_FEED, 8, 29, 1, 32));
+        let mut body = [255; 32];
+        std::io::Read::read_exact(&mut peer, &mut body).unwrap();
+        assert_eq!(body, [0; 32]);
+        drop(enc);
+        assert_eq!(EncMsg::receive(&mut peer).unwrap(), EncMsg::new(ENC_MSG_CLOSE, 8));
+        assert!(shared.lock().raw.is_none());
+
+        // Exact affirmative tag on a new native open, not a stale copy of the old reply.
+        let yes = EncMsg { a: 1, c: ENC_OPEN_REPLY_RAW_UHD30, ..EncMsg::new(ENC_MSG_OPEN_REPLY, 9) };
+        for bad in [
+            EncMsg { a: 0, ..yes },
+            EncMsg { len: 1, ..yes },
+            EncMsg { pts: 1, ..yes },
+            EncMsg { c: ENC_OPEN_REPLY_RAW_UHD30 ^ 1, ..yes },
+            EncMsg { session: 8, ..yes },
+        ] {
+            let mut st = shared.lock();
+            let mut slot = Slot { used: true, id: 9, terminal_errors: true, ..Default::default() };
+            slot.note_open_reply(bad);
+            assert!(!slot.raw_uhd30);
+            st.slots[0] = slot;
+        }
+        assert_eq!(shared.offer_raw(9, 30), Ok(false));
+        {
+            let mut slot = Slot { used: true, id: 9, ..Default::default() };
+            slot.note_open_reply(yes);
+            assert!(!slot.raw_uhd30, "hosted session may not opt in");
+            slot = Slot { used: true, id: 9, terminal_errors: true, ..Default::default() };
+            slot.note_open_reply(yes);
+            assert!(slot.raw_uhd30);
+            // The tag alone without RAW1 HELLO still cannot request an arena.
+            let mut st = shared.lock();
+            st.slots[0] = slot;
+            st.raw_capable = false;
+        }
+        assert_eq!(shared.offer_raw(9, 30), Ok(false));
+        shared.lock().raw_capable = true;
+        let worker = shared.clone();
+        let t = std::thread::spawn(move || {
+            let mut header = EncMsg::default();
+            let got = xh_core::fd::recv_with_fds(peer.as_fd(), header.as_bytes_mut(), 1, libc::MSG_WAITALL).unwrap();
+            assert_eq!((header, got.length, got.fds.len()), (EncMsg::new(ENC_MSG_RAW_OFFER, 9), 32, 1));
+            let _reader = raw_arena::Reader::attach(got.fds.into_iter().next().unwrap()).unwrap();
+            let mut st = worker.lock();
+            assert!(Shared::raw_reply(&mut st, EncMsg { a: 1, ..EncMsg::new(ENC_MSG_RAW_READY, 9) }));
+            worker.cond.notify_all();
+        });
+        assert_eq!(shared.offer_raw(9, 30), Ok(true));
+        t.join().unwrap();
+        assert_eq!(shared.lock().raw.as_ref().unwrap().fps, 30);
+    }
+
+    #[test]
     fn raw_close_then_new_offer_waits_for_exact_retirement_and_old_peer_declines() {
         let backend = HelperBackend::new("unused-in-this-fixture");
         let shared = backend.shared.clone();
@@ -1346,12 +1450,17 @@ mod failure_tests {
             st.slots[0] = Slot { used: true, id: 8, open_ok: true, ..Default::default() };
             assert!(!st.raw_capable);
         }
-        assert_eq!(shared.offer_raw(8), Ok(false)); // old helper, no offer or allocation
+        assert_eq!(shared.offer_raw(8, 60), Ok(false)); // old helper, no offer or allocation
         {
             let mut st = shared.lock();
             st.raw_capable = true;
-            st.raw =
-                Some(RawInput { owner: 7, ready: true, closing: true, arena: raw_arena::Writer::create().unwrap() });
+            st.raw = Some(RawInput {
+                owner: 7,
+                fps: 60,
+                ready: true,
+                closing: true,
+                arena: raw_arena::Writer::create().unwrap(),
+            });
         }
         let worker = shared.clone();
         let t = std::thread::spawn(move || {
@@ -1372,7 +1481,7 @@ mod failure_tests {
             assert!(Shared::raw_reply(&mut st, EncMsg { a: 1, ..EncMsg::new(ENC_MSG_RAW_READY, 8) }));
             worker.cond.notify_all();
         });
-        assert_eq!(shared.offer_raw(8), Ok(true));
+        assert_eq!(shared.offer_raw(8, 60), Ok(true));
         t.join().unwrap();
         let mut st = shared.lock();
         assert_eq!(st.raw.as_ref().unwrap().owner, 8);
@@ -1391,7 +1500,7 @@ mod failure_tests {
             st.slots[0] = Slot { used: true, id: 9, open_ok: true, terminal_errors: true, ..Default::default() };
             let mut arena = raw_arena::Writer::create().unwrap();
             let tokens: Vec<_> = (0..raw_arena::SLOTS).map(|_| arena.stage(9, &data).unwrap()).collect();
-            st.raw = Some(RawInput { owner: 9, ready: true, closing: false, arena });
+            st.raw = Some(RawInput { owner: 9, fps: 60, ready: true, closing: false, arena });
             assert!(!Shared::raw_reply(
                 &mut st,
                 EncMsg { a: tokens[0].slot, b: tokens[0].sequence + 1, ..EncMsg::new(ENC_MSG_RAW_RELEASE, 9) }

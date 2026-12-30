@@ -27,7 +27,7 @@
 //! (ENC_MSG_POOL: the RAM's memfd by SCM_RIGHTS), which the helper maps; a decoder session (DEC_MSG_OPEN) is MediaCodec
 //! in asynchronous mode on Android ([`crate::decode_ndk`]; the stand-in on a host), which writes each picture straight
 //! into a CAPTURE buffer the device gave it (DEC_MSG_CAPTURE) and says it (DEC_MSG_FRAME) from MediaCodec's own thread.
-use crate::backend::{uhd60_nv12_timing, Backend, Polled, Session, StageTiming};
+use crate::backend::{uhd_nv12_transport, Backend, Polled, Session, StageTiming};
 use crate::backend_stub::StubBackend;
 use crate::decoder::{DecEvent, DecodeBackend, DecodeSink, Decoder, PoolMem, StubDecodeBackend};
 use crate::link::*;
@@ -572,7 +572,8 @@ fn media_services_text(present: u32, checked: u32) -> String {
 }
 
 #[derive(Default)]
-struct Uhd60FeedTiming {
+struct UhdFeedTiming {
+    fps: u32,
     raw_payload_read: StageTiming,
     feed_and_poll: StageTiming,
     failed: u64,
@@ -584,17 +585,17 @@ struct EncoderSlot {
     enc: Box<dyn Session>,
     waiting: u64,
     terminal_errors: bool,
-    timing: Option<Uhd60FeedTiming>,
+    timing: Option<UhdFeedTiming>,
 }
 
-fn report_uhd60_feed(link: &Link, id: u32, enc: &dyn Session, timing: Option<&Uhd60FeedTiming>) {
+fn report_uhd_feed(link: &Link, id: u32, enc: &dyn Session, timing: Option<&UhdFeedTiming>) {
     let Some(t) = timing else { return };
     let (dequeue, copy, queue, busy) = enc.input_timing().map_or(([0; 3], [0; 3], [0; 3], 0), |n| {
         (n.dequeue.summary(), n.copy.summary(), n.queue.summary(), n.dequeue_busy)
     });
     say(link, false, &format!(
-        "native UHD60 helper session {id} stages calls_avg_max_us payload_read={:?} feed_and_poll={:?} dequeue={:?} input_copy={:?} queue={:?} dequeue_busy={busy} feed_failures={} shared_inputs={}",
-        t.raw_payload_read.summary(), t.feed_and_poll.summary(), dequeue, copy, queue, t.failed, t.raw_shared_inputs
+        "native UHD{} helper session {id} stages calls_avg_max_us payload_read={:?} feed_and_poll={:?} dequeue={:?} input_copy={:?} queue={:?} dequeue_busy={busy} feed_failures={} shared_inputs={}",
+        t.fps, t.raw_payload_read.summary(), t.feed_and_poll.summary(), dequeue, copy, queue, t.failed, t.raw_shared_inputs
     ));
 }
 
@@ -695,7 +696,7 @@ pub fn main() -> i32 {
                         }
                         Err(err) => {
                             encoder_failed(&link, *id, err);
-                            report_uhd60_feed(&link, *id, enc.as_ref(), timing.as_ref());
+                            report_uhd_feed(&link, *id, enc.as_ref(), timing.as_ref());
                             drop(sessions.swap_remove(i));
                             continue;
                         }
@@ -783,22 +784,29 @@ pub fn main() -> i32 {
                 }
                 let (ok, coding) = enc.as_ref().map_or((false, 0), |e| (true, e.coding() as u32));
                 let info = enc.as_ref().and_then(|enc| enc.open_info());
+                let native = m.pts == ENC_OPEN_TERMINAL_ERRORS;
+                let timed = native && uhd_nv12_transport(input, m.b, m.c, &config);
                 if let Some(mut enc) = enc {
-                    let native = m.pts == ENC_OPEN_TERMINAL_ERRORS;
-                    let timed = native && uhd60_nv12_timing(input, m.b, m.c, &config);
                     if timed {
                         enc.enable_input_timing();
-                        enc.enable_uhd60_copy();
+                        if config.fps == 60 {
+                            enc.enable_uhd60_copy();
+                        }
                     }
                     sessions.push(EncoderSlot {
                         id: m.session,
                         enc,
                         waiting: 0,
                         terminal_errors: native,
-                        timing: timed.then(Uhd60FeedTiming::default),
+                        timing: timed.then(|| UhdFeedTiming { fps: config.fps, ..Default::default() }),
                     });
                 }
-                send(&link, EncMsg { a: u32::from(ok), b: coding, ..EncMsg::new(ENC_MSG_OPEN_REPLY, m.session) }, &[]);
+                let raw_uhd30 = if ok && timed && config.fps == 30 { ENC_OPEN_REPLY_RAW_UHD30 } else { 0 };
+                send(
+                    &link,
+                    EncMsg { a: u32::from(ok), b: coding, c: raw_uhd30, ..EncMsg::new(ENC_MSG_OPEN_REPLY, m.session) },
+                    &[],
+                );
                 // The OPEN reply is not held behind the diagnostic write.
                 if let Some(info) = info {
                     say(
@@ -830,7 +838,7 @@ pub fn main() -> i32 {
                         Ok(sent) => *waiting = (*waiting + 1).saturating_sub(sent),
                         Err(err) => {
                             encoder_failed(&link, m.session, err);
-                            report_uhd60_feed(&link, m.session, enc.as_ref(), timing.as_ref());
+                            report_uhd_feed(&link, m.session, enc.as_ref(), timing.as_ref());
                             drop(sessions.swap_remove(i));
                         }
                     }
@@ -859,7 +867,7 @@ pub fn main() -> i32 {
                         Ok(()) => *waiting = 0,
                         Err(err) => {
                             encoder_failed(&link, m.session, err);
-                            report_uhd60_feed(&link, m.session, enc.as_ref(), timing.as_ref());
+                            report_uhd_feed(&link, m.session, enc.as_ref(), timing.as_ref());
                             drop(sessions.swap_remove(i));
                         }
                     }
@@ -871,7 +879,7 @@ pub fn main() -> i32 {
             }
             (ENC_MSG_CLOSE, Some(i)) => {
                 let EncoderSlot { id, enc, timing, .. } = sessions.swap_remove(i);
-                report_uhd60_feed(&link, id, enc.as_ref(), timing.as_ref());
+                report_uhd_feed(&link, id, enc.as_ref(), timing.as_ref());
                 drop(enc);
             }
             // the decoder (2026-11-24)

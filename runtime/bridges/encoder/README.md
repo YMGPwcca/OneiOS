@@ -856,11 +856,14 @@ the iOS preview. The iKernel camera and VideoToolbox helpers run in separate pro
 nothing here replaces a guest input frame or writes a sidecar file instead of returning
 the guest's encoded access units.
 
-### Native UHD60 helper input arena
+### Native UHD30/60 helper input arena
 
-For native iKernel exact packed NV12 3840×2160@60 encoding (not hosted,
+For native iKernel exact packed NV12 3840×2160@30/60 encoding (not hosted,
 decoding, or screen/AirPlay), the helper advertises `RAW1` in the reserved
-`HELLO.pts`. The host offers one fixed-size read-only sealed memfd to that
+`HELLO.pts`. UHD30 also requires the exact `U301` capability tag in the
+successful session's `OPEN_REPLY.c`: older RAW1 helpers supported only UHD60,
+and older hosts ignore the new tag and keep byte-stream FEED for UHD30.
+The host offers one fixed-size read-only sealed memfd to that
 session and waits for `RAW_READY`. Four slots of 12,441,600 bytes (49,766,400
 bytes total) are allocated only for this lane, with at most one owner per
 helper. Older peers or a mapping unavailable before admission keep the
@@ -870,20 +873,20 @@ copy and feed/poll complete. The old arena retires after all releases and
 `RAW_CLOSED`; transport failure retires the helper socket. The guest OCDC
 wire and codec budgets are unchanged. Close logs report shared input counts,
 host copy/lease durations and peak occupied slots, alongside the existing
-UHD60 stage timings. These are transport observations, not measured handset FPS.
+mode-specific UHD30/60 stage timings. These are transport observations, not measured handset FPS.
 
-Exact native UHD60 NV12 input uses a bounded persistent copy worker plus the
-caller for each of the raw arena's free-slot staging and the MediaCodec input
-buffer placement. All row bands finish synchronously before publishing the
+Exact native UHD30/60 NV12 raw arena staging uses the existing bounded
+persistent copy worker plus the caller. Only UHD60 also uses this worker model
+for MediaCodec input buffer placement. All row bands finish synchronously before publishing the
 arena descriptor, queueing the codec buffer or releasing the input lease. The
 packed geometry uses large nonoverlapping byte copies; padded layouts preserve
 luma/chroma edge extension, row gaps and the plane boundary. A missing worker
 falls back to caller-side copying. Other sizes/rates and P010 keep their
-original paths. The opt-in host release benchmark
+original paths; UHD30 retains the ordinary MediaCodec input buffer copy. The opt-in host release benchmark
 `copy_pool::tests::uhd60_serial_vs_persistent_copy` compares byte-identical
 packed and padded frames; it is not a handset frame-rate claim.
 
-The same negotiated native UHD60 RAW1 owner can accept an incomplete OCDC
+The same negotiated native UHD30/60 RAW1 owner can accept an incomplete OCDC
 encoder packet directly into a reserved free arena slot. The fixed header and
 PTS/force flags still travel over the original guest socket, and at most 64 KiB
 of already-buffered pixels are copied into the slot. The remaining payload is

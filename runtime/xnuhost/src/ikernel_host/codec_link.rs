@@ -72,7 +72,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use oneencoder::backend::{
-    uhd60_nv12_timing, Backend, BitrateMode, EncoderConfig, Refusal, Session, StageTiming, DIRECT_RAW_CHUNK,
+    uhd_nv12_transport, Backend, BitrateMode, EncoderConfig, Refusal, Session, StageTiming, DIRECT_RAW_CHUNK,
     NATIVE_UHD60_NV12_BYTES,
 };
 use oneencoder::backend_helper::HelperBackend;
@@ -658,7 +658,8 @@ struct Sess {
 }
 
 #[derive(Default)]
-struct Uhd60IngressTiming {
+struct UhdIngressTiming {
+    fps: u32,
     packet_receive: StageTiming,
     backend_feed: StageTiming,
     feed_failures: u64,
@@ -696,16 +697,16 @@ struct EncSess {
     sync_requests: u32,
     bitrate_changes: u32,
     draining: bool,
-    uhd60_timing: Option<Uhd60IngressTiming>,
+    uhd_timing: Option<UhdIngressTiming>,
 }
 
 struct Conn {
     fd: OwnedFd,
     rx: Vec<u8>,
     /// First observed receive chunk of an incomplete wire packet. Only collected on a
-    /// connection with a negotiated native UHD60 session; no guest timestamps are inferred.
+    /// connection with an exact native UHD30/60 session; no guest timestamps are inferred.
     rx_started: Option<Instant>,
-    uhd60_sessions: u32,
+    uhd_sessions: u32,
     // Incomplete native packet reserved in this connection's encoder. No
     // subsequent wire message is consumed until the exact body completes.
     direct_input: Option<DirectInput>,
@@ -1182,7 +1183,7 @@ impl Loop {
                     fd,
                     rx: Vec::new(),
                     rx_started: None,
-                    uhd60_sessions: 0,
+                    uhd_sessions: 0,
                     direct_input: None,
                     direct_declined: false,
                     tx: VecDeque::new(),
@@ -1238,7 +1239,7 @@ impl Loop {
                     c.direct_input = Some(input);
                     continue;
                 }
-                if let Some(t) = s.uhd60_timing.as_mut() {
+                if let Some(t) = s.uhd_timing.as_mut() {
                     t.packet_receive.note(input.started.elapsed());
                     t.direct_packets = t.direct_packets.saturating_add(1);
                     t.direct_prefix_bytes = t.direct_prefix_bytes.saturating_add(input.prefix as u64);
@@ -1258,7 +1259,7 @@ impl Loop {
             // Move the Vec ownership, not its pixels, so message() may
             // mutate the connection/session tables or close this client.
             let mut rx = std::mem::take(&mut c.rx);
-            let received_at = (c.uhd60_sessions != 0).then(Instant::now);
+            let received_at = (c.uhd_sessions != 0).then(Instant::now);
             let mut started = c.rx_started.take().or(received_at);
             let mut dispatched = false;
             if !dispatch_rx(&mut rx, |h, payload| {
@@ -1267,7 +1268,7 @@ impl Loop {
                         .enc_sessions
                         .get_mut(&h.session)
                         .filter(|s| s.conn == id)
-                        .and_then(|s| s.uhd60_timing.as_mut())
+                        .and_then(|s| s.uhd_timing.as_mut())
                         .zip(started.zip(received_at))
                     {
                         timing.packet_receive.note(end.saturating_duration_since(start));
@@ -1287,12 +1288,12 @@ impl Loop {
             }
             // Only the incomplete suffix is considered, after all preceding
             // complete commands were dispatched in order.
-            if c.hello && c.uhd60_sessions != 0 && !c.direct_declined {
+            if c.hello && c.uhd_sessions != 0 && !c.direct_declined {
                 if let Some((h, pts, force, prefix)) = direct_prefix(&rx) {
                     let accepted = self
                         .enc_sessions
                         .get_mut(&h.session)
-                        .filter(|s| s.conn == id && s.uhd60_timing.is_some())
+                        .filter(|s| s.conn == id && s.uhd_timing.is_some())
                         .is_some_and(|s| s.encoder.begin_direct_input(NATIVE_UHD60_NV12_BYTES, prefix));
                     if accepted {
                         c.direct_input = Some(DirectInput {
@@ -1313,7 +1314,7 @@ impl Loop {
                 }
             }
             c.rx_started =
-                if !rx.is_empty() && c.uhd60_sessions != 0 { started.or_else(|| Some(Instant::now())) } else { None };
+                if !rx.is_empty() && c.uhd_sessions != 0 { started.or_else(|| Some(Instant::now())) } else { None };
             c.rx = rx;
         }
     }
@@ -1323,12 +1324,12 @@ impl Loop {
             s.fed += 1;
             s.sync_requests += u32::from(force);
             self.counters.encode_fed.fetch_add(1, Ordering::Relaxed);
-            let start = s.uhd60_timing.as_ref().map(|_| Instant::now());
+            let start = s.uhd_timing.as_ref().map(|_| Instant::now());
             let fed = match input {
                 EncoderInput::Buffered(frame) => s.encoder.feed(frame, pts, force),
                 EncoderInput::Direct => s.encoder.finish_direct_input(pts, force),
             };
-            if let Some((timing, start)) = s.uhd60_timing.as_mut().zip(start) {
+            if let Some((timing, start)) = s.uhd_timing.as_mut().zip(start) {
                 timing.backend_feed.note(start.elapsed());
                 timing.feed_failures = timing.feed_failures.saturating_add(u64::from(fed.is_err()));
             }
@@ -1604,10 +1605,10 @@ impl Loop {
             cfg.fps,
             cfg.gop_frames
         );
-        let timed = uhd60_nv12_timing(req.input_fourcc, req.width, req.height, &cfg);
+        let timed = uhd_nv12_transport(req.input_fourcc, req.width, req.height, &cfg);
         if timed {
             if let Some(c) = self.conns.get_mut(&conn) {
-                c.uhd60_sessions += 1;
+                c.uhd_sessions += 1;
             }
         }
         self.enc_sessions.insert(
@@ -1626,7 +1627,7 @@ impl Loop {
                 sync_requests: 0,
                 bitrate_changes: 0,
                 draining: false,
-                uhd60_timing: timed.then(Uhd60IngressTiming::default),
+                uhd_timing: timed.then(|| UhdIngressTiming { fps: cfg.fps, ..Default::default() }),
             },
         );
         (session, 0, coding)
@@ -1765,13 +1766,13 @@ impl Loop {
             return;
         }
         let Some(s) = self.enc_sessions.remove(&session) else { return };
-        if let Some(t) = &s.uhd60_timing {
+        if let Some(t) = &s.uhd_timing {
             if let Some(c) = self.conns.get_mut(&s.conn) {
-                c.uhd60_sessions = c.uhd60_sessions.saturating_sub(1);
+                c.uhd_sessions = c.uhd_sessions.saturating_sub(1);
             }
             logi!(
-                "codec: native UHD60 session {session} stages calls_avg_max_us packet_receive_observed={:?} backend_feed_send={:?} backend_feed_failures={} direct_packets={} direct_prefix_bytes={} direct_reads={}",
-                t.packet_receive.summary(), t.backend_feed.summary(), t.feed_failures,
+                "codec: native UHD{} session {session} stages calls_avg_max_us packet_receive_observed={:?} backend_feed_send={:?} backend_feed_failures={} direct_packets={} direct_prefix_bytes={} direct_reads={}",
+                t.fps, t.packet_receive.summary(), t.backend_feed.summary(), t.feed_failures,
                 t.direct_packets, t.direct_prefix_bytes, t.direct_reads
             );
         }
@@ -2255,7 +2256,7 @@ mod tests {
                 h: u32,
                 cfg: &EncoderConfig,
             ) -> Option<Box<dyn Session>> {
-                assert!(uhd60_nv12_timing(input, w, h, cfg));
+                assert!(uhd_nv12_transport(input, w, h, cfg));
                 let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
                 Some(Box::new(RecordedSession {
                     id,
@@ -2363,15 +2364,15 @@ mod tests {
             b.extend_from_slice(&u32::from(force).to_le_bytes());
             b
         }
-        fn req() -> EncOpenMsg {
+        fn req(fps: u32) -> EncOpenMsg {
             EncOpenMsg {
                 codec: 1,
                 input_fourcc: MEDIA_PIXFMT_NV12,
                 width: 3840,
                 height: 2160,
-                fps: 60,
+                fps,
                 bitrate_bps: 80_000_000,
-                gop_frames: 60,
+                gop_frames: fps,
                 bitrate_mode: BitrateMode::Vbr as u32,
                 prepend_headers: 2,
             }
@@ -2403,7 +2404,7 @@ mod tests {
                     fd: host.into(),
                     rx: Vec::new(),
                     rx_started: None,
-                    uhd60_sessions: 0,
+                    uhd_sessions: 0,
                     direct_input: None,
                     direct_declined: false,
                     tx: VecDeque::new(),
@@ -2448,11 +2449,11 @@ mod tests {
         let mut peers = peers.into_iter();
         let mut p = peers.next().unwrap();
         p.hello_with_backend("changing-format-test");
-        let (a, err, _) = p.open_encode(req());
+        let (a, err, _) = p.open_encode(req(30));
         assert_eq!(err, 0);
         let mut q = peers.next().unwrap();
         q.hello_with_backend("changing-format-test");
-        let (b, err, _) = q.open_encode(req());
+        let (b, err, _) = q.open_encode(req(60));
         assert_eq!(err, 0);
         let h = head(a, 123, true);
         p.s.write_all(&h[..15]).unwrap();
@@ -2486,7 +2487,7 @@ mod tests {
         let (h, _) = p.recv();
         assert_eq!((h.kind, h.session), (MSG_ENC_EOS, a));
         wait(&trace, "1:close");
-        let (c, err, _) = p.open_encode(req());
+        let (c, err, _) = p.open_encode(req(60));
         assert_eq!(err, 0);
         p.s.write_all(&head(c, 125, true)).unwrap();
         p.s.write_all(&[7]).unwrap();
@@ -2495,7 +2496,7 @@ mod tests {
         wait(&trace, "3:abort");
         let mut p = peers.next().unwrap();
         p.hello_with_backend("changing-format-test");
-        let (d, err, _) = p.open_encode(req());
+        let (d, err, _) = p.open_encode(req(30));
         assert_eq!(err, 0);
         p.s.write_all(&head(d, 126, true)).unwrap();
         wait(&trace, "4:reserve");

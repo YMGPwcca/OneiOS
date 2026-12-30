@@ -182,12 +182,13 @@ pub const NATIVE_UHD60_NV12_BYTES: usize = 3840 * 2160 * 3 / 2;
 /// Maximum host ingress prefix and single nonblocking direct read.
 pub const DIRECT_RAW_CHUNK: usize = 64 * 1024;
 
-/// Exact native UHD60 NV12 measurements only; not a claim of Camera.app identity or supported cadence.
-pub fn uhd60_nv12_timing(input: u32, width: u32, height: u32, config: &EncoderConfig) -> bool {
+/// Exact native UHD30/60 NV12 transport/measurements only; the caller must also qualify the native session.
+/// Not a claim of Camera.app identity or supported cadence.
+pub fn uhd_nv12_transport(input: u32, width: u32, height: u32, config: &EncoderConfig) -> bool {
     input == MEDIA_PIXFMT_NV12
         && width == 3840
         && height == 2160
-        && config.fps == 60
+        && matches!(config.fps, 30 | 60)
         && !matches!(config.gop_frames, Some(AIRPLAY_SCREEN_GOP | AIRPLAY_DISPLAY_AVC_GOP))
 }
 
@@ -227,7 +228,7 @@ pub trait Session: Send {
         Err(libc::ENOTSUP)
     }
 
-    /// Diagnostic only: the helper scopes this to a native negotiated UHD60 NV12 session.
+    /// Diagnostic only: the helper scopes this to an exact native UHD30/60 NV12 session.
     fn enable_input_timing(&mut self) {}
     /// Only the native helper's exact UHD60 NV12 session may enable a persistent copy pool.
     fn enable_uhd60_copy(&mut self) {}
@@ -371,20 +372,33 @@ pub fn p010_to_nv12(p010: &[u8], nv12: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn uhd60_telemetry_gate_and_exact_aggregate() {
+    fn uhd_transport_gate_and_exact_aggregate() {
         use super::*;
         use std::time::Duration;
         let mut config = EncoderConfig { fps: 60, ..Default::default() };
-        assert!(uhd60_nv12_timing(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
-        assert!(!uhd60_nv12_timing(MEDIA_PIXFMT_NV12, 1920, 1080, &config));
-        assert!(!uhd60_nv12_timing(MEDIA_PIXFMT_P010, 3840, 2160, &config));
+        assert!(uhd_nv12_transport(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
+        assert!(!uhd_nv12_transport(MEDIA_PIXFMT_NV12, 1920, 1080, &config));
+        assert!(!uhd_nv12_transport(MEDIA_PIXFMT_P010, 3840, 2160, &config));
         config.gop_frames = Some(AIRPLAY_SCREEN_GOP);
-        assert!(!uhd60_nv12_timing(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
+        assert!(!uhd_nv12_transport(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
         config.gop_frames = Some(AIRPLAY_DISPLAY_AVC_GOP);
-        assert!(!uhd60_nv12_timing(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
-        config.gop_frames = Some(60);
+        assert!(!uhd_nv12_transport(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
+        config.gop_frames = Some(30);
         config.fps = 30;
-        assert!(!uhd60_nv12_timing(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
+        assert!(uhd_nv12_transport(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
+        assert!(!uhd_nv12_transport(MEDIA_PIXFMT_NV12, 1920, 1080, &config));
+        assert!(!uhd_nv12_transport(MEDIA_PIXFMT_P010, 3840, 2160, &config));
+        for fps in [0, 24, 25, 50, 120] {
+            config.fps = fps;
+            assert!(!uhd_nv12_transport(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
+        }
+        for fps in [30, 60] {
+            for gop in [AIRPLAY_SCREEN_GOP, AIRPLAY_DISPLAY_AVC_GOP] {
+                config.fps = fps;
+                config.gop_frames = Some(gop);
+                assert!(!uhd_nv12_transport(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
+            }
+        }
 
         let mut timing = StageTiming::default();
         assert_eq!(timing.summary(), [0; 3]);
