@@ -910,12 +910,20 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
 
 /// The provider sends the earliest focus results through the metadata
 /// queue. A failed read invalidates its cursor for the rest of this session.
-fn result_meta(frame: u32, physical: Option<&str>, fmq: i64, inline: &[u8]) {
+fn result_meta(
+    frame: u32,
+    physical: Option<&str>,
+    fmq: i64,
+    inline: &[u8],
+    telemetry: Option<&private_telemetry::CallbackTelemetry>,
+) {
     let mut st = stream();
     let mut queued = None;
     if fmq != 0 {
         if let Some(queue) = st.result_queue.as_mut() {
+            let timing = telemetry.map(|t| t.fmq_read.guard());
             queued = usize::try_from(fmq).ok().and_then(|size| queue.read(size));
+            drop(timing);
             if queued.is_none() {
                 st.result_queue = None;
                 cam_log!("hal: invalid result queue record at frame {frame} ({fmq} bytes), using inline results");
@@ -1049,8 +1057,11 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
                         let mut st = stream();
                         st.stamps[(frame % 64) as usize] = (frame, time);
                         if st.running && st.fixed_video {
-                            if st.split.is_some() && frame < 8 {
-                                cam_log!("hal: PRIVATE shutter frame={frame} sensor_time={time}");
+                            if let Some(split) = st.split.as_mut() {
+                                split.note_shutter(frame, time);
+                                if frame < 8 {
+                                    cam_log!("hal: PRIVATE shutter frame={frame} sensor_time={time}");
+                                }
                             }
                             st.video_join.shutter(frame, time);
                             WAKE.notify_all();
@@ -1081,14 +1092,17 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
             reply_ok(out);
         }
         CALLBACK_RESULT => {
-            let strict = stream().split.is_some();
+            let telemetry = stream().split.as_ref().map(private_capture::Split::callback_telemetry);
             let mut done = |r| buffer_done(stream(), r);
-            if strict {
-                if !read_results_with_physical_strict(&mut p, true, &mut result_meta, &mut done) {
+            let mut on_meta = |frame, physical: Option<&str>, fmq, inline: &[u8]| {
+                result_meta(frame, physical, fmq, inline, telemetry.as_deref());
+            };
+            if let Some(telemetry) = telemetry.as_deref() {
+                if !read_results_with_physical_measured(&mut p, true, &mut on_meta, &mut done, Some(telemetry)) {
                     private_capture::fail(stream(), "malformed PRIVATE capture result parcel", libc::EPROTO);
                 }
             } else {
-                read_results_with_physical(&mut p, true, &mut result_meta, &mut done);
+                read_results_with_physical(&mut p, true, &mut on_meta, &mut done);
             }
             reply_ok(out);
         }
@@ -1150,10 +1164,10 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
             }
         }
         CALLBACK_RETURN_BUFFERS => {
-            let strict = stream().split.is_some();
+            let telemetry = stream().split.as_ref().map(private_capture::Split::callback_telemetry);
             let mut done = |r| buffer_done(stream(), r);
-            if strict {
-                if !read_returned_strict(&mut p, &mut done) {
+            if let Some(telemetry) = telemetry.as_deref() {
+                if !read_returned_measured(&mut p, &mut done, Some(telemetry)) {
                     private_capture::fail(stream(), "malformed PRIVATE return buffers parcel", libc::EPROTO);
                 }
             } else {

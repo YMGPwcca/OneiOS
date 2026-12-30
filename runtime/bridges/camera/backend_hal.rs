@@ -812,7 +812,7 @@ fn wait_legacy_fence(p: &mut impl Parcel) {
 /// sync-file FD and no ints. Nothing may sample/reuse a PRIVATE buffer after a
 /// malformed, unsignalled, or error fence. Its FD (owned via the binder parcel)
 /// is closed on every path; EINTR cannot extend the original deadline.
-fn wait_fence(p: &mut impl Parcel, buffer_end: i32) -> bool {
+fn wait_fence(p: &mut impl Parcel, buffer_end: i32, timing: Option<&private_telemetry::FenceTiming>) -> bool {
     use std::os::fd::{AsFd, FromRawFd, OwnedFd};
     let Some(end) = strict_begin(p, buffer_end) else { return false };
     if p.position() >= end {
@@ -831,7 +831,14 @@ fn wait_fence(p: &mut impl Parcel, buffer_end: i32) -> bool {
         return false;
     }
     let Some(fd) = fd else { return true };
-    private_fence::wait(fd.as_fd())
+    if let Some(timing) = timing {
+        let started = std::time::Instant::now();
+        let ready = private_fence::wait(fd.as_fd());
+        timing.record(started.elapsed(), ready);
+        ready
+    } else {
+        private_fence::wait(fd.as_fd())
+    }
 }
 
 /// A buffer the HAL gave back: its id (1.. are ours), the frame, whether it holds a picture of a result.
@@ -856,6 +863,15 @@ fn take_stream_buffer<const STRICT: bool>(
     with_picture: bool,
     done: &mut impl FnMut(Returned),
 ) -> bool {
+    take_stream_buffer_measured::<STRICT>(p, frame, with_picture, None, done)
+}
+fn take_stream_buffer_measured<const STRICT: bool>(
+    p: &mut impl Parcel,
+    frame: u32,
+    with_picture: bool,
+    timing: Option<&private_telemetry::FenceTiming>,
+    done: &mut impl FnMut(Returned),
+) -> bool {
     let Some(end) = (if STRICT { strict_begin(p, i32::MAX) } else { get_begin(p) }) else { return false };
     let mut id = 0;
     let mut stream = -1;
@@ -875,7 +891,7 @@ fn take_stream_buffer<const STRICT: bool>(
     })()
     .is_some();
     let fence_ready = if STRICT {
-        ok && p.position() < end && wait_fence(p, end)
+        ok && p.position() < end && wait_fence(p, end, timing)
     } else {
         if ok && p.position() < end {
             wait_legacy_fence(p);
@@ -1018,12 +1034,22 @@ pub fn read_results_with_physical_strict(
     on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
     done: &mut impl FnMut(Returned),
 ) -> bool {
+    read_results_with_physical_measured(p, want_meta, on_meta, done, None)
+}
+fn read_results_with_physical_measured(
+    p: &mut impl Parcel,
+    want_meta: bool,
+    on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
+    done: &mut impl FnMut(Returned),
+    telemetry: Option<&private_telemetry::CallbackTelemetry>,
+) -> bool {
     struct Metadata {
         frame: u32,
         physical: Option<String>,
         size: i64,
         bytes: Vec<u8>,
     }
+    let parse = telemetry.map(|t| t.result_parse.guard());
     let parsed = (|| {
         let count = p.read_i32()?;
         if !(0..=128).contains(&count) {
@@ -1062,7 +1088,15 @@ pub fn read_results_with_physical_strict(
             for _ in 0..buffers {
                 let start = p.position();
                 strict_begin(p, end)?;
-                if !p.set_position(start) || !take_stream_buffer::<true>(p, frame, true, &mut |r| returned.push(r)) {
+                if !p.set_position(start)
+                    || !take_stream_buffer_measured::<true>(
+                        p,
+                        frame,
+                        true,
+                        telemetry.map(|t| &t.result_fence),
+                        &mut |r| returned.push(r),
+                    )
+                {
                     return None;
                 }
             }
@@ -1115,16 +1149,23 @@ pub fn read_results_with_physical_strict(
         }
         Some((metadata, returned))
     })();
+    drop(parse);
     let Some((metadata, returned)) = parsed else {
         return false;
     };
     // FMQ records are drained in their original order, before corresponding
     // buffer publication. No field from a broken callback can be published.
-    for m in metadata {
-        on_meta(m.frame, m.physical.as_deref(), m.size, &m.bytes);
+    if !metadata.is_empty() {
+        let _timing = telemetry.map(|t| t.result_meta.guard());
+        for m in metadata {
+            on_meta(m.frame, m.physical.as_deref(), m.size, &m.bytes);
+        }
     }
-    for r in returned {
-        done(r);
+    if !returned.is_empty() {
+        let _timing = telemetry.map(|t| t.result_dispatch.guard());
+        for r in returned {
+            done(r);
+        }
     }
     true
 }
@@ -1217,6 +1258,14 @@ pub fn read_returned(p: &mut impl Parcel, done: &mut impl FnMut(Returned)) {
 
 /// PRIVATE returnStreamBuffers: even an unused buffer must not be reused before release.
 pub fn read_returned_strict(p: &mut impl Parcel, done: &mut impl FnMut(Returned)) -> bool {
+    read_returned_measured(p, done, None)
+}
+fn read_returned_measured(
+    p: &mut impl Parcel,
+    done: &mut impl FnMut(Returned),
+    telemetry: Option<&private_telemetry::CallbackTelemetry>,
+) -> bool {
+    let parse = telemetry.map(|t| t.unused_parse.guard());
     let Some(count) = p.read_i32() else {
         return false;
     };
@@ -1225,12 +1274,18 @@ pub fn read_returned_strict(p: &mut impl Parcel, done: &mut impl FnMut(Returned)
     }
     let mut pending = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        if !take_stream_buffer::<true>(p, 0, false, &mut |r| pending.push(r)) {
+        if !take_stream_buffer_measured::<true>(p, 0, false, telemetry.map(|t| &t.unused_fence), &mut |r| {
+            pending.push(r)
+        }) {
             return false;
         }
     }
-    for r in pending {
-        done(r);
+    drop(parse);
+    if !pending.is_empty() {
+        let _timing = telemetry.map(|t| t.unused_dispatch.guard());
+        for r in pending {
+            done(r);
+        }
     }
     true
 }
@@ -1700,6 +1755,7 @@ mod private_fence;
 #[cfg(all(test, not(target_os = "android")))]
 #[path = "backend_hal/private_gpu_layout.rs"]
 mod private_gpu_layout;
+mod private_telemetry;
 pub mod private_video;
 pub mod quality;
 pub(crate) mod raw;
@@ -3265,6 +3321,55 @@ pub(crate) mod tests {
                 assert!(order.is_empty() && buffers.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn measured_result_preserves_fmq_order_and_counts_only_nonempty_fences() {
+        use private_telemetry::CallbackTelemetry;
+        use std::io::Write;
+        use std::os::fd::IntoRawFd;
+        // A real readable pipe cannot establish successful sync_file ownership.
+        // Both the explicit-empty result and the nonempty invalid fence must be
+        // dispatched as before; telemetry never overrides their validity.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(&[1]).unwrap();
+        let handle = NativeHandle { fds: vec![reader.into_raw_fd()], ints: vec![] };
+        let mut p = Fake::default();
+        p.write_i32(1);
+        let result = put_begin(&mut p);
+        p.write_i32(7);
+        p.write_i64(0);
+        put_metadata(&mut p, &[42]);
+        p.write_i32(2);
+        put_stream_buffer(&mut p, 0, 1, None);
+        let output = put_begin(&mut p);
+        p.write_i32(2);
+        p.write_i64(2);
+        put_handle(&mut p, None);
+        p.write_i32(0);
+        put_handle(&mut p, None);
+        put_handle(&mut p, Some(&handle));
+        put_end(&mut p, output);
+        put_end(&mut p, result);
+        let metrics = CallbackTelemetry::default();
+        let events = std::cell::RefCell::new(Vec::new());
+        assert!(read_results_with_physical_measured(
+            p.rewind(),
+            true,
+            &mut |f, id, size, bytes| {
+                assert_eq!((f, id, size, bytes), (7, None, 0, &[42][..]));
+                events.borrow_mut().push((0, true));
+            },
+            &mut |b| events.borrow_mut().push((b.id, b.picture && b.fence_ready)),
+            Some(&metrics),
+        ));
+        assert_eq!(events.into_inner(), [(0, true), (1, true), (2, false)]);
+        assert_eq!(metrics.result_parse.summary()[0], 1);
+        assert_eq!(metrics.result_meta.summary()[0], 1);
+        assert_eq!(metrics.result_dispatch.summary()[0], 1);
+        assert_eq!(metrics.result_fence.wait.summary()[0], 1);
+        assert_eq!(metrics.result_fence.failures(), 1);
+        assert_eq!(metrics.unused_fence.wait.summary()[0], 0);
     }
 
     #[test]

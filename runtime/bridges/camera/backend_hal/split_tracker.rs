@@ -113,6 +113,11 @@ impl Tracker {
         self.managed_pending_limit
     }
 
+    /// Observation only: vacant pending-request slots, independent of buffer loans.
+    pub fn managed_credits(&self) -> Option<usize> {
+        self.managed_pending_limit.map(|limit| limit.saturating_sub(self.frames.len()))
+    }
+
     pub fn peak_pending(&self) -> usize {
         self.peak_pending
     }
@@ -305,6 +310,26 @@ impl Tracker {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn observed_managed_credits_do_not_change_admission() {
+        let mut t = Tracker::new(8, 8, 60).unwrap();
+        assert_eq!(t.managed_credits(), None);
+        assert_eq!(t.enable_managed_window([true; 2], Some(8)), Some(8));
+        for i in 0..8 {
+            assert_eq!(t.managed_credits(), Some(8 - i as usize));
+            assert!(t.issue(i));
+        }
+        assert_eq!(t.managed_credits(), Some(0));
+        assert!(!t.room());
+        assert!(t.loan(0, 0, None));
+        assert!(t.returned(0, 0, 0));
+        assert_eq!(t.managed_credits(), Some(0)); // both outputs required
+        assert!(t.loan(8, 2, None));
+        assert!(t.returned(0, 2, 8));
+        assert_eq!(t.managed_credits(), Some(1));
+        assert!(t.room());
+    }
+
     use super::*;
     #[test]
     fn live_pts_drops_reordered_and_duplicate_stamps_but_never_rewrites_them() {

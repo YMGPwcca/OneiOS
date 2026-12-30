@@ -5,6 +5,7 @@
 use super::*;
 use crate::core::PackedWrite;
 use crate::proto::Role;
+use private_telemetry::{CallbackTelemetry, ShutterTelemetry, SHUTTER_BUCKETS_US};
 use private_video::{Allocation, SplitMode, PREVIEW_STREAM, RECORD_STREAM};
 use split_tracker::{LivePts, PtsDecision, Tracker};
 use std::sync::mpsc;
@@ -150,10 +151,19 @@ pub(super) struct Split {
     publish_timing: StageTiming,
     submit_timing: StageTiming,
     room_wait_timing: StageTiming,
+    callback_telemetry: Arc<CallbackTelemetry>,
+    shutter_telemetry: ShutterTelemetry,
+    credits_at_submit: [u64; 9],
     direct_ring_reads: u32,
     accepted_requests: u32,
 }
 impl Split {
+    pub(super) fn callback_telemetry(&self) -> Arc<CallbackTelemetry> {
+        self.callback_telemetry.clone()
+    }
+    pub(super) fn note_shutter(&mut self, frame: u32, stamp: u64) {
+        self.shutter_telemetry.observe(frame, stamp);
+    }
     pub(super) fn log_timings(&self) {
         // Durations are CPU-observed stage elapsed times, not isolated sensor or GPU counters.
         // A successful whole-session standalone diagnostic still verifies every preview sample.
@@ -161,6 +171,13 @@ impl Split {
             self.live, self.accepted_requests, self.preview_reads, self.preview_released_unread,
             self.record_reads, self.direct_ring_reads, self.pts.rejected(), self.preview_timing.summary(),
             self.readback_timing.summary(), self.publish_timing.summary(), self.submit_timing.summary(), self.room_wait_timing.summary(), self.tracker.managed_pending_limit(), self.tracker.peak_pending());
+        self.callback_telemetry.log();
+        let shutters = &self.shutter_telemetry;
+        cam_log!("hal: PRIVATE shutter seen={} contiguous_count_avg_max_us={:?} out_of_order_or_duplicate={} skipped_on_arrival={} nonmonotonic={}",
+            shutters.seen, shutters.summary(), shutters.out_of_order, shutters.skipped, shutters.nonmonotonic);
+        cam_log!("hal: PRIVATE shutter histogram={:?} bounds_us={SHUTTER_BUCKETS_US:?}", shutters.histogram);
+        cam_log!("hal: PRIVATE pending managed_limit={:?} peak_pending_requests={} credits_before_submit_histogram_0_to_8={:?}",
+            self.tracker.managed_pending_limit(), self.tracker.peak_pending(), self.credits_at_submit);
     }
 }
 impl HalBackend {
@@ -377,6 +394,9 @@ impl HalBackend {
             publish_timing: StageTiming::default(),
             submit_timing: StageTiming::default(),
             room_wait_timing: StageTiming::default(),
+            callback_telemetry: Arc::new(CallbackTelemetry::default()),
+            shutter_telemetry: ShutterTelemetry::default(),
+            credits_at_submit: [0; 9],
             direct_ring_reads: 0,
             accepted_requests: 0,
         });
@@ -1026,8 +1046,15 @@ pub(super) fn submit_split() {
         }
         let Some(next) = frame.checked_add(1) else { return fail(st, "request sequence exhausted", libc::EOVERFLOW) };
         let mut loans = [None, None];
-        if !st.split.as_mut().unwrap().tracker.issue(frame) {
+        let split = st.split.as_mut().unwrap();
+        // Actual room immediately before an issued request, not notifications
+        // or waiting time. A no-batch policy can still quantify the opportunity.
+        let credits = split.tracker.managed_credits();
+        if !split.tracker.issue(frame) {
             return fail(st, "invalid issued frame", libc::EPROTO);
+        }
+        if let Some(credits) = credits {
+            split.credits_at_submit[credits] = split.credits_at_submit[credits].saturating_add(1);
         }
         for i in 0..2 {
             if managed[i] {
