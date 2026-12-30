@@ -392,6 +392,82 @@ static id make_test_pool(int width, int height) {
   return [(id)pool autorelease];
 }
 
+static void test_private_fhd_secondary_defaults(void) {
+  NSDictionary *formats=@{@"Photo":mode(4000,3000,30),@"1080p60":mode(1920,1080,60),
+                           @"2160p30":mode(3840,2160,30),@"2160p60":mode(3840,2160,60)};
+  NSMutableDictionary *devices=[NSMutableDictionary dictionary];
+  for (NSString *name in formats) devices[name]=@{@"CaptureStreamFormat":name};
+  NSDictionary *presets=@{@"AVCaptureSessionPresetPhoto":@{@"DeviceFormat":@"Photo"}};
+  uint16_t private60=oneios_video_tuple(3840,2160,60);
+  struct StreamState s={.width=4000,.height=3000,.separateVideoTransport=true,.formatIndex=-1,
+                          .privateLogicalModes=private60,.properties=[NSMutableDictionary dictionary]};
+  s.supportedFormats=oneios_supported_formats(formats,devices,presets,s.width,s.height,true,&s.videoFormatNames,
+      &s.fallbackVideoWidth,&s.fallbackVideoHeight,&s.fallbackVideoFPS,nil,NULL,private60);
+  NSArray *names=[s.supportedFormats valueForKey:@"FormatName"];
+  int photo=(int)[names indexOfObject:@"Photo"], hd=(int)[names indexOfObject:@"1080p60"];
+  int uhd30=(int)[names indexOfObject:@"2160p30"],uhd60=(int)[names indexOfObject:@"2160p60"];
+  assert(photo>=0&&hd>=0&&uhd30>=0&&uhd60>=0);
+  NSDictionary *fast=s.supportedFormats[uhd60][@"SupportedOutputs"];
+  assert([fast[@"SecondaryScaler"][@"NativeWidth"] intValue]==1920);
+  assert([fast[@"SecondaryScaler"][@"NativeHeight"] intValue]==1080);
+  for (NSString *key in @[@"PrimaryScaler",@"IntermediateTap",@"StillImage",@"Depth",@"SecureSurfaces"]) {
+    assert([fast[key][@"NativeWidth"] intValue]==3840 && [fast[key][@"NativeHeight"] intValue]==2160);
+  }
+  assert([s.supportedFormats[uhd30][@"SupportedOutputs"][@"SecondaryScaler"][@"NativeWidth"] intValue]==3840);
+  assert([s.supportedFormats[hd][@"SupportedOutputs"][@"SecondaryScaler"][@"NativeWidth"] intValue]==1920);
+  assert([s.supportedFormats[photo][@"SupportedOutputs"][@"SecondaryScaler"]
+      isEqual:s.supportedFormats[photo][@"SupportedOutputs"][@"PrimaryScaler"]]);
+  CMVideoDimensions primary=CMVideoFormatDescriptionGetDimensions((CMVideoFormatDescriptionRef)s.supportedFormats[uhd60][@"FormatDescription"]);
+  assert(primary.width==3840&&primary.height==2160);
+  assert(!oneios_private_fhd_secondary(true,true,0,@"2160p60",3840,2160,@60));
+  assert(!oneios_private_fhd_secondary(false,true,private60,@"2160p60",3840,2160,@60));
+  assert(!oneios_private_fhd_secondary(true,false,private60,@"2160p60",3840,2160,@60));
+  assert(!oneios_private_fhd_secondary(true,true,private60,@"2160p30",3840,2160,@60));
+  assert(!oneios_private_fhd_secondary(true,true,private60,@"2160p60",1920,1080,@60));
+  assert(!oneios_private_fhd_secondary(true,true,private60,@"2160p60",3840,2160,@30));
+  NSArray *off=oneios_supported_formats(formats,devices,presets,s.width,s.height,true,NULL,NULL,NULL,NULL,nil,NULL,0);
+  assert([off[uhd60][@"SupportedOutputs"][@"SecondaryScaler"][@"NativeWidth"] intValue]==3840);
+
+  // Fresh 4K60 and 30/60 cadence-only switches seed and restore only the
+  // unbound Secondary default, never the wire geometry or other outputs.
+  assert(oneios_select_format_locked(&s,uhd60,NULL));
+  NSDictionary *config=s.properties[@"VideoOutputConfigurations"];
+  assert([config[@"SecondaryScaler"][@"Width"] intValue]==1920);
+  assert([config[@"PrimaryScaler"][@"Width"] intValue]==3840);
+  assert([config[@"IntermediateTap"][@"Width"] intValue]==3840);
+  assert(s.videoWidth==3840&&s.videoHeight==2160&&s.videoFPS==60);
+  assert(oneios_select_format_locked(&s,uhd30,NULL));
+  assert([s.properties[@"VideoOutputConfigurations"][@"SecondaryScaler"][@"Width"] intValue]==3840);
+  assert(oneios_select_format_locked(&s,uhd60,NULL));
+  config=s.properties[@"VideoOutputConfigurations"];
+  assert([config[@"SecondaryScaler"][@"Width"] intValue]==1920);
+  NSDictionary *defaults=oneios_private_secondary_defaults_locked(&s);
+  assert([defaults[@"Width"] intValue]==1920&&[defaults[@"Height"] intValue]==1080);
+  assert([oneios_movie_snapshot_readback(nil,defaults) isEqual:defaults]);
+
+  // A real Fig pool with a different geometry remains bound and receives the
+  // actual-pool fallback path. No property rewrite on same-geometry switch.
+  id pool=make_test_pool(2944,1656);
+  NSDictionary *bound=@{@"Width":@2944,@"Height":@1656,@"BufferPool":pool,@"PixelFormat":@0x34323066};
+  NSMutableDictionary *changed=[[config mutableCopy] autorelease];changed[@"SecondaryScaler"]=bound;
+  s.properties[@"VideoOutputConfigurations"]=changed;
+  assert(oneios_select_format_locked(&s,uhd30,NULL));
+  assert(s.properties[@"VideoOutputConfigurations"][@"SecondaryScaler"]==bound);
+  assert(oneios_select_format_locked(&s,uhd60,NULL));
+  assert(s.properties[@"VideoOutputConfigurations"][@"SecondaryScaler"]==bound);
+  NSDictionary *readback=oneios_movie_snapshot_readback(@{@"BufferPool":pool},defaults);
+  assert(readback[@"BufferPool"]==pool&&[readback[@"Width"] intValue]==2944&&[readback[@"Height"] intValue]==1656);
+  NSDictionary *explicitConfig=@{@"Width":@1472,@"Height":@828};
+  changed[@"SecondaryScaler"]=explicitConfig;
+  assert(oneios_select_format_locked(&s,uhd30,NULL));
+  assert(s.properties[@"VideoOutputConfigurations"][@"SecondaryScaler"]==explicitConfig);
+  assert(oneios_select_format_locked(&s,uhd60,NULL));
+  assert(s.properties[@"VideoOutputConfigurations"][@"SecondaryScaler"]==explicitConfig);
+  assert(oneios_select_format_locked(&s,photo,NULL));
+  assert(oneios_private_secondary_defaults_locked(&s)==nil);
+  [s.videoFormatNames release];
+}
+
 static void test_movie_snapshot_geometry(void) {
   NSDictionary *formats = @{@"Photo":mode(4000,3000,30), @"720p30":mode(1280,720,30),
                              @"1080p30":mode(1920,1080,30), @"1080p60":mode(1920,1080,60)};
@@ -606,6 +682,7 @@ int main(void) {
     test_multiple_photo_presets_do_not_become_video();
     test_first_output_write_after_stop();
     test_movie_snapshot_geometry();
+    test_private_fhd_secondary_defaults();
     test_fold5_graph(3648, 2736);
     test_fold5_graph(4080, 3060);
     test_legacy_photo_key_uses_video_preset_fallback();

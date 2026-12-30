@@ -90,6 +90,17 @@ static bool oneios_private_backing_row_ok(id name,id stream,id formats,id preset
   return true;
 }
 
+// Only the explicit logical PRIVATE UHD60 named mode gets the stock-like
+// FHD secondary preview ceiling. This never changes the primary sensor/wire
+// geometry or an unqualified legacy/physical format.
+static BOOL oneios_private_fhd_secondary(bool separateVideo, bool videoMode,
+                                          uint16_t privateModes, id name,
+                                          int width, int height, id maxRate) {
+  return separateVideo && videoMode && (privateModes & oneios_video_tuple(3840,2160,60)) &&
+      [name isEqual:@"2160p60"] && width==3840 && height==2160 &&
+      [maxRate isKindOfClass:[NSNumber class]] && [maxRate doubleValue]==60.0;
+}
+
 static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *deviceFormats, NSDictionary *presets,
                                          int stillWidth, int stillHeight, bool separateVideo, NSSet **outVideoNames,
                                          int *outFallbackWidth, int *outFallbackHeight, int *outFallbackFps,
@@ -249,6 +260,11 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
       @"SupportedPixelFormats" : @[ @0x34323076, @0x34323066 ]
 #endif
     };
+    NSDictionary *secondaryOutput = oneios_private_fhd_secondary(separateVideo,videoMode,privateModes,
+                                                                    name,width,height,maxRate)
+        ? @{ @"NativeWidth":@1920, @"NativeHeight":@1080,
+             @"SupportedPixelFormats":videoOutput[@"SupportedPixelFormats"] }
+        : videoOutput;
     NSDictionary *rawOutput = @{
       @"NativeWidth" : @(width), @"NativeHeight" : @(height),
       @"SupportedPixelFormats" : @[ @0x62766338, @0x62786338, @0x62676734, @0x72676734,
@@ -269,7 +285,7 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
     format[@"SupportedOutputs"] = @{
       @"PrimaryScaler" : videoOutput,
       @"IntermediateTap" : videoOutput,
-      @"SecondaryScaler" : videoOutput,
+      @"SecondaryScaler" : secondaryOutput,
       @"Depth" : videoOutput,
       @"StillImage" : processedStill,
       @"StillImageRaw" : rawOutput,
@@ -545,6 +561,23 @@ static NSDictionary *oneios_movie_snapshot_readback(id saved, NSDictionary *base
   return config;
 }
 
+// Called with the selected StreamState locked. Keep declaration and
+// unbound default in agreement. Existing Fig-owned output bindings remain
+// authoritative, even when Fig elects to use a different pool geometry.
+static NSDictionary *oneios_private_secondary_defaults_locked(const struct StreamState *state) {
+  if (state->formatIndex<0 || (NSUInteger)state->formatIndex>=state->supportedFormats.count)
+    return nil;
+  NSDictionary *format=state->supportedFormats[(NSUInteger)state->formatIndex];
+  if (!oneios_private_fhd_secondary(state->separateVideoTransport,
+          [state->videoFormatNames containsObject:format[@"FormatName"]],state->privateLogicalModes,
+          format[@"FormatName"],[format[@"SensorWidth"] intValue],
+          [format[@"SensorHeight"] intValue],format[@"VideoMaxFrameRate"])) return nil;
+  NSDictionary *secondary=format[@"SupportedOutputs"][@"SecondaryScaler"];
+  if ([secondary[@"NativeWidth"] intValue]!=1920 || [secondary[@"NativeHeight"] intValue]!=1080)
+    return nil;
+  return @{@"Width":@1920,@"Height":@1080,@"PixelFormat":@0x34323066};
+}
+
 static BOOL oneios_select_format_locked(struct StreamState *state, int index, int *retired) {
   if (retired) *retired = -1;
   if (index < 0 || (NSUInteger)index >= state->supportedFormats.count) return NO;
@@ -553,6 +586,7 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
   NSNumber *width = format[@"SensorWidth"], *height = format[@"SensorHeight"];
   if (![width isKindOfClass:[NSNumber class]] || ![height isKindOfClass:[NSNumber class]]) return NO;
   BOOL wasMovie = oneios_movie_snapshot_locked(state);
+  BOOL wasPrivateSecondary=oneios_private_secondary_defaults_locked(state)!=nil;
   int oldStillW = wasMovie ? state->videoWidth : state->width;
   int oldStillH = wasMovie ? state->videoHeight : state->height;
   // IntermediateTap's prior shared default is the preview, not the still.
@@ -594,7 +628,39 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
   // updates for individual outputs separately as the graph changes.
   // A cadence-only restart must keep the negotiated preview dimensions, pools,
   // handlers and recording output. They need not be the sensor dimensions.
-  if (state->control || sameMovieGeometry) return YES;
+  if (state->control) return YES;
+  NSDictionary *secondaryBase=oneios_private_secondary_defaults_locked(state);
+  if (sameMovieGeometry) {
+    // A cadence-only switch preserves every real binding. Only replace the
+    // prior unbound default when crossing the qualified UHD60 shape.
+    BOOL isPrivateSecondary=secondaryBase!=nil;
+    if (wasPrivateSecondary!=isPrivateSecondary) {
+      id rawPrior=state->properties[@"VideoOutputConfigurations"];
+      NSDictionary *prior=[rawPrior isKindOfClass:[NSDictionary class]]?rawPrior:nil;
+      id saved=prior[@"SecondaryScaler"];
+      if (![saved isKindOfClass:[NSDictionary class]] || !saved[@"BufferPool"]) {
+        id binding=[saved isKindOfClass:[NSDictionary class]]?saved:nil;
+        int x=oneios_output_dim(binding[@"Width"]),y=oneios_output_dim(binding[@"Height"]);
+        int oldW=wasPrivateSecondary?1920:state->videoWidth;
+        int oldH=wasPrivateSecondary?1080:state->videoHeight;
+        if (![saved isKindOfClass:[NSDictionary class]] || (!x && !y) || (x==oldW && y==oldH)) {
+          NSMutableDictionary *next=[saved isKindOfClass:[NSDictionary class]]
+              ? [[saved mutableCopy] autorelease] : [NSMutableDictionary dictionary];
+          next[@"Width"]=secondaryBase?secondaryBase[@"Width"]:@(state->videoWidth);
+          next[@"Height"]=secondaryBase?secondaryBase[@"Height"]:@(state->videoHeight);
+          if (!next[@"PixelFormat"]) next[@"PixelFormat"]=@0x34323066;
+          NSMutableDictionary *outputs=prior?[[prior mutableCopy] autorelease]:[NSMutableDictionary dictionary];
+          outputs[@"SecondaryScaler"]=next;
+          if (![prior isEqual:outputs]) {
+            ++state->outputRevision;
+            state->outputsChanged=true;
+            state->properties[@"VideoOutputConfigurations"]=outputs;
+          }
+        }
+      }
+    }
+    return YES;
+  }
   NSMutableDictionary *outputs = [state->properties[@"VideoOutputConfigurations"] isKindOfClass:[NSDictionary class]]
       ? [[state->properties[@"VideoOutputConfigurations"] mutableCopy] autorelease] : [NSMutableDictionary dictionary];
   for (NSString *key in @[@"PrimaryScaler", @"SecondaryScaler", @"IntermediateTap", @"Depth",
@@ -602,7 +668,19 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
                           @"HueMap", @"FrontEndPyramidScale0", @"FrontEndPyramidScale1", @"SecureSurfaces"]) {
     NSMutableDictionary *config = [outputs[key] isKindOfClass:[NSDictionary class]]
         ? [[outputs[key] mutableCopy] autorelease] : [NSMutableDictionary dictionary];
-    if (videoMode && state->separateVideoTransport && oneios_processed_still_port(key)) {
+    if (secondaryBase && [key isEqualToString:@"SecondaryScaler"]) {
+      // Seed only an unbound default. Never resize/relabel a Fig-owned pool
+      // or drop its binding; the pump uses the actual allocated dimensions.
+      int x=oneios_output_dim(config[@"Width"]),y=oneios_output_dim(config[@"Height"]);
+      int oldW=wasPrivateSecondary?1920:oldPreviewW,oldH=wasPrivateSecondary?1080:oldPreviewH;
+      if (!config[@"BufferPool"] && ((!x && !y) || (x==oldW && y==oldH))) {
+        config[@"Width"]=secondaryBase[@"Width"];
+        config[@"Height"]=secondaryBase[@"Height"];
+      } else {
+        outputs[key]=oneios_movie_snapshot_readback(config,secondaryBase);
+        continue;
+      }
+    } else if (videoMode && state->separateVideoTransport && oneios_processed_still_port(key)) {
       oneios_movie_snapshot_geometry(config, state->videoWidth, state->videoHeight, oldPreviewW, oldPreviewH);
     } else if (wasMovie && !videoMode && oneios_processed_still_port(key)) {
       oneios_return_photo_geometry(config, state->videoWidth, state->videoHeight);

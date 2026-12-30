@@ -283,6 +283,89 @@ static inline bool oneios_guest_scale_plane(const uint8_t *src,unsigned srcW,uns
   return true;
 }
 
+// Exact 2:1 separable box filter for a real FHD secondary pool. It uses
+// the same rounded Q7 half/half taps as the area filter on each axis:
+// avg(avg(top-left,top-right),avg(bottom-left,bottom-right)). Preserve
+// separate U/V component lattices and do not touch row padding.
+static bool oneios_half_geometry(unsigned sw,unsigned sh,unsigned dw,unsigned dh,
+                                  size_t ss,size_t ds,unsigned channels) {
+  return (channels==1 || channels==2) && dw && dh &&
+      sw<=ONEIOS_AREA_MAX_ROW/channels && sh<=4096u &&
+      sw%2==0 && sh%2==0 && sw/2==dw && sh/2==dh &&
+      (dw*channels)%ONEIOS_AREA_VECTOR_BYTES==0 &&
+      ss>=sw*channels && ds>=dw*channels && ss<=SIZE_MAX/sh && ds<=SIZE_MAX/dh;
+}
+static inline uint8_t oneios_half_avg(unsigned a,unsigned b) {
+  return (uint8_t)((a+b+1u)>>1);
+}
+
+#if defined(ONEIOS_AREA_NEON)
+static uint8x16_t oneios_half_horizontal(const uint8_t *p,unsigned channels) {
+  if (channels==1) {
+    uint8x16x2_t pair=vld2q_u8(p);
+    return vrhaddq_u8(pair.val[0],pair.val[1]);
+  }
+  // Separate adjacent UV pairs, not individual U/V bytes. Keep byte
+  // loads (including unaligned rows), then deinterleave the register pairs.
+  uint16x8x2_t pair=vuzpq_u16(vreinterpretq_u16_u8(vld1q_u8(p)),
+                              vreinterpretq_u16_u8(vld1q_u8(p+16)));
+  return vrhaddq_u8(vreinterpretq_u8_u16(pair.val[0]),vreinterpretq_u8_u16(pair.val[1]));
+}
+#elif defined(ONEIOS_AREA_SSSE3)
+static __m128i oneios_half_horizontal(const uint8_t *p,unsigned channels) {
+  __m128i lo=_mm_loadu_si128((const __m128i *)p),hi=_mm_loadu_si128((const __m128i *)(p+16));
+  __m128i a=channels==1
+      ? _mm_setr_epi8(0,2,4,6,8,10,12,14,-1,-1,-1,-1,-1,-1,-1,-1)
+      : _mm_setr_epi8(0,1,4,5,8,9,12,13,-1,-1,-1,-1,-1,-1,-1,-1);
+  __m128i b=_mm_add_epi8(a,_mm_setr_epi8((char)channels,(char)channels,(char)channels,(char)channels,
+      (char)channels,(char)channels,(char)channels,(char)channels,0,0,0,0,0,0,0,0));
+  return _mm_avg_epu8(_mm_unpacklo_epi64(_mm_shuffle_epi8(lo,a),_mm_shuffle_epi8(hi,a)),
+                      _mm_unpacklo_epi64(_mm_shuffle_epi8(lo,b),_mm_shuffle_epi8(hi,b)));
+}
+#endif
+static void oneios_half_rows(const uint8_t *src,size_t ss,uint8_t *dst,size_t ds,
+                              unsigned bytes,unsigned dh,unsigned channels,bool vector) {
+  for (unsigned y=0;y<dh;++y) {
+    const uint8_t *a=src+(size_t)(2u*y)*ss,*b=a+ss;
+    uint8_t *row=dst+(size_t)y*ds;
+#if defined(ONEIOS_AREA_NEON)
+    if (vector) {
+      for (unsigned x=0;x<bytes;x+=ONEIOS_AREA_VECTOR_BYTES)
+        vst1q_u8(row+x,vrhaddq_u8(oneios_half_horizontal(a+2*x,channels),
+                                   oneios_half_horizontal(b+2*x,channels)));
+      continue;
+    }
+#elif defined(ONEIOS_AREA_SSSE3)
+    if (vector) {
+      for (unsigned x=0;x<bytes;x+=ONEIOS_AREA_VECTOR_BYTES)
+        _mm_storeu_si128((__m128i *)(row+x),_mm_avg_epu8(oneios_half_horizontal(a+2*x,channels),
+                                                       oneios_half_horizontal(b+2*x,channels)));
+      continue;
+    }
+#else
+    (void)vector;
+#endif
+    for (unsigned x=0;x<bytes;++x) {
+      unsigned i=(x/channels)*2u*channels+x%channels;
+      row[x]=oneios_half_avg(oneios_half_avg(a[i],a[i+channels]),oneios_half_avg(b[i],b[i+channels]));
+    }
+  }
+}
+
+static inline bool oneios_guest_half_pair(const uint8_t *src,unsigned width,unsigned height,
+                                           size_t sourceYStride,size_t sourceUVStride,
+                                           uint8_t *y,uint8_t *uv,unsigned dstW,unsigned dstH,
+                                           size_t yStride,size_t uvStride,bool vector) {
+  if ((width|height|dstW|dstH)&1u || !src || !y || !uv ||
+      !oneios_half_geometry(width,height,dstW,dstH,sourceYStride,yStride,1) ||
+      !oneios_half_geometry(width/2,height/2,dstW/2,dstH/2,sourceUVStride,uvStride,2) ||
+      sourceYStride*height>SIZE_MAX-sourceUVStride*(height/2)) return false;
+  // One serial SIMD pass; no per-frame plans, row caches, or dispatch barrier.
+  oneios_half_rows(src,sourceYStride,y,yStride,dstW,dstH,1,vector);
+  oneios_half_rows(src+sourceYStride*height,sourceUVStride,uv,uvStride,dstW,dstH/2,2,vector);
+  return true;
+}
+
 #ifdef ONEIOS_GUEST_DELIVERY_COREVIDEO
 // One synchronous GCD submission processes both planes. Two luma strips per
 // chroma strip balance the work because the active row byte counts are equal
@@ -335,7 +418,9 @@ static bool oneios_guest_scale_pair(const uint8_t *src,unsigned width,unsigned h
 // or substituting a different native format. Keep the ordinary Lanczos path for
 // nonmatching pools or failed locks. The native primary is never resized here.
 static bool oneios_guest_fill_private_scaled_preview(CVPixelBufferRef pixel,const uint8_t *src,
-                                                       unsigned width,unsigned height,bool scope) {
+                                                       unsigned width,unsigned height,bool scope,
+                                                       bool halfAllowed,bool *halfFilled) {
+  if (halfFilled) *halfFilled=false;
 #if defined(ONEIOS_AREA_NEON) || defined(ONEIOS_AREA_SSSE3)
   // Both negotiated 420v and 420f have the same byte-plane layout; this
   // linear filter preserves integer sample range, and attachments remain unchanged.
@@ -343,18 +428,23 @@ static bool oneios_guest_fill_private_scaled_preview(CVPixelBufferRef pixel,cons
     return false;
   size_t w=CVPixelBufferGetWidthOfPlane(pixel,0),h=CVPixelBufferGetHeightOfPlane(pixel,0);
   size_t yStride=CVPixelBufferGetBytesPerRowOfPlane(pixel,0),uvStride=CVPixelBufferGetBytesPerRowOfPlane(pixel,1);
-  if (w>UINT_MAX || h>UINT_MAX ||
-      !oneios_area_geometry(width,height,(unsigned)w,(unsigned)h,width,yStride,1) ||
-      !oneios_area_geometry(width/2,height/2,(unsigned)w/2,(unsigned)h/2,width,uvStride,2))
-    return false;
+  const bool half=halfAllowed && w==1920 && h==1080;
+  if (w>UINT_MAX || h>UINT_MAX) return false;
+  if (half) {
+    if (!oneios_half_geometry(width,height,(unsigned)w,(unsigned)h,width,yStride,1) ||
+        !oneios_half_geometry(width/2,height/2,(unsigned)w/2,(unsigned)h/2,width,uvStride,2)) return false;
+  } else if (!oneios_area_geometry(width,height,(unsigned)w,(unsigned)h,width,yStride,1) ||
+             !oneios_area_geometry(width/2,height/2,(unsigned)w/2,(unsigned)h/2,width,uvStride,2)) return false;
   if (CVPixelBufferLockBaseAddress(pixel,0)) return false;
   uint8_t *y=CVPixelBufferGetBaseAddressOfPlane(pixel,0),*uv=CVPixelBufferGetBaseAddressOfPlane(pixel,1);
-  bool filled=oneios_guest_scale_pair(src,width,height,width,width,y,uv,(unsigned)w,(unsigned)h,
-                                      yStride,uvStride,true,2u);
+  bool filled=half
+      ? oneios_guest_half_pair(src,width,height,width,width,y,uv,(unsigned)w,(unsigned)h,yStride,uvStride,true)
+      : oneios_guest_scale_pair(src,width,height,width,width,y,uv,(unsigned)w,(unsigned)h,yStride,uvStride,true,2u);
   CVPixelBufferUnlockBaseAddress(pixel,0);
+  if (halfFilled) *halfFilled=half && filled;
   return filled;
 #else
-  (void)pixel; (void)src; (void)width; (void)height; (void)scope;
+  (void)pixel; (void)src; (void)width; (void)height; (void)scope; (void)halfAllowed;
   return false;
 #endif
 }

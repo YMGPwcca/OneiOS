@@ -222,6 +222,83 @@ static void compare_pair(unsigned sw,unsigned sh,unsigned dw,unsigned dh) {
   free(src);free(y);free(uv);free(sy);free(suv);
 }
 
+// Independent normalized Q7 oracle: horizontal half/half then vertical
+// half/half. A single 4-tap round is not the same at rounding edges.
+static void reference_half(const uint8_t *src,size_t ss,uint8_t *dst,size_t ds,
+                            unsigned dw,unsigned dh,unsigned channels) {
+  for(unsigned y=0;y<dh;++y) for(unsigned x=0;x<dw;++x) for(unsigned c=0;c<channels;++c) {
+    size_t i=(size_t)y*2u*ss+2u*x*channels+c;
+    unsigned top=(src[i]*64u+src[i+channels]*64u+64u)/128u;
+    unsigned bottom=(src[i+ss]*64u+src[i+ss+channels]*64u+64u)/128u;
+    dst[(size_t)y*ds+(size_t)x*channels+c]=(uint8_t)((top*64u+bottom*64u+64u)/128u);
+  }
+}
+static void compare_half_pair(unsigned sw,unsigned sh) {
+  unsigned dw=sw/2,dh=sh/2;
+  size_t sY=sw+19,sUV=sw+37,dY=dw+33,dUV=dw+57;
+  size_t srcBytes=sY*sh+sUV*(sh/2),yBytes=dY*(dh+4),uvBytes=dUV*(dh/2+3);
+  uint8_t *src=malloc(srcBytes),*y=malloc(yBytes),*uv=malloc(uvBytes),*sy=malloc(yBytes),*suv=malloc(uvBytes);
+  assert(src&&y&&uv&&sy&&suv);
+  for(size_t i=0;i<srcBytes;++i) src[i]=next();
+  // Explicit saturated, odd-rounding, distinct U/V patterns on unaligned
+  // UV rows alongside random full-frame values.
+  for(unsigned r=0;r<sh/2;++r) for(unsigned x=0;x<sw;x+=4) {
+    uint8_t *p=src+sY*sh+r*sUV+x;
+    if (x%16==0) { p[0]=0;p[1]=255;p[2]=(uint8_t)(r&1u);p[3]=254; }
+  }
+  memset(sy,0x5a,yBytes);memset(suv,0x5a,uvBytes);
+  reference_half(src,sY,sy,dY,dw,dh,1);
+  reference_half(src+sY*sh,sUV,suv,dUV,dw/2,dh/2,2);
+  for(unsigned vector=0;vector<=1;++vector) {
+    memset(y,0x5a,yBytes);memset(uv,0x5a,uvBytes);
+    assert(oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,vector!=0));
+    assert(!memcmp(sy,y,yBytes)&&!memcmp(suv,uv,uvBytes));
+  }
+  assert(!oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dw-1,dUV,true));
+  assert(!oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dw-1,true));
+  assert(!oneios_guest_half_pair(src,sw,sh,sw-1,sUV,y,uv,dw,dh,dY,dUV,true));
+  assert(!oneios_guest_half_pair(src,sw,sh,sY,SIZE_MAX,y,uv,dw,dh,dY,dUV,true));
+  assert(!oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh-2,dY,dUV,true));
+  assert(!oneios_guest_half_pair(src,sw,sh,sY,sUV,y,NULL,dw,dh,dY,dUV,true));
+  assert(!memcmp(sy,y,yBytes)&&!memcmp(suv,uv,uvBytes));
+  free(src);free(y);free(uv);free(sy);free(suv);
+}
+static void test_half_scope(void) {
+  const unsigned sw=3840,sh=2160,dw=1920,dh=1080;
+  size_t srcBytes=(size_t)sw*sh*3/2,ds=dw+64;
+  uint8_t *src=malloc(srcBytes),*y=malloc(ds*(dh+8)),*uv=malloc(ds*(dh/2+8));
+  assert(src&&y&&uv);memset(src,37,srcBytes);memset(y,0x5a,ds*(dh+8));memset(uv,0x5a,ds*(dh/2+8));
+  struct MockPixel p={dw,dh,{ds,ds},{y,uv},0x34323076u,false,0,0};
+  bool half=true;
+  assert(!oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,false,true,&half)&&!half);
+  assert(!oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,false,&half)&&!half);
+  p.format=0x78343230u;
+  assert(!oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,true,&half)&&!half);
+  p.format=0x34323076u;p.w=dw+2;
+  assert(!oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,true,&half)&&!half);
+  p.w=dw;
+  assert(!p.locks&&!p.unlocks&&y[0]==0x5a&&uv[0]==0x5a);
+#if defined(ONEIOS_AREA_NEON)||defined(ONEIOS_AREA_SSSE3)
+  p.fail_lock=true;
+  assert(!oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,true,&half)&&!half);
+  assert(p.locks==1&&!p.unlocks);
+  p.fail_lock=false;p.plane[1]=NULL;
+  assert(!oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,true,&half)&&!half);
+  assert(p.locks==2&&p.unlocks==1&&y[0]==0x5a);
+  p.plane[1]=uv;
+  assert(oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,true,&half)&&half);
+  assert(p.locks==3&&p.unlocks==2);
+  p.format=0x34323066u;
+  assert(oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,true,&half)&&half);
+  assert(p.locks==4&&p.unlocks==3);
+  for(unsigned i=0;i<dh+8;++i) for(size_t x=0;x<ds;++x)
+    assert(y[(size_t)i*ds+x] == (i<dh&&x<dw?37:0x5a));
+  for(unsigned i=0;i<dh/2+8;++i) for(size_t x=0;x<ds;++x)
+    assert(uv[(size_t)i*ds+x] == (i<dh/2&&x<dw?37:0x5a));
+#endif
+  free(src);free(y);free(uv);
+}
+
 static uint64_t benchmark_now(clockid_t clock) {
   struct timespec ts;
   assert(!clock_gettime(clock,&ts));
@@ -233,31 +310,39 @@ static int benchmark_order(const void *a,const void *b) {
 }
 
 static void benchmark_pair(void) {
-  enum { SW=3840,SH=2160,DW=2944,DH=1656,N=90 };
-  size_t yStride=DW+128,uvStride=DW+128;
+  enum { SW=3840,SH=2160,DW=2944,DH=1656,HW=1920,HH=1080,N=90 };
+  size_t yStride=DW+128,uvStride=DW+128,halfStride=HW+128;
   size_t srcLen=(size_t)SW*SH*3/2;
   uint8_t *src=malloc(srcLen),*y=malloc(yStride*DH),*uv=malloc(uvStride*DH/2);
-  assert(src&&y&&uv);
+  uint8_t *hy=malloc(halfStride*HH),*huv=malloc(halfStride*HH/2);
+  assert(src&&y&&uv&&hy&&huv);
   for(size_t i=0;i<srcLen;++i) src[i]=next();
-  uint64_t wall[3][N],cpu[3][N];
-  for(unsigned warm=0;warm<9;++warm)
-    assert(oneios_guest_scale_pair(src,SW,SH,SW,SW,y,uv,DW,DH,yStride,uvStride,true,warm%3));
-  // Interleave configurations to avoid comparing a cold run to a warm one.
-  for(unsigned i=0;i<N;++i) for(unsigned j=0;j<3;++j) {
-    unsigned jobs=(i+j)%3;
+  uint64_t wall[4][N],cpu[4][N];
+  for(unsigned warm=0;warm<12;++warm) {
+    unsigned config=warm%4;
+    if(config==3) assert(oneios_guest_half_pair(src,SW,SH,SW,SW,hy,huv,HW,HH,halfStride,halfStride,true));
+    else assert(oneios_guest_scale_pair(src,SW,SH,SW,SW,y,uv,DW,DH,yStride,uvStride,true,config));
+  }
+  // Interleave the existing 2944x1656 route with the experimental actual
+  // FHD pool. This is a deliberate resolution/workload comparison, not an
+  // equal-output or handset FPS claim.
+  for(unsigned i=0;i<N;++i) for(unsigned j=0;j<4;++j) {
+    unsigned config=(i+j)%4;
     uint64_t c=benchmark_now(CLOCK_PROCESS_CPUTIME_ID),start=benchmark_now(CLOCK_MONOTONIC);
-    assert(oneios_guest_scale_pair(src,SW,SH,SW,SW,y,uv,DW,DH,yStride,uvStride,true,jobs));
-    wall[jobs][i]=benchmark_now(CLOCK_MONOTONIC)-start;
-    cpu[jobs][i]=benchmark_now(CLOCK_PROCESS_CPUTIME_ID)-c;
+    if(config==3) assert(oneios_guest_half_pair(src,SW,SH,SW,SW,hy,huv,HW,HH,halfStride,halfStride,true));
+    else assert(oneios_guest_scale_pair(src,SW,SH,SW,SW,y,uv,DW,DH,yStride,uvStride,true,config));
+    wall[config][i]=benchmark_now(CLOCK_MONOTONIC)-start;
+    cpu[config][i]=benchmark_now(CLOCK_PROCESS_CPUTIME_ID)-c;
   }
-  for(unsigned jobs=0;jobs<3;++jobs) {
-    qsort(wall[jobs],N,sizeof(uint64_t),benchmark_order);
-    qsort(cpu[jobs],N,sizeof(uint64_t),benchmark_order);
-    printf("workers=%u UHD->2944x1656 n=%u wall_ms p50=%.3f p95=%.3f cpu_ms p50=%.3f p95=%.3f\n",
-           jobs?3*jobs:1,N,wall[jobs][N/2]/1e6,wall[jobs][(95*N+99)/100-1]/1e6,
-           cpu[jobs][N/2]/1e6,cpu[jobs][(95*N+99)/100-1]/1e6);
+  for(unsigned config=0;config<4;++config) {
+    qsort(wall[config],N,sizeof(uint64_t),benchmark_order);
+    qsort(cpu[config],N,sizeof(uint64_t),benchmark_order);
+    printf("path=%s workers=%u UHD->%ux%u n=%u wall_ms p50=%.3f p95=%.3f cpu_ms p50=%.3f p95=%.3f\n",
+           config==3?"half-q7":"area-q7",config==3?1:config?3*config:1,
+           config==3?HW:DW,config==3?HH:DH,N,wall[config][N/2]/1e6,wall[config][(95*N+99)/100-1]/1e6,
+           cpu[config][N/2]/1e6,cpu[config][(95*N+99)/100-1]/1e6);
   }
-  free(src);free(y);free(uv);
+  free(src);free(y);free(uv);free(hy);free(huv);
 }
 
 static void test_scope(void) {
@@ -268,23 +353,23 @@ static void test_scope(void) {
   struct MockPixel p={dw,dh,{ds,ds},{y,uv},0x34323076u,false,0,0};
   // Only actual PRIVATE secondary scope. Full-size primary, other ratios, and
   // failed format/geometry go through the ordinary provider path.
-  assert(!oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,false));
-  p.format=0x78343230u;assert(!oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true)); // x420/P010 excluded
+  assert(!oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,false,true,NULL));
+  p.format=0x78343230u;assert(!oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,true,NULL)); // x420/P010 excluded
   p.format=0x34323076u; // actual 420v log shape
-  p.w=dw+2;assert(!oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true));p.w=dw;
+  p.w=dw+2;assert(!oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,true,NULL));p.w=dw;
   assert(!p.locks&&!p.unlocks&&y[0]==0x5a&&uv[0]==0x5a);
 #if defined(ONEIOS_AREA_NEON)||defined(ONEIOS_AREA_SSSE3)
   p.fail_lock=true;
-  assert(!oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true));
+  assert(!oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,true,NULL));
   assert(p.locks==1&&!p.unlocks);
   p.fail_lock=false;p.plane[1]=NULL;
-  assert(!oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true));
+  assert(!oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,true,NULL));
   assert(p.locks==2&&p.unlocks==1&&y[0]==0x5a);
   p.plane[1]=uv;
-  assert(oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true));
+  assert(oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,true,NULL));
   assert(p.locks==3&&p.unlocks==2);
   p.format=0x34323066u; // same byte-plane layout in the 420f pool
-  assert(oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true));
+  assert(oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,true,NULL));
   assert(p.locks==4&&p.unlocks==3);
   for(unsigned r=0;r<dh;++r) {
     for(unsigned x=0;x<dw;++x) assert(y[(size_t)r*ds+x]==37);
@@ -327,7 +412,11 @@ int main(int argc,char **argv) {
   compare_pair(192,96,128,64); // asymmetric heights
   compare_pair(256,88,192,66); // uneven strip remainder in both planes
   compare_pair(288,162,256,144); // near-unity
+  compare_half_pair(3840,2160);
+  compare_half_pair(64,16);
+  compare_half_pair(160,12);
   test_scope();
+  test_half_scope();
   host_finish();
   return 0;
 }
