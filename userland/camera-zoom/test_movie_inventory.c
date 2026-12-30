@@ -124,7 +124,14 @@ int main(void){
     privateBackingUHD60(p,5,true);
     assert(!readPrivateTripleUHD60(p)); // virtual AV row without underlying AV formats is the regression
     for(unsigned i=0;i<3;i++)privateBackingUHD60(p,i,false);
-    assert(readPrivateTripleUHD60(p));
+    assert(readPrivateTripleUHD60(p)); // old installed explicit opt-out profile
+    removeKey(p,"iDroidMoviePALSupported");
+    removeKey(p,"iDroidNormalMovie30And60Only");
+    assert(!readPrivateTripleUHD60(p)); // missing authority is not a promotion
+    put(p,"iDroidS26UltraMovieInventory",num(1));
+    assert(!readPrivateTripleUHD60(p)); // strict plist Boolean, not integer
+    put(p,"iDroidS26UltraMovieInventory",flag(true));
+    assert(readPrivateTripleUHD60(p)); // new inventory without picker opt-out
     assert(readMovieInventory(p).back==MovieAbsent); // graph rows are not native physical capability
     MovieValue telems=mvGet(dev(p,2),"MultiStream"),telefmts=mvGet(telems,"AVCaptureDeviceFormats");
     MovieValue backing=mvGet(telefmts,"2160p60");

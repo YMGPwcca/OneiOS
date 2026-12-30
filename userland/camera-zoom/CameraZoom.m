@@ -173,12 +173,14 @@ static void readProfileZoomPoints(void)
     id profile = activeCameraProfile();
     if (![profile isKindOfClass:NSDictionary.class]) return;
     // Require a real plist boolean, not zero, a string or a missing key.
+    NSLog(@"oneios-camera-stock-movie-picker-v1: reading verified movie inventory");
     profileMovieUHD60 = readMovieInventory(profile);
     profilePrivateTripleUHD60 = readPrivateTripleUHD60(profile);
     profileMovieUHD120 = readMovie120Inventory(profile);
     profileMovieMaxFPS[0] = readMovieSDRUHDMaxFPS(profile,0);
     profileMovieMaxFPS[1] = readMovieSDRUHDMaxFPS(profile,6);
-    profileDisablesMoviePAL = profile[@"iDroidMoviePALSupported"] == (__bridge id)kCFBooleanFalse;
+    bool stockPicker = profile[@"iDroidS26UltraMovieInventory"] == (__bridge id)kCFBooleanTrue;
+    profileDisablesMoviePAL = !stockPicker && profile[@"iDroidMoviePALSupported"] == (__bridge id)kCFBooleanFalse;
     profileNormalMovie3060 = profileDisablesMoviePAL &&
         profile[@"iDroidNormalMovie30And60Only"] == (__bridge id)kCFBooleanTrue;
     id devices = profile[@"AVCaptureDevices"];
@@ -645,8 +647,8 @@ static void installCameraZoomFactory(void)
     unsigned privateMode=installPrivateMovieUHD60(profilePrivateTripleUHD60);
     if (privateMode) NSLog(@"oneios-camera-ui: experimental triple UHD60 capability enabled");
     if (movieVeto) NSLog(@"oneios-camera-ui: UHD60 capability veto installed mask=%u",movieVeto);
-    // UHD120 is an explicit picker exclusion under the normal-only policy,
-    // even when other lenses have not supplied complete UHD evidence.
+    // New profiles leave the stock mode/PAL pickers intact. Only an older
+    // installed explicit opt-out profile uses the compatibility behavior below.
     struct MovieSides hfr=profileNormalMovie3060 ? (struct MovieSides){MovieAbsent,MovieAbsent} : profileMovieUHD120;
     unsigned modes=installMovieModes(hfr,profileMovieMaxFPS);
     unsigned normal=installNormalMovieRates(profileNormalMovie3060);

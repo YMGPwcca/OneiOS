@@ -93,8 +93,11 @@ static bool mvExactPrivateBacking(MovieValue dev,MovieValue fmts,MovieValue stre
 // preset and is not native support. The role table stays independent.
 static unsigned readPrivateGraphModes(MovieValue profile) {
     const char *key="iDroidExperimentalPrivateLogicalVideoModes";
-    if(!mvBool(mvGet(profile,"iDroidMoviePALSupported"),false) ||
-       !mvBool(mvGet(profile,"iDroidNormalMovie30And60Only"),true)) return false;
+    // New profiles separate verified inventory from legacy picker settings.
+    // Keep old opt-in profile compatibility during staged-runtime migrations.
+    if(!mvBool(mvGet(profile,"iDroidS26UltraMovieInventory"),true) &&
+       !(mvBool(mvGet(profile,"iDroidMoviePALSupported"),false) &&
+         mvBool(mvGet(profile,"iDroidNormalMovie30And60Only"),true))) return 0;
     unsigned modes=mvPrivateModeMask(mvGet(profile,key));
     if(!modes)return 0;
     MovieValue devices=mvGet(profile,"AVCaptureDevices");
@@ -174,7 +177,8 @@ static struct MovieSides readMovieInventory(MovieValue profile)
     struct MovieSides sides = { MovieUnknown, MovieUnknown };
     // fwprep only sets this exact Boolean on the S26 Ultra native movie
     // profile. A stock, partial or future unsupported contract stays stock.
-    if (!mvBool(mvGet(profile, "iDroidMoviePALSupported"), false)) return sides;
+    if (!mvBool(mvGet(profile, "iDroidS26UltraMovieInventory"), true) &&
+        !mvBool(mvGet(profile, "iDroidMoviePALSupported"), false)) return sides;
     MovieValue devices = mvGet(profile, "AVCaptureDevices");
     int count = mvArrayCount(devices);
     if (count < 1 || count > 8) return sides;
