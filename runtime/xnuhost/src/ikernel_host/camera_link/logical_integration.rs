@@ -67,6 +67,7 @@ mod logical_integration {
         Private(u16),
         PrivateCompanion(u16),
         PrivateCompanionLegacyGuest(u16),
+        PrivateCompanionOptOut(u16),
     }
 
     struct Session {
@@ -102,16 +103,24 @@ mod logical_integration {
         ) -> Self {
             let (host, helper) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
             let host = Mutex::new(Some(host));
+            let companion_allowed =
+                matches!(capability, Capability::PrivateCompanion(_) | Capability::PrivateCompanionLegacyGuest(_));
             let (mut peer, server) = paired_stream_for_model(
-                Box::new(move || Camera::from_socket(host.lock().unwrap().take()?, 0)),
+                Box::new(move || {
+                    Camera::from_socket_with_private_companion(host.lock().unwrap().take()?, 0, companion_allowed)
+                }),
                 Some("SM-S948B"),
             );
-            let ring =
-                if matches!(capability, Capability::PrivateCompanion(_) | Capability::PrivateCompanionLegacyGuest(_)) {
-                    RingWriter::create_with_companion(4, 0, w * h * 3 / 2).unwrap()
-                } else {
-                    RingWriter::create(2, w * h * 3 / 2).unwrap()
-                };
+            let ring = if matches!(
+                capability,
+                Capability::PrivateCompanion(_)
+                    | Capability::PrivateCompanionLegacyGuest(_)
+                    | Capability::PrivateCompanionOptOut(_)
+            ) {
+                RingWriter::create_with_companion(4, 0, w * h * 3 / 2).unwrap()
+            } else {
+                RingWriter::create(2, w * h * 3 / 2).unwrap()
+            };
             let send = |m: Msg, payload: &[u8], fd| msg::send(helper.as_fd(), &m, payload, fd).unwrap();
             send(Msg { a: CAM_RING_VERSION, ..Msg::new(Kind::Hello) }, &[], Some(ring.fd()));
             let mask = msg::LOGICAL_VIDEO_REAR_ROLES;
@@ -120,7 +129,9 @@ mod logical_integration {
                 Capability::V1 => send(msg::logical_video_capability(u32::from(mask)).unwrap(), &[], None),
                 Capability::V2(bitset) => send(msg::logical_video_capability_v2(bitset).unwrap(), &[], None),
                 Capability::Private(bitset) => send(msg::private_video_capability(bitset).unwrap(), &[], None),
-                Capability::PrivateCompanion(bitset) | Capability::PrivateCompanionLegacyGuest(bitset) => {
+                Capability::PrivateCompanion(bitset)
+                | Capability::PrivateCompanionLegacyGuest(bitset)
+                | Capability::PrivateCompanionOptOut(bitset) => {
                     send(msg::private_video_capability(bitset).unwrap(), &[], None);
                     send(msg::private_companion_capability(bitset).unwrap(), &[], None);
                 }
@@ -160,7 +171,10 @@ mod logical_integration {
             // packet omitted the conflicting RAW flag in the real guest startup sequence.
             let mut wire = if matches!(
                 capability,
-                Capability::Private(_) | Capability::PrivateCompanion(_) | Capability::PrivateCompanionLegacyGuest(_)
+                Capability::Private(_)
+                    | Capability::PrivateCompanion(_)
+                    | Capability::PrivateCompanionLegacyGuest(_)
+                    | Capability::PrivateCompanionOptOut(_)
             ) && offer
             {
                 guest.bytes(&[
@@ -533,13 +547,17 @@ mod logical_integration {
     }
 
     #[test]
-    fn exact_companion_negotiates_with_both_peers_and_old_guest_keeps_v2() {
+    fn exact_companion_needs_explicit_opt_in_and_both_peers() {
         use std::os::unix::fs::FileExt;
         let guest = Guest::compile();
         let mode = msg::logical_video_mode_bit(W, H, 60).unwrap();
-        for (cap, paired) in
-            [(Capability::PrivateCompanion(mode), true), (Capability::PrivateCompanionLegacyGuest(mode), false)]
-        {
+        for (cap, paired) in [
+            (Capability::PrivateCompanion(mode), true),
+            (Capability::PrivateCompanionLegacyGuest(mode), false),
+            // Mixed old helper can advertise the paired ring by default;
+            // disabled sessions still must not send a paired START or offer.
+            (Capability::PrivateCompanionOptOut(mode), false),
+        ] {
             let mut s = Session::mode(&guest, cap, true, (W, H, 60), WIDE, false);
             s.peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let start = s.command(Kind::Start);

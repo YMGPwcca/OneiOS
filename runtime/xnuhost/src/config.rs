@@ -4236,6 +4236,7 @@ impl Config {
             "ikernel-realtime" => on(self.ikernel.realtime),
             "ikernel-hdr" => on(self.ikernel.hdr),
             "ikernel-camera-private-video" => on(self.ikernel.camera_private_video),
+            "ikernel-camera-private-companion" => on(self.ikernel.camera_private_companion),
             "native-cellular" => on(self.native_cellular.unwrap_or(false)),
             "s26-cellular" => on(self.s26_cellular),
             "ikernel-gpu-engine" => self.ikernel.gpu_engine.as_str().to_string(),

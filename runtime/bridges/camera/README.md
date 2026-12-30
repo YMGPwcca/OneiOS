@@ -82,6 +82,16 @@ NV12 V2 stream and retains MOV/audio ownership. No inline V1 or physical
 fallback is permitted on a requested PRIVATE start. The default remains off,
 and Photo, RAW and standalone front routes are unchanged.
 
+The optional native FHD companion for the guest SecondaryScaler is a separate
+experimental session setting, `ikernel-camera-private-companion=1`, requiring
+PRIVATE Video and matching helper/guest capability on S26 Ultra at UHD60.
+It defaults to 0: the ordinary shared V2 primary and guest-derived FHD preview
+remain the performance path. In one native recording comparison, although
+94% of companion frames arrived with verified identity, sustained cadence was
+lower than the derived-preview route. Do not enable it implicitly; this setting
+is for experimentation, not a claim of improved FPS. No guest profile rebuild
+is needed merely to toggle it when the staged provider already understands V3.
+
 Stock Android direct UHD60 Wide capture passed a short matched GPU/preview
 sample; neither other optical members nor native iOS MOV have been validated
 at that rate. Treat UHD60 selection as experimental, not as a measured

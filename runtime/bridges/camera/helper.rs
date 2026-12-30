@@ -137,7 +137,10 @@ pub fn main() -> i32 {
     });
     let stream_end = Arc::clone(&ended);
     let on_error = Box::new(move |error: i32| stream_end.set(error));
-    let companion_ring = std::env::var_os("ONEIOS_CAMERA_PRIVATE_VIDEO").is_some_and(|v| v == "1");
+    // PRIVATE Video alone retains the proven single-image V2 lane. The optional
+    // companion experiment needs a second explicit per-session setting.
+    let companion_ring = std::env::var_os("ONEIOS_CAMERA_PRIVATE_VIDEO").is_some_and(|v| v == "1")
+        && std::env::var_os("ONEIOS_CAMERA_PRIVATE_COMPANION").is_some_and(|v| v == "1");
     let core = if companion_ring {
         Core::new_with_companion_ring(backend.as_deref(), Some(on_frame), Some(on_error))
     } else {

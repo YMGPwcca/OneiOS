@@ -29,14 +29,16 @@ extern "C" {
 /// POSIX_SPAWN_SETSIGMASK on both glibc and Android bionic (<spawn.h>).
 const POSIX_SPAWN_SETSIGMASK: libc::c_short = 0x08;
 const PRIVATE_VIDEO_ENV: &[u8] = b"ONEIOS_CAMERA_PRIVATE_VIDEO";
+const PRIVATE_COMPANION_ENV: &[u8] = b"ONEIOS_CAMERA_PRIVATE_COMPANION";
 
 fn camera_child_env(
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
     private_video: bool,
+    private_companion: bool,
 ) -> Result<Vec<CString>, i32> {
     let mut child = Vec::new();
     for (name, value) in inherited {
-        if name.as_bytes() == PRIVATE_VIDEO_ENV {
+        if name.as_bytes() == PRIVATE_VIDEO_ENV || name.as_bytes() == PRIVATE_COMPANION_ENV {
             continue; // discard stale values, including an externally inherited "1"
         }
         let mut pair = name.as_bytes().to_vec();
@@ -46,6 +48,9 @@ fn camera_child_env(
     }
     if private_video {
         child.push(CString::new([PRIVATE_VIDEO_ENV, b"=1"].concat()).map_err(|_| libc::EINVAL)?);
+        if private_companion {
+            child.push(CString::new([PRIVATE_COMPANION_ENV, b"=1"].concat()).map_err(|_| libc::EINVAL)?);
+        }
     }
     Ok(child)
 }
@@ -57,8 +62,9 @@ pub fn spawn_camera_with_fd3(
     args: &[&str],
     fd: BorrowedFd<'_>,
     private_video: bool,
+    private_companion: bool,
 ) -> Result<libc::pid_t, i32> {
-    let env = camera_child_env(std::env::vars_os(), private_video)?;
+    let env = camera_child_env(std::env::vars_os(), private_video, private_companion)?;
     spawn_with_fd3_env(path, args, fd, Some(&env))
 }
 
@@ -222,22 +228,30 @@ mod tests {
             [
                 (OsString::from("PATH"), OsString::from("/bin:/usr/bin")),
                 (OsString::from("ONEIOS_CAMERA_PRIVATE_VIDEO"), OsString::from("yes")),
+                (OsString::from("ONEIOS_CAMERA_PRIVATE_COMPANION"), OsString::from("1")),
                 (OsString::from("ONEIOS_CAMERA_PRIVATE_VIDEO_OTHER"), OsString::from("unchanged")),
             ]
         };
-        let get = |enabled| {
-            camera_child_env(parent(), enabled).unwrap().into_iter().map(|s| s.into_bytes()).collect::<Vec<_>>()
+        let get = |video, companion| {
+            camera_child_env(parent(), video, companion)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.into_bytes())
+                .collect::<Vec<_>>()
         };
         assert_eq!(
-            get(false),
+            get(false, false),
             [b"PATH=/bin:/usr/bin".to_vec(), b"ONEIOS_CAMERA_PRIVATE_VIDEO_OTHER=unchanged".to_vec()]
         );
-        let mut expected = get(false);
+        let mut expected = get(false, false);
+        assert_eq!(get(false, true), expected);
         expected.push(b"ONEIOS_CAMERA_PRIVATE_VIDEO=1".to_vec());
-        assert_eq!(get(true), expected);
-        assert_eq!(get(false).len(), 2);
+        assert_eq!(get(true, false), expected);
+        expected.push(b"ONEIOS_CAMERA_PRIVATE_COMPANION=1".to_vec());
+        assert_eq!(get(true, true), expected);
+        assert_eq!(get(false, false).len(), 2);
         assert_eq!(
-            camera_child_env([(OsString::from("ONEIOS_CAMERA_PRIVATE_VIDEO"), OsString::from("1"))], false)
+            camera_child_env([(OsString::from("ONEIOS_CAMERA_PRIVATE_VIDEO"), OsString::from("1"))], false, false)
                 .unwrap()
                 .len(),
             0
@@ -249,13 +263,25 @@ mod tests {
     fn scoped_child_environment_is_received_without_mutating_parent() {
         // Execute an ordinary host child, not a camera service. A simulated stale inherited
         // opt-in is discarded even after an enabled spawn in this same process.
-        for enabled in [true, false] {
-            let env = camera_child_env([(OsString::from("ONEIOS_CAMERA_PRIVATE_VIDEO"), OsString::from("1"))], enabled)
-                .unwrap();
+        for (video, companion, expected) in [
+            (true, true, b"1,1".as_slice()),
+            (true, false, b"1,unset"),
+            (false, true, b"unset,unset"),
+            (false, false, b"unset,unset"),
+        ] {
+            let env = camera_child_env(
+                [
+                    (OsString::from("ONEIOS_CAMERA_PRIVATE_VIDEO"), OsString::from("1")),
+                    (OsString::from("ONEIOS_CAMERA_PRIVATE_COMPANION"), OsString::from("1")),
+                ],
+                video,
+                companion,
+            )
+            .unwrap();
             let (ours, theirs) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
             let pid = spawn_with_fd3_env(
                 "/bin/sh",
-                &["-c", "printf '%s' \"${ONEIOS_CAMERA_PRIVATE_VIDEO-unset}\" >&3"],
+                &["-c", "printf '%s,%s' \"${ONEIOS_CAMERA_PRIVATE_VIDEO-unset}\" \"${ONEIOS_CAMERA_PRIVATE_COMPANION-unset}\" >&3"],
                 theirs.as_fd(),
                 Some(&env),
             )
@@ -273,7 +299,6 @@ mod tests {
                 }
             };
             reap_graceful(pid, Duration::from_millis(200), Duration::from_millis(200));
-            let expected: &[u8] = if enabled { b"1" } else { b"unset" };
             assert_eq!(read, expected.len() as isize);
             assert_eq!(&buf[..read as usize], expected);
         }

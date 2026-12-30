@@ -62,6 +62,7 @@ struct State {
 
 struct Shared {
     socket: OwnedFd,
+    allow_private_companion: bool,
     state: Mutex<State>,
     /// listed or gone became true ([`Camera::list`] waits on it)
     changed: Condvar,
@@ -137,7 +138,8 @@ impl Shared {
                         let modes = msg::logical_video_mode_map(&message);
                         state.logical_video_modes |= modes;
                         state.private_video_modes |= msg::private_video_mode_map(&message);
-                        state.private_companion |= msg::private_companion_capability_valid(&message);
+                        state.private_companion |=
+                            self.allow_private_companion && msg::private_companion_capability_valid(&message);
                         if message.status == msg::LOGICAL_VIDEO_CAP_V2 {
                             state.logical_video_v2_modes |= modes;
                         }
@@ -247,6 +249,17 @@ impl Camera {
     }
     /// A per-session option for the iKernel camera server only; never the default.
     pub fn helper_with_private_video(path: &str, backend: Option<&str>, private_video: bool) -> Option<Camera> {
+        Self::helper_with_private_video_options(path, backend, private_video, false)
+    }
+
+    /// The separately opted-in experimental companion lane is not implied by PRIVATE Video.
+    pub fn helper_with_private_video_options(
+        path: &str,
+        backend: Option<&str>,
+        private_video: bool,
+        private_companion: bool,
+    ) -> Option<Camera> {
+        let private_companion = private_video && private_companion;
         let (ours, theirs) = match xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC) {
             Ok(pair) => pair,
             Err(e) => {
@@ -256,7 +269,7 @@ impl Camera {
         };
         // The helper's end is its descriptor 3.
         let args: Vec<&str> = std::iter::once("3").chain(backend).collect();
-        let spawned = spawn_camera_with_fd3(path, &args, theirs.as_fd(), private_video);
+        let spawned = spawn_camera_with_fd3(path, &args, theirs.as_fd(), private_video, private_companion);
         drop(theirs);
         let pid = match spawned {
             Ok(pid) => pid,
@@ -265,7 +278,7 @@ impl Camera {
                 return None;
             }
         };
-        let Some(camera) = Camera::from_socket(ours, pid) else {
+        let Some(camera) = Camera::from_socket_with_private_companion(ours, pid, private_companion) else {
             reap_graceful(pid, Duration::from_millis(200), Duration::from_millis(200));
             return None;
         };
@@ -276,6 +289,15 @@ impl Camera {
     /// Attaches a camera link to an already-connected `SOCK_SEQPACKET` descriptor (`pid == 0` when in-process /
     /// caller-owned). Used by [`Camera::helper`] and host tests.
     pub fn from_socket(ours: OwnedFd, pid: libc::pid_t) -> Option<Camera> {
+        Self::from_socket_with_private_companion(ours, pid, false)
+    }
+
+    /// Explicit capability admission, including for a mixed old-helper/new-host build.
+    pub fn from_socket_with_private_companion(
+        ours: OwnedFd,
+        pid: libc::pid_t,
+        allow_private_companion: bool,
+    ) -> Option<Camera> {
         let state = State {
             ring: None,
             listed: false,
@@ -303,7 +325,12 @@ impl Camera {
             last_still: 0,
             listener: None,
         };
-        let shared = Arc::new(Shared { socket: ours, state: Mutex::new(state), changed: Condvar::new() });
+        let shared = Arc::new(Shared {
+            socket: ours,
+            allow_private_companion,
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+        });
         let receiver = Arc::clone(&shared);
         let thread = std::thread::Builder::new().name("camera-link".into()).spawn(move || receiver.receive());
         let Ok(thread) = thread else {

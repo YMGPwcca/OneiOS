@@ -44,6 +44,39 @@ fn inventory_stdout_contains_only_assigned_lenses_and_requires_explicit_mock() {
     }
 }
 
+#[test]
+fn helper_allocates_paired_ring_only_with_both_explicit_options() {
+    use onecamera::msg::{self, Kind, Msg};
+    use onecamera::ring::RingReader;
+    use onecamera::spawn::{reap_graceful, spawn_camera_with_fd3};
+    use std::os::fd::{AsFd, AsRawFd};
+
+    // Exercise the actual helper HELLO descriptor using its mock camera.
+    // A previous explicitly enabled spawn cannot leak into the default.
+    for (video, companion, paired) in
+        [(true, true, true), (true, false, false), (false, true, false), (false, false, false)]
+    {
+        let (host, helper) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let pid = spawn_camera_with_fd3(HELPER, &["3", "test"], helper.as_fd(), video, companion).unwrap();
+        drop(helper);
+        let mut poll = libc::pollfd { fd: host.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let mut packet = [0; std::mem::size_of::<Msg>()];
+        // SAFETY: poll points to one initialized live descriptor; timeout is finite.
+        let got = if unsafe { libc::poll(&mut poll, 1, 5000) } > 0 {
+            msg::recv(host.as_fd(), &mut packet).ok()
+        } else {
+            None
+        };
+        drop(host);
+        reap_graceful(pid, Duration::from_millis(200), Duration::from_millis(200));
+        let (n, fd) = got.expect("helper HELLO");
+        assert_eq!(n, std::mem::size_of::<Msg>());
+        assert_eq!(Kind::from_wire(Msg::read_from(&packet).kind), Some(Kind::Hello));
+        let ring = RingReader::attach(fd.expect("HELLO ring descriptor")).unwrap();
+        assert_eq!(ring.slot_bytes() as usize == PRIVATE_PAIR_BYTES, paired);
+    }
+}
+
 fn nap(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }

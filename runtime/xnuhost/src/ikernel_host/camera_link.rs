@@ -1777,20 +1777,23 @@ pub struct CameraServer {
 }
 
 impl CameraServer {
-    pub fn start(path: String, helper_path: String, private_video: bool) -> Option<Self> {
+    pub fn start(path: String, helper_path: String, private_video: bool, private_companion: bool) -> Option<Self> {
+        let private_companion = private_video && private_companion;
         if !std::path::Path::new(&helper_path).is_file() {
             logi!("ikernel: camera: helper {} not present (camera.sock disabled)", helper_path);
             return None;
         }
         let helper_for_log = helper_path.clone();
-        let factory: HelperFactory =
-            Box::new(move || Camera::helper_with_private_video(&helper_path, None, private_video));
+        let factory: HelperFactory = Box::new(move || {
+            Camera::helper_with_private_video_options(&helper_path, None, private_video, private_companion)
+        });
         let server = Self::start_with_factory(path.clone(), factory, ServerTimeouts::default())?;
         logi!(
-            "ikernel: camera: listening on {} (helper {}, experimental PRIVATE video={})",
+            "ikernel: camera: listening on {} (helper {}, experimental PRIVATE video={} companion={})",
             path,
             helper_for_log,
-            u8::from(private_video)
+            u8::from(private_video),
+            u8::from(private_companion)
         );
         Some(server)
     }
