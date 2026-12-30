@@ -1887,6 +1887,86 @@ mod tests {
     }
 
     #[test]
+    fn native_uhd30_packed_sink_matches_staged_nv12_and_rejects_partial_or_stale() {
+        let ordinary = Core::new(Some("test"), None, None).unwrap();
+        let packed = Core::new(Some("test"), None, None).unwrap();
+        let (w, h) = (3840, 2160);
+        for core in [&ordinary, &packed] {
+            let mut s = core.stream.lock();
+            s.running = true;
+            s.fixed_geometry = Some((w, h));
+            s.orientation = 90;
+            s.role = Role::Wide;
+            s.fps = 30;
+        }
+        let mut expected = vec![0; w * h * 3 / 2];
+        let (y, uv) = expected.split_at_mut(w * h);
+        for (i, b) in y.iter_mut().enumerate() {
+            *b = ((i % 251) + 2) as u8;
+        }
+        for (i, px) in uv.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            px[0] = (13 + i % 67) as u8;
+            px[1] = (232 - i % 53) as u8;
+        }
+        let picture =
+            Yuv { y, cb: &uv[..uv.len() - 1], cr: &uv[1..], y_stride: w, c_stride: w, c_step: 2, width: w, height: h };
+        let feedback = (Role::Wide as u32) << 12 | 0x123;
+        let stamp = 33_333_333;
+        let legacy_reader = RingReader::attach(ordinary.ring_fd().unwrap()).unwrap();
+        let packed_reader = RingReader::attach(packed.ring_fd().unwrap()).unwrap();
+        ordinary.stream.frame_with_feedback(&picture, stamp, feedback);
+        assert_eq!(
+            packed.stream.write_packed_nv12((w, h), stamp - 1, &mut |dst| {
+                dst[..4096].fill(0x9a);
+                Err(libc::EIO)
+            }),
+            Err(libc::EIO)
+        );
+        assert_eq!(packed_reader.newest(), 0);
+        assert_eq!(
+            packed.stream.write_packed_nv12((w, h), stamp, &mut |dst| {
+                dst.copy_from_slice(&expected);
+                Ok(feedback)
+            }),
+            Ok(PackedWrite::Committed)
+        );
+        let mut legacy_out = vec![0; expected.len()];
+        let mut packed_out = vec![0; expected.len()];
+        let (mut last_legacy, mut last_packed, mut legacy_frame, mut packed_frame) =
+            (0, 0, OcFrame::default(), OcFrame::default());
+        legacy_reader
+            .read_next_for_role(&mut last_legacy, Some(Role::Wide as u32), &mut legacy_frame, &mut legacy_out)
+            .unwrap();
+        packed_reader
+            .read_next_for_role(&mut last_packed, Some(Role::Wide as u32), &mut packed_frame, &mut packed_out)
+            .unwrap();
+        assert_eq!((last_legacy, last_packed), (1, 1));
+        assert_eq!(packed_frame, legacy_frame);
+        assert_eq!(
+            (
+                packed_frame.fps,
+                packed_frame.orientation,
+                packed_frame.timestamp_ns,
+                packed_frame.still_tag(),
+                packed_frame.reserved[1]
+            ),
+            (30, 90, stamp, 0, feedback)
+        );
+        assert_eq!(legacy_out, expected);
+        assert_eq!(packed_out, expected);
+        assert_eq!(
+            packed.stream.write_packed_nv12((w, h), stamp, &mut |_| panic!("stale producer ran")),
+            Err(libc::EPROTO)
+        );
+        packed.stream.lock().running = false;
+        assert_eq!(
+            packed.stream.write_packed_nv12((w, h), stamp + 1, &mut |_| panic!("stopped producer ran")),
+            Err(libc::ECANCELED)
+        );
+        assert_eq!(packed_reader.newest(), 1);
+    }
+
+    #[test]
     fn packed_producer_commits_only_successful_current_fixed_frames() {
         let notes = Arc::new(AtomicU64::new(0));
         let observed = Arc::clone(&notes);

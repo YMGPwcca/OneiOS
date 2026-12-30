@@ -66,6 +66,18 @@ impl SplitMode {
         self.fps
     }
 
+    /// Both exact live UHD rates already produce packed NV12. Diagnostics and FHD keep the staging path.
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn live_packed(self, live: bool) -> bool {
+        live && self.record_size() == (3840, 2160)
+    }
+
+    /// Managed headroom, phase telemetry and experimental companion remain UHD60-only.
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn live_uhd60(self, live: bool) -> bool {
+        self.live_packed(live) && self.fps() == 60
+    }
+
     /// Static per-parent candidate filter only. The exact mixed session must still
     /// pass a live v3 query, configure, and independent plane/cadence checks.
     pub fn advertised(self, camera: &CamInfo) -> bool {
@@ -307,6 +319,22 @@ mod tests {
     fn config() -> SplitConfig {
         mode().config(&camera(), &template(), 5, GPU_SAMPLED_IMAGE).unwrap()
     }
+    #[test]
+    fn packed_live_uhd30_and_60_without_widening_the_uhd60_experiments() {
+        for (w, h, fps, packed, extra) in [
+            (1920, 1080, 30, false, false),
+            (1920, 1080, 60, false, false),
+            (3840, 2160, 30, true, false),
+            (3840, 2160, 60, true, true),
+        ] {
+            let mode = SplitMode::new(w, h, fps).unwrap();
+            assert_eq!(mode.live_packed(true), packed);
+            assert_eq!(mode.live_uhd60(true), extra);
+            assert!(!mode.live_packed(false));
+            assert!(!mode.live_uhd60(false));
+        }
+    }
+
     #[test]
     fn accepts_only_two_sizes_and_two_fixed_rates_when_advertised() {
         for (w, h) in [PREVIEW_SIZE, (3840, 2160)] {

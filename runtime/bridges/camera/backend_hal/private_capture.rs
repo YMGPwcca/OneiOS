@@ -435,15 +435,16 @@ impl HalBackend {
         ];
         let mut tracker = Tracker::new(preview.pool_len, record.pool_len, mode.fps())
             .ok_or_else(|| OpenErr::step("PRIVATE buffer pool limits"))?;
-        let direct_packed = self.private_live.is_some() && mode.record_size() == (3840, 2160) && mode.fps() == 60;
-        let managed_pending_limit = if direct_packed {
+        let direct_packed = mode.live_packed(self.private_live.is_some());
+        let live_uhd60 = mode.live_uhd60(self.private_live.is_some());
+        let managed_pending_limit = if live_uhd60 {
             tracker.enable_managed_window(managed, camera.modes.pipeline_max_depth);
             tracker.extend_managed_window([ret.preview.max_buffers, ret.record.max_buffers])
         } else {
             None
         };
         alloc_pool(preview, record)?;
-        let phase_telemetry = if direct_packed {
+        let phase_telemetry = if live_uhd60 {
             let telemetry = PhaseTelemetry::new(crate::util::monotonic_ns());
             if telemetry.is_none() {
                 cam_log!("hal: PRIVATE phase telemetry unavailable (clock/allocation)");
@@ -452,7 +453,7 @@ impl HalBackend {
         } else {
             None
         };
-        let companion = if self.private_companion_requested && direct_packed && ret.record_dataspace == DATASPACE_JFIF {
+        let companion = if self.private_companion_requested && live_uhd60 && ret.record_dataspace == DATASPACE_JFIF {
             let c = camera
                 .modes
                 .companion_active_array
@@ -1116,7 +1117,7 @@ pub(super) fn publish() {
                         continue;
                     }
                 }
-                // Target only the known hot UHD live route. Standalone diagnostics and HD
+                // Target only the exact live UHD30/60 route. Standalone diagnostics and HD
                 // retain the original scratch/read/copy path, never writing a diagnostic sink
                 // directly. An unsupported sink must not call the packed producer.
                 let direct = s.direct_packed;
