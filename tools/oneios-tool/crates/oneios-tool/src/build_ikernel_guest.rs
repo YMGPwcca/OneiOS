@@ -4925,10 +4925,8 @@ pub(crate) fn plan_units(
                     ],
                     extra_inputs: vec![
                         require_file(&dir.join("camera_zoom_mapping.h"))?,
-                        require_file(&dir.join("pal_picker.inc"))?,
                         require_file(&dir.join("movie_inventory.inc"))?,
                         require_file(&dir.join("movie_uhd60.inc"))?,
-                        require_file(&dir.join("movie_modes.inc"))?,
                         require_file(&dir.join("zoom_factory_install.inc"))?,
                         require_file(&dir.join("camera_idle.inc"))?,
                         require_file(&dir.join("camera_idle_policy.h"))?,
@@ -6494,10 +6492,8 @@ int main(void) {
             ("userland/camera-zoom/CameraZoom.m", ""),
             ("userland/camera-zoom/camera_zoom_mapping.c", ""),
             ("userland/camera-zoom/camera_zoom_mapping.h", ""),
-            ("userland/camera-zoom/pal_picker.inc", ""),
             ("userland/camera-zoom/movie_inventory.inc", ""),
             ("userland/camera-zoom/movie_uhd60.inc", ""),
-            ("userland/camera-zoom/movie_modes.inc", ""),
             ("userland/camera-zoom/zoom_factory_install.inc", ""),
             ("userland/camera-zoom/camera_idle.inc", ""),
             ("userland/camera-zoom/camera_idle_policy.h", ""),
@@ -6767,10 +6763,8 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
             camera_zoom.extra_inputs,
             [
                 dir.join("userland/camera-zoom/camera_zoom_mapping.h"),
-                dir.join("userland/camera-zoom/pal_picker.inc"),
                 dir.join("userland/camera-zoom/movie_inventory.inc"),
                 dir.join("userland/camera-zoom/movie_uhd60.inc"),
-                dir.join("userland/camera-zoom/movie_modes.inc"),
                 dir.join("userland/camera-zoom/zoom_factory_install.inc"),
                 dir.join("userland/camera-zoom/camera_idle.inc"),
                 dir.join("userland/camera-zoom/camera_idle_policy.h")
@@ -6924,7 +6918,7 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         let stamp = |unit| unit_stamp(unit, Path::new("/sdk"), Path::new("/tbd"), "956.6").unwrap();
         assert_ne!(stamp(dns), stamp(&reference[0]));
         let before = stamp(camera_zoom);
-        fs::write(dir.join("userland/camera-zoom/movie_modes.inc"), "// new policy").unwrap();
+        fs::write(dir.join("userland/camera-zoom/movie_inventory.inc"), "// changed admission").unwrap();
         assert_ne!(stamp(camera_zoom), before, "mode-policy-only edits must invalidate the guest dylib cache");
 
         let gpsd = by_key("gpsd");
@@ -7047,28 +7041,10 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
 
     #[cfg(unix)]
     #[test]
-    fn camera_ui_pal_picker_preserves_unknown_contracts() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/camera-zoom");
-        let exe = std::env::temp_dir().join(format!("oneios-camera-picker-{}", std::process::id()));
-        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-        let output = Command::new(cc)
-            .current_dir(dir)
-            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "test_pal_picker.c", "-o"])
-            .arg(&exe)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let status = Command::new(&exe).status().unwrap();
-        let _ = fs::remove_file(exe);
-        assert!(status.success());
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn camera_ui_movie_inventory_and_capability_hooks() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/camera-zoom");
         let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-        for name in ["movie_inventory", "movie_uhd60", "movie_modes", "camera_idle"] {
+        for name in ["movie_inventory", "movie_uhd60", "camera_idle"] {
             let exe = std::env::temp_dir().join(format!("oneios-camera-{name}-{}", std::process::id()));
             let output = Command::new(&cc)
                 .current_dir(&dir)

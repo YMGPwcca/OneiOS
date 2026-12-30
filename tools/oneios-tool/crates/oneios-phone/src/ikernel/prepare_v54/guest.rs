@@ -337,17 +337,22 @@ fn staged_camera_ui(runtime: &Path, sums: &str) -> Result<StagedCameraUi> {
     }
     ensure!(regular(&path).context("incomplete staged Camera UI kit")? > 0, "empty staged Camera UI library");
     verify_runtime_file(sums, &rel, &path).context("staged Camera UI integrity")?;
-    // The manifest attests the staged binary, but not which adapter revision
-    // it implements. Require every predecessor marker in order; a partially
-    // staged or old shim must never get credit for a newer policy.
-    let mut revision = StagedCameraUi::Legacy;
+    // The stock adapter no longer contains code/markers for the retired
+    // PAL/rate vetoes. Attest its own contract + the iOS 27 zoom ABI.
+    if !binary_has_marker(fs::File::open(&path)?, ZOOM_V27_MARKER)? {
+        return Ok(StagedCameraUi::Legacy);
+    }
+    if binary_has_marker(fs::File::open(&path)?, STOCK_MOVIE_PICKER_MARKER)? {
+        return Ok(StagedCameraUi::V27StockMoviePicker);
+    }
+    // Older revisions were cumulative. A partial marker chain must not
+    // upgrade an old binary merely because the preparation tool is newer.
+    let mut revision = StagedCameraUi::V27;
     for (marker, next) in [
-        (ZOOM_V27_MARKER, StagedCameraUi::V27),
         (MOVIE_PICKER_MARKER, StagedCameraUi::V27MoviePicker),
         (UHD60_VETO_MARKER, StagedCameraUi::V27EvidencePicker),
         (MOVIE_MODES_MARKER, StagedCameraUi::V27MovieModes),
         (NORMAL_MOVIE_30_60_MARKER, StagedCameraUi::V27NormalMovieRates),
-        (STOCK_MOVIE_PICKER_MARKER, StagedCameraUi::V27StockMoviePicker),
     ] {
         if !binary_has_marker(fs::File::open(&path)?, marker)? {
             break;
@@ -2771,7 +2776,15 @@ exec "$@"
         assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).is_err());
         attest_zoom(&stage, &guest);
         assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().stamp.contains(":camera-ui=v27.5"));
-        binary.extend_from_slice(STOCK_MOVIE_PICKER_MARKER);
+        // The new shim has no negative hooks or predecessor markers.
+        member(&guest, shim, STOCK_MOVIE_PICKER_MARKER);
+        attest_zoom(&stage, &guest);
+        assert!(
+            staged_camera_ui(&stage.join("runtime"), &fs::read_to_string(stage.join("runtime.sha256")).unwrap())
+                .unwrap()
+                == StagedCameraUi::Legacy
+        );
+        binary = [ZOOM_V27_MARKER, STOCK_MOVIE_PICKER_MARKER].concat();
         member(&guest, shim, &binary);
         attest_zoom(&stage, &guest);
         assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().stamp.contains(":camera-ui=v27.6"));

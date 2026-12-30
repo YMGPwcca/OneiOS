@@ -92,7 +92,7 @@ static bool idleResolve(Class cls,const char *name,char ret,const char *args,str
     SEL sel=sel_registerName(name);
     Method m=class_getInstanceMethod(cls,sel);
     if (!m || !ownsCameraUIMethod(cls,sel) ||
-        !palCameraUIImage(palImplementationImage(method_getImplementation(m))) ||
+        !cameraUIImage(cameraImplementationImage(method_getImplementation(m))) ||
         method_getNumberOfArguments(m)!=strlen(args)+2) goto unavailable;
     char type[96]={0}; method_getReturnType(m,type,sizeof(type));
     if (ret=='@' ? !objectType(type) : type[0]!=ret || type[1]) goto unavailable;

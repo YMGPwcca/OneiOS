@@ -57,8 +57,6 @@ static BOOL qualifiedLegacyPhoto;
 static BOOL explicitDisplayProfile;
 static BOOL legacyCalibratedProfile;
 static BOOL profileDisablesFraming;
-static BOOL profileDisablesMoviePAL,profileStockMoviePicker;
-static BOOL profileNormalMovie3060;
 enum ZoomUIProfile { ZoomUIUnknown, ZoomUILegacy, ZoomUIProfiled };
 static enum ZoomUIProfile uiProfile;
 static struct OneIOSPhotoZoomPoints profilePoints;
@@ -138,11 +136,6 @@ static bool mvInt(id v,int n) {
     int64_t value = 0;
     return !CFNumberIsFloatType(number) && CFNumberGetValue(number,kCFNumberSInt64Type,&value) && value == n;
 }
-static bool mvPositiveDimension(id v) {
-    if (![v isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)v) != CFNumberGetTypeID()) return false;
-    CFNumberRef number=(__bridge CFNumberRef)v; int64_t n=0;
-    return !CFNumberIsFloatType(number) && CFNumberGetValue(number,kCFNumberSInt64Type,&n) && n>0 && n<=65535;
-}
 // Enumerate dictionary entries once without depending on Objective-C's key order.
 static const char *mvText(id v) {
     if (![v isKindOfClass:NSString.class]) return NULL;
@@ -158,14 +151,6 @@ static bool mvEveryRow(id map, bool (*check)(const char *, MovieValue, MovieValu
     return true;
 }
 #include "movie_inventory.inc"
-static bool mvHasAmbiguousUHD(id fmts) {
-    if (![fmts isKindOfClass:NSDictionary.class]) return true;
-    for (id k in fmts)
-        if (![k isKindOfClass:NSString.class] || mvAmbiguousRow(k,fmts[k])) return true;
-    return false;
-}
-static struct MovieSides profileMovieUHD60, profileMovieUHD120;
-static int profileMovieMaxFPS[2];
 static bool profilePrivateTripleUHD60;
 
 static void readProfileZoomPoints(void)
@@ -174,15 +159,7 @@ static void readProfileZoomPoints(void)
     if (![profile isKindOfClass:NSDictionary.class]) return;
     // Require a real plist boolean, not zero, a string or a missing key.
     NSLog(@"oneios-camera-stock-movie-picker-v1: reading verified movie inventory");
-    profileMovieUHD60 = readMovieInventory(profile);
     profilePrivateTripleUHD60 = readPrivateTripleUHD60(profile);
-    profileMovieUHD120 = readMovie120Inventory(profile);
-    profileMovieMaxFPS[0] = readMovieSDRUHDMaxFPS(profile,0);
-    profileMovieMaxFPS[1] = readMovieSDRUHDMaxFPS(profile,6);
-    profileStockMoviePicker = profile[@"iDroidS26UltraMovieInventory"] == (__bridge id)kCFBooleanTrue;
-    profileDisablesMoviePAL = !profileStockMoviePicker && profile[@"iDroidMoviePALSupported"] == (__bridge id)kCFBooleanFalse;
-    profileNormalMovie3060 = profileDisablesMoviePAL &&
-        profile[@"iDroidNormalMovie30And60Only"] == (__bridge id)kCFBooleanTrue;
     id devices = profile[@"AVCaptureDevices"];
     if (![devices isKindOfClass:NSArray.class]) return;
     // The old framing workaround changes process-wide getters. Retain it only on
@@ -379,7 +356,7 @@ static BOOL ownsCameraUIMethod(Class cls, SEL selector)
     return m && (!parent || m != class_getInstanceMethod(parent, selector));
 }
 
-static const char *palImplementationImage(IMP imp)
+static const char *cameraImplementationImage(IMP imp)
 {
     if (!imp) return NULL;
     const void *address = (const void *)imp;
@@ -390,60 +367,20 @@ static const char *palImplementationImage(IMP imp)
     return dladdr(address, &info) ? info.dli_fname : NULL;
 }
 
-static void logMoviePALQuery(unsigned slot)
-{
-    NSLog(@"oneios-camera-pal-picker-v1: first %@ query answered false", slot ? @"enabled" : @"supported");
-}
-
-#include "pal_picker.inc"
-#include "camera_idle.inc"
-
-// Apple's named constants, never a private CAMCaptureDevice number. Do not
-// load a framework just to resolve them. Objects live for the image lifetime.
-static NSString *uhdVirtualTypes[3];
-static bool hasUHDVirtualTypeConstants(void) {
-    static const char *const names[] = {"AVCaptureDeviceTypeBuiltInTripleCamera",
-        "AVCaptureDeviceTypeBuiltInDualCamera", "AVCaptureDeviceTypeBuiltInDualWideCamera"};
-    for (unsigned i=0;i<3;++i) {
-        NSString * __unsafe_unretained const *p = (NSString * __unsafe_unretained const *)dlsym(RTLD_DEFAULT,names[i]);
-        if (!p || ![*p isKindOfClass:NSString.class]) return false;
-        uhdVirtualTypes[i]=*p;
-    }
+// Do not load a framework or guess the value of a private device enum.
+static NSString *privateTripleType;
+static bool resolvePrivateTripleType(void) {
+    NSString * __unsafe_unretained const *value = (NSString * __unsafe_unretained const *)
+        dlsym(RTLD_DEFAULT,"AVCaptureDeviceTypeBuiltInTripleCamera");
+    if (!value || ![*value isKindOfClass:NSString.class]) return false;
+    privateTripleType=*value;
     return true;
 }
 static bool isPrivateUHDTripleType(id type) {
-    return [type isKindOfClass:NSString.class] && [type isEqualToString:uhdVirtualTypes[0]];
-}
-static bool isRearUHDVirtualType(id type) {
-    if (![type isKindOfClass:NSString.class]) return false;
-    for (unsigned i=0;i<3;++i) if ([type isEqualToString:uhdVirtualTypes[i]]) return true;
-    return false;
-}
-// Resolve Apple's public constant values, not raw string values or a private
-// camera enum. Physical Wide may be on either side of the handset.
-static bool isKnownUHDPhysicalType(id type) {
-    if (![type isKindOfClass:NSString.class]) return false;
-    static const char *const names[] = {"AVCaptureDeviceTypeBuiltInWideAngleCamera",
-        "AVCaptureDeviceTypeBuiltInUltraWideCamera","AVCaptureDeviceTypeBuiltInTelephotoCamera"};
-    for (unsigned i=0;i<3;++i) {
-        NSString * __unsafe_unretained const *p = (NSString * __unsafe_unretained const *)dlsym(RTLD_DEFAULT,names[i]);
-        if (p && [*p isKindOfClass:NSString.class] && [type isEqualToString:*p]) return true;
-    }
-    return false;
-}
-static void noteMovieUHDVeto(unsigned i) {
-    NSLog(@"oneios-camera-uhd60-v1: first veto query=%s", i==0?"back":i==1?"front":i==2?"rear-virtual":"built-in-physical");
+    return [type isKindOfClass:NSString.class] && [type isEqualToString:privateTripleType];
 }
 #include "movie_uhd60.inc"
-
-static void noteMovieModeVeto(unsigned slot) {
-    static const char *const labels[] = {"virtual-4k120","back-4k120","back-4k-max","front-4k-max","physical-4k120"};
-    NSLog(@"oneios-camera-movie-modes-v1: first adjusted query=%s",labels[slot]);
-}
-static void noteNormalMovieVeto(const char *family) {
-    NSLog(@"oneios-camera-normal-movie-rates-v1: first queried family=%s",family);
-}
-#include "movie_modes.inc"
+#include "camera_idle.inc"
 
 
 static void installFalseBoolMethod(Class cls, SEL selector)
@@ -640,17 +577,11 @@ static void installCameraZoomFactory(void)
               uiProfile == ZoomUILegacy ? @"legacy" : @"incomplete; leaving stock points");
     });
     if (uiProfile == ZoomUIProfiled) oneiosInstallIdle();
-    if (uiProfile == ZoomUIUnknown && !profileDisablesMoviePAL) return;
+    if (uiProfile == ZoomUIUnknown && !profilePrivateTripleUHD60) return;
     if (atomic_flag_test_and_set_explicit(&installLock, memory_order_acquire)) return;
 
-    struct MoviePickerHooks hooks=installMoviePicker(profileStockMoviePicker,profilePrivateTripleUHD60,profileMovieUHD60,
-        profileMovieUHD120,profileMovieMaxFPS,profileNormalMovie3060,profileDisablesMoviePAL);
-    if (hooks.privateUHD) NSLog(@"oneios-camera-ui: experimental triple UHD60 capability enabled");
-    if (hooks.uhd) NSLog(@"oneios-camera-ui: UHD60 capability veto installed mask=%u",hooks.uhd);
-    if (hooks.normal) NSLog(@"oneios-camera-normal-movie-rates-v1: deferred Pro movie choices mask=%u",hooks.normal);
-    if (hooks.hfr) NSLog(@"oneios-camera-movie-modes-v1: installed mask=%u",hooks.hfr);
-    if (hooks.pal)
-        NSLog(@"oneios-camera-ui: native-only movie picker; PAL getters installed");
+    if (installPrivateMovieUHD60(profilePrivateTripleUHD60))
+        NSLog(@"oneios-camera-ui: verified private triple UHD60 graph enabled");
     if (uiProfile == ZoomUIUnknown) {
         atomic_flag_clear_explicit(&installLock, memory_order_release);
         return;
