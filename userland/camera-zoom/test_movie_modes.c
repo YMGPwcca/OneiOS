@@ -212,9 +212,18 @@ static void unusableNormal(void) {
     assert(!query(hd120,T_BACK_WIDE) && lookup(&capabilities,bHD120)->imp==(IMP)yes);
     assert(!stockOnlyUHD);
 }
+static void stockPicker(void) {
+    const int caps[2]={24,30};
+    assert(!installMoviePicker(true,false,absent,absent,caps,true,true).privateUHD && !writes);
+    for (unsigned i=0;i<sizeof(cm)/sizeof(cm[0])-1;++i) assert(cm[i].imp!=NULL);
+    assert(readRate(backRate)==120 && readSide(b24) && query(hd120,T_ULTRA) && query(s60,T_VIRTUAL));
+    assert(installMoviePicker(true,true,absent,absent,caps,true,true).privateUHD==1);
+    assert(writes==1 && query(s60,T_VIRTUAL)); // only the exact triple getter can change
+    assert(query(s120,T_FRONT_WIDE) && !query(s60,T_STOCK_NO));
+}
 int main(void) {
     assert(!installPrivateMovieUHD60(false));
-    void (*cases[])(void)={known,unknown,oneSide,malformed,wrongMaxABI,wrong120ABI,normal,unusableNormal};
+    void (*cases[])(void)={stockPicker,known,unknown,oneSide,malformed,wrongMaxABI,wrong120ABI,normal,unusableNormal};
     for (size_t i=0;i<sizeof(cases)/sizeof(cases[0]);++i) {
         // A fresh adapter installation per fixture without a production reset.
         pid_t pid=fork();assert(pid>=0);

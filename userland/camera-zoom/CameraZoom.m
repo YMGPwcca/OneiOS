@@ -57,7 +57,7 @@ static BOOL qualifiedLegacyPhoto;
 static BOOL explicitDisplayProfile;
 static BOOL legacyCalibratedProfile;
 static BOOL profileDisablesFraming;
-static BOOL profileDisablesMoviePAL;
+static BOOL profileDisablesMoviePAL,profileStockMoviePicker;
 static BOOL profileNormalMovie3060;
 enum ZoomUIProfile { ZoomUIUnknown, ZoomUILegacy, ZoomUIProfiled };
 static enum ZoomUIProfile uiProfile;
@@ -179,8 +179,8 @@ static void readProfileZoomPoints(void)
     profileMovieUHD120 = readMovie120Inventory(profile);
     profileMovieMaxFPS[0] = readMovieSDRUHDMaxFPS(profile,0);
     profileMovieMaxFPS[1] = readMovieSDRUHDMaxFPS(profile,6);
-    bool stockPicker = profile[@"iDroidS26UltraMovieInventory"] == (__bridge id)kCFBooleanTrue;
-    profileDisablesMoviePAL = !stockPicker && profile[@"iDroidMoviePALSupported"] == (__bridge id)kCFBooleanFalse;
+    profileStockMoviePicker = profile[@"iDroidS26UltraMovieInventory"] == (__bridge id)kCFBooleanTrue;
+    profileDisablesMoviePAL = !profileStockMoviePicker && profile[@"iDroidMoviePALSupported"] == (__bridge id)kCFBooleanFalse;
     profileNormalMovie3060 = profileDisablesMoviePAL &&
         profile[@"iDroidNormalMovie30And60Only"] == (__bridge id)kCFBooleanTrue;
     id devices = profile[@"AVCaptureDevices"];
@@ -643,18 +643,13 @@ static void installCameraZoomFactory(void)
     if (uiProfile == ZoomUIUnknown && !profileDisablesMoviePAL) return;
     if (atomic_flag_test_and_set_explicit(&installLock, memory_order_acquire)) return;
 
-    unsigned movieVeto=installMovieUHDGetters(profileMovieUHD60);
-    unsigned privateMode=installPrivateMovieUHD60(profilePrivateTripleUHD60);
-    if (privateMode) NSLog(@"oneios-camera-ui: experimental triple UHD60 capability enabled");
-    if (movieVeto) NSLog(@"oneios-camera-ui: UHD60 capability veto installed mask=%u",movieVeto);
-    // New profiles leave the stock mode/PAL pickers intact. Only an older
-    // installed explicit opt-out profile uses the compatibility behavior below.
-    struct MovieSides hfr=profileNormalMovie3060 ? (struct MovieSides){MovieAbsent,MovieAbsent} : profileMovieUHD120;
-    unsigned modes=installMovieModes(hfr,profileMovieMaxFPS);
-    unsigned normal=installNormalMovieRates(profileNormalMovie3060);
-    if (normal) NSLog(@"oneios-camera-normal-movie-rates-v1: deferred Pro movie choices mask=%u",normal);
-    if (modes) NSLog(@"oneios-camera-movie-modes-v1: installed mask=%u",modes);
-    if (installMoviePALGetters(profileDisablesMoviePAL))
+    struct MoviePickerHooks hooks=installMoviePicker(profileStockMoviePicker,profilePrivateTripleUHD60,profileMovieUHD60,
+        profileMovieUHD120,profileMovieMaxFPS,profileNormalMovie3060,profileDisablesMoviePAL);
+    if (hooks.privateUHD) NSLog(@"oneios-camera-ui: experimental triple UHD60 capability enabled");
+    if (hooks.uhd) NSLog(@"oneios-camera-ui: UHD60 capability veto installed mask=%u",hooks.uhd);
+    if (hooks.normal) NSLog(@"oneios-camera-normal-movie-rates-v1: deferred Pro movie choices mask=%u",hooks.normal);
+    if (hooks.hfr) NSLog(@"oneios-camera-movie-modes-v1: installed mask=%u",hooks.hfr);
+    if (hooks.pal)
         NSLog(@"oneios-camera-ui: native-only movie picker; PAL getters installed");
     if (uiProfile == ZoomUIUnknown) {
         atomic_flag_clear_explicit(&installLock, memory_order_release);

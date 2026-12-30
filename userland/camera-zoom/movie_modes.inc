@@ -195,3 +195,20 @@ static unsigned installNormalMovieRates(bool enabled) {
     }
     return installed;
 }
+
+// A v27.6 stock-profile never replaces negative capability, PAL preference,
+// or maximum-rate getters. Native capture still validates the exact tuple.
+// The only positive override is the separately proven private Triple graph.
+struct MoviePickerHooks { unsigned uhd,privateUHD,hfr,normal,pal; };
+static struct MoviePickerHooks installMoviePicker(bool stock,bool privateTriple,struct MovieSides uhd,
+        struct MovieSides hfr,const int maxFPS[2],bool normal,bool disablePAL) {
+    struct MoviePickerHooks r={0};
+    if (!stock) {
+        r.uhd=installMovieUHDGetters(uhd);
+        r.hfr=installMovieModes(normal?(struct MovieSides){MovieAbsent,MovieAbsent}:hfr,maxFPS);
+        r.normal=installNormalMovieRates(normal);
+        r.pal=installMoviePALGetters(disablePAL);
+    }
+    r.privateUHD=installPrivateMovieUHD60(privateTriple);
+    return r;
+}
