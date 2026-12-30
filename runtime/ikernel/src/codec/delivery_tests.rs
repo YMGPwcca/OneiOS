@@ -634,6 +634,8 @@ fn format_reopen_busy_preserves_epoch_and_succeeds_after_old_ack() {
     f.session.height = 128;
     f.queue.lock().unwrap().awaiting_output.insert((uuid, 123));
     let io = stability_mem_io();
+    // As in open_encoder_session, a live host session owns its route until retired.
+    io.session_routes.lock().unwrap().insert(f.session.host_session, (true, f.session.shared.clone()));
     let mut sessions = HashMap::new();
     sessions.insert(uuid, f.session);
     let mut c = Client {
