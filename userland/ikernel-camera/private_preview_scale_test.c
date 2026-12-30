@@ -90,7 +90,10 @@ static inline size_t CVPixelBufferGetBytesPerRowOfPlane(CVPixelBufferRef p,unsig
 static inline int CVPixelBufferLockBaseAddress(CVPixelBufferRef p,unsigned flags) { assert(!flags); ++p->locks; return p->fail_lock; }
 static inline void *CVPixelBufferGetBaseAddressOfPlane(CVPixelBufferRef p,unsigned i) { return p->plane[i]; }
 static inline int CVPixelBufferUnlockBaseAddress(CVPixelBufferRef p,unsigned flags) { assert(!flags); ++p->unlocks; return 0; }
+#define kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange 0x34323076u
+static inline unsigned CVPixelBufferGetPixelFormatType(CVPixelBufferRef p) { return p->format; }
 #define ONEIOS_GUEST_DELIVERY_COREVIDEO 1
+#include "private_range.inc"
 #include "private_preview_scale.inc"
 
 static uint32_t rng=0x13ddde77;
@@ -209,13 +212,21 @@ static void compare_pair(unsigned sw,unsigned sh,unsigned dw,unsigned dh) {
   original_q7_plane(src+sY*sh,sw/2,sh/2,sUV,suv,dw/2,dh/2,dUV,2);
   for(unsigned vector=0;vector<=1;++vector) for(unsigned jobs=0;jobs<=2;++jobs) {
     memset(y,0x5a,yBytes);memset(uv,0x5a,uvBytes);
-    assert(oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,vector!=0,jobs));
+    assert(oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,vector!=0,jobs,false));
     assert(!memcmp(sy,y,yBytes)&&!memcmp(suv,uv,uvBytes));
   }
+  // Limited-range uses the same filter, then maps once; padding and
+  // unused rows stay intact and U/V remain distinct even at saturation.
+  assert(oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,2,true));
+  for(unsigned r=0;r<dh;++r) for(unsigned x=0;x<dw;++x)
+    assert(y[r*dY+x]==(uint8_t)(16.+219.*sy[r*dY+x]/255.+.5));
+  for(unsigned r=0;r<dh/2;++r) for(unsigned x=0;x<dw;++x)
+    assert(uv[r*dUV+x]==(uint8_t)(128.+224.*((int)suv[r*dUV+x]-128)/255.+.5));
+  assert(oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,2,false));
   // A bad geometry must run no strip and must not modify either plane.
-  assert(!oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dw-1,dUV,true,1));
-  assert(!oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dw-1,true,1));
-  assert(!oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,3));
+  assert(!oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dw-1,dUV,true,1,false));
+  assert(!oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dw-1,true,1,false));
+  assert(!oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,3,false));
   assert(!memcmp(sy,y,yBytes)&&!memcmp(suv,uv,uvBytes));
   free(src);free(y);free(uv);free(sy);free(suv);
 }
@@ -249,15 +260,21 @@ static void compare_half_pair(unsigned sw,unsigned sh) {
   reference_half(src+sY*sh,sUV,suv,dUV,dw/2,dh/2,2);
   for(unsigned vector=0;vector<=1;++vector) {
     memset(y,0x5a,yBytes);memset(uv,0x5a,uvBytes);
-    assert(oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,vector!=0));
+    assert(oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,vector!=0,false));
     assert(!memcmp(sy,y,yBytes)&&!memcmp(suv,uv,uvBytes));
   }
-  assert(!oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dw-1,dUV,true));
-  assert(!oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dw-1,true));
-  assert(!oneios_guest_half_pair(src,sw,sh,sw-1,sUV,y,uv,dw,dh,dY,dUV,true));
-  assert(!oneios_guest_half_pair(src,sw,sh,sY,SIZE_MAX,y,uv,dw,dh,dY,dUV,true));
-  assert(!oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh-2,dY,dUV,true));
-  assert(!oneios_guest_half_pair(src,sw,sh,sY,sUV,y,NULL,dw,dh,dY,dUV,true));
+  assert(oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,true));
+  for(unsigned r=0;r<dh;++r) for(unsigned x=0;x<dw;++x)
+    assert(y[r*dY+x]==(uint8_t)(16.+219.*sy[r*dY+x]/255.+.5));
+  for(unsigned r=0;r<dh/2;++r) for(unsigned x=0;x<dw;++x)
+    assert(uv[r*dUV+x]==(uint8_t)(128.+224.*((int)suv[r*dUV+x]-128)/255.+.5));
+  assert(oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,false));
+  assert(!oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dw-1,dUV,true,false));
+  assert(!oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dw-1,true,false));
+  assert(!oneios_guest_half_pair(src,sw,sh,sw-1,sUV,y,uv,dw,dh,dY,dUV,true,false));
+  assert(!oneios_guest_half_pair(src,sw,sh,sY,SIZE_MAX,y,uv,dw,dh,dY,dUV,true,false));
+  assert(!oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh-2,dY,dUV,true,false));
+  assert(!oneios_guest_half_pair(src,sw,sh,sY,sUV,y,NULL,dw,dh,dY,dUV,true,false));
   assert(!memcmp(sy,y,yBytes)&&!memcmp(suv,uv,uvBytes));
   free(src);free(y);free(uv);free(sy);free(suv);
 }
@@ -286,6 +303,7 @@ static void test_half_scope(void) {
   p.plane[1]=uv;
   assert(oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,true,&half)&&half);
   assert(p.locks==3&&p.unlocks==2);
+  assert(y[0]==(uint8_t)(16.+219.*37/255.+.5) && uv[0]==(uint8_t)(128.+224.*(37-128)/255.+.5)); // 420v
   p.format=0x34323066u;
   assert(oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,true,&half)&&half);
   assert(p.locks==4&&p.unlocks==3);
@@ -320,6 +338,7 @@ static void test_scope(void) {
   p.plane[1]=uv;
   assert(oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,true,NULL));
   assert(p.locks==3&&p.unlocks==2);
+  assert(y[0]==(uint8_t)(16.+219.*37/255.+.5) && uv[0]==(uint8_t)(128.+224.*(37-128)/255.+.5)); // 420v
   p.format=0x34323066u; // same byte-plane layout in the 420f pool
   assert(oneios_guest_fill_private_scaled_preview(&p,src,sw,sh,true,true,NULL));
   assert(p.locks==4&&p.unlocks==3);

@@ -352,21 +352,37 @@ static void oneios_half_rows(const uint8_t *src,size_t ss,uint8_t *dst,size_t ds
   }
 }
 
+#ifdef ONEIOS_GUEST_DELIVERY_COREVIDEO
+struct OneIOSHalfPair {
+  struct OneIOSPrivateBlit io;
+  bool vector;
+};
+
+static void oneios_half_worker(void *context,size_t i) {
+  const struct OneIOSHalfPair *p=context;
+  const struct OneIOSPrivateBlit *b=&p->io;
+  unsigned lane=i>=4u,parts=lane?2u:4u;
+  size_t rows=b->height/(1u+lane),strip=lane?i-4u:i;
+  size_t begin=rows*strip/parts,end=rows*(strip+1u)/parts;
+  uint8_t *dst=b->dst[lane]+begin*b->ds[lane];
+  oneios_half_rows(b->src[lane]+2u*begin*b->ss[lane],b->ss[lane],dst,b->ds[lane],
+                   (unsigned)b->width,(unsigned)(end-begin),lane+1u,p->vector);
+  if (b->limited) oneios_private_rows(dst,b->ds[lane],dst,b->ds[lane],b->width,end-begin,lane!=0,true);
+}
 static inline bool oneios_guest_half_pair(const uint8_t *src,unsigned width,unsigned height,
                                            size_t sourceYStride,size_t sourceUVStride,
                                            uint8_t *y,uint8_t *uv,unsigned dstW,unsigned dstH,
-                                           size_t yStride,size_t uvStride,bool vector) {
+                                           size_t yStride,size_t uvStride,bool vector,bool limited) {
   if ((width|height|dstW|dstH)&1u || !src || !y || !uv ||
       !oneios_half_geometry(width,height,dstW,dstH,sourceYStride,yStride,1) ||
       !oneios_half_geometry(width/2,height/2,dstW/2,dstH/2,sourceUVStride,uvStride,2) ||
       sourceYStride*height>SIZE_MAX-sourceUVStride*(height/2)) return false;
-  // One serial SIMD pass; no per-frame plans, row caches, or dispatch barrier.
-  oneios_half_rows(src,sourceYStride,y,yStride,dstW,dstH,1,vector);
-  oneios_half_rows(src+sourceYStride*height,sourceUVStride,uv,uvStride,dstW,dstH/2,2,vector);
+  struct OneIOSHalfPair p={{{src,src+sourceYStride*height},{y,uv},{sourceYStride,sourceUVStride},
+      {yStride,uvStride},dstW,dstH,limited},vector};
+  dispatch_apply_f(6,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),&p,oneios_half_worker);
   return true;
 }
 
-#ifdef ONEIOS_GUEST_DELIVERY_COREVIDEO
 // One synchronous GCD submission processes both planes. Two luma strips per
 // chroma strip balance the work because the active row byte counts are equal
 // and luma has twice as many rows. Keep workers bounded and reuse the system
@@ -376,7 +392,7 @@ static inline bool oneios_guest_half_pair(const uint8_t *src,unsigned width,unsi
 struct OneIOSAreaPair {
   struct OneIOSAreaPlane plane[2];
   unsigned jobs[2];
-  bool vector;
+  bool vector,limited;
 };
 
 static void oneios_area_pair_worker(void *context,size_t index) {
@@ -384,13 +400,18 @@ static void oneios_area_pair_worker(void *context,size_t index) {
   unsigned lane=index>=pair->jobs[0],n=pair->jobs[lane];
   unsigned i=(unsigned)(lane?index-pair->jobs[0]:index);
   const struct OneIOSAreaPlane *p=&pair->plane[lane];
-  oneios_area_rows(p,p->dstH*i/n,p->dstH*(i+1)/n,pair->vector);
+  unsigned begin=p->dstH*i/n,end=p->dstH*(i+1)/n;
+  oneios_area_rows(p,begin,end,pair->vector);
+  if (pair->limited) {
+    uint8_t *dst=p->dst+begin*p->dstStride;
+    oneios_private_rows(dst,p->dstStride,dst,p->dstStride,p->bytes,end-begin,lane!=0,true);
+  }
 }
 
 static bool oneios_guest_scale_pair(const uint8_t *src,unsigned width,unsigned height,
                                     size_t sourceYStride,size_t sourceUVStride,
                                     uint8_t *y,uint8_t *uv,unsigned dstW,unsigned dstH,
-                                    size_t yStride,size_t uvStride,bool vector,unsigned chromaJobs) {
+                                    size_t yStride,size_t uvStride,bool vector,unsigned chromaJobs,bool limited) {
   if ((width|height|dstW|dstH)&1u ||
       !oneios_area_geometry(width,height,dstW,dstH,sourceYStride,yStride,1) ||
       !oneios_area_geometry(width/2,height/2,dstW/2,dstH/2,sourceUVStride,uvStride,2) ||
@@ -401,12 +422,12 @@ static bool oneios_guest_scale_pair(const uint8_t *src,unsigned width,unsigned h
                             y,dstW,dstH,yStride,1) ||
       !oneios_area_prepare(&pair.plane[1],src+sourceYStride*height,width/2,height/2,sourceUVStride,
                             uv,dstW/2,dstH/2,uvStride,2)) return false;
+  pair.vector=vector;pair.limited=limited;
   if (!chromaJobs || dstH<4u*chromaJobs) {
-    oneios_area_rows(&pair.plane[0],0,dstH,vector);
-    oneios_area_rows(&pair.plane[1],0,dstH/2,vector);
+    pair.jobs[0]=pair.jobs[1]=1;
+    oneios_area_pair_worker(&pair,0);oneios_area_pair_worker(&pair,1);
   } else {
     pair.jobs[0]=2u*chromaJobs;pair.jobs[1]=chromaJobs;
-    pair.vector=vector;
     dispatch_apply_f(pair.jobs[0]+pair.jobs[1],dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),
                      &pair,oneios_area_pair_worker);
   }
@@ -422,8 +443,8 @@ static bool oneios_guest_fill_private_scaled_preview(CVPixelBufferRef pixel,cons
                                                        bool halfAllowed,bool *halfFilled) {
   if (halfFilled) *halfFilled=false;
 #if defined(ONEIOS_AREA_NEON) || defined(ONEIOS_AREA_SSSE3)
-  // Both negotiated 420v and 420f have the same byte-plane layout; this
-  // linear filter preserves integer sample range, and attachments remain unchanged.
+  // Each output pool owns its range. The filter works on full-range
+  // samples; a 420v destination gets one conversion after resampling.
   if (!scope || !src || width!=3840 || height!=2160 || !oneios_processed_nv12_output(pixel))
     return false;
   size_t w=CVPixelBufferGetWidthOfPlane(pixel,0),h=CVPixelBufferGetHeightOfPlane(pixel,0);
@@ -437,9 +458,10 @@ static bool oneios_guest_fill_private_scaled_preview(CVPixelBufferRef pixel,cons
              !oneios_area_geometry(width/2,height/2,(unsigned)w/2,(unsigned)h/2,width,uvStride,2)) return false;
   if (CVPixelBufferLockBaseAddress(pixel,0)) return false;
   uint8_t *y=CVPixelBufferGetBaseAddressOfPlane(pixel,0),*uv=CVPixelBufferGetBaseAddressOfPlane(pixel,1);
+  bool limited=CVPixelBufferGetPixelFormatType(pixel)==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
   bool filled=half
-      ? oneios_guest_half_pair(src,width,height,width,width,y,uv,(unsigned)w,(unsigned)h,yStride,uvStride,true)
-      : oneios_guest_scale_pair(src,width,height,width,width,y,uv,(unsigned)w,(unsigned)h,yStride,uvStride,true,2u);
+      ? oneios_guest_half_pair(src,width,height,width,width,y,uv,(unsigned)w,(unsigned)h,yStride,uvStride,true,limited)
+      : oneios_guest_scale_pair(src,width,height,width,width,y,uv,(unsigned)w,(unsigned)h,yStride,uvStride,true,2u,limited);
   CVPixelBufferUnlockBaseAddress(pixel,0);
   if (halfFilled) *halfFilled=half && filled;
   return filled;

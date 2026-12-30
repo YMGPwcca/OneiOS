@@ -1,17 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Pure helper shared by the generated camera provider and its cloud C fixture.
-// A full-stride plane need not enter GCD merely to split one contiguous copy.
-// A cropped/padded row must keep the established row-copy path.
-static inline bool oneios_guest_copy_packed_plane(void *dst, size_t dstStride,
-                                           const void *src, size_t srcStride,
-                                           size_t rowBytes, size_t rows) {
-  if (!dst || !src || !rowBytes || !rows ||
-      dstStride != rowBytes || srcStride != rowBytes || rows > SIZE_MAX / rowBytes)
-    return false;
-  memcpy(dst, src, rows * rowBytes);
-  return true;
-}
-
 // Opt in per frame, not per process/thread. A resized or padded NV12 buffer,
 // other mode, Photo/Still, or a lock/address failure follows the prior fill path.
 // Make no writes before both destinations have been validated under the lock.
@@ -29,9 +16,12 @@ static inline bool oneios_guest_fill_private_packed(CVPixelBufferRef pixel,
     return false;
   if (CVPixelBufferLockBaseAddress(pixel,0)) return false;
   void *y=CVPixelBufferGetBaseAddressOfPlane(pixel,0), *uv=CVPixelBufferGetBaseAddressOfPlane(pixel,1);
-  bool copied=y && uv &&
-      oneios_guest_copy_packed_plane(y,width,src,width,width,height) &&
-      oneios_guest_copy_packed_plane(uv,width,src+width*height,width,width,height/2);
+  bool copied=y && uv;
+  if (copied) {
+    struct OneIOSPrivateBlit b={{src,src+width*height},{y,uv},{width,width},{width,width},width,height,
+      CVPixelBufferGetPixelFormatType(pixel)==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange};
+    oneios_private_blit(&b);
+  }
   CVPixelBufferUnlockBaseAddress(pixel,0);
   return copied;
 }

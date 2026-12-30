@@ -9,6 +9,7 @@ typedef struct MockPixel {
   void *planes[2];
   bool nv12, lockFails;
   unsigned locks,unlocks;
+  bool limited;
 } *CVPixelBufferRef;
 static bool oneios_processed_nv12_output(CVPixelBufferRef p) { return p && p->nv12; }
 static size_t CVPixelBufferGetWidthOfPlane(CVPixelBufferRef p, unsigned i) { return i?p->width/2:p->width; }
@@ -17,7 +18,16 @@ static size_t CVPixelBufferGetBytesPerRowOfPlane(CVPixelBufferRef p, unsigned i)
 static int CVPixelBufferLockBaseAddress(CVPixelBufferRef p, unsigned flags) { assert(!flags); ++p->locks; return p->lockFails; }
 static void *CVPixelBufferGetBaseAddressOfPlane(CVPixelBufferRef p, unsigned i) { return p->planes[i]; }
 static int CVPixelBufferUnlockBaseAddress(CVPixelBufferRef p, unsigned flags) { assert(!flags); ++p->unlocks; return 0; }
+enum { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange=0x34323076u };
+static inline unsigned CVPixelBufferGetPixelFormatType(CVPixelBufferRef p) { return p->limited?0x34323076u:0x34323066u; }
+#define DISPATCH_QUEUE_PRIORITY_DEFAULT 0
+#define dispatch_get_global_queue(PRI,FLAGS) 0
+static unsigned strips;
+static void dispatch_apply_f(size_t count,int q,void *ctx,void (*fn)(void *,size_t)) {
+  (void)q;assert(count==6);while(count) { ++strips;fn(ctx,--count); }
+}
 #define ONEIOS_GUEST_DELIVERY_COREVIDEO 1
+#include "private_range.inc"
 #include "guest_delivery.inc"
 
 static void test_private_scope(void) {
@@ -26,7 +36,7 @@ static void test_private_scope(void) {
   assert(src&&dst);
   for (size_t i=0; i<bytes; ++i) src[i]=(uint8_t)((i*13)^(i>>9));
   memset(dst,0x5a,bytes);
-  struct MockPixel p={w,h,{w,w},{dst,dst+ybytes},true,false,0,0};
+  struct MockPixel p={w,h,{w,w},{dst,dst+ybytes},true,false,0,0,false};
   // Every ordinary mode and still keeps its old fill function, even at UHD dimensions.
   assert(!oneios_guest_fill_private_packed(&p,src,w,h,false));
   assert(!p.locks&&!p.unlocks&&dst[0]==0x5a);
@@ -48,33 +58,37 @@ static void test_private_scope(void) {
   p.planes[1]=dst+ybytes;
   assert(oneios_guest_fill_private_packed(&p,src,w,h,true));
   assert(p.locks==3&&p.unlocks==2&&!memcmp(src,dst,bytes));
+  // Full byte ramps in every row, including saturated U/V and neutral.
+  p.limited=true;
+  for (size_t i=0;i<bytes;++i) src[i]=(uint8_t)i;
+  assert(oneios_guest_fill_private_packed(&p,src,w,h,true));
+  assert(strips==12);
+  for(size_t i=0;i<bytes;++i) {
+    double v=i<ybytes?16.+219.*src[i]/255.:128.+224.*((int)src[i]-128)/255.;
+    assert(dst[i]==(uint8_t)(v+.5) && src[i]==(uint8_t)i);
+  }
   free(src);free(dst);
 }
 
-int main(void) {
-  // Exercise full-size UHD luma and chroma, smaller FHD, and one-row edge.
-  const size_t pairs[][2] = {{3840,2160},{3840,1080},{1920,1080},{1920,540},{2,1}};
-  for (size_t i=0; i<sizeof(pairs)/sizeof(pairs[0]); ++i) {
-    const size_t width=pairs[i][0], rows=pairs[i][1], size=width*rows;
-    uint8_t *src=malloc(size), *dst=malloc(size+2);
-    assert(src && dst);
-    for (size_t x=0; x<size; ++x) src[x]=(uint8_t)((x*17u) ^ (x>>10));
-    memset(dst,0x5a,size+2);
-    assert(oneios_guest_copy_packed_plane(dst+1,width,src,width,width,rows));
-    assert(!memcmp(dst+1,src,size) && dst[0]==0x5a && dst[size+1]==0x5a);
-    // The caller must use the existing row/scale fallback for padded/cropped geometry.
-    memset(dst,0x5a,size+2);
-    assert(!oneios_guest_copy_packed_plane(dst+1,width+64,src,width,width,rows));
-    assert(!oneios_guest_copy_packed_plane(dst+1,width,src,width+64,width,rows));
-    assert(!oneios_guest_copy_packed_plane(dst+1,width,src,width,width-1,rows));
-    for (size_t x=0; x<size+2; ++x) assert(dst[x]==0x5a);
-    free(src); free(dst);
+static void test_fallback_range(void) {
+  enum { W=256,H=10,YStride=259,UVStride=267 };
+  uint8_t y[YStride*H],uv[UVStride*H/2];
+  memset(y,77,sizeof(y));memset(uv,77,sizeof(uv));
+  for(unsigned r=0;r<H;++r) for(unsigned c=0;c<W;++c)y[r*YStride+c]=(uint8_t)c;
+  for(unsigned r=0;r<H/2;++r) for(unsigned c=0;c<W;++c)uv[r*UVStride+c]=(uint8_t)c;
+  struct MockPixel p={W,H,{YStride,UVStride},{y,uv},true,false,0,0,false};
+  assert(oneios_private_fallback_range(&p) && !p.locks); // 420f identity
+  p.limited=true;
+  assert(oneios_private_fallback_range(&p) && p.locks==1 && p.unlocks==1);
+  for(unsigned r=0;r<H;++r) for(unsigned c=0;c<YStride;++c) {
+    assert(y[r*YStride+c]==(c<W?(uint8_t)(16.+219.*c/255.+.5):77));
   }
-  uint8_t a[4]={0}, b[4]={1,2,3,4};
-  assert(!oneios_guest_copy_packed_plane(a,2,b,2,2,SIZE_MAX));
-  assert(!oneios_guest_copy_packed_plane(a,2,b,2,0,2));
-  assert(!oneios_guest_copy_packed_plane(NULL,2,b,2,2,2));
-  assert(!oneios_guest_copy_packed_plane(a,2,NULL,2,2,2));
+  for(unsigned r=0;r<H/2;++r) for(unsigned c=0;c<UVStride;++c) {
+    assert(uv[r*UVStride+c]==(c<W?(uint8_t)(128.+224.*((int)c-128)/255.+.5):77));
+  }
+}
+
+int main(void) {
   struct OneIOSGuestTiming t={0};
   assert(oneios_guest_timing_avg_us(&t)==0);
   oneios_guest_timing_note(&t,0,1000000); // unavailable start ignored
@@ -86,5 +100,6 @@ int main(void) {
   assert(oneios_guest_timing_avg_us(&t)==6);
   assert(OneIOSGuestPrivatePairMax==2);
   test_private_scope();
+  test_fallback_range();
   return 0;
 }

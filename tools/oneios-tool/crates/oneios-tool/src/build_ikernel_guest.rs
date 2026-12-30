@@ -311,6 +311,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             include_str!("../../../../../userland/ikernel-camera/recording_state.inc"),
             include_str!("../../../../../userland/ikernel-camera/shared_transport.inc"),
             "#define ONEIOS_GUEST_DELIVERY_COREVIDEO 1\n",
+            include_str!("../../../../../userland/ikernel-camera/private_range.inc"),
             include_str!("../../../../../userland/ikernel-camera/private_preview_scale.inc"),
             include_str!("../../../../../userland/ikernel-camera/guest_delivery.inc"),
             "\n",
@@ -2150,7 +2151,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "          } else if (!oneios_processed_nv12_output(pixel) ||\n",
             "                     !((areaFilled=oneios_guest_fill_private_scaled_preview(pixel, payload, frameWidth, frameHeight, scopedSecondary, privateAck, &halfFilled)) ||\n",
             "                       oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD60) ||\n",
-            "                       fill_nv12(pixel, payload, frameWidth, frameHeight))) {\n",
+            "                       (fill_nv12(pixel, payload, frameWidth, frameHeight) && (!privateAck || oneios_private_fallback_range(pixel))))) {\n",
             "            ++frameStats[stats].conversion;\n",
             "            CVPixelBufferRelease(pixel);\n",
             "            continue;\n",
@@ -2393,7 +2394,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             uint16_t cropW = frameWidth, cropH = frameHeight;
             bool filled = nv12 ? ((areaFilled=oneios_guest_fill_private_scaled_preview(pixel, payload, frameWidth, frameHeight, scopedSecondary, privateAck, &halfFilled)) ||
                                   oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD60) ||
-                                  fill_nv12(pixel, payload, frameWidth, frameHeight$CROP))
+                                  (fill_nv12(pixel, payload, frameWidth, frameHeight$CROP) && (!privateAck || oneios_private_fallback_range(pixel))))
                                : !still && format == kCVPixelFormatType_32BGRA &&
                                  fill_bgra(pixel, payload, frameWidth, frameHeight, &scratch$CROP);
             if (!filled) { ++frameStats[stats].conversion; CVPixelBufferRelease(pixel); continue; }
