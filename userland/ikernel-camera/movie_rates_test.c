@@ -10,7 +10,7 @@
 // guest replays a previously stored Photo AE hint.
 struct StreamState {
   int control, requestedMaxFps, videoFPS, maxFrameRate, wireFPS;
-  bool hasModeTable, separateVideoTransport, namedVideo;
+  bool hasModeTable, separateVideoTransport, namedVideo, wireNativeStart;
 };
 static bool oneios_profiled_movie_locked(const struct StreamState *s) {
   return oneios_has_movie_contract(s->hasModeTable, s->separateVideoTransport, s->namedVideo);
@@ -22,6 +22,28 @@ static void oneios_send_u32_ctrl(int fd, unsigned opcode, uint32_t fps) {
   assert(fd == 3 && opcode == ONEIOS_OP_SET_FPS); ++sent; last = fps;
 }
 #include "legacy_rate_replay.inc"
+#define ONEIOS_OP_SELECT_ROLE 0x10u
+#define ONEIOS_OP_SET_SIZE 0x22u
+#define ONEIOS_ROLE_WIDE 1u
+#define ONEIOS_ROLE_FRONT 2u
+#include <string.h>
+#include "../camera-zoom/startup_options.inc"
+
+static void shared_default_keeps_raw_and_native_lens(void) {
+  int wire[3]={1920,1080,oneios_profiled_wire_rate(true,false,true,1920,1080,30)};
+  uint8_t bytes[32]={0};
+  assert(oneios_use_profiled_start(true,false,true)); // lens-local role negotiation
+  size_t n=oneios_initial_options(bytes,true,ONEIOS_ROLE_WIDE,wire);
+  size_t i=0;
+  assert(bytes[i++]==4); // native lens options
+  assert(bytes[i++]==ONEIOS_OP_SET_SIZE && bytes[i++]==8);
+  uint32_t dims[2];memcpy(dims,bytes+i,sizeof(dims));i+=sizeof(dims);
+  assert(dims[0]==1920 && dims[1]==1080);
+  assert(bytes[i++]==3 && bytes[i++]==2); // RAW and feedback, not SET_FPS
+  assert(bytes[i++]==ONEIOS_OP_SELECT_ROLE && bytes[i++]==1 && bytes[i++]==ONEIOS_ROLE_WIDE);
+  assert(bytes[i++]==6 && i==n); // no fixed movie FPS or changed startup ABI
+}
+
 
 static void stale_photo_ae_must_not_override_movie_start(void) {
   struct StreamState s = {.control=4, .requestedMaxFps=30, .maxFrameRate=60,
@@ -43,10 +65,22 @@ static void stale_photo_ae_must_not_override_movie_start(void) {
   s.namedVideo = true; s.separateVideoTransport = false; s.wireFPS = 0;
   send_target_fps_locked(&s);
   assert(sent == 3 && last == 30); // shared legacy Photo/Video still accepts AE
+  s.wireNativeStart = true; s.wireFPS = 0;
+  send_target_fps_locked(&s);
+  assert(sent == 3 && s.wireFPS == 0); // native shared startup stays still-capable
 }
 
 int main(void) {
   stale_photo_ae_must_not_override_movie_start();
+  shared_default_keeps_raw_and_native_lens();
+  // Non-S26 shared default can be Photo, so no fixed Video socket.
+  assert(!oneios_profiled_wire_rate(true,false,true,1920,1080,30));
+  assert(!oneios_profiled_wire_rate(true,false,false,1920,1080,30));
+  assert(oneios_profiled_wire_rate(true,false,true,1920,1080,60)==60);
+  assert(oneios_profiled_wire_rate(true,false,true,3840,2160,30)==30);
+  assert(oneios_profiled_wire_rate(true,true,true,1920,1080,30)==30);
+  assert(!oneios_profiled_wire_rate(true,true,false,1920,1080,30));
+  assert(!oneios_profiled_wire_rate(false,false,true,1920,1080,30));
   assert(oneios_has_movie_contract(true,true,true)); // separates Photo and named Video
   assert(!oneios_has_movie_contract(true,false,true)); // legacy can call shared Photo format "1080p30"
   assert(!oneios_has_movie_contract(true,true,false)); // dedicated still session

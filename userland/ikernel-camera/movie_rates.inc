@@ -11,6 +11,17 @@ static bool oneios_has_movie_contract(bool hasModeTable, bool separateVideo, boo
   return hasModeTable && separateVideo && namedVideo;
 }
 
+// Native lens negotiation is independent of a dedicated video reader.
+// Legacy shared profiles can name the default 1080p30 row for both Photo
+// and Video. That ambiguous mode must keep the full still/RAW session.
+// Preserve explicitly named nondefault movie tuples and dedicated Video.
+static inline int oneios_profiled_wire_rate(bool profiled, bool separateVideo, bool namedVideo,
+                                            int width, int height, int fps) {
+  if (!profiled || !namedVideo || fps <= 0) return 0;
+  if (!separateVideo && width == 1920 && height == 1080 && fps == 30) return 0;
+  return fps;
+}
+
 // Rates enumerate real wire tuples only. An upper bound of 120 remains a
 // valid ceiling even when a physical role has no fixed 120fps mode.
 static const int oneios_movie_rates[] = {24, 30, 60, 120};

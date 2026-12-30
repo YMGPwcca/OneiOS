@@ -472,8 +472,15 @@ static BOOL oneios_can_keep_transport_locked(const struct StreamState *state, in
   if ((!state->pumping && state->control == 0) || index == state->formatIndex) return YES;
   NSDictionary *format = state->supportedFormats[(NSUInteger)index];
   NSDictionary *primary = format[@"SupportedOutputs"][@"PrimaryScaler"];
-  int fps = [state->videoFormatNames containsObject:format[@"FormatName"]]
-      ? [format[@"VideoMaxFrameRate"] intValue] : state->fallbackVideoFPS;
+  bool named = [state->videoFormatNames containsObject:format[@"FormatName"]];
+  int fps = named ? [format[@"VideoMaxFrameRate"] intValue] : state->fallbackVideoFPS;
+  bool profiled = state->zoomInventory.hasModeTable &&
+      (state->separateVideoTransport || state->videoFormatNames.count != 0);
+  bool nextMovieOnly = oneios_profiled_wire_rate(profiled, state->separateVideoTransport, named,
+      [primary[@"NativeWidth"] intValue], [primary[@"NativeHeight"] intValue], fps) > 0;
+  // A true Photo contract cannot reuse a live fixed Movie socket, even if
+  // both graph rows have identical 1920x1080 geometry and nominal 30 fps.
+  if (state->wireMovieOnly != nextMovieOnly) return NO;
   return oneios_reuse_transport(state->pumping, state->control, state->separateVideoTransport,
                                 state->wireWidth, state->wireHeight,
                                 state->wireFPS, [primary[@"NativeWidth"] intValue],

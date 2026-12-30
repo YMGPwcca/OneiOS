@@ -21,6 +21,7 @@ struct StreamState {
   int width, height, fallbackVideoWidth, fallbackVideoHeight, fallbackVideoFPS;
   int formatIndex, videoWidth, videoHeight, videoFPS;
   int wireWidth, wireHeight, wireFPS;
+  bool wireMovieOnly;
   int control;
   BOOL pumping;
   bool separateVideoTransport, hasStillOutput, formatRestartPending, opening;
@@ -207,7 +208,7 @@ static void test_movie_rate_writes_preserve_viewfinder_and_active_role(void) {
   s.zoomInventory.modes[1] = oneios_video_tuple(1920,1080,24) | oneios_video_tuple(1920,1080,30) |
       oneios_video_tuple(1920,1080,60) | oneios_video_tuple(1280,720,120);
   s.zoomInventory.modes[3] = oneios_video_tuple(1920,1080,120); // other lens is not a fallback
-  s.control=12; s.pumping=true; s.wireWidth=1920; s.wireHeight=1080; s.wireFPS=30;
+  s.control=12; s.pumping=true; s.wireWidth=1920; s.wireHeight=1080; s.wireFPS=30; s.wireMovieOnly=true;
   NSDictionary *preview = @{@"PrimaryScaler":@{@"Width":@1280, @"Height":@720},
                              @"SecondaryScaler":@{@"Width":@640, @"Height":@360}};
   s.properties[@"VideoOutputConfigurations"] = preview;
@@ -222,7 +223,7 @@ static void test_movie_rate_writes_preserve_viewfinder_and_active_role(void) {
   assert([s.properties[@"MinimumFrameRate"] intValue]==60 && [s.properties[@"MaximumFrameRate"] intValue]==60);
   // Simulated new live stream. 120 is advertised on a different optic and at
   // a different size, neither of which may replace this exact 1080p reader.
-  s.control=17; s.wireFPS=60; s.formatRestartPending=false;
+  s.control=17; s.wireFPS=60; s.wireMovieOnly=true; s.formatRestartPending=false;
   assert(oneios_set_movie_rate_locked(&s, (CFTypeRef)@120, OneIOSMaximum, &retired)==0);
   assert(oneios_set_movie_rate_locked(&s, (CFTypeRef)@120, OneIOSMinimum, &retired)==-12784);
   assert(s.control==17 && retired==-1 && s.videoFPS==60 && !s.formatRestartPending);
@@ -263,7 +264,7 @@ static void test_only_real_movie_rates_are_routable(void) {
   assert(oneios_named_tuple(s.supportedFormats,s.videoFormatNames,uhd)==uhd24 && fhd24!=uhd24);
   assert(oneios_select_format_locked(&s,native,NULL));
   s.zoomVideoMode=fhd24;
-  s.control=9; s.pumping=true; s.wireWidth=1920; s.wireHeight=1080; s.wireFPS=24;
+  s.control=9; s.pumping=true; s.wireWidth=1920; s.wireHeight=1080; s.wireFPS=24; s.wireMovieOnly=true;
   int retired=-1;
   s.movieRateBounds=(struct OneIOSRateBounds){.min=24,.max=24,.role=1};
   assert(oneios_set_movie_rate_locked(&s,(CFTypeRef)@25,OneIOSMinimum,&retired)==0);
@@ -328,6 +329,16 @@ static void test_fold5_graph(int width, int height) {
   state.zoomInventory.hasModeTable = true;
   state.zoomVideoMode = oneios_video_tuple(1920,1080,30);
   assert(!oneios_profiled_movie_locked(&state));
+  // A shared default 1080p30 is still-capable and may freely reuse Photo.
+  assert(oneios_can_keep_transport_locked(&state, video));
+  assert(oneios_select_format_locked(&state, video, NULL));
+  assert(oneios_can_keep_transport_locked(&state, photo));
+  // A previously dedicated/fixed reader must never service Photo at the
+  // same preview dimensions, even when the nominal FPS is still 30.
+  state.wireMovieOnly = true; state.wireFPS = 30;
+  assert(!oneios_can_keep_transport_locked(&state, photo));
+  state.wireMovieOnly = false; state.wireFPS = 0;
+  assert(oneios_select_format_locked(&state, photo, NULL));
   state.separateVideoTransport = true;
   int retired;
   assert(oneios_select_format_locked(&state, video, &retired));
