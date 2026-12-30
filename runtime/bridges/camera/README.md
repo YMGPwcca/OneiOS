@@ -3,11 +3,11 @@
 **S26 Ultra logical rear Video experiment (host-tested only).** The helper
 negotiates independent exact 1280×720 and 1920×1080 modes at 24/30/60 fps,
 and 3840×2160 at 24/30 fps, when the provider proves the corresponding normal
-YUV tuple and fixed AE range. The S26 Ultra guest profile now exposes **only
-30/60 fps** for normal Video, and only at each role's established normal
-resolution/rate. The underlying 24/120 and PAL code is retained for later Pro
-Video work; it is not part of this picker. This is not a claim of measured
-device FPS.
+YUV tuple and fixed AE range. The guest publishes only exact supported native
+normal-mode tuples, without inventing PAL or high-speed rates. The CameraUI
+adapter leaves Apple's stock PAL, frame-rate limits and settings untouched;
+the PRIVATE path separately qualifies its four HD/UHD 30/60 tuples. Neither
+mode admission nor a stock picker is evidence of measured device FPS.
 It discovers the provider's logical parent/member graph without relying on numeric camera IDs and
 requires all four calibrated rear optics, a normal YUV stream at the exact
 size/rate, standard zoom/crop request keys and active-member result metadata.
