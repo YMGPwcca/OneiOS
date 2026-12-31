@@ -2631,11 +2631,12 @@ impl SessionShared {
         true
     }
 
+    fn pending_encode_frames(&self) -> usize {
+        self.enc_frames.len() + self.events.iter().filter(|e| matches!(e, SessionEvent::EncodeFrame(_))).count()
+    }
+
     fn can_queue_encode(&self) -> bool {
-        !self.stopping
-            && self.encoder_fault.is_none()
-            && self.enc_frames.len() + self.events.iter().filter(|e| matches!(e, SessionEvent::EncodeFrame(_))).count()
-                < 64
+        !self.stopping && self.encoder_fault.is_none() && self.pending_encode_frames() < 64
     }
 }
 
@@ -2925,6 +2926,17 @@ impl LinkIo {
         self.open_sync(MSG_ENC_OPEN, &payload, HOST_WAIT_TIMEOUT).unwrap_or((0, VT_ENCODER_MALFUNCTION, 1))
     }
 
+    fn with_route(&self, sid: u32, update: impl FnOnce(&mut SessionShared) -> bool) {
+        let route = self.session_routes.lock().unwrap_or_else(PoisonError::into_inner).get(&sid).cloned();
+        if let Some((_, shared)) = route {
+            let (lock, cv) = &*shared;
+            let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if update(&mut g) {
+                cv.notify_all();
+            }
+        }
+    }
+
     fn close_route(&self, sid: u32, epoch: &Arc<(Mutex<SessionShared>, Condvar)>) {
         let route = {
             let mut routes = self.session_routes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3066,92 +3078,55 @@ extern "C" fn io_thread_entry(arg: *mut c_void) -> *mut c_void {
 
 fn dispatch_host_message(io: &LinkIo, h: OcdcHeader, payload: &[u8]) {
     match h.kind {
-        MSG_OPENED => {
-            if payload.len() >= 8 {
-                let tag = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                let err = i32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                io.opened(tag, MSG_OPEN, h.session, err, 1);
-            }
-        }
-        MSG_ENC_OPENED => {
-            if payload.len() >= 12 {
-                let tag = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                let err = i32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                let coding = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
-                io.opened(tag, MSG_ENC_OPEN, h.session, err, coding);
+        MSG_OPENED | MSG_ENC_OPENED => {
+            let encoder = h.kind == MSG_ENC_OPENED;
+            let bytes = if encoder { 12 } else { 8 };
+            if payload.len() >= bytes {
+                let tag = u32::from_le_bytes(payload[..4].try_into().unwrap());
+                let err = i32::from_le_bytes(payload[4..8].try_into().unwrap());
+                let coding = if encoder { u32::from_le_bytes(payload[8..12].try_into().unwrap()) } else { 1 };
+                io.opened(tag, if encoder { MSG_ENC_OPEN } else { MSG_OPEN }, h.session, err, coding);
             }
         }
         MSG_FRAME => {
             if let Some(frame) = HostFrame::decode(payload) {
-                if let Some((_, shared)) =
-                    io.session_routes.lock().unwrap_or_else(PoisonError::into_inner).get(&h.session).cloned()
-                {
-                    let (lock, cv) = &*shared;
-                    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                io.with_route(h.session, |g| {
                     g.events.push_back(SessionEvent::DecodedFrame(frame));
-                    cv.notify_all();
-                }
+                    true
+                });
             }
         }
-        MSG_EOS => {
-            if let Some((_, shared)) =
-                io.session_routes.lock().unwrap_or_else(PoisonError::into_inner).get(&h.session).cloned()
-            {
-                let (lock, cv) = &*shared;
-                let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                g.events.push_back(SessionEvent::DecodeEos);
-                cv.notify_all();
-            }
-        }
+        MSG_EOS => io.with_route(h.session, |g| {
+            g.events.push_back(SessionEvent::DecodeEos);
+            true
+        }),
         MSG_ENC_CODED => {
             if payload.len() >= 12 {
-                let pts = i64::from_le_bytes([
-                    payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6], payload[7],
-                ]);
-                let flags = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+                let pts = i64::from_le_bytes(payload[..8].try_into().unwrap());
+                let flags = u32::from_le_bytes(payload[8..12].try_into().unwrap());
                 let data = payload[12..].to_vec();
-                if let Some((_, shared)) =
-                    io.session_routes.lock().unwrap_or_else(PoisonError::into_inner).get(&h.session).cloned()
-                {
-                    let (lock, cv) = &*shared;
-                    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    if g.encoder_fault.is_none() {
-                        g.events.push_back(SessionEvent::EncodedPacket { pts, flags, data });
-                        cv.notify_all();
+                io.with_route(h.session, |g| {
+                    if g.encoder_fault.is_some() {
+                        return false;
                     }
-                }
+                    g.events.push_back(SessionEvent::EncodedPacket { pts, flags, data });
+                    true
+                });
             }
         }
-        MSG_ENC_EOS => {
-            if let Some((_, shared)) =
-                io.session_routes.lock().unwrap_or_else(PoisonError::into_inner).get(&h.session).cloned()
-            {
-                let (lock, cv) = &*shared;
-                let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                // Claim the explicit drain once, before the worker sees it.
-                // A duplicate or an unsolicited EOS must not consume later frames.
-                if g.encoder_fault.is_none() && g.draining {
-                    g.draining = false;
-                    g.events.push_back(SessionEvent::EncodeEos);
-                    cv.notify_all();
-                }
+        MSG_ENC_EOS => io.with_route(h.session, |g| {
+            // Claim the explicit drain once, before the worker sees it.
+            // A duplicate or unsolicited EOS must not consume later frames.
+            if g.encoder_fault.is_some() || !g.draining {
+                return false;
             }
-        }
+            g.draining = false;
+            g.events.push_back(SessionEvent::EncodeEos);
+            true
+        }),
         MSG_ENC_ERROR => {
-            let err = if payload.len() >= 4 {
-                i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
-            } else {
-                VT_ENCODER_MALFUNCTION
-            };
-            if let Some((_, shared)) =
-                io.session_routes.lock().unwrap_or_else(PoisonError::into_inner).get(&h.session).cloned()
-            {
-                let (lock, cv) = &*shared;
-                let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                if g.fail_encoder(err) {
-                    cv.notify_all();
-                }
-            }
+            let err = payload.get(..4).map_or(VT_ENCODER_MALFUNCTION, |p| i32::from_le_bytes(p.try_into().unwrap()));
+            io.with_route(h.session, |g| g.fail_encoder(err));
         }
         _ => {}
     }
@@ -3708,8 +3683,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
             g.encoder_working = false;
             loop {
                 if g.stopping {
-                    let pending_on_close = g.enc_frames.len()
-                        + g.events.iter().filter(|e| matches!(e, SessionEvent::EncodeFrame(_))).count();
+                    let pending_on_close = g.pending_encode_frames();
                     drop(g);
                     host_bridge::log_line(&format!(
                         "encode session {} closed: delivered {delivered}, IDR {idrs}, failed {failed}, AVC DPB {snapshots}, restores {restores}, final bps {bitrate}; parsed IDR {parsed_idrs}, guest output: {delivery_stats:?}",
@@ -4474,31 +4448,19 @@ impl Client {
                 let ok = self.sessions.get(&h.uuid).is_some_and(|s| s.encoder && s.tiles);
                 self.reply_status(&h, if ok { 0 } else { VT_INVALID_SESSION });
             }
-            x if x == cc(b"efrm") => {
-                let queued = self.prepare_efrm(&h.uuid, msg, surfaces);
+            x if x == cc(b"efrm") || x == cc(b"etil") => {
+                let tiles = x == cc(b"etil");
+                let queued = if tiles {
+                    self.prepare_etil(&h.uuid, msg, surfaces)
+                } else {
+                    self.prepare_efrm(&h.uuid, msg, surfaces)
+                };
                 let err = queued.as_ref().err().copied().unwrap_or(0);
                 let mut w = VtWriter::new(h.msg_type, FLAG_REPLY, &h.uuid, h.request);
                 w.s32(cc(b",err"), err);
-                w.u32(cc(b",inf"), u32::from(err == 0));
-                // Queue the synchronous `efrm` reply before waking the encoder worker so
-                // `Efds`/`Eemt` callbacks for this frame never overtake the submit reply.
-                if !self.send_guest(&w.into_bytes()) {
-                    self.submit_reply_lost = true;
-                    return;
-                }
-                if let Ok((shared, item)) = queued {
-                    let (lock, cv) = &*shared;
-                    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    g.events.push_back(SessionEvent::EncodeFrame(item));
-                    cv.notify_all();
-                }
-            }
-            x if x == cc(b"etil") => {
-                let queued = self.prepare_etil(&h.uuid, msg, surfaces);
-                let err = queued.as_ref().err().copied().unwrap_or(0);
-                let mut w = VtWriter::new(h.msg_type, FLAG_REPLY, &h.uuid, h.request);
-                w.s32(cc(b",err"), err);
-                w.u32(cc(b",efl"), if err != 0 { 0 } else { 1 });
+                w.u32(if tiles { cc(b",efl") } else { cc(b",inf") }, u32::from(err == 0));
+                // Queue the synchronous submit reply before waking the encoder worker so
+                // callbacks for this frame never overtake the submit reply.
                 if !self.send_guest(&w.into_bytes()) {
                     self.submit_reply_lost = true;
                     return;

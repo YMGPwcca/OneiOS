@@ -368,6 +368,35 @@ impl Layout {
         self.stride as usize * (self.slice_height as usize + self.coded_height as usize / 2)
     }
 
+    /// Shared validation for the serial packer and parallel NV12 row copies.
+    pub(crate) fn checked_byte_counts(&self) -> Option<(usize, usize)> {
+        let (w, h, cw, ch) =
+            (self.width as usize, self.height as usize, self.coded_width as usize, self.coded_height as usize);
+        let (ib, cb, stride, slice) =
+            (self.input_bytes as usize, self.codec_bytes as usize, self.stride as usize, self.slice_height as usize);
+        if w == 0
+            || h == 0
+            || (w | h | cw | ch) & 1 != 0
+            || cw < w
+            || ch < h
+            || !matches!(ib, 1 | 2)
+            || !matches!(cb, 1 | 2)
+            || stride < cw.checked_mul(cb)?
+            || slice < ch
+        {
+            return None;
+        }
+        Some((w.checked_mul(h.checked_add(h / 2)?)?.checked_mul(ib)?, stride.checked_mul(slice.checked_add(ch / 2)?)?))
+    }
+
+    pub(crate) fn tightly_packed(&self) -> bool {
+        self.input_bytes == self.codec_bytes
+            && self.width == self.coded_width
+            && self.height == self.coded_height
+            && self.width.checked_mul(self.input_bytes) == Some(self.stride)
+            && self.height == self.slice_height
+    }
+
     /// A fed frame into the codec's buffer `to`: each row (converted between 8 and 16 bits: an 8-bit sample is v *
     /// 257 in 16, the low 6 bits cleared; a 16-bit sample is its high byte in 8), the last column and row repeated to
     /// the codec's size. False when either is too small or a size is odd.
@@ -375,24 +404,12 @@ impl Layout {
         let (w, h) = (self.width as usize, self.height as usize);
         let (cw, ch) = (self.coded_width as usize, self.coded_height as usize);
         let (ib, cb, stride) = (self.input_bytes as usize, self.codec_bytes as usize, self.stride as usize);
-        if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 || cw < w || ch < h || cw % 2 != 0 || ch % 2 != 0 {
+        let Some((src_bytes, dst_bytes)) = self.checked_byte_counts() else { return false };
+        if frame.len() < src_bytes || to.len() < dst_bytes {
             return false;
         }
-        if !matches!(ib, 1 | 2)
-            || !matches!(cb, 1 | 2)
-            || frame.len() < self.frame_bytes()
-            || to.len() < self.buffer_bytes()
-        {
-            return false;
-        }
-        // Native UHD NV12 (and Main10 P010) can have exact contiguous
-        // input rows. In that case the plane boundary is unchanged and a
-        // whole-frame memcpy is equivalent to all individual row copies.
-        // Leave conversion, crop/padding, and vendor stride/slice adjustments
-        // on the checked row path below.
-        if ib == cb && w == cw && h == ch && stride == w * ib && self.slice_height as usize == h {
-            let n = self.frame_bytes();
-            to[..n].copy_from_slice(&frame[..n]);
+        if self.tightly_packed() {
+            to[..src_bytes].copy_from_slice(&frame[..src_bytes]);
             return true;
         }
         let sample = |row: &[u8], i: usize| -> u32 {

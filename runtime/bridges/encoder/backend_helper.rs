@@ -280,6 +280,27 @@ impl Shared {
         }
     }
 
+    fn kill_if_alive(&self, why: &str) {
+        let mut st = self.lock();
+        if st.alive() {
+            self.kill(&mut st, why);
+        }
+    }
+
+    fn wait_raw<'a>(
+        &self,
+        mut st: MutexGuard<'a, State>,
+        deadline: Instant,
+        why: &str,
+    ) -> Result<MutexGuard<'a, State>, i32> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.kill(&mut st, why);
+            return Err(libc::ETIMEDOUT);
+        }
+        Ok(self.cond.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0)
+    }
+
     // Optional only before the first feed. One exact session can own the arena
     // per helper, so mixed or concurrent ordinary encoders allocate no extra memory.
     fn offer_raw(&self, id: u32, fps: u32) -> Result<bool, i32> {
@@ -299,12 +320,7 @@ impl Shared {
                     Some(raw) if !raw.closing => return Ok(false), // concurrent owner, legacy before any frame
                     Some(_) => {}
                 }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    self.kill(&mut st, "did not retire the previous raw arena");
-                    return Err(libc::ETIMEDOUT);
-                }
-                st = self.cond.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
+                st = self.wait_raw(st, deadline, "did not retire the previous raw arena")?;
             }
             let arena = match raw_arena::Writer::create() {
                 Ok(a) => a,
@@ -332,13 +348,11 @@ impl Shared {
                 }
             })
         };
-        let mut st = self.lock();
         if result.is_err() {
-            if st.alive() {
-                self.kill(&mut st, "did not take a raw arena offer");
-            }
+            self.kill_if_alive("did not take a raw arena offer");
             return Err(libc::EIO);
         }
+        let mut st = self.lock();
         let deadline = Instant::now() + Duration::from_millis(u64::from(HELPER_IO_MS));
         loop {
             if !st.alive() {
@@ -349,12 +363,7 @@ impl Shared {
                 Some(r) if r.ready => return Ok(true),
                 Some(_) => {}
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                self.kill(&mut st, "did not acknowledge a raw arena");
-                return Err(libc::ETIMEDOUT);
-            }
-            st = self.cond.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
+            st = self.wait_raw(st, deadline, "did not acknowledge a raw arena")?;
         }
     }
 
@@ -370,13 +379,8 @@ impl Shared {
                 if arena.has_free() {
                     break arena.stage(id, frame)?;
                 }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    self.kill(&mut st, "did not release a raw encoder slot");
-                    return Err(libc::ETIMEDOUT);
-                }
                 // Receiver can process releases (and faults) during the bounded wait.
-                st = self.cond.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
+                st = self.wait_raw(st, deadline, "did not release a raw encoder slot")?;
             }
         };
         self.send_raw_token(token, pts, force)
@@ -432,10 +436,7 @@ impl Shared {
         // entire helper; never reuse an ambiguous slot or resend pixel bytes.
         let result = self.send(m, &[]);
         if result.is_err() {
-            let mut st = self.lock();
-            if st.alive() {
-                self.kill(&mut st, "did not take a raw encoder descriptor");
-            }
+            self.kill_if_alive("did not take a raw encoder descriptor");
         }
         result
     }
@@ -492,10 +493,7 @@ impl Shared {
     fn receive(&self, mut from: UnixStream) {
         while let Ok(m) = EncMsg::receive(&mut from) {
             if matches!(m.type_, ENC_MSG_RAW_READY | ENC_MSG_RAW_RELEASE | ENC_MSG_RAW_CLOSED) && m.len != 0 {
-                let mut st = self.lock();
-                if st.alive() {
-                    self.kill(&mut st, "sent nonempty raw arena reply");
-                }
+                self.kill_if_alive("sent nonempty raw arena reply");
                 break;
             }
             let mut payload = vec![0u8; m.len as usize];
@@ -514,7 +512,7 @@ impl Shared {
             }
             let mut st = self.lock();
             if matches!(m.type_, ENC_MSG_RAW_READY | ENC_MSG_RAW_RELEASE | ENC_MSG_RAW_CLOSED) {
-                if !payload.is_empty() || !Self::raw_reply(&mut st, m) {
+                if !Self::raw_reply(&mut st, m) {
                     if st.alive() {
                         self.kill(&mut st, "sent invalid raw arena reply");
                     }
@@ -1012,12 +1010,12 @@ impl HelperSession {
         }
         let rc = self.shared.send(m, payload).map_err(|_| libc::EIO);
         if rc.is_err() {
-            let mut st = self.shared.lock();
-            if st.alive() {
-                self.shared.kill(&mut st, why);
-            }
+            self.shared.kill_if_alive(why);
         }
         rc
+    }
+    fn send_encoder(&self, m: EncMsg, data: &[u8], why: &str) -> Result<(), i32> {
+        self.send(m, data, why).map_err(|err| if self.terminal_errors { err } else { libc::EIO })
     }
 }
 
@@ -1031,7 +1029,7 @@ impl Session for HelperSession {
             return self.shared.feed_raw(self.id, frame, pts_us, force_key);
         }
         let m = EncMsg { pts: pts_us, a: u32::from(force_key), ..EncMsg::new(ENC_MSG_FEED, self.id) };
-        self.send(m, frame, "did not take a frame").map_err(|err| if self.terminal_errors { err } else { libc::EIO })
+        self.send_encoder(m, frame, "did not take a frame")
     }
 
     fn begin_direct_input(&mut self, bytes: usize, prefix: &[u8]) -> bool {
@@ -1056,19 +1054,12 @@ impl Session for HelperSession {
     }
 
     fn drain(&mut self) -> Result<(), i32> {
-        self.send(EncMsg::new(ENC_MSG_DRAIN, self.id), &[], "did not take a drain").map_err(|err| {
-            if self.terminal_errors {
-                err
-            } else {
-                libc::EIO
-            }
-        })
+        self.send_encoder(EncMsg::new(ENC_MSG_DRAIN, self.id), &[], "did not take a drain")
     }
 
     fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), i32> {
         let m = EncMsg { a: bitrate_bps, ..EncMsg::new(ENC_MSG_SET_BITRATE, self.id) };
-        self.send(m, &[], "did not take a bitrate change")
-            .map_err(|err| if self.terminal_errors { err } else { libc::EIO })
+        self.send_encoder(m, &[], "did not take a bitrate change")
     }
 
     /// The receive thread wakes the worker with each coded unit and EOS of this session, and when the helper ends
@@ -1128,10 +1119,7 @@ impl Drop for HelperSession {
         if alive {
             let sent = self.shared.send(EncMsg::new(ENC_MSG_CLOSE, self.id), &[]);
             if self.raw_input && sent.is_err() {
-                let mut st = self.shared.lock();
-                if st.alive() {
-                    self.shared.kill(&mut st, "did not take a raw encoder close");
-                }
+                self.shared.kill_if_alive("did not take a raw encoder close");
             }
         }
         if let Some(s) = self.shared.lock().slot_of(self.id) {

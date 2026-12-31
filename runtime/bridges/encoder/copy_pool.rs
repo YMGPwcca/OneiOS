@@ -6,31 +6,12 @@ use std::ops::Range;
 use xh_core::strips::Strips;
 
 fn checked_bytes(layout: Layout) -> Option<(usize, usize, usize)> {
-    let (w, h, cw, ch, stride, slice) = (
-        layout.width as usize,
-        layout.height as usize,
-        layout.coded_width as usize,
-        layout.coded_height as usize,
-        layout.stride as usize,
-        layout.slice_height as usize,
-    );
-    if layout.input_bytes != 1
-        || layout.codec_bytes != 1
-        || w == 0
-        || h == 0
-        || (w | h | cw | ch) & 1 != 0
-        || cw < w
-        || ch < h
-        || stride < cw
-        || slice < ch
-    {
+    if layout.input_bytes != 1 || layout.codec_bytes != 1 {
         return None;
     }
-    Some((
-        w.checked_mul(h.checked_add(h / 2)?)?,
-        stride.checked_mul(slice.checked_add(ch / 2)?)?,
-        ch.checked_add(ch / 2)?,
-    ))
+    let (src, dst) = layout.checked_byte_counts()?;
+    let height = layout.coded_height as usize;
+    Some((src, dst, height.checked_add(height / 2)?))
 }
 
 #[derive(Clone, Copy)]
@@ -59,7 +40,7 @@ impl Frame {
         // stride/slice cover the coded frame. Each job confines writes to its
         // exclusive row band. Padding and the inter-plane gap are not written.
         unsafe {
-            if w == cw && h == ch && stride == w && slice == h {
+            if g.tightly_packed() {
                 let bytes = (end - start) * w;
                 std::ptr::copy_nonoverlapping(src.add(start * w), dst.add(start * w), bytes);
                 return;
@@ -130,7 +111,10 @@ mod tests {
             }
             assert!(!copy(&pool, &src[..src_size - 1], &mut actual, layout));
             assert!(!copy(&pool, &src, &mut actual[..dst_size - 1], layout));
-            assert!(!copy(&pool, &src, &mut actual, Layout { stride: cw - 1, ..layout }));
+            for bad in [Layout { stride: cw - 1, ..layout }, Layout { slice_height: ch - 1, ..layout }] {
+                assert!(!copy(&pool, &src, &mut actual, bad));
+                assert!(!bad.place(&src, &mut actual));
+            }
             assert_eq!(actual, expected);
         }
     }

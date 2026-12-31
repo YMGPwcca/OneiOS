@@ -199,6 +199,13 @@ fn feed_and_poll(
     Ok(sent + pump(enc)?)
 }
 
+fn report_restart(link: &Link, session: u32, restarts: u64, fed: bool) {
+    if crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed) != restarts {
+        let how = if fed { "coding again from a key frame" } else { "its first frame refused" };
+        say(link, false, &format!("session {session}: flushed after its drain, {how}"));
+    }
+}
+
 fn encoder_failed(link: &Link, id: u32, err: i32) {
     say(link, true, &format!("session {id}: terminal encoder failure errno {err}"));
     send(link, EncMsg { a: err.max(1) as u32, ..EncMsg::new(ENC_MSG_ERROR, id) }, &[]);
@@ -590,15 +597,21 @@ struct EncoderSlot {
     timing: Option<UhdFeedTiming>,
 }
 
-fn report_uhd_feed(link: &Link, id: u32, enc: &dyn Session, timing: Option<&UhdFeedTiming>) {
-    let Some(t) = timing else { return };
-    let (dequeue, copy, queue, busy) = enc.input_timing().map_or(([0; 3], [0; 3], [0; 3], 0), |n| {
-        (n.dequeue.summary(), n.copy.summary(), n.queue.summary(), n.dequeue_busy)
-    });
-    say(link, false, &format!(
-        "native UHD{} helper session {id} stages calls_avg_max_us payload_read={:?} feed_and_poll={:?} dequeue={:?} input_copy={:?} queue={:?} dequeue_busy={busy} feed_failures={} shared_inputs={}",
-        t.fps, t.raw_payload_read.summary(), t.feed_and_poll.summary(), dequeue, copy, queue, t.failed, t.raw_shared_inputs
-    ));
+impl EncoderSlot {
+    fn close(self, link: &Link, error: Option<i32>) {
+        if let Some(error) = error {
+            encoder_failed(link, self.id, error);
+        }
+        let Some(t) = self.timing else { return };
+        let id = self.id;
+        let (dequeue, copy, queue, busy) = self.enc.input_timing().map_or(([0; 3], [0; 3], [0; 3], 0), |n| {
+            (n.dequeue.summary(), n.copy.summary(), n.queue.summary(), n.dequeue_busy)
+        });
+        say(link, false, &format!(
+            "native UHD{} helper session {id} stages calls_avg_max_us payload_read={:?} feed_and_poll={:?} dequeue={:?} input_copy={:?} queue={:?} dequeue_busy={busy} feed_failures={} shared_inputs={}",
+            t.fps, t.raw_payload_read.summary(), t.feed_and_poll.summary(), dequeue, copy, queue, t.failed, t.raw_shared_inputs
+        ));
+    }
 }
 
 // Read each fixed header with recvmsg: unlike read_exact this preserves the
@@ -689,7 +702,7 @@ pub fn main() -> i32 {
             // outstanding input buffers get terminal errors via ENC_MSG_ERROR.
             let mut i = 0;
             while i < sessions.len() {
-                let EncoderSlot { id, enc, waiting, terminal_errors, timing } = &mut sessions[i];
+                let EncoderSlot { id, enc, waiting, terminal_errors, .. } = &mut sessions[i];
                 if *waiting > 0 {
                     match after_feed(&link, *id, enc.as_mut(), &mut coded, *terminal_errors) {
                         Ok(sent) => {
@@ -697,9 +710,7 @@ pub fn main() -> i32 {
                             out += sent;
                         }
                         Err(err) => {
-                            encoder_failed(&link, *id, err);
-                            report_uhd_feed(&link, *id, enc.as_ref(), timing.as_ref());
-                            drop(sessions.swap_remove(i));
+                            sessions.swap_remove(i).close(&link, Some(err));
                             continue;
                         }
                     }
@@ -832,24 +843,16 @@ pub fn main() -> i32 {
                         timing.failed = timing.failed.saturating_add(u64::from(fed.is_err()));
                         timing.raw_shared_inputs = timing.raw_shared_inputs.saturating_add(u64::from(token.is_some()));
                     }
-                    if crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed) != restarts {
-                        let how = if fed.is_ok() { "coding again from a key frame" } else { "its first frame refused" };
-                        say(&link, false, &format!("session {}: flushed after its drain, {how}", m.session));
-                    }
+                    report_restart(&link, m.session, restarts, fed.is_ok());
                     match fed {
                         Ok(sent) => *waiting = (*waiting + 1).saturating_sub(sent),
                         Err(err) => {
-                            encoder_failed(&link, m.session, err);
-                            report_uhd_feed(&link, m.session, enc.as_ref(), timing.as_ref());
-                            drop(sessions.swap_remove(i));
+                            sessions.swap_remove(i).close(&link, Some(err));
                         }
                     }
                 } else {
                     let fed = enc.feed(frame, m.pts, m.a & 1 != 0);
-                    if crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed) != restarts {
-                        let how = if fed.is_ok() { "coding again from a key frame" } else { "its first frame refused" };
-                        say(&link, false, &format!("session {}: flushed after its drain, {how}", m.session));
-                    }
+                    report_restart(&link, m.session, restarts, fed.is_ok());
                     let sent = after_feed(&link, m.session, enc.as_mut(), &mut coded, false).unwrap_or_default();
                     *waiting = (*waiting + u64::from(fed.is_ok())).saturating_sub(sent);
                 }
@@ -859,7 +862,7 @@ pub fn main() -> i32 {
                 let _ = enc.set_bitrate(m.a);
             }
             (ENC_MSG_DRAIN, Some(i)) => {
-                let EncoderSlot { enc, waiting, terminal_errors, timing, .. } = &mut sessions[i];
+                let EncoderSlot { enc, waiting, terminal_errors, .. } = &mut sessions[i];
                 if *terminal_errors {
                     let deadline = Instant::now() + Duration::from_secs(2);
                     let result =
@@ -868,9 +871,7 @@ pub fn main() -> i32 {
                     match result {
                         Ok(()) => *waiting = 0,
                         Err(err) => {
-                            encoder_failed(&link, m.session, err);
-                            report_uhd_feed(&link, m.session, enc.as_ref(), timing.as_ref());
-                            drop(sessions.swap_remove(i));
+                            sessions.swap_remove(i).close(&link, Some(err));
                         }
                     }
                 } else {
@@ -880,9 +881,7 @@ pub fn main() -> i32 {
                 }
             }
             (ENC_MSG_CLOSE, Some(i)) => {
-                let EncoderSlot { id, enc, timing, .. } = sessions.swap_remove(i);
-                report_uhd_feed(&link, id, enc.as_ref(), timing.as_ref());
-                drop(enc);
+                sessions.swap_remove(i).close(&link, None);
             }
             // the decoder (2026-11-24)
             (DEC_MSG_OPEN, _) => {

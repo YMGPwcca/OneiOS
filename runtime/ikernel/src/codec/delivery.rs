@@ -232,6 +232,14 @@ impl Sample<'_> {
     }
 }
 
+fn reply_result(reply: GuestReply, oversized: bool) -> Result<(), Fault> {
+    match reply.error {
+        0 if oversized => Err(Fault::TooLarge),
+        0 => Ok(()),
+        error => Err(Fault::Guest(error)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn send_sample(
     shared: &Arc<(Mutex<SessionShared>, Condvar)>,
@@ -270,13 +278,7 @@ pub(super) fn send_sample(
                 break Err(Fault::Stopped);
             }
             if let Some(reply) = g.reply.take() {
-                break if reply.error != 0 {
-                    Err(Fault::Guest(reply.error))
-                } else if oversized {
-                    Err(Fault::TooLarge)
-                } else {
-                    Ok(())
-                };
+                break reply_result(reply, oversized);
             }
             (g.space_epoch, g.output_deadline(deadline))
         };
@@ -326,13 +328,7 @@ pub(super) fn send_sample(
         // An ACK may have arrived after the last time check but before cleanup.
         if let Some(reply) = g.reply.take() {
             if admitted.is_some() && matches!(result, Err(Fault::ReplyTimeout | Fault::PublicationTimeout)) {
-                result = if reply.error != 0 {
-                    Err(Fault::Guest(reply.error))
-                } else if oversized {
-                    Err(Fault::TooLarge)
-                } else {
-                    Ok(())
-                };
+                result = reply_result(reply, oversized);
             }
         }
     }

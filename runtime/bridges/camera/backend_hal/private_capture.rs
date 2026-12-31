@@ -10,6 +10,7 @@ use private_video::{Allocation, SplitMode, PREVIEW_STREAM, RECORD_STREAM};
 use split_tracker::{LivePts, PtsDecision, SubmitCompletion, SubmitLifecycle, Tracker, MAX_MANAGED_PENDING};
 use std::sync::mpsc;
 use std::time::Instant;
+use xh_core::time::StageTiming;
 
 // The production path is a dedicated oneios-camera child process, not the boot/runtime process.
 // A vendor transaction or GPU driver call cannot safely be cancelled from another Rust thread. On
@@ -112,24 +113,6 @@ pub(super) struct Target {
     pub(super) member: Option<String>,
     pub(super) zoom: Option<f32>,
 }
-#[derive(Default)]
-struct StageTiming {
-    calls: u64,
-    total_ns: u64,
-    max_ns: u64,
-}
-impl StageTiming {
-    fn record(&mut self, elapsed: Duration) {
-        let ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
-        self.calls = self.calls.saturating_add(1);
-        self.total_ns = self.total_ns.saturating_add(ns);
-        self.max_ns = self.max_ns.max(ns);
-    }
-    fn summary(&self) -> [u64; 3] {
-        [self.calls, self.total_ns.checked_div(self.calls).unwrap_or(0) / 1_000, self.max_ns / 1_000]
-    }
-}
-
 pub(super) struct Split {
     tracker: Tracker,
     live: bool,
@@ -174,7 +157,7 @@ impl Split {
             return;
         }
         if let Some(age) = self.tracker.first_shutter_latency(frame) {
-            self.issue_to_shutter.record(age);
+            self.issue_to_shutter.note(age);
         }
     }
     pub(super) fn extended_drain(&self) -> bool {
@@ -647,7 +630,7 @@ pub(super) fn await_loan_room(mut st: MutexGuard<'static, Stream>, req: &[(i32, 
         let start = Instant::now();
         st = WAKE.wait_timeout(st, time).unwrap_or_else(PoisonError::into_inner).0;
         if let Some(s) = st.split.as_mut() {
-            s.loan_reader_wait.record(start.elapsed());
+            s.loan_reader_wait.note(start.elapsed());
         }
     }
     st
@@ -834,7 +817,7 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
         return fail(st, "failed, duplicate or unissued output", libc::EPROTO);
     }
     if let Some(age) = st.split.as_mut().unwrap().tracker.paired_return_latency(r.frame) {
-        st.split.as_mut().unwrap().issue_to_pair.record(age);
+        st.split.as_mut().unwrap().issue_to_pair.note(age);
     }
     let buffer = st.buffers[i].buffer;
     if r.stream == PREVIEW_STREAM {
@@ -860,7 +843,7 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
         st = stream();
         st.copying -= 1;
         if let Some(split) = st.split.as_mut() {
-            split.preview_timing.record(elapsed);
+            split.preview_timing.note(elapsed);
         }
         WAKE.notify_all();
         if !ok || !st.split.as_mut().is_some_and(|s| s.tracker.read(r.frame, r.stream, i, 0)) {
@@ -981,7 +964,7 @@ pub(super) fn publish() {
                     gpu_elapsed = Some(elapsed);
                     let mut st = stream();
                     if let Some(s) = st.split.as_mut() {
-                        s.readback_timing.record(elapsed);
+                        s.readback_timing.note(elapsed);
                     }
                     if let Err(err) = read {
                         why = "failed to import/read negotiated PRIVATE AHB";
@@ -1081,7 +1064,7 @@ pub(super) fn publish() {
                         if published {
                             // Direct producer elapsed excludes GL readback; includes ring
                             // reservation, real member lookup, ownership and publication.
-                            s.publish_timing.record(publish_elapsed);
+                            s.publish_timing.note(publish_elapsed);
                             if s.live && !s.tracker.published(job.frame, stamp, actual.is_some()) {
                                 return fail(st, "PRIVATE live sink publication lost frame identity", libc::EPROTO);
                             }
@@ -1138,7 +1121,7 @@ pub(super) fn submit_split() {
             let start = Instant::now();
             st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
             if let Some(s) = st.split.as_mut() {
-                s.room_wait_timing.record(start.elapsed());
+                s.room_wait_timing.note(start.elapsed());
                 if pending_cap {
                     s.pending_cap_waits = s.pending_cap_waits.saturating_add(1);
                 } else {
@@ -1216,7 +1199,7 @@ pub(super) fn submit_split() {
         let elapsed = start.elapsed();
         st = stream();
         if let Some(s) = st.split.as_mut() {
-            s.submit_timing.record(elapsed);
+            s.submit_timing.note(elapsed);
         }
         let accepted = reply.is_some_and(|r| accepted_single_request(&mut AParcelRef(r.0 .0)));
         let stopping = !st.running && !st.submitting;
