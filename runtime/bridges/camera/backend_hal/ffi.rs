@@ -615,13 +615,21 @@ fn discard_join(st: &mut Stream) {
 // Publish exact Video and logical Photo in stream result order, never block a binder callback waiting for
 // its matching SHUTTER, and never manufacture a timestamp. The timeout runs even if callbacks cease.
 fn deliver_joined() {
-    use shutter_join::Poll;
+    use shutter_join::{Evidence, Poll};
     let mut st = stream();
     while st.running {
         let photo = !st.fixed_video && st.logical_frames.is_some();
         let Stream { video_join, logical_frames, .. } = &mut *st;
-        match video_join.poll_evidence(std::time::Instant::now(), photo, |f| {
-            logical_frames.as_ref().is_none_or(|l| if photo { l.role(f).is_some() } else { l.reported(f) })
+        match video_join.poll_evidence(std::time::Instant::now(), |f, job| {
+            if logical_frames.as_ref().is_none_or(|l| if photo { l.role(f).is_some() } else { l.reported(f) }) {
+                Evidence::Ready
+            } else if !photo {
+                Evidence::MissingOptional
+            } else if job.still.is_some() {
+                Evidence::MissingStill
+            } else {
+                Evidence::MissingPreview
+            }
         }) {
             Poll::Ready(mut job, stamp) => {
                 if let Some(results) = st.logical_frames.as_ref() {
@@ -652,7 +660,8 @@ fn deliver_joined() {
             }
             Poll::Expired(job) => {
                 st.video_stamp_drops += 1;
-                if photo {
+                let lost_still = photo && job.still.is_some();
+                if lost_still || (photo && st.video_stamp_drops == 1) {
                     cam_log!(
                         "hal: logical Photo missing same-frame member or SHUTTER at {} tag={:?}",
                         job.frame,
@@ -661,7 +670,8 @@ fn deliver_joined() {
                 }
                 release_uncopied(&mut st.buffers, job);
                 WAKE.notify_all();
-                if photo {
+                // A partial preview is only a dropped frame; a lost tagged shutter must revoke.
+                if lost_still {
                     stream_error(st, libc::EPROTO);
                     return;
                 }

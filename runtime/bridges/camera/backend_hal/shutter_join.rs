@@ -20,6 +20,13 @@ pub(super) struct ShutterJoin<T> {
     stamps: [Option<(u32, u64)>; STAMPS],
 }
 
+pub(super) enum Evidence {
+    Ready,
+    MissingOptional,
+    MissingPreview,
+    MissingStill,
+}
+
 pub(super) enum Poll<T> {
     Ready(T, u64),
     Expired(T),
@@ -63,25 +70,21 @@ impl<T> ShutterJoin<T> {
     // Never wait an entire frame period for an optional result. Pixels with valid SHUTTER
     // timestamps remain usable even if this HAL omits or delays its physical member ID.
     pub(super) fn poll_with_evidence(&mut self, now: Instant, evidence: impl FnOnce(u32) -> bool) -> Poll<T> {
-        self.poll_evidence(now, false, evidence)
+        self.poll_evidence(now, |frame, _| if evidence(frame) { Evidence::Ready } else { Evidence::MissingOptional })
     }
 
     // For a tagged logical Photo, ID and SHUTTER belong to the very same capture. Without
     // that evidence no pixels may be published under an assumed member or timestamp.
-    pub(super) fn poll_evidence(
-        &mut self,
-        now: Instant,
-        required: bool,
-        evidence: impl FnOnce(u32) -> bool,
-    ) -> Poll<T> {
+    pub(super) fn poll_evidence(&mut self, now: Instant, evidence: impl FnOnce(u32, &T) -> Evidence) -> Poll<T> {
         let Some(front) = self.pending.front() else { return Poll::Wait(None) };
         if let Some(stamp) = front.stamp {
-            if !evidence(front.frame) {
-                let end = if required { front.until } else { front.metadata_until };
+            let missing = evidence(front.frame, &front.payload);
+            if !matches!(missing, Evidence::Ready) {
+                let end = if matches!(missing, Evidence::MissingStill) { front.until } else { front.metadata_until };
                 if now < end {
                     return Poll::Wait(Some(end - now));
                 }
-                if required {
+                if !matches!(missing, Evidence::MissingOptional) {
                     return Poll::Expired(self.pending.pop_front().unwrap().payload);
                 }
             }
@@ -166,13 +169,28 @@ mod tests {
         j.submit(3, "preview", now).unwrap();
         j.submit(3, "still", now).unwrap();
         j.shutter(3, 42);
-        assert!(matches!(j.poll_evidence(now + Duration::from_millis(9), true, |_| false), Poll::Wait(Some(_))));
+        let missing =
+            |_, output: &&str| if *output == "still" { Evidence::MissingStill } else { Evidence::MissingPreview };
+        assert!(matches!(j.poll_evidence(now, missing), Poll::Wait(Some(_))));
+        // Only the exact frame-number evidence releases both outputs.
         for output in ["preview", "still"] {
-            assert!(matches!(j.poll_evidence(now,true,|f|f==3),Poll::Ready(s,42) if s==output));
+            assert!(matches!(j.poll_evidence(now,|f,_|if f==3 {Evidence::Ready}else{Evidence::MissingStill}),
+                Poll::Ready(s,42) if s==output));
         }
-        j.shutter(4, 52);
-        j.submit(4, "no new role", now).unwrap();
-        assert!(matches!(j.poll_evidence(now + WAIT, true, |f| f == 3), Poll::Expired("no new role")));
+        j.submit(4, "preview", now).unwrap();
+        j.submit(5, "still", now).unwrap();
+        j.submit(6, "next preview", now).unwrap();
+        for frame in 4..=6 {
+            j.shutter(frame, u64::from(frame) * 10);
+        }
+        let after_preview = now + Duration::from_millis(9);
+        assert!(matches!(j.poll_evidence(after_preview, missing), Poll::Expired("preview")));
+        assert!(matches!(j.poll_evidence(after_preview, missing), Poll::Wait(Some(_))));
+        assert!(matches!(j.poll_evidence(now + WAIT, missing), Poll::Expired("still")));
+        assert!(matches!(
+            j.poll_evidence(now + WAIT, |f, _| if f == 6 { Evidence::Ready } else { Evidence::MissingPreview }),
+            Poll::Ready("next preview", 60)
+        ));
     }
     #[test]
     fn bounded_flush_releases_every_token_and_forgets_stamps_before_frame_zero_reuse() {
