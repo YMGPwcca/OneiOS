@@ -6,7 +6,7 @@
 #include "shared_transport.inc"
 
 // The released wire ABI is independent of the current provider definitions.
-_Static_assert(OneIOSSharedOffer == 4 && OneIOSSharedFrame == 5 &&
+_Static_assert(OneIOSSharedOffer == 4 && OneIOSSharedFrame == 5 && OneIOSSharedStill == 6 &&
                OneIOSSharedReady == 0x26 && OneIOSSharedRelease == 0x27, "wire tags");
 _Static_assert(OneIOSSharedSlots == 4 && OneIOSSharedOfferBytes == 16 &&
                OneIOSSharedLeaseBytes == 20 && OneIOSSharedFrameBytes == 28, "wire sizes");
@@ -152,19 +152,25 @@ static void check_mapping(uint32_t w, uint32_t h) {
   producer[3 * slotBytes] = 77;
   producer[arenaBytes - 1] = 99;
   int64_t timestamp = 0;
-  uint8_t *data = oneios_shared_frame(&arena, frame, &timestamp);
+  assert(!oneios_shared_frame(&arena, frame, 0, &timestamp)); // no still opt-in or invalid header
+  assert(!oneios_shared_frame(&arena, frame, slotBytes + 6, &timestamp)); // old preview-only offer
+  assert(!arena.lastSeq);
+  assert(oneios_shared_offer_stride(offer, 6, slotBytes) == slotBytes); // new peer can carry larger Photo
+  assert(oneios_shared_offer_stride(offer, slotBytes, slotBytes + 6) == slotBytes); // old preview-only peer
+  assert(oneios_shared_offer_stride(offer, 6, 0) == 6); // no new opt-in: map will reject a larger offer
+  uint8_t *data = oneios_shared_frame(&arena, frame, slotBytes, &timestamp);
   assert(data && timestamp == 123456789 && data[0] == 77 && data[slotBytes - 1] == 99);
-  assert(!oneios_shared_frame(&arena, frame, &timestamp)); // duplicate lease denied
+  assert(!oneios_shared_frame(&arena, frame, slotBytes, &timestamp)); // duplicate lease denied
   put64(frame + 8, 2);
   put32(frame + 16, 4);
-  assert(!oneios_shared_frame(&arena, frame, &timestamp)); // out of arena
+  assert(!oneios_shared_frame(&arena, frame, slotBytes, &timestamp)); // out of arena
   put32(frame + 16, 0); put64(frame, 16);
-  assert(!oneios_shared_frame(&arena, frame, &timestamp)); // wrong epoch
+  assert(!oneios_shared_frame(&arena, frame, slotBytes, &timestamp)); // wrong epoch
   put64(frame, 17); put64(frame + 20, UINT64_MAX);
-  assert(!oneios_shared_frame(&arena, frame, &timestamp)); // signed timestamp overflow
+  assert(!oneios_shared_frame(&arena, frame, slotBytes, &timestamp)); // signed timestamp overflow
   put64(frame + 20, 200);
   producer[0] = 22;
-  assert(oneios_shared_frame(&arena, frame, &timestamp)[0] == 22);
+  assert(oneios_shared_frame(&arena, frame, slotBytes, &timestamp)[0] == 22);
   for (uint8_t other = 1; other <= 3; ++other) {
     // Snapshot, lens feedback and RAW use their original record formats.
     send_tag(sv[0], other, NULL, 0);
@@ -172,7 +178,7 @@ static void check_mapping(uint32_t w, uint32_t h) {
   }
   oneios_shared_unmap(&arena);
   oneios_shared_unmap(&arena);
-  assert(!oneios_shared_frame(&arena, frame, &timestamp));
+  assert(!oneios_shared_frame(&arena, frame, slotBytes, &timestamp));
   munmap(producer, arenaBytes);
   close(ro); close(writable); close(sv[0]); close(sv[1]);
 }

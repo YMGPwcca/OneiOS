@@ -15,8 +15,10 @@
 enum {
   OneIOSSharedUHDOptIn = 5, // original fixed Wide UHD60 implementation
   OneIOSSharedOptIn = 7,    // exact preview header size, not a capability claim
+  OneIOSSharedPhotoOptIn = 12, // after marker 7, outside logical zoom digits
   OneIOSSharedOffer = 4,
   OneIOSSharedFrame = 5,
+  OneIOSSharedStill = 6,
   OneIOSSharedReady = 0x26,
   OneIOSSharedRelease = 0x27,
   // The largest packed wire surface is bounded by the helper camera ABI.
@@ -65,6 +67,12 @@ static size_t oneios_shared_slot_bytes(uint32_t w, uint32_t h) {
       w > OneIOSSharedLongEdge || h > OneIOSSharedLongEdge ||
       (w > OneIOSSharedShortEdge && h > OneIOSSharedShortEdge)) return 0;
   return (size_t)w * h * 3 / 2;
+}
+
+// Legacy peers offer exactly the preview stride, even when a new guest opts into
+// stills. Otherwise only the exact larger, locally validated Photo stride is legal.
+static size_t oneios_shared_offer_stride(const uint8_t *offer, size_t preview, size_t still) {
+  return preview && still > preview && oneios_shared_u32(offer + 8) == still ? still : preview;
 }
 
 // Receive tag bytes via recvmsg, never read(), because the offer's sole file
@@ -150,7 +158,7 @@ static enum OneIOSSharedMapResult oneios_shared_map_with(
   uint64_t epoch = oneios_shared_u64(offer);
   struct stat st;
   int flags = fcntl(fd, F_GETFL);
-  // expectedSlotBytes is derived locally from the negotiated preview
+  // expectedSlotBytes is derived locally from the negotiated output
   // dimensions; never size a map or compute a stride from the peer alone.
   if (!arena->epoch && epoch && expectedSlotBytes >= 6 && expectedSlotBytes <= OneIOSSharedMaxSlotBytes &&
       expectedSlotBytes % 6 == 0 && flags >= 0 && (flags & O_ACCMODE) == O_RDONLY &&
@@ -182,12 +190,12 @@ static enum OneIOSSharedMapResult oneios_shared_map(
 }
 
 static uint8_t *oneios_shared_frame(struct OneIOSSharedArena *arena,
-                                    const uint8_t frame[OneIOSSharedFrameBytes], int64_t *timestamp) {
+                                    const uint8_t frame[OneIOSSharedFrameBytes], size_t bytes, int64_t *timestamp) {
   uint64_t epoch = oneios_shared_u64(frame);
   uint64_t seq = oneios_shared_u64(frame + 8);
   uint32_t slot = oneios_shared_u32(frame + 16);
   uint64_t ts = oneios_shared_u64(frame + 20);
-  if (!arena->epoch || epoch != arena->epoch || seq <= arena->lastSeq ||
+  if (!bytes || bytes > arena->slotBytes || !arena->epoch || epoch != arena->epoch || seq <= arena->lastSeq ||
       slot >= OneIOSSharedSlots || !ts || ts > INT64_MAX)
     return NULL;
   __atomic_thread_fence(__ATOMIC_ACQUIRE);

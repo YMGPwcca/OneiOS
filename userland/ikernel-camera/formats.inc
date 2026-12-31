@@ -374,14 +374,20 @@ static bool oneios_prepare_private_master_shape(const struct StreamState *st, un
       st->physicalRole == role && (st->standbyVideoModes & mode) &&
       !oneios_stream_busy_for_standby(st);
 }
-static bool oneios_group_movie_candidate(const struct StreamState *st, uint8_t members,
-                                         unsigned role, uint16_t mode) {
+static bool oneios_complete_group_master(const struct StreamState *st, uint8_t members, unsigned role) {
   return __atomic_load_n(&g_oneios_logical_mux_ready, __ATOMIC_ACQUIRE) &&
       st->separateVideoTransport && !st->front && !st->standbyPort &&
       st->physicalRole == ONEIOS_ROLE_WIDE && st->groupWideBase > 0 &&
       members == OneIOSLogicalRearRoles && (members & oneios_role_bit(role)) &&
-      (st->zoomInventory.present & members) == members && st->zoomInventory.hasModeTable &&
-      oneios_valid_movie_tuple(mode) && ((st->zoomInventory.modes[ONEIOS_ROLE_WIDE] & mode) ||
+      (st->zoomInventory.present & members) == members && st->zoomInventory.hasModeTable;
+}
+static bool oneios_group_photo_candidate(const struct StreamState *st) {
+  return (st->zoomInventory.calibrated & OneIOSLogicalRearRoles) == OneIOSLogicalRearRoles &&
+      oneios_complete_group_master(st, st->zoomGroupMask, st->role);
+}
+static bool oneios_group_movie_candidate(const struct StreamState *st, uint8_t members,
+                                         unsigned role, uint16_t mode) {
+  return oneios_complete_group_master(st, members, role) && oneios_valid_movie_tuple(mode) && ((st->zoomInventory.modes[ONEIOS_ROLE_WIDE] & mode) ||
       oneios_private_group_mode(st,members,mode));
 }
 

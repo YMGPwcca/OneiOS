@@ -6,7 +6,7 @@ struct OneIOSZoomInventory {
   float base[6];                // native optical field relative to the rear wide
   float display[6];             // optional client detent in rear-wide units; NOT a HAL crop
   uint16_t modes[6];            // verified ordinary video tuples; not high-speed session modes
-  uint8_t present;
+  uint8_t present, calibrated; // explicit optical + display mapping, not fallback defaults
   bool hasModeTable;
 };
 
@@ -166,6 +166,7 @@ static uint8_t oneios_choose_zoom_role(const struct OneIOSZoomInventory *routes,
 // topology, NOT a claim which lens served this zoom nor a per-lens mode table.
 enum { OneIOSLogicalRequest = 9, OneIOSLogicalReady = 7,
        OneIOSPrivateLogicalRequest = 11, OneIOSPrivateLogicalReady = 8,
+       OneIOSPhotoLogicalRequest = 13, OneIOSPhotoLogicalReady = 11, OneIOSPhotoStillRole = 12,
        OneIOSLogicalRearRoles = (1u << ONEIOS_ROLE_WIDE) | (1u << ONEIOS_ROLE_ULTRAWIDE) |
                                 (1u << ONEIOS_ROLE_TELE3) | (1u << ONEIOS_ROLE_TELE5) };
 static inline size_t oneios_logical_offer(uint8_t *opts, size_t n, size_t cap, bool eligible) {
@@ -199,8 +200,9 @@ static inline size_t oneios_private_logical_offer(uint8_t *opts,size_t n,size_t 
                                                   bool eligible,uint32_t milli) {
   return oneios_logical_zoom_suffix(opts,n,cap,eligible,milli,OneIOSPrivateLogicalRequest);
 }
-static inline bool oneios_logical_ack_matches(uint8_t tag,bool privateRequested) {
-  return tag == (privateRequested ? OneIOSPrivateLogicalReady : OneIOSLogicalReady);
+static inline bool oneios_logical_ack_matches(uint8_t tag, bool privateRequested, bool photoRequested) {
+  return !(privateRequested && photoRequested) &&
+      tag == (privateRequested ? OneIOSPrivateLogicalReady : photoRequested ? OneIOSPhotoLogicalReady : OneIOSLogicalReady);
 }
 
 // Explicit snapshots retain their existing tagged image lane, but a live
