@@ -7002,154 +7002,79 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // Pure C11 fixtures: Linux builders need a C compiler, not an Apple SDK.
     #[cfg(unix)]
-    #[test]
-    fn camera_provider_renders_calibrated_bayer() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
-        let exe = std::env::temp_dir().join(format!("oneios-raw-render-{}", std::process::id()));
-        // Pure C11 fixture: Linux builders need a C compiler, not Apple's SDK/toolchain.
+    fn camera_c_fixture(dir: &str, source: &str, flags: &[&str]) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland").join(dir);
+        let exe = std::env::temp_dir().join(format!("oneios-{source}-{}", std::process::id()));
         let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-        let output = std::process::Command::new(cc)
+        let output = Command::new(cc)
             .current_dir(dir)
-            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "raw_test.c", "-lm", "-o"])
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+            .arg(source)
+            .args(flags)
+            .arg("-o")
             .arg(&exe)
             .output()
             .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let status = std::process::Command::new(&exe).status().unwrap();
+        assert!(output.status.success(), "{source}: {}", String::from_utf8_lossy(&output.stderr));
+        let status = Command::new(&exe).status().unwrap();
         let _ = fs::remove_file(exe);
-        assert!(status.success());
+        assert!(status.success(), "{source}: {status}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn camera_provider_renders_calibrated_bayer() {
+        camera_c_fixture("ikernel-camera", "raw_test.c", &["-lm"]);
     }
 
     #[cfg(unix)]
     #[test]
     fn camera_provider_negotiates_fixed_movie_rate_bounds() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
-        let exe = std::env::temp_dir().join(format!("oneios-camera-rates-{}", std::process::id()));
-        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-        let output = Command::new(cc)
-            .current_dir(dir)
-            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "movie_rates_test.c", "-lm", "-o"])
-            .arg(&exe)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let status = Command::new(&exe).status().unwrap();
-        let _ = fs::remove_file(exe);
-        assert!(status.success());
+        camera_c_fixture("ikernel-camera", "movie_rates_test.c", &["-lm"]);
     }
 
     #[cfg(unix)]
     #[test]
     fn camera_ui_movie_inventory_and_capability_hooks() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/camera-zoom");
-        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-        for name in ["movie_inventory", "movie_uhd60", "camera_idle"] {
-            let exe = std::env::temp_dir().join(format!("oneios-camera-{name}-{}", std::process::id()));
-            let output = Command::new(&cc)
-                .current_dir(&dir)
-                .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
-                .arg(format!("test_{name}.c"))
-                .arg("-o")
-                .arg(&exe)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            let status = Command::new(&exe).status().unwrap();
-            let _ = fs::remove_file(exe);
-            assert!(status.success());
+        for source in ["test_movie_inventory.c", "test_movie_uhd60.c", "test_camera_idle.c"] {
+            camera_c_fixture("camera-zoom", source, &[]);
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn camera_provider_bounds_recording_pool_startup() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
-        let exe = std::env::temp_dir().join(format!("oneios-record-pool-{}", std::process::id()));
-        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-        let output = Command::new(cc)
-            .current_dir(dir)
-            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "recording_pool_startup_test.c", "-o"])
-            .arg(&exe)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let status = std::process::Command::new(&exe).status().unwrap();
-        let _ = fs::remove_file(exe);
-        assert!(status.success());
+        camera_c_fixture("ikernel-camera", "recording_pool_startup_test.c", &[]);
     }
 
     #[cfg(unix)]
     #[test]
     fn camera_provider_guest_delivery_helpers() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
-        let exe = std::env::temp_dir().join(format!("oneios-camera-delivery-{}", std::process::id()));
-        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-        let output = Command::new(cc)
-            .current_dir(dir)
-            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "guest_delivery_test.c", "-o"])
-            .arg(&exe)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let status = std::process::Command::new(&exe).status().unwrap();
-        let _ = fs::remove_file(exe);
-        assert!(status.success());
+        camera_c_fixture("ikernel-camera", "guest_delivery_test.c", &[]);
     }
 
     #[cfg(unix)]
     #[test]
     fn camera_provider_private_preview_area_scaler() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
-        let exe = std::env::temp_dir().join(format!("oneios-camera-area-{}", std::process::id()));
-        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-        let mut cmd = Command::new(cc);
-        cmd.current_dir(dir).args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-pthread"]);
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("ssse3") {
-            cmd.arg("-mssse3");
+            return camera_c_fixture("ikernel-camera", "private_preview_scale_test.c", &["-O2", "-pthread", "-mssse3"]);
         }
-        let output = cmd.args(["private_preview_scale_test.c", "-o"]).arg(&exe).output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let status = std::process::Command::new(&exe).status().unwrap();
-        let _ = fs::remove_file(exe);
-        assert!(status.success());
+        camera_c_fixture("ikernel-camera", "private_preview_scale_test.c", &["-O2", "-pthread"]);
     }
 
     #[cfg(unix)]
     #[test]
     fn camera_provider_validates_shared_transport() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
-        let exe = std::env::temp_dir().join(format!("oneios-camera-shared-{}", std::process::id()));
-        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-        let output = Command::new(cc)
-            .current_dir(dir)
-            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "shared_transport_test.c", "-o"])
-            .arg(&exe)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let status = Command::new(&exe).status().unwrap();
-        let _ = fs::remove_file(exe);
-        assert!(status.success());
+        camera_c_fixture("ikernel-camera", "shared_transport_test.c", &[]);
     }
 
     #[cfg(unix)]
     #[test]
     fn camera_provider_observes_only_live_typed_recording_state() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
-        let exe = std::env::temp_dir().join(format!("oneios-camera-record-state-{}", std::process::id()));
-        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-        let output = Command::new(cc)
-            .current_dir(dir)
-            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "recording_state_test.c", "-o"])
-            .arg(&exe)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let status = Command::new(&exe).status().unwrap();
-        let _ = fs::remove_file(exe);
-        assert!(status.success());
+        camera_c_fixture("ikernel-camera", "recording_state_test.c", &[]);
     }
 
     #[cfg(target_os = "macos")]

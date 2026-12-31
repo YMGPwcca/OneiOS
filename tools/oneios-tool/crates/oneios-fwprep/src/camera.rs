@@ -487,7 +487,7 @@ fn private_video_mask(value: &PlistValue) -> Option<u8> {
 // Fig streams. A Fig shape alone is insufficient: the 24C69 regression
 // selected 1080p30 on all three constituents after asking for Triple UHD60.
 // This checks their matching *graph* records, not physical transport support.
-fn private_graph_row(ms: &Dictionary, mode: &str, w: i64, h: i64, fps: u32, selectable: bool) -> bool {
+fn movie_graph_row(ms: &Dictionary, mode: &str, w: i64, h: i64, fps: u32, selectable: bool) -> bool {
     let Some(format) = ms
         .get("AVCaptureDeviceFormats")
         .and_then(PlistValue::as_dictionary)
@@ -518,7 +518,9 @@ fn private_graph_row(ms: &Dictionary, mode: &str, w: i64, h: i64, fps: u32, sele
         && exact(stream, "SensorWidth", w)
         && exact(stream, "SensorHeight", h)
         && exact(stream, "MaxFrameRate", fps)
-        && if selectable {
+        && if h == 720 {
+            true // Lower-level 720p formats do not require a named Camera.app preset.
+        } else if selectable {
             presets.get(&preset_key).and_then(PlistValue::as_dictionary).is_some_and(|preset| {
                 preset.get("DeviceFormat").and_then(PlistValue::as_string) == Some(mode)
                     && exact(preset, "MinFrameRate", fps)
@@ -1180,35 +1182,46 @@ pub fn s26_movie_profile_has_retired_options(source: &[u8]) -> Result<bool> {
 
 /// Certify that the profile is generated for our current exact movie contract,
 /// including an explicit named preset for every published HD/UHD format.
-pub fn s26_movie_profile_current(source: &[u8]) -> bool {
+pub fn s26_movie_profile_current(source: &[u8], allow_private: bool) -> bool {
     let Ok(profile) = unmarshal(source) else { return false };
-    let private_enabled = profile.as_dictionary().is_some_and(|d| d.contains_key(CAMERA_PRIVATE_VIDEO_KEY));
-    // An installed pre-fix shape-only PRIVATE profile must be regenerated.
-    // No exemption is allowed unless all group+constituent backing rows and
-    // standby markers have passed the exact profile validator.
-    if private_enabled && !s26_private_movie_profile_allowed(source, true) {
-        return false;
-    }
-    let Some(profile_dict) = profile.as_dictionary() else { return false };
-    if profile_dict.get(S26U_MOVIE_INVENTORY).and_then(PlistValue::as_boolean) != Some(true)
-        || (private_enabled
-            && (profile_dict.get(S26U_MOVIE_PAL_SUPPORTED).and_then(PlistValue::as_boolean) != Some(false)
-                || profile_dict.get(S26U_MOVIE_30_60_ONLY).and_then(PlistValue::as_boolean) != Some(true)))
-        || (!private_enabled
-            && (profile_dict.contains_key(S26U_MOVIE_PAL_SUPPORTED)
-                || profile_dict.contains_key(S26U_MOVIE_30_60_ONLY)))
+    let Some(dict) = profile.as_dictionary() else { return false };
+    let mask = match dict.get(CAMERA_PRIVATE_VIDEO_KEY) {
+        None => 0,
+        Some(v) => match private_video_mask(v) {
+            Some(mask) if allow_private => mask,
+            _ => return false,
+        },
+    };
+    if dict.contains_key(LEGACY_PRIVATE_VIDEO_KEY)
+        || dict.get(S26U_MOVIE_INVENTORY).and_then(PlistValue::as_boolean) != Some(true)
+        || (mask != 0
+            && (dict.get(S26U_MOVIE_PAL_SUPPORTED).and_then(PlistValue::as_boolean) != Some(false)
+                || dict.get(S26U_MOVIE_30_60_ONLY).and_then(PlistValue::as_boolean) != Some(true)))
+        || (mask == 0 && (dict.contains_key(S26U_MOVIE_PAL_SUPPORTED) || dict.contains_key(S26U_MOVIE_30_60_ONLY)))
         || has_retired_movie_value(&profile)
     {
         return false;
     }
-    let Some(devices) = profile.as_dictionary().and_then(|d| d.get("AVCaptureDevices")).and_then(PlistValue::as_array)
-    else {
-        return false;
-    };
-    let mut video = 0;
+    let Some(devices) = dict.get("AVCaptureDevices").and_then(PlistValue::as_array) else { return false };
+    let mut video = false;
+    let mut seen = 0u8;
     for device in devices {
         let Some(d) = device.as_dictionary() else { return false };
-        if d.get("uniqueName").and_then(PlistValue::as_string) == Some("Microphone") {
+        let name = d.get("uniqueName").and_then(PlistValue::as_string);
+        let scope = PRIVATE_REAR_DEVICES.iter().position(|n| name == Some(n)).filter(|_| mask != 0);
+        let marker = d.get(CAMERA_PRIVATE_VIDEO_KEY);
+        if d.contains_key(LEGACY_PRIVATE_VIDEO_KEY) {
+            return false;
+        }
+        if let Some(index) = scope {
+            if marker.and_then(private_video_mask) != Some(mask) || seen & (1 << index) != 0 {
+                return false;
+            }
+            seen |= 1 << index;
+        } else if marker.is_some() {
+            return false;
+        }
+        if name == Some("Microphone") {
             continue;
         }
         let Some(roles) = d.get("iDroidVideoModesByRole").and_then(PlistValue::as_dictionary) else { return false };
@@ -1217,65 +1230,58 @@ pub fn s26_movie_profile_current(source: &[u8]) -> bool {
         }
         let Some(ms) = d.get("MultiStream").and_then(PlistValue::as_dictionary) else { return false };
         let Some(formats) = ms.get("AVCaptureDeviceFormats").and_then(PlistValue::as_dictionary) else { return false };
-        let Some(streams) = ms.get("FigCaptureStreamFormats").and_then(PlistValue::as_dictionary) else { return false };
         let Some(presets) = ms.get("AVCaptureSessionPresets").and_then(PlistValue::as_dictionary) else { return false };
-        let exact = |row: &Dictionary, key: &str, expected: i64| {
-            row.get(key).and_then(PlistValue::as_signed_integer) == Some(expected)
-        };
-        let named = |name: &str| ["720p", "1080p", "2160p"].iter().any(|prefix| name.starts_with(prefix));
-        for (name, format) in formats.iter().filter(|(name, _)| named(name)) {
-            let Some(rate) = named_movie_rate(name) else { return false };
-            let (w, h) = if name.starts_with("720p") {
-                (1280, 720)
-            } else if name.starts_with("1080p") {
-                (1920, 1080)
-            } else {
-                (3840, 2160)
+        if ms.get("FigCaptureStreamFormats").and_then(PlistValue::as_dictionary).is_none() {
+            return false;
+        }
+        // Every advertised group tuple must have a real AV and Fig row on all four devices.
+        // A dormant physical row backs only the group; no preset may make it independently selectable.
+        let mut required = if scope.is_some() { mask } else { 0 };
+        for name in formats.keys() {
+            let (w, h) = match name.split_once('p') {
+                Some(("720", _)) => (1280, 720),
+                Some(("1080", _)) => (1920, 1080),
+                Some(("2160", _)) => (3840, 2160),
+                _ => continue,
             };
-            let rate = i64::from(rate);
-            let Some(format) = format.as_dictionary() else { return false };
-            let Some(stream) = streams.get(name).and_then(PlistValue::as_dictionary) else { return false };
-            if !exact(format, "Width", w)
-                || !exact(format, "Height", h)
-                || !exact(format, "MinFrameRate", rate)
-                || !exact(format, "MaxFrameRate", rate)
-                || !exact(format, "MaxFrameRateOverride", rate)
-                || format.get("CaptureStreamFormat").and_then(PlistValue::as_string) != Some(name)
-                || !exact(stream, "SensorWidth", w)
-                || !exact(stream, "SensorHeight", h)
-                || !exact(stream, "MaxFrameRate", rate)
+            let Some(fps) = named_movie_rate(name) else { return false };
+            let mut selectable = true;
+            if let Some((index, bit)) = scope
+                .zip(PRIVATE_VIDEO_TUPLES.iter().position(|mode| *mode == (w, h, fps)))
+                .filter(|(_, bit)| required & (1 << bit) != 0 && video_format_name(w, h, fps) == *name)
             {
-                return false;
-            }
-            // 720p still serves lower-level callers. For Camera.app HD/4K,
-            // insist on the exact named preset in addition to the format.
-            let graph_only = private_enabled
-                && d.get(CAMERA_PRIVATE_VIDEO_KEY).and_then(private_video_mask).is_some_and(|mask| {
-                    PRIVATE_VIDEO_TUPLES.iter().enumerate().any(|(i, &(width, height, fps))| {
-                        mask & (1 << i) != 0 && video_format_name(width, height, fps) == *name
-                    })
-                })
-                && d.get("iDroidStandbyVideoModes")
-                    .and_then(PlistValue::as_array)
-                    .is_some_and(|modes| modes.iter().any(|m| m.as_string() == Some(name)));
-            if h != 720 && !graph_only {
-                let Some(preset) =
-                    presets.get(&format!("AVCaptureSessionPreset{name}")).and_then(PlistValue::as_dictionary)
-                else {
-                    return false;
-                };
-                if preset.get("DeviceFormat").and_then(PlistValue::as_string) != Some(name)
-                    || !exact(preset, "MinFrameRate", rate)
-                    || !exact(preset, "MaxFrameRate", rate)
-                {
-                    return false;
+                required &= !(1 << bit);
+                if index != 3 {
+                    let role_keys: &[&str] = match index {
+                        0 => &["1"],
+                        1 => &["3"],
+                        _ => &["4", "5"],
+                    };
+                    selectable = role_keys.iter().all(|key| {
+                        roles
+                            .get(*key)
+                            .and_then(PlistValue::as_dictionary)
+                            .and_then(|row| row.get("formats"))
+                            .and_then(PlistValue::as_array)
+                            .is_some_and(|modes| modes.iter().any(|m| m.as_string() == Some(name)))
+                    });
+                    let dormant = d
+                        .get("iDroidStandbyVideoModes")
+                        .and_then(PlistValue::as_array)
+                        .map_or(0, |modes| modes.iter().filter(|m| m.as_string() == Some(name)).count());
+                    if dormant != usize::from(!selectable) {
+                        return false;
+                    }
                 }
             }
+            if !movie_graph_row(ms, name, w, h, fps, selectable) {
+                return false;
+            }
         }
-        // A retired or dangling named preset must not resolve to a different
-        // resolution/rate. Dormant-only group stream formats are valid and
-        // intentionally do not produce a selectable device format or preset.
-        for (key, val) in presets.iter() {
+        if required != 0 {
+            return false;
+        }
+        for (key, val) in presets {
             if let Some(name) =
                 key.strip_prefix("AVCaptureSessionPreset").filter(|name| named_movie_rate(name).is_some())
             {
@@ -1287,89 +1293,9 @@ pub fn s26_movie_profile_current(source: &[u8]) -> bool {
                 }
             }
         }
-        video += 1;
+        video = true;
     }
-    video > 0
-}
-
-/// Validate the exact group declaration in the actual active profile; no
-/// legacy boolean, malformed list, mismatched physical route or stale opt-out.
-pub fn s26_private_movie_profile_allowed(source: &[u8], enabled: bool) -> bool {
-    let Ok(profile) = unmarshal(source) else { return false };
-    let Some(dict) = profile.as_dictionary() else { return false };
-    if dict.contains_key(LEGACY_PRIVATE_VIDEO_KEY) {
-        return false;
-    }
-    let mask = match dict.get(CAMERA_PRIVATE_VIDEO_KEY) {
-        Some(v) if enabled => match private_video_mask(v) {
-            Some(m) => m,
-            None => return false,
-        },
-        Some(_) => return false,
-        None => 0,
-    };
-    let Some(devices) = dict.get("AVCaptureDevices").and_then(PlistValue::as_array) else { return false };
-    let mut seen = 0u8;
-    for device in devices {
-        let Some(d) = device.as_dictionary() else { return false };
-        if d.contains_key(LEGACY_PRIVATE_VIDEO_KEY) {
-            return false;
-        }
-        let name = d.get("uniqueName").and_then(PlistValue::as_string);
-        let scope = PRIVATE_REAR_DEVICES.iter().position(|n| name == Some(n));
-        let marker = d.get(CAMERA_PRIVATE_VIDEO_KEY);
-        if mask == 0 || scope.is_none() {
-            if marker.is_some() {
-                return false;
-            }
-            continue;
-        }
-        let index = scope.unwrap();
-        if marker.and_then(private_video_mask) != Some(mask) || seen & (1 << index) != 0 {
-            return false;
-        }
-        seen |= 1 << index;
-        let Some(ms) = d.get("MultiStream").and_then(PlistValue::as_dictionary) else { return false };
-        for (i, &(w, h, fps)) in PRIVATE_VIDEO_TUPLES.iter().enumerate() {
-            if mask & (1 << i) == 0 {
-                continue;
-            }
-            let mode = video_format_name(w, h, fps);
-            if index == 3 {
-                if !private_graph_row(ms, &mode, w, h, fps, true) {
-                    return false;
-                }
-            } else {
-                let Some(roles) = d.get("iDroidVideoModesByRole").and_then(PlistValue::as_dictionary) else {
-                    return false;
-                };
-                let role_keys: &[&str] = match index {
-                    0 => &["1"],
-                    1 => &["3"],
-                    _ => &["4", "5"],
-                };
-                let native = role_keys.iter().all(|key| {
-                    roles
-                        .get(*key)
-                        .and_then(PlistValue::as_dictionary)
-                        .and_then(|row| row.get("formats"))
-                        .and_then(PlistValue::as_array)
-                        .is_some_and(|modes| modes.iter().any(|m| m.as_string() == Some(mode.as_str())))
-                });
-                let dormant_count = d
-                    .get("iDroidStandbyVideoModes")
-                    .and_then(PlistValue::as_array)
-                    .map_or(0, |modes| modes.iter().filter(|m| m.as_string() == Some(mode.as_str())).count());
-                // Native role evidence is unchanged. A graph format may also
-                // be present for a dormant member, but only with its explicit
-                // group-only marker and mandatory logical route handshake.
-                if dormant_count != usize::from(!native) || !private_graph_row(ms, &mode, w, h, fps, native) {
-                    return false;
-                }
-            }
-        }
-    }
-    mask == 0 || seen == 0xf
+    video && (mask == 0 || seen == 0xf)
 }
 
 /// Only set `standby_video` when the installed/staged ISP provider declares
@@ -3411,11 +3337,17 @@ mod tests {
         for key in [S26U_MOVIE_PAL_SUPPORTED, S26U_MOVIE_30_60_ONLY] {
             let mut incomplete = experimental.clone();
             incomplete.as_dictionary_mut().unwrap().remove(key);
-            assert!(!s26_movie_profile_current(&marshal_binary(&incomplete).unwrap()));
+            assert!(!s26_movie_profile_current(&marshal_binary(&incomplete).unwrap(), true));
         }
-        assert!(s26_movie_profile_current(&private_bytes));
-        assert!(s26_private_movie_profile_allowed(&private_bytes, true));
-        assert!(!s26_private_movie_profile_allowed(&private_bytes, false));
+        // A per-device declaration without a root declaration must not certify, even with opt-in.
+        let mut orphan = experimental.clone();
+        orphan.as_dictionary_mut().unwrap().remove(CAMERA_PRIVATE_VIDEO_KEY);
+        for key in [S26U_MOVIE_PAL_SUPPORTED, S26U_MOVIE_30_60_ONLY] {
+            orphan.as_dictionary_mut().unwrap().remove(key);
+        }
+        assert!(!s26_movie_profile_current(&marshal_binary(&orphan).unwrap(), true));
+        assert!(s26_movie_profile_current(&private_bytes, true));
+        assert!(!s26_movie_profile_current(&private_bytes, false));
         for name in names {
             let before = device(&profile, name);
             let after = device(&experimental, name);
@@ -3427,7 +3359,7 @@ mod tests {
                     let mode = video_format_name(w, h, fps);
                     let native = name == "Back Triple Camera"
                         || b["AVCaptureDeviceFormats"].as_dictionary().unwrap().contains_key(&mode);
-                    assert!(private_graph_row(a, &mode, w, h, fps, native), "{name}: {mode}");
+                    assert!(movie_graph_row(a, &mode, w, h, fps, native), "{name}: {mode}");
                 }
                 assert_eq!(private_video_mask(&after[CAMERA_PRIVATE_VIDEO_KEY]), Some(15));
                 if name != "Back Triple Camera" {
@@ -3452,7 +3384,7 @@ mod tests {
             }
         }
         assert_eq!(generate(&private_bytes, &lenses, "SM-S948B", true), out);
-        assert!(s26_private_movie_profile_allowed(&out, false));
+        assert!(s26_movie_profile_current(&out, false));
         let mut partial_lenses = lenses.clone();
         partial_lenses
             .get_mut("Back Camera")
@@ -3471,7 +3403,7 @@ mod tests {
             0b0010,
         )
         .unwrap();
-        assert!(s26_private_movie_profile_allowed(&partial, true));
+        assert!(s26_movie_profile_current(&partial, true));
         let partial = unmarshal(&partial).unwrap();
         assert_eq!(private_video_mask(&partial.as_dictionary().unwrap()[CAMERA_PRIVATE_VIDEO_KEY]), Some(2));
         let triple = device(&partial, "Back Triple Camera");
@@ -3480,7 +3412,7 @@ mod tests {
         assert!(!formats.contains_key("2160p60"));
         let wide = device(&partial, "Back Camera");
         assert!(wide["iDroidStandbyVideoModes"].as_array().unwrap().contains(&s("1080p60")));
-        assert!(private_graph_row(wide["MultiStream"].as_dictionary().unwrap(), "1080p60", 1920, 1080, 60, false));
+        assert!(movie_graph_row(wide["MultiStream"].as_dictionary().unwrap(), "1080p60", 1920, 1080, 60, false));
         assert!(!wide["iDroidVideoModesByRole"].as_dictionary().unwrap()["1"].as_dictionary().unwrap()["formats"]
             .as_array()
             .unwrap()
@@ -3516,7 +3448,7 @@ mod tests {
                     rows.remove("2160p60");
                 }
             }
-            assert!(!s26_private_movie_profile_allowed(&marshal_binary(&stale).unwrap(), true), "{key}");
+            assert!(!s26_movie_profile_current(&marshal_binary(&stale).unwrap(), true), "{key}");
         }
         let unsupported = configure_camera_profile_with_private_video(
             &source,
@@ -3573,10 +3505,10 @@ mod tests {
             0b1000,
         )
         .unwrap();
-        assert!(s26_private_movie_profile_allowed(&mixed, true));
+        assert!(s26_movie_profile_current(&mixed, true));
         let mixed = unmarshal(&mixed).unwrap();
         let wide = device(&mixed, "Back Camera");
-        assert!(private_graph_row(wide["MultiStream"].as_dictionary().unwrap(), "2160p60", 3840, 2160, 60, true));
+        assert!(movie_graph_row(wide["MultiStream"].as_dictionary().unwrap(), "2160p60", 3840, 2160, 60, true));
         assert!(wide["iDroidVideoModesByRole"].as_dictionary().unwrap()["1"].as_dictionary().unwrap()["formats"]
             .as_array()
             .unwrap()
@@ -3586,7 +3518,7 @@ mod tests {
             .and_then(PlistValue::as_array)
             .is_some_and(|modes| modes.contains(&s("2160p60"))));
         let tele = device(&mixed, "Back Telephoto Camera");
-        assert!(private_graph_row(tele["MultiStream"].as_dictionary().unwrap(), "2160p60", 3840, 2160, 60, false));
+        assert!(movie_graph_row(tele["MultiStream"].as_dictionary().unwrap(), "2160p60", 3840, 2160, 60, false));
         assert!(tele["iDroidStandbyVideoModes"].as_array().unwrap().contains(&s("2160p60")));
         lenses.get_mut("Back Camera").unwrap().measured_video_modes[0].missed_frames = 1;
         let failed = unmarshal(&generate(&source, &lenses, "SM-S948B", true)).unwrap();
@@ -3701,8 +3633,8 @@ mod tests {
         };
         let out = generate(&source, &lenses);
         assert_eq!(generate(&out, &lenses), out);
-        assert!(s26_movie_profile_current(&out));
-        assert!(!s26_movie_profile_current(&source));
+        assert!(s26_movie_profile_current(&out, false));
+        assert!(!s26_movie_profile_current(&source, false));
         assert!(s26_movie_profile_has_retired_options(&source).unwrap());
         // Only the new explicit inventory marker qualifies evidence.
         for value in [None, Some(b(false)), Some(int(1)), Some(s("true"))] {
@@ -3712,7 +3644,7 @@ mod tests {
             if let Some(value) = value {
                 d.insert(S26U_MOVIE_INVENTORY.into(), value);
             }
-            assert!(!s26_movie_profile_current(&marshal_binary(&old).unwrap()));
+            assert!(!s26_movie_profile_current(&marshal_binary(&old).unwrap(), false));
         }
         // Old suppression keys must be regenerated, even when the rest of the
         // profile was already structurally valid.
@@ -3720,7 +3652,7 @@ mod tests {
             let mut old = unmarshal(&out).unwrap();
             old.as_dictionary_mut().unwrap().insert(key.into(), value);
             let old = marshal_binary(&old).unwrap();
-            assert!(!s26_movie_profile_current(&old));
+            assert!(!s26_movie_profile_current(&old, false));
             assert_eq!(generate(&old, &lenses), out);
         }
         // Even input copied from this S26 Ultra must not carry the policy onto
@@ -3797,7 +3729,7 @@ mod tests {
             .unwrap();
         let row = formats.get_mut("1080p30").unwrap().as_dictionary_mut().unwrap();
         row.insert("MaxFrameRate".into(), int(25));
-        assert!(!s26_movie_profile_current(&marshal_binary(&corrupted).unwrap()));
+        assert!(!s26_movie_profile_current(&marshal_binary(&corrupted).unwrap(), false));
 
         // Resolutions alone cannot add 24 or 60 when only exact 30
         // survives. An incoming native 4K24 preset must not be relabeled 30.
@@ -4119,7 +4051,7 @@ mod tests {
                 standby,
             )
             .unwrap();
-            assert!(s26_movie_profile_current(&profile));
+            assert!(s26_movie_profile_current(&profile, false));
             unmarshal(&profile).unwrap()
         };
         let device = |profile: &PlistValue, name: &str| -> Dictionary {

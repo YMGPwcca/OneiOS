@@ -29,6 +29,7 @@ const FIELDS: [&str; 17] = [
 ];
 
 struct Record<'a> {
+    fields: HashMap<&'a str, &'a str>,
     role: &'a str,
     id: &'a str,
     parent: &'a str,
@@ -151,7 +152,7 @@ fn parse_record(line: &str) -> Result<Record<'_>> {
         minimum_focus_distance_mm,
         telephoto: TelephotoRoute::Standard,
     };
-    Ok(Record { role, id, parent, logical, lens })
+    Ok(Record { fields, role, id, parent, logical, lens })
 }
 
 fn parse_video_modes(raw: &str) -> Result<Vec<VideoMode>> {
@@ -296,6 +297,87 @@ fn parse_fps_ranges(raw: &str) -> Result<Vec<FpsRange>> {
         parsed.push(range);
     }
     Ok(parsed)
+}
+
+/// Replace only one role's measurement, never its enumerated identity or capabilities.
+/// The inventory parser already enforces the requested/output tuple, missed frames and sensor cadence.
+pub fn merge_video_probe_record(inventory: &str, probe: &str, role: &str) -> Result<String> {
+    let probe = probe.trim();
+    if probe.contains('\n') {
+        return Err(errorf!("camera probe returned multiple records"));
+    }
+    let mut record = parse_record(probe)?;
+    if record.role != role
+        || !matches!(record.lens.measured_video_modes.as_slice(), [m] if m.cadence_policy == MeasuredCadencePolicy::HalUhd60V2)
+        || !record.lens.video_modes.iter().any(|m| (m.width, m.height) == (3840, 2160))
+        || !record.lens.fps_ranges.iter().any(|r| (r.min, r.max) == (60, 60))
+    {
+        return Err(errorf!("camera probe lacks exact normal HAL UHD60 evidence for {role}"));
+    }
+    let modes = record.fields.remove("measuredVideoModes").ok_or_else(|| errorf!("camera probe omitted evidence"))?;
+    let mut result = String::with_capacity(inventory.len() + modes.len());
+    let mut matched = false;
+    for line in inventory.lines().filter(|line| !line.trim().is_empty()) {
+        let mut current = parse_record(line)?;
+        if current.role == role {
+            current.fields.remove("measuredVideoModes");
+            if matched || current.fields != record.fields {
+                return Err(errorf!("camera probe identity differs from inventory"));
+            }
+            matched = true;
+            for field in line.split_ascii_whitespace().filter(|s| !s.starts_with("measuredVideoModes=")) {
+                result.push_str(field);
+                result.push(' ');
+            }
+            result.push_str("measuredVideoModes=");
+            result.push_str(modes);
+        } else {
+            result.push_str(line);
+        }
+        result.push('\n');
+    }
+    if !matched {
+        return Err(errorf!("HAL inventory has no requested camera role"));
+    }
+    parse_inventory(&result)?;
+    Ok(result)
+}
+
+// A static, typed eligibility receipt is separate from YUV inventory and from
+// the user-provided handset diagnostic logs. IDs select current HAL parent only;
+// no persistent Samsung ID, no measurement assertion, and no image is requested.
+pub fn private_video_receipt(output: &str) -> Option<u8> {
+    let output = output.trim();
+    if output == "oneios-camera-private-video-v1 result=none" {
+        return Some(0);
+    }
+    fn parse(line: &str) -> Option<(&str, usize)> {
+        let mut words = line.split_ascii_whitespace();
+        if words.next() != Some(crate::camera::CAMERA_PRIVATE_VIDEO_MARKER) {
+            return None;
+        }
+        let parent = words.next()?.strip_prefix("parent_hex=")?;
+        if !valid_id(parent) || words.next() != Some("roles=3a") {
+            return None;
+        }
+        let mode = words.next()?.strip_prefix("mode=")?;
+        let i = crate::camera::PRIVATE_VIDEO_RECEIPT_MODES.iter().position(|m| *m == mode)?;
+        if words.next() != Some("eligibility=static") || words.next().is_some() {
+            return None;
+        }
+        Some((parent, i))
+    }
+    let mut parent = None;
+    let mut mask = 0u8;
+    for line in output.lines() {
+        let (id, i) = parse(line)?;
+        if parent.is_some_and(|expected| expected != id) || mask & (1 << i) != 0 {
+            return None;
+        }
+        parent = Some(id);
+        mask |= 1 << i;
+    }
+    parent.map(|_| mask)
 }
 
 /// Accept one complete `camctl inventory` stdout block. A logged helper block must

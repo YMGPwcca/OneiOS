@@ -3874,7 +3874,7 @@ fn camera_profile_item(
     )
     .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
     ensure!(
-        !model.trim().starts_with("SM-S948") || oneios_fwprep::camera::s26_movie_profile_current(&patched),
+        !model.trim().starts_with("SM-S948") || oneios_fwprep::camera::s26_movie_profile_current(&patched, false),
         "S26 camera profile has an invalid movie declaration"
     );
     let cam_out = work.join("AVCaptureSession.patched.plist");

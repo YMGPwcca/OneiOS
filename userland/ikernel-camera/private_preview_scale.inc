@@ -391,14 +391,13 @@ static inline bool oneios_guest_half_pair(const uint8_t *src,unsigned width,unsi
 // GCD controls how many reusable workers run at once.
 struct OneIOSAreaPair {
   struct OneIOSAreaPlane plane[2];
-  unsigned jobs[2];
   bool vector,limited;
 };
 
 static void oneios_area_pair_worker(void *context,size_t index) {
   const struct OneIOSAreaPair *pair=context;
-  unsigned lane=index>=pair->jobs[0],n=pair->jobs[lane];
-  unsigned i=(unsigned)(lane?index-pair->jobs[0]:index);
+  unsigned lane=index>=4u,n=lane?2u:4u;
+  unsigned i=(unsigned)(lane?index-4u:index);
   const struct OneIOSAreaPlane *p=&pair->plane[lane];
   unsigned begin=p->dstH*i/n,end=p->dstH*(i+1)/n;
   oneios_area_rows(p,begin,end,pair->vector);
@@ -411,26 +410,19 @@ static void oneios_area_pair_worker(void *context,size_t index) {
 static bool oneios_guest_scale_pair(const uint8_t *src,unsigned width,unsigned height,
                                     size_t sourceYStride,size_t sourceUVStride,
                                     uint8_t *y,uint8_t *uv,unsigned dstW,unsigned dstH,
-                                    size_t yStride,size_t uvStride,bool vector,unsigned chromaJobs,bool limited) {
+                                    size_t yStride,size_t uvStride,bool vector,bool limited) {
   if ((width|height|dstW|dstH)&1u ||
       !oneios_area_geometry(width,height,dstW,dstH,sourceYStride,yStride,1) ||
       !oneios_area_geometry(width/2,height/2,dstW/2,dstH/2,sourceUVStride,uvStride,2) ||
       sourceYStride*height>SIZE_MAX-sourceUVStride*(height/2) ||
-      !src || !y || !uv || chromaJobs>2u) return false;
+      !src || !y || !uv) return false;
   struct OneIOSAreaPair pair;
   if (!oneios_area_prepare(&pair.plane[0],src,width,height,sourceYStride,
                             y,dstW,dstH,yStride,1) ||
       !oneios_area_prepare(&pair.plane[1],src+sourceYStride*height,width/2,height/2,sourceUVStride,
                             uv,dstW/2,dstH/2,uvStride,2)) return false;
   pair.vector=vector;pair.limited=limited;
-  if (!chromaJobs || dstH<4u*chromaJobs) {
-    pair.jobs[0]=pair.jobs[1]=1;
-    oneios_area_pair_worker(&pair,0);oneios_area_pair_worker(&pair,1);
-  } else {
-    pair.jobs[0]=2u*chromaJobs;pair.jobs[1]=chromaJobs;
-    dispatch_apply_f(pair.jobs[0]+pair.jobs[1],dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),
-                     &pair,oneios_area_pair_worker);
-  }
+  dispatch_apply_f(6,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),&pair,oneios_area_pair_worker);
   return true;
 }
 
@@ -461,7 +453,7 @@ static bool oneios_guest_fill_private_scaled_preview(CVPixelBufferRef pixel,cons
   bool limited=CVPixelBufferGetPixelFormatType(pixel)==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
   bool filled=half
       ? oneios_guest_half_pair(src,width,height,width,width,y,uv,(unsigned)w,(unsigned)h,yStride,uvStride,true,limited)
-      : oneios_guest_scale_pair(src,width,height,width,width,y,uv,(unsigned)w,(unsigned)h,yStride,uvStride,true,2u,limited);
+      : oneios_guest_scale_pair(src,width,height,width,width,y,uv,(unsigned)w,(unsigned)h,yStride,uvStride,true,limited);
   CVPixelBufferUnlockBaseAddress(pixel,0);
   if (halfFilled) *halfFilled=half && filled;
   return filled;

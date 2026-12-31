@@ -8,69 +8,30 @@
 #include <string.h>
 #include <pthread.h>
 
-// Model dispatch_apply_f with a real reusable six-worker host pool. This
-// verifies concurrent independent strips in arbitrary order;
-// it is not a timing claim for iOS Grand Central Dispatch.
+// Run the actual six independent strips concurrently in reverse submission order.
+// This checks byte parity, not GCD timing or thread reuse.
 typedef int dispatch_queue_t;
 #define DISPATCH_QUEUE_PRIORITY_DEFAULT 0
 #define dispatch_get_global_queue(priority, flags) 0
-enum { HostWorkers=6 };
-static pthread_t host_threads[HostWorkers];
-static pthread_mutex_t host_lock=PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t host_work=PTHREAD_COND_INITIALIZER,host_done=PTHREAD_COND_INITIALIZER;
-static size_t host_next,host_count,host_remaining,host_generation;
-static bool host_stop;
-static void *host_context;
-static void (*host_callback)(void *,size_t);
+struct HostStrip { void (*fn)(void *,size_t); void *context; size_t index; };
 
 static void *host_worker(void *opaque) {
-  (void)opaque;
-  size_t generation=0;
-  assert(!pthread_mutex_lock(&host_lock));
-  for (;;) {
-    while (!host_stop && generation==host_generation) assert(!pthread_cond_wait(&host_work,&host_lock));
-    if (host_stop) break;
-    generation=host_generation;
-    // Reverse index scheduling detects unwanted dependence on prior strips.
-    while (host_next<host_count) {
-      size_t i=host_count-(++host_next);
-      void *context=host_context;
-      void (*fn)(void *,size_t)=host_callback;
-      assert(!pthread_mutex_unlock(&host_lock));
-      fn(context,i);
-      assert(!pthread_mutex_lock(&host_lock));
-      if (!--host_remaining) assert(!pthread_cond_signal(&host_done));
-    }
-  }
-  assert(!pthread_mutex_unlock(&host_lock));
+  struct HostStrip *s=opaque;
+  s->fn(s->context,s->index);
   return NULL;
-}
-
-static void host_start(void) {
-  for(unsigned i=0;i<HostWorkers;++i) assert(!pthread_create(&host_threads[i],NULL,host_worker,NULL));
-}
-
-static void host_finish(void) {
-  assert(!pthread_mutex_lock(&host_lock));
-  assert(!host_remaining);
-  host_stop=true;
-  assert(!pthread_cond_broadcast(&host_work));
-  assert(!pthread_mutex_unlock(&host_lock));
-  for(unsigned i=0;i<HostWorkers;++i) assert(!pthread_join(host_threads[i],NULL));
 }
 
 static void dispatch_apply_f(size_t count,dispatch_queue_t queue,void *context,void (*fn)(void *,size_t)) {
   (void)queue;
-  assert(count && count<=HostWorkers);
-  assert(!pthread_mutex_lock(&host_lock));
-  assert(!host_remaining);
-  host_context=context;host_callback=fn;
-  host_count=host_remaining=count;host_next=0;++host_generation;
-  assert(!pthread_cond_broadcast(&host_work));
-  while(host_remaining) assert(!pthread_cond_wait(&host_done,&host_lock));
-  assert(!pthread_mutex_unlock(&host_lock));
+  struct HostStrip strips[6];
+  pthread_t threads[6];
+  assert(count==6);
+  for(size_t i=0;i<count;++i) {
+    strips[i]=(struct HostStrip){fn,context,count-1-i};
+    assert(!pthread_create(&threads[i],NULL,host_worker,&strips[i]));
+  }
+  for(size_t i=0;i<count;++i) assert(!pthread_join(threads[i],NULL));
 }
-
 
 typedef struct MockPixel {
   unsigned w,h;
@@ -210,23 +171,22 @@ static void compare_pair(unsigned sw,unsigned sh,unsigned dw,unsigned dh) {
   memset(sy,0x5a,yBytes);memset(suv,0x5a,uvBytes);
   original_q7_plane(src,sw,sh,sY,sy,dw,dh,dY,1);
   original_q7_plane(src+sY*sh,sw/2,sh/2,sUV,suv,dw/2,dh/2,dUV,2);
-  for(unsigned vector=0;vector<=1;++vector) for(unsigned jobs=0;jobs<=2;++jobs) {
+  for(unsigned vector=0;vector<=1;++vector) {
     memset(y,0x5a,yBytes);memset(uv,0x5a,uvBytes);
-    assert(oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,vector!=0,jobs,false));
+    assert(oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,vector!=0,false));
     assert(!memcmp(sy,y,yBytes)&&!memcmp(suv,uv,uvBytes));
   }
   // Limited-range uses the same filter, then maps once; padding and
   // unused rows stay intact and U/V remain distinct even at saturation.
-  assert(oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,2,true));
+  assert(oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,true));
   for(unsigned r=0;r<dh;++r) for(unsigned x=0;x<dw;++x)
     assert(y[r*dY+x]==(uint8_t)(16.+219.*sy[r*dY+x]/255.+.5));
   for(unsigned r=0;r<dh/2;++r) for(unsigned x=0;x<dw;++x)
     assert(uv[r*dUV+x]==(uint8_t)(128.+224.*((int)suv[r*dUV+x]-128)/255.+.5));
-  assert(oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,2,false));
+  assert(oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,false));
   // A bad geometry must run no strip and must not modify either plane.
-  assert(!oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dw-1,dUV,true,1,false));
-  assert(!oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dw-1,true,1,false));
-  assert(!oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,3,false));
+  assert(!oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dw-1,dUV,true,false));
+  assert(!oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dw-1,true,false));
   assert(!memcmp(sy,y,yBytes)&&!memcmp(suv,uv,uvBytes));
   free(src);free(y);free(uv);free(sy);free(suv);
 }
@@ -357,7 +317,6 @@ static void test_scope(void) {
 }
 
 int main(void) {
-  host_start();
   assert(!oneios_area_geometry(3840,2160,1920,1080,3840,1920,1)); // ratio too large
   assert(!oneios_area_geometry(3840,2160,2944,1658,3840,2944,1)); // nonmatching aspect/crop
   assert(!oneios_area_geometry(3840,2160,3840,2160,3840,3840,1)); // primary exact
@@ -382,6 +341,5 @@ int main(void) {
   compare_half_pair(160,12);
   test_scope();
   test_half_scope();
-  host_finish();
   return 0;
 }
