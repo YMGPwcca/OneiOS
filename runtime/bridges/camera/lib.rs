@@ -25,7 +25,6 @@ pub mod convert;
 pub mod core;
 pub mod meta;
 pub mod msg;
-pub mod photo;
 pub mod proto;
 pub mod ring;
 pub mod spawn;

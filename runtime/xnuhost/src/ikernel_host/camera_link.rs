@@ -2160,16 +2160,16 @@ fn note_raw_hang(raw_still: bool, forced: bool, raw_hung: &mut bool) -> bool {
 /// for the HAL preview and let the guest stream crop it to its unchanged 16:9 wire shape.
 fn camera_preview_request(is_s26: bool, raw_still: bool, fixed_rate: bool, width: u32, height: u32) -> (u32, u32) {
     // All fixed video formats describe the actual HAL stream. Only Photo needs the 4:3 workaround.
-    if is_s26 && !fixed_rate {
-        onecamera::photo::s26u_preview(raw_still, width, height)
+    if is_s26 && !fixed_rate && !raw_still && (width, height) == (1920, 1080) {
+        (1440, 1080)
     } else {
         (width, height)
     }
 }
 
 fn camera_preview_fps(is_s26: bool, raw_still: bool, role: u32) -> u32 {
-    if is_s26 {
-        onecamera::photo::s26u_preview_fps(raw_still, role)
+    if is_s26 && !raw_still && role == OC_ROLE_TELE5 {
+        60
     } else {
         DEFAULT_FPS
     }
