@@ -144,6 +144,7 @@ mod logical_integration {
         h: u32,
         route: Route,
         capability: Capability,
+        applied_zoom: bool,
     }
     impl Session {
         fn open(guest: &Guest, advertise: bool, offer: bool, fps: u32, queued_lens_zoom: bool) -> Self {
@@ -163,6 +164,17 @@ mod logical_integration {
             (w, h, fps): (u32, u32, u32),
             route: Route,
             queued_lens_zoom: bool,
+        ) -> Self {
+            Self::mode_with_zoom(guest, capability, offer, (w, h, fps), route, queued_lens_zoom, false)
+        }
+        fn mode_with_zoom(
+            guest: &Guest,
+            capability: Capability,
+            offer: bool,
+            (w, h, fps): (u32, u32, u32),
+            route: Route,
+            queued_lens_zoom: bool,
+            applied_zoom: bool,
         ) -> Self {
             let (host, helper) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
             let host = Mutex::new(Some(host));
@@ -264,13 +276,17 @@ mod logical_integration {
                     _ => (),
                 }
             }
+            if applied_zoom {
+                assert_eq!(wire.last(), Some(&CMD_OPTIONS_READY));
+                wire.insert(wire.len() - 1, CMD_APPLIED_ZOOM);
+            }
             if queued_lens_zoom {
                 // CMCapture can replay a lens-relative crop immediately after startup.
                 wire.extend_from_slice(&[OP_ZOOM, 4]);
                 wire.extend_from_slice(&2_500u32.to_le_bytes());
             }
             peer.write_all(&wire).unwrap();
-            Self { peer, helper, server, ring, seq: 0, fps, w, h, route, capability }
+            Self { peer, helper, server, ring, seq: 0, fps, w, h, route, capability, applied_zoom }
         }
         fn command(&self, kind: Kind) -> Msg {
             assert_ne!(poll_one(self.helper.as_fd(), libc::POLLIN, 4_000, false).unwrap() & libc::POLLIN, 0);
@@ -326,6 +342,12 @@ mod logical_integration {
             self.frame_from(OC_ROLE_WIDE, member)
         }
         fn frame_from(&mut self, transport_role: u32, member: u32) {
+            self.frame_from_with_zoom(transport_role, member, 0);
+        }
+        fn frame_with_zoom(&mut self, member: u32, zoom: u32) {
+            self.frame_from_with_zoom(OC_ROLE_WIDE, member, zoom);
+        }
+        fn frame_from_with_zoom(&mut self, transport_role: u32, member: u32, zoom: u32) {
             self.seq += 1;
             let slot = self.ring.begin();
             self.ring.picture(slot)[0] = self.seq as u8;
@@ -349,7 +371,7 @@ mod logical_integration {
                 reserved: [0, member << 12],
                 ..OcFrame::default()
             };
-            self.ring.commit(slot, &frame);
+            self.ring.commit_with_zoom(slot, &frame, zoom);
             msg::send(self.helper.as_fd(), &Msg { seq: self.seq, ..Msg::new(Kind::Frame) }, &[], None).unwrap();
         }
         fn header(&mut self) {
@@ -381,9 +403,23 @@ mod logical_integration {
             wire_send(&mut self.peer, op, payload);
         }
         fn descriptor(&mut self, epoch: &[u8; 8]) -> [u8; 28] {
+            self.descriptor_with_zoom(epoch, 0)
+        }
+        fn expect_zoom(&mut self, zoom: u32) {
+            if self.applied_zoom {
+                assert_eq!(self.read::<1>(), [TAG_APPLIED_ZOOM]);
+                assert_eq!(u32::from_le_bytes(self.read::<4>()), zoom);
+            }
+        }
+        fn descriptor_with_zoom(&mut self, epoch: &[u8; 8], zoom: u32) -> [u8; 28] {
             let mut tag = self.read::<1>();
             if tag == [2] {
                 self.read::<5>();
+                tag = self.read::<1>();
+            }
+            if self.applied_zoom {
+                assert_eq!(tag, [TAG_APPLIED_ZOOM]);
+                assert_eq!(u32::from_le_bytes(self.read::<4>()), zoom);
                 tag = self.read::<1>();
             }
             assert_eq!(tag, [shared_nv12::FRAME], "never inline");
@@ -392,10 +428,14 @@ mod logical_integration {
             body
         }
         fn preview(&mut self, feedback: Option<u8>) {
+            self.preview_with_zoom(feedback, 0)
+        }
+        fn preview_with_zoom(&mut self, feedback: Option<u8>, zoom: u32) {
             if let Some(role) = feedback {
                 assert_eq!(self.read::<2>(), [2, role], "feedback must follow actual frame, not request");
                 self.read::<4>();
             }
+            self.expect_zoom(zoom);
             assert_eq!(self.read::<1>(), [0]);
             self.read::<8>();
             let mut pixels = vec![0; (self.w * self.h * 3 / 2) as usize];
@@ -505,6 +545,126 @@ mod logical_integration {
         msg::send(s.helper.as_fd(),&Msg::new(Kind::State),&[],None).unwrap();
         assert_eq!(s.peer.read(&mut tag).unwrap(),0);
         s.server.join().unwrap();
+    }
+
+    #[test]
+    fn logical_photo_zoom_feedback_stays_with_full_arena_shutter() {
+        let guest = Guest::compile();
+        let (pw, ph) = PHOTO.0;
+        let (sw, sh) = PHOTO.1;
+        let mut s = Session::mode_with_zoom(&guest, Capability::Photo, true, (pw, ph, 30), WIDE, false, true);
+        let start = s.command(Kind::StartLogicalPhoto);
+        msg::send(s.helper.as_fd(), &Msg { a:msg::LOGICAL_PHOTO_CAP_V1, b:pw, c:ph, d:30,
+            seq:u64::from(start.status), ..Msg::new(Kind::State) }, &[], None).unwrap();
+        s.frame_with_zoom(OC_ROLE_WIDE, 1000);
+        let hdr = s.read::<16>();
+        assert_eq!([0,4,8,12].map(|i| read_u32_le(&hdr,i)), [pw,ph,sw,sh]);
+        assert_eq!(s.read::<3>(),[TAG_PHOTO_GROUP,LOGICAL_REAR_ROLES,OC_ROLE_WIDE as u8]);
+        s.preview_with_zoom(Some(OC_ROLE_WIDE as u8), 1000);
+        s.frame_with_zoom(OC_ROLE_WIDE, 1000);
+        let mut tag = [0];
+        let mut rights = recv_with_fds(s.peer.as_fd(), &mut tag, 1, 0).unwrap();
+        assert_eq!(tag, [shared_nv12::OFFER]);
+        let offer = s.read::<16>();
+        let stride = u64::from(sw * sh * 3 / 2);
+        let arena = LiveArena {file: std::fs::File::from(rights.fds.pop().unwrap()), epoch:offer[..8].try_into().unwrap(), slot_bytes:stride};
+        s.control(shared_nv12::READY, &arena.epoch);
+        let mut held = vec![s.descriptor_with_zoom(&arena.epoch, 1000)];
+
+        s.control(OP_GROUP_ZOOM, &3000u32.to_le_bytes());
+        assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,60,false).unwrap(),0, "no extra control before a frame");
+        for (applied, issued) in [(1000,1100),(0,1210),(1100,1331)] {
+            s.frame_with_zoom(OC_ROLE_WIDE, applied);
+            held.push(s.descriptor_with_zoom(&arena.epoch, applied));
+            assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)), Some(CameraControl::ZoomRatio(issued as f32/1000.0)));
+        }
+        s.peer.write_all(&[CMD_STILL]).unwrap();
+        // A shutter with every lease held still completes the last requested target first.
+        assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)), Some(CameraControl::ZoomRatio(3.0)));
+        let shot = s.command(Kind::Still);
+        let slot = s.ring.begin_still().unwrap();
+        s.ring.picture(slot).fill(0xb6);
+        let frame = OcFrame { magic: OC_FRAME_MAGIC, sequence:1, timestamp_ns:800_000_000, width:sw, height:sh,
+            stride:sw, format:OC_FMT_NV12, bytes:stride as u32, role:OC_ROLE_TELE3, orientation:90,
+            fps:30, reserved:[shot.c,0], ..Default::default() };
+        s.ring.commit_still_with_zoom(slot, &frame, 2870);
+        msg::send(s.helper.as_fd(),&Msg{a:shot.c,seq:1,..Msg::new(Kind::StillFrame)},&[],None).unwrap();
+        // Later zoom cannot rewrite the shutter's measured ratio while that still is waiting for a lease.
+        s.control(OP_GROUP_ZOOM,&5000u32.to_le_bytes());
+        assert_eq!(poll_one(s.peer.as_fd(),libc::POLLIN,60,false).unwrap(),0);
+        s.control(shared_nv12::RELEASE,&held[0][..20]);
+        s.expect_zoom(2870);
+        assert_eq!(s.read::<3>(),[TAG_STILL_ROLE,OC_ROLE_TELE3 as u8,shared_nv12::STILL]);
+        let image=s.read::<28>();
+        assert_eq!(&image[..8],&arena.epoch);
+        assert_eq!(read_u32_le(&image,16),read_u32_le(&held[0],16));
+        assert_eq!((arena.pixel(&image,0),arena.pixel(&image,stride-1)),(0xb6,0xb6));
+        for (i,body) in held.iter().enumerate().skip(1) {
+            assert_eq!(arena.pixel(body,0),2+i as u8);
+        }
+        s.control(shared_nv12::RELEASE,&image[..20]);
+        s.frame_with_zoom(OC_ROLE_TELE3, 3000);
+        let _next=s.descriptor_with_zoom(&arena.epoch, 3000);
+        assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)), Some(CameraControl::ZoomRatio(3.3)));
+        s.close();
+    }
+
+    #[test]
+    fn logical_video_zoom_is_frame_paced_in_both_directions() {
+        let guest = Guest::compile();
+        let mode = (1280,720,30);
+        let cap = Capability::V2(msg::logical_video_mode_bit(mode.0,mode.1,mode.2).unwrap());
+        let mut s = Session::mode_with_zoom(&guest,cap,true,mode,WIDE,false,true);
+        s.start(true);
+        s.state(0);
+        s.frame_with_zoom(OC_ROLE_WIDE,1000);
+        s.header();
+        assert_eq!(s.read::<3>(),[TAG_LOGICAL_GROUP,LOGICAL_REAR_ROLES,OC_ROLE_WIDE as u8]);
+        s.preview_with_zoom(Some(OC_ROLE_WIDE as u8),1000);
+        s.control(OP_GROUP_ZOOM,&600u32.to_le_bytes());
+        assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,60,false).unwrap(),0);
+        for (member, feedback, applied, issued) in [(OC_ROLE_WIDE,None,1000,900),(OC_ROLE_WIDE,None,1000,810),
+            (OC_ROLE_ULTRAWIDE,Some(OC_ROLE_ULTRAWIDE as u8),780,729)] {
+            s.frame_with_zoom(member,applied);
+            s.preview_with_zoom(feedback,applied);
+            assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(issued as f32/1000.0)));
+        }
+        // Newer command reverses smoothly from the last *issued* step, not stale HAL feedback.
+        s.control(OP_GROUP_ZOOM,&1000u32.to_le_bytes());
+        assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,60,false).unwrap(),0);
+        for (applied, issued) in [(700,802),(0,883),(790,972),(883,1000)] {
+            s.frame_with_zoom(OC_ROLE_ULTRAWIDE,applied);
+            s.preview_with_zoom(None,applied);
+            assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(issued as f32/1000.0)));
+        }
+        s.frame_with_zoom(OC_ROLE_WIDE,1000);
+        s.preview_with_zoom(Some(OC_ROLE_WIDE as u8),1000);
+        assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,60,false).unwrap(),0,"settled ramp sends no duplicate control");
+        s.close();
+    }
+
+    #[test]
+    fn private_zoom_metadata_and_pacing_use_the_direct_v2_lane() {
+        let guest = Guest::compile();
+        let mode = (1920,1080,60);
+        let cap = Capability::Private(msg::logical_video_mode_bit(mode.0,mode.1,mode.2).unwrap());
+        let mut s=Session::mode_with_zoom(&guest,cap,true,mode,WIDE,false,true);
+        s.start(true);
+        s.state(0);
+        s.frame_with_zoom(OC_ROLE_WIDE,1000);
+        let (file,epoch) = s.private_offer(OC_ROLE_WIDE);
+        s.control(shared_nv12::READY,&epoch);
+        let arena = LiveArena{file,epoch,slot_bytes:u64::from(s.w*s.h*3/2)};
+        s.control(OP_GROUP_ZOOM,&600u32.to_le_bytes());
+        assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,60,false).unwrap(),0);
+        for (applied,issued) in [(1000,950),(1000,902),(0,856)] {
+            s.frame_with_zoom(OC_ROLE_WIDE,applied);
+            let body = s.descriptor_with_zoom(&epoch,applied);
+            assert_eq!(arena.pixel(&body,0),s.seq as u8);
+            assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(issued as f32/1000.0)));
+            s.control(shared_nv12::RELEASE,&body[..20]);
+        }
+        s.close();
     }
 
     #[test]
@@ -656,6 +816,7 @@ mod logical_integration {
                         shared_photo: false,
                         photo_group: false,
                         feedback: true,
+                        applied_zoom: false,
                         logical: true,
                         private: true,
                         initial_group_zoom: Some(milli),
