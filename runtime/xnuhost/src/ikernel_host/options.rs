@@ -1059,25 +1059,6 @@ mod tests {
     }
 
     #[test]
-    fn camera_video_probe_config_is_typed_but_has_no_runtime_effect() {
-        let key = "ikernel-camera-video-probe";
-        let rule = oneios_switches::key_named(key).unwrap().rule();
-        for value in ["0", "no", "false", "1", "yes", "true"] {
-            assert!(oneios_switches::check(&rule, value).is_ok());
-            let mut lower = Settings::default();
-            lower.set(key, value).unwrap();
-            let mut merged = Settings::default();
-            merged.merge_under(&lower);
-            assert!(merged.given.remove(key));
-            assert_eq!(merged, Settings::default(), "the switch does not change the running guest");
-        }
-        let mut rejected = Settings::default();
-        assert!(oneios_switches::check(&rule, "auto").is_err());
-        assert_eq!(rejected.set(key, "auto"), Err(KeyError::Bad));
-        assert_eq!(rejected, Settings::default());
-    }
-
-    #[test]
     fn private_camera_option_is_session_scoped_and_defaults_off() {
         let key = "ikernel-camera-private-video";
         let rule = oneios_switches::switch(key).unwrap().rule();
@@ -1107,30 +1088,37 @@ mod tests {
     }
 
     #[test]
-    fn retired_private_companion_is_typed_but_never_enables_a_runtime_feature() {
-        let key = "ikernel-camera-private-companion";
-        let rule = oneios_switches::key_named(key).unwrap().rule();
-        assert!(oneios_switches::switch(key).is_none(), "retired setting is not offered in the app");
-        for value in ["0", "no", "false", "1", "yes", "true"] {
-            assert!(oneios_switches::check(&rule, value).is_ok());
-            for video in ["0", "1"] {
-                let mut baseline = Settings::default();
-                baseline.set("ikernel-camera-private-video", video).unwrap();
-                let mut lower = baseline.clone();
+    fn retired_camera_options_are_typed_but_never_enable_runtime_features() {
+        assert!(oneios_switches::switch("ikernel-camera-private-companion").is_none());
+        for key in ["ikernel-camera-video-probe", "ikernel-camera-private-companion"] {
+            let rule = oneios_switches::key_named(key).unwrap().rule();
+            for value in ["0", "no", "false", "1", "yes", "true"] {
+                assert!(oneios_switches::check(&rule, value).is_ok());
+                for video in ["0", "1"] {
+                    let mut baseline = Settings::default();
+                    baseline.set("ikernel-camera-private-video", video).unwrap();
+                    let mut lower = baseline.clone();
+                    lower.set(key, value).unwrap();
+                    let mut merged = Settings::default();
+                    merged.merge_under(&lower);
+                    assert!(merged.given.remove(key));
+                    assert_eq!(merged, baseline);
+                    assert_eq!(merged.private_camera_enabled("SM-S948B", false), video == "1");
+                    assert!(!merged.private_camera_enabled("SM-S928B", false));
+                    assert!(!merged.private_camera_enabled("SM-S948B", true));
+                }
+                let mut lower = Settings::default();
                 lower.set(key, value).unwrap();
                 let mut merged = Settings::default();
                 merged.merge_under(&lower);
                 assert!(merged.given.remove(key));
-                assert_eq!(merged, baseline);
-                assert_eq!(merged.private_camera_enabled("SM-S948B", false), video == "1");
-                assert!(!merged.private_camera_enabled("SM-S928B", false));
-                assert!(!merged.private_camera_enabled("SM-S948B", true));
+                assert_eq!(merged, Settings::default());
             }
+            let mut rejected = Settings::default();
+            assert!(oneios_switches::check(&rule, "auto").is_err());
+            assert_eq!(rejected.set(key, "auto"), Err(KeyError::Bad));
+            assert_eq!(rejected, Settings::default());
         }
-        let mut rejected = Settings::default();
-        assert!(oneios_switches::check(&rule, "auto").is_err());
-        assert_eq!(rejected.set(key, "auto"), Err(KeyError::Bad));
-        assert_eq!(rejected, Settings::default());
     }
 
     #[test]

@@ -51,6 +51,9 @@ mod logical_integration {
             assert!(output.status.success());
             output.stdout
         }
+        fn private_bytes(&self, op: &str, (w, h, fps): (u32, u32, u32), role: u32, milli: u32) -> Vec<u8> {
+            self.bytes(&[op, &w.to_string(), &h.to_string(), &fps.to_string(), &role.to_string(), &milli.to_string()])
+        }
     }
     impl Drop for Guest {
         fn drop(&mut self) {
@@ -66,19 +69,11 @@ mod logical_integration {
         // named FHD30 default and explicit same-size Photo. Drive the real
         // native-lens option encoder, host socket, and simulated helper.
         let wire = guest.bytes(&["open", "0", "1920", "1080", "0", "1", "1000"]);
-        let joins = Arc::new(Mutex::new(Vec::new()));
-        let workers = joins.clone();
         let starts = Arc::new(Mutex::new(Vec::new()));
-        let log = starts.clone();
-        let (mut peer, server) = paired_stream_for_model(
-            Box::new(move || {
-                spawn_helper(workers.clone(), HelperOptions {raw_starts: Some(log.clone()), ..Default::default()})
-            }),
-            Some("SM-S928B"),
-        );
+        let (mut peer, server) =
+            paired_helper(Some("SM-S928B"), HelperOptions { raw_starts: Some(starts.clone()), ..Default::default() });
         peer.write_all(&wire).unwrap();
-        let mut hdr = [0; 16];
-        peer.read_exact(&mut hdr).unwrap();
+        let hdr = wire_read::<16>(&mut peer);
         assert_eq!([0, 4, 8, 12].map(|i| read_u32_le(&hdr, i)), [1920, 1080, 4000, 3000]);
         let mut payload = vec![0; 4000 * 3000 * 3 / 2];
         for again in [false, true] {
@@ -110,11 +105,7 @@ mod logical_integration {
         // Helper Start validates its simultaneous still request and logs RAW.
         // Reusing the same-size profile did not open a movie-only replacement.
         assert_eq!(starts.lock().unwrap().as_slice(), &[true]);
-        drop(peer);
-        server.join().unwrap();
-        for h in joins.lock().unwrap().drain(..) {
-            h.join().unwrap();
-        }
+        server.finish(peer);
     }
 
     #[derive(Clone, Copy)]
@@ -398,6 +389,16 @@ mod logical_integration {
             self.peer.read_exact(&mut pixels).unwrap();
             assert_eq!(pixels[0], self.seq as u8);
         }
+        // Assert the first acknowledged frame and its exact role. No ACK is allowed for a physical start.
+        fn first_preview(&mut self, member: u32, physical: bool) {
+            self.frame_from(if physical { member } else { OC_ROLE_WIDE }, if physical { 0 } else { member });
+            self.header();
+            if !physical {
+                assert_eq!(self.read::<3>(), [7, msg::LOGICAL_VIDEO_REAR_ROLES, member as u8]);
+            }
+            self.preview(Some(member as u8));
+        }
+
         fn close(self) {
             self.peer.shutdown(std::net::Shutdown::Both).unwrap();
             self.command(Kind::Stop);
@@ -453,9 +454,7 @@ mod logical_integration {
             let mut legacy = Session::open(&guest, advertise, offer, fps, false);
             legacy.start(false);
             legacy.state(0);
-            legacy.frame(0);
-            legacy.header();
-            legacy.preview(Some(OC_ROLE_WIDE as u8)); // Not a tag 7 ACK.
+            legacy.first_preview(OC_ROLE_WIDE, true); // Not a tag 7 ACK.
             legacy.close();
         }
         let mut refused = Session::open(&guest, true, true, 30, false);
@@ -463,9 +462,7 @@ mod logical_integration {
         refused.state(libc::ENOTSUP as u32);
         refused.start(false);
         refused.state(0);
-        refused.frame(0);
-        refused.header();
-        refused.preview(Some(OC_ROLE_WIDE as u8));
+        refused.first_preview(OC_ROLE_WIDE, true);
         refused.close();
     }
 
@@ -487,10 +484,7 @@ mod logical_integration {
             let mut s = Session::mode(&guest, Capability::V2(mask), true, mode, WIDE, false);
             s.start(true);
             s.state(0);
-            s.frame(OC_ROLE_WIDE);
-            s.header();
-            assert_eq!(s.read::<3>(), [7, msg::LOGICAL_VIDEO_REAR_ROLES, OC_ROLE_WIDE as u8]);
-            s.preview(Some(OC_ROLE_WIDE as u8));
+            s.first_preview(OC_ROLE_WIDE, false);
             s.close();
         }
 
@@ -501,9 +495,7 @@ mod logical_integration {
             let mut s = Session::mode(&guest, Capability::V2(mask), true, mode, WIDE, false);
             s.start(false);
             s.state(0);
-            s.frame(0);
-            s.header();
-            s.preview(Some(OC_ROLE_WIDE as u8));
+            s.first_preview(OC_ROLE_WIDE, true);
             s.close();
         }
 
@@ -519,9 +511,7 @@ mod logical_integration {
         );
         front.start(false);
         front.state(0);
-        front.frame_from(OC_ROLE_FRONT, 0);
-        front.header();
-        front.preview(Some(OC_ROLE_FRONT as u8));
+        front.first_preview(OC_ROLE_FRONT, true);
         front.close();
     }
 
@@ -532,14 +522,7 @@ mod logical_integration {
             for (role, milli) in
                 [(OC_ROLE_ULTRAWIDE, 600u32), (OC_ROLE_WIDE, 1000), (OC_ROLE_TELE3, 3000), (OC_ROLE_TELE5, 5000)]
             {
-                let wire = guest.bytes(&[
-                    "private",
-                    &w.to_string(),
-                    &h.to_string(),
-                    &fps.to_string(),
-                    &role.to_string(),
-                    &milli.to_string(),
-                ]);
+                let wire = guest.private_bytes("private", (w, h, fps), role, milli);
                 assert_eq!(wire.first(), Some(&MODE_BACK));
                 assert_eq!(wire.last(), Some(&CMD_OPTIONS_READY));
                 let mut parser = ControlStreamParser::default();
@@ -567,14 +550,7 @@ mod logical_integration {
                 );
                 // The C fixture reproduces the formerly shipped composition, with its RAW
                 // capability still present when PRIVATE and shared transport are appended.
-                let bad = guest.bytes(&[
-                    "private-raw",
-                    &w.to_string(),
-                    &h.to_string(),
-                    &fps.to_string(),
-                    &role.to_string(),
-                    &milli.to_string(),
-                ]);
+                let bad = guest.private_bytes("private-raw", (w, h, fps), role, milli);
                 commands.clear();
                 assert!(ControlStreamParser::default().feed(&bad[1..], &mut commands).is_err());
                 assert!(commands.is_empty());
@@ -733,10 +709,7 @@ mod logical_integration {
             );
             // HAL may keep Wide at 3x in low light. This is not a Tele3 frame.
             let actual = if role == OC_ROLE_TELE3 { OC_ROLE_WIDE } else { role };
-            s.frame(actual);
-            s.header();
-            assert_eq!(s.read::<3>(), [7, msg::LOGICAL_VIDEO_REAR_ROLES, actual as u8]);
-            s.preview(Some(actual as u8));
+            s.first_preview(actual, false);
             // Queued physical 2.5x must never stack on top of HAL logical framing.
             assert_eq!(poll_one(s.helper.as_fd(), libc::POLLIN, 100, false).unwrap(), 0);
             s.close();
@@ -748,9 +721,7 @@ mod logical_integration {
         s.state(libc::ENOTSUP as u32);
         s.start(false);
         s.state(0);
-        s.frame_from(OC_ROLE_TELE3, 0);
-        s.header();
-        s.preview(Some(OC_ROLE_TELE3 as u8));
+        s.first_preview(OC_ROLE_TELE3, true);
         s.close();
 
         // A v1 helper can do only UHD30 at 1x. The exact requested physical
@@ -758,9 +729,7 @@ mod logical_integration {
         let mut legacy = Session::mode(&guest, Capability::V1, true, (W, H, 30), tele, false);
         legacy.start(false);
         legacy.state(0);
-        legacy.frame_from(OC_ROLE_TELE3, 0);
-        legacy.header();
-        legacy.preview(Some(OC_ROLE_TELE3 as u8));
+        legacy.first_preview(OC_ROLE_TELE3, true);
         legacy.close();
 
         // A logical parent can expose UHD30 even when the physical Tele3 does
@@ -771,10 +740,7 @@ mod logical_integration {
         let mut group = Session::mode(&guest, cap, true, uhd, group_only, false);
         group.start(true);
         group.state(0);
-        group.frame(OC_ROLE_TELE3);
-        group.header();
-        assert_eq!(group.read::<3>(), [7, msg::LOGICAL_VIDEO_REAR_ROLES, OC_ROLE_TELE3 as u8]);
-        group.preview(Some(OC_ROLE_TELE3 as u8));
+        group.first_preview(OC_ROLE_TELE3, false);
         group.close();
 
         let mut refused = Session::mode(&guest, cap, true, uhd, group_only, false);
