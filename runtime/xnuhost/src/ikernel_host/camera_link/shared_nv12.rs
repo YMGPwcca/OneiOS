@@ -279,10 +279,36 @@ mod tests {
 
     #[test]
     fn shared_slot_uses_valid_negotiated_geometry_and_rejects_unbounded_values() {
-        for (w, h) in [(2, 2), (1280, 720), (1920, 1080), (2160, 3840), (4000, 3000), (3072, 4096)] {
+        for (w, h) in [
+            (2, 2),
+            (640, 480),
+            (1280, 720),
+            (1920, 1080),
+            (1080, 1920),
+            (3840, 2160),
+            (2160, 3840),
+            (4000, 3000),
+            (3072, 4096),
+            (4096, 3072),
+        ] {
             assert_eq!(slot_bytes((w, h)), Some((w * h * 3 / 2) as usize));
         }
-        for dims in [(0, 0), (2, 1), (1921, 1080), (4098, 3072), (3072, 4098), (4096, 3074), (u32::MAX, 16)] {
+        for dims in [
+            (0, 0),
+            (0, 1080),
+            (1920, 0),
+            (2, 1),
+            (1279, 720),
+            (1280, 719),
+            (1921, 1080),
+            (4098, 2),
+            (4098, 3072),
+            (3072, 4098),
+            (4096, 3074),
+            (3200, 3200),
+            (u32::MAX, 16),
+            (u32::MAX - 1, u32::MAX - 1),
+        ] {
             assert!(slot_bytes(dims).is_none());
         }
         for bytes in [0, 5, 7, MAX_SLOT_BYTES + 6, usize::MAX] {
@@ -307,6 +333,7 @@ mod tests {
             a.announced(tokens[i]).unwrap();
         }
         assert!(a.free().is_none());
+        assert!(a.release(Token { sequence: 0, ..tokens[0] }).is_err());
         assert!(a.release(Token { sequence: 99, ..tokens[0] }).is_err());
         assert!(a.release(Token { slot: 99, ..tokens[0] }).is_err());
         assert!(a.release(Token { epoch: a.epoch + 1, ..tokens[0] }).is_err());
@@ -317,6 +344,10 @@ mod tests {
         assert!(new.sequence > tokens[3].sequence);
         assert!(a.release(tokens[0]).is_err());
         a.announced(new).unwrap();
+        a.release(tokens[1]).unwrap();
+        a.next_sequence = u64::MAX;
+        assert!(a.publish(1, 101, &mut Vec::new()).is_err());
+        assert_eq!(a.free(), Some(1), "failed wrap must not take a lease");
         a.retire();
         a.release(new).unwrap();
         assert!(a.free().is_none());

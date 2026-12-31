@@ -34,13 +34,12 @@ fn group_start_requires_negotiated_exact_mode_and_uses_distinct_start_flag() {
     let roles = msg::LOGICAL_VIDEO_REAR_ROLES;
     let cap = msg::logical_video_capability(u32::from(roles)).unwrap();
     let (camera, helper) = fake_helper(Some(cap), roles, FIXED_VIDEO_MAP_V1);
-    assert_eq!(camera.logical_video_roles(3840, 2160, 30), roles);
-    assert_eq!(camera.logical_video_roles(3840, 2160, 60), 0);
-    assert_eq!(camera.start_logical_video(3840, 2160, 60), Err(libc::ENOTSUP));
+    assert!(!camera.supports_logical_video_at(3840, 2160, 60, 1000));
+    assert_eq!(camera.start_logical_video_at(3840, 2160, 60, 1000), Err(libc::ENOTSUP));
     assert!(camera.supports_logical_video_at(3840, 2160, 30, 1000));
     assert!(!camera.supports_logical_video_at(3840, 2160, 30, 3000));
     assert_eq!(camera.start_logical_video_at(3840, 2160, 30, 3000), Err(libc::ENOTSUP));
-    assert_eq!(camera.start_logical_video(3840, 2160, 30), Ok(()));
+    assert_eq!(camera.start_logical_video_at(3840, 2160, 30, 1000), Ok(()));
     let mut wire = [0u8; std::mem::size_of::<Msg>()];
     let (got, fd) = msg::recv(helper.as_fd(), &mut wire).unwrap();
     assert_eq!(got, wire.len());
@@ -65,8 +64,8 @@ fn legacy_or_inconsistent_helper_never_receives_group_start() {
         (Some(cap), roles, 0),
     ] {
         let (camera, helper) = fake_helper(advertisement, listed, version);
-        assert_eq!(camera.logical_video_roles(3840, 2160, 30), 0);
-        assert_eq!(camera.start_logical_video(3840, 2160, 30), Err(libc::ENOTSUP));
+        assert!(!camera.supports_logical_video_at(3840, 2160, 30, 1000));
+        assert_eq!(camera.start_logical_video_at(3840, 2160, 30, 1000), Err(libc::ENOTSUP));
         let mut byte = 0u8;
         // SAFETY: read into a single live byte on our nonblocking socket.
         let result = unsafe { libc::recv(helper.as_raw_fd(), (&mut byte as *mut u8).cast(), 1, libc::MSG_DONTWAIT) };
@@ -79,8 +78,8 @@ fn legacy_or_inconsistent_helper_never_receives_group_start() {
 fn test_backend_has_no_invented_logical_group() {
     let camera = Camera::helper(env!("CARGO_BIN_EXE_oneios-camera"), Some("test")).unwrap();
     assert!(!camera.list(8, Duration::from_secs(3)).is_empty());
-    assert_eq!(camera.logical_video_roles(3840, 2160, 30), 0);
-    assert_eq!(camera.start_logical_video(3840, 2160, 30), Err(libc::ENOTSUP));
+    assert!(!camera.supports_logical_video_at(3840, 2160, 30, 1000));
+    assert_eq!(camera.start_logical_video_at(3840, 2160, 30, 1000), Err(libc::ENOTSUP));
 }
 
 #[test]
@@ -95,7 +94,7 @@ fn v2_negotiates_independent_modes_and_keeps_v1_compatibility() {
     assert_eq!(msg::logical_video_roles(&v1), roles);
     let (camera, helper) = fake_helper([v2, v1], roles, FIXED_VIDEO_MAP_V1);
     for (w, h, fps) in requested {
-        assert_eq!(camera.logical_video_roles(w, h, fps), roles);
+        assert!(camera.supports_logical_video_at(w, h, fps, 1000));
         assert!(camera.supports_logical_video_at(w, h, fps, 3000));
         camera.start_logical_video_at(w, h, fps, 3000).unwrap();
         let mut wire = [0; std::mem::size_of::<Msg>()];
@@ -110,8 +109,8 @@ fn v2_negotiates_independent_modes_and_keeps_v1_compatibility() {
     assert_eq!(camera.start_logical_video_at(1920, 1080, 60, 5001), Err(libc::EINVAL));
     // An independent HD60 row must never imply UHD60 or any 120 fps mode.
     for (w, h, fps) in [(3840, 2160, 60), (1920, 1080, 120), (3840, 2160, 24), (1440, 1080, 30)] {
-        assert_eq!(camera.logical_video_roles(w, h, fps), 0);
-        assert_eq!(camera.start_logical_video(w, h, fps), Err(libc::ENOTSUP));
+        assert!(!camera.supports_logical_video_at(w, h, fps, 1000));
+        assert_eq!(camera.start_logical_video_at(w, h, fps, 1000), Err(libc::ENOTSUP));
     }
 }
 
@@ -121,8 +120,8 @@ fn malformed_v2_advertisement_cannot_authorize_any_mode() {
     let bit = msg::logical_video_mode_bit(1920, 1080, 60).unwrap();
     let cap = msg::logical_video_capability_v2(bit).unwrap();
     let (v2_only, helper) = fake_helper([cap], roles, FIXED_VIDEO_MAP_V1);
-    assert_eq!(v2_only.logical_video_roles(1920, 1080, 60), roles);
-    assert_eq!(v2_only.logical_video_roles(3840, 2160, 30), 0);
+    assert!(v2_only.supports_logical_video_at(1920, 1080, 60, 1000));
+    assert!(!v2_only.supports_logical_video_at(3840, 2160, 30, 1000));
     v2_only.start_logical_video_at(1920, 1080, 60, 600).unwrap();
     let mut wire = [0; std::mem::size_of::<Msg>()];
     msg::recv(helper.as_fd(), &mut wire).unwrap();
@@ -134,8 +133,8 @@ fn malformed_v2_advertisement_cannot_authorize_any_mode() {
         [Msg { a: 2, ..cap }, Msg { b: 1, ..cap }, Msg { seq: cap.seq | (1 << 32), ..cap }, Msg { status: 0, ..cap }]
     {
         let (camera, _helper) = fake_helper([bad], roles, FIXED_VIDEO_MAP_V1);
-        assert_eq!(camera.logical_video_roles(1920, 1080, 60), 0);
-        assert_eq!(camera.start_logical_video(1920, 1080, 60), Err(libc::ENOTSUP));
+        assert!(!camera.supports_logical_video_at(1920, 1080, 60, 1000));
+        assert_eq!(camera.start_logical_video_at(1920, 1080, 60, 1000), Err(libc::ENOTSUP));
     }
 }
 
@@ -149,8 +148,8 @@ fn private_capability_is_a_disjoint_explicit_non_physical_contract() {
     assert_eq!(msg::logical_video_mode_map(&lpv), 0);
     assert_eq!(msg::private_video_mode_map(&lgv), 0);
     let (camera, helper) = fake_helper([lgv, lpv], roles, FIXED_VIDEO_MAP_V1);
-    assert_eq!(camera.logical_video_roles(3840, 2160, 60), 0);
-    assert_eq!(camera.private_logical_video_roles(3840, 2160, 60), roles);
+    assert!(!camera.supports_logical_video_at(3840, 2160, 60, 1000));
+    assert!(camera.supports_private_logical_video_at(3840, 2160, 60, 1000));
     assert_eq!(camera.supports_fixed_mode(OC_ROLE_WIDE, 3840, 2160, 60), Some(false));
     assert_eq!(camera.start_logical_video_at(3840, 2160, 60, 1000), Err(libc::ENOTSUP));
     assert_eq!(camera.start_private_logical_video_at(3840, 2160, 120, 1000), Err(libc::ENOTSUP));

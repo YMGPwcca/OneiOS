@@ -421,38 +421,6 @@ impl Camera {
         self.start_capture(role, width, height, fps, None, false, true, true, None)
     }
 
-    /// A logical group may be requested only after the helper explicitly advertised this tuple.
-    /// The mask identifies calibrated roles, not the lens actually selected for any frame.
-    pub fn logical_video_roles(&self, width: u32, height: u32, fps: u32) -> u8 {
-        let state = self.shared.lock();
-        if state.listed
-            && !state.gone
-            && msg::logical_video_mode_bit(width, height, fps).is_some_and(|bit| state.logical_video_modes & bit != 0)
-        {
-            msg::LOGICAL_VIDEO_REAR_ROLES
-        } else {
-            0
-        }
-    }
-
-    /// Only an explicitly eligible PRIVATE logical session, never a physical mode capability.
-    pub fn private_logical_video_roles(&self, width: u32, height: u32, fps: u32) -> u8 {
-        let state = self.shared.lock();
-        if state.listed
-            && !state.gone
-            && msg::logical_video_mode_bit(width, height, fps).is_some_and(|bit| state.private_video_modes & bit != 0)
-        {
-            msg::LOGICAL_VIDEO_REAR_ROLES
-        } else {
-            0
-        }
-    }
-
-    /// Start the wide-anchored logical video lane at the original 1x default.
-    pub fn start_logical_video(&self, width: u32, height: u32, fps: u32) -> Result<(), i32> {
-        self.start_logical_video_at(width, height, fps, 1000)
-    }
-
     /// Read-only preflight: never retire a working stream based on an LGV1-only
     /// offer if the replacement requests non-neutral global framing.
     pub fn supports_logical_video_at(&self, width: u32, height: u32, fps: u32, zoom_milli: u32) -> bool {

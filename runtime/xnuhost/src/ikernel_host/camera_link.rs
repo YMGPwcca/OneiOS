@@ -5438,9 +5438,42 @@ mod tests {
     }
 
     #[test]
+    fn shared_controls_are_atomic_at_every_split_and_reject_bad_lengths() {
+        let mut wire = Vec::new();
+        push_ext(&mut wire, 0x26, &21u64.to_le_bytes());
+        for (sequence, slot) in [(3u64, 0u32), (4, 1)] {
+            let payload = [&21u64.to_le_bytes()[..], &sequence.to_le_bytes(), &slot.to_le_bytes()].concat();
+            push_ext(&mut wire, 0x27, &payload);
+        }
+        let expected = [
+            GuestCommand::SharedReady(21),
+            GuestCommand::SharedRelease(21, 3, 0),
+            GuestCommand::SharedRelease(21, 4, 1),
+        ];
+        assert_eq!(wire.len(), 54);
+        for split in 0..=wire.len() {
+            let mut parser = ControlStreamParser::default();
+            let mut commands = Vec::new();
+            parser.feed(&wire[..split], &mut commands).unwrap();
+            assert_eq!(commands, expected[..[10, 32, 54].into_iter().filter(|&end| end <= split).count()]);
+            parser.feed(&wire[split..], &mut commands).unwrap();
+            assert_eq!(commands, expected);
+        }
+        for (op, len) in [(0x26, 7), (0x26, 9), (0x27, 19), (0x27, 21), (0x28, 1)] {
+            let mut packet = vec![op, len];
+            packet.resize(2 + usize::from(len), 0);
+            let mut commands = Vec::new();
+            assert!(ControlStreamParser::default().feed(&packet, &mut commands).is_err());
+            assert!(commands.is_empty());
+        }
+    }
+
+    #[test]
     fn shared_transport_real_host_peer_negotiates_and_rejects_stale_release() {
         use std::io::{Read, Write};
-        for (opt_in, decline) in [(false, false), (true, true), (true, false)] {
+        for (opt_in, decline, disconnect) in
+            [(false, false, false), (true, true, false), (true, false, false), (true, false, true)]
+        {
             let joins = Arc::new(Mutex::new(Vec::new()));
             let joins_f = joins.clone();
             let (mut client, server) = paired_stream_for_model(
@@ -5479,20 +5512,20 @@ mod tests {
                 assert!(r.fds.is_empty());
                 client.read_exact(&mut raw).unwrap();
             } else {
-                assert_eq!(tag, [shared_nv12::OFFER]);
+                assert_eq!(tag, [4]);
                 assert_eq!(r.fds.len(), 1);
                 let mut offer = [0; 16];
                 client.read_exact(&mut offer).unwrap();
                 let epoch = u64::from_le_bytes(offer[..8].try_into().unwrap());
                 assert_ne!(epoch, 0);
                 assert_eq!(u32::from_le_bytes(offer[8..12].try_into().unwrap()) as usize, shared_nv12::UHD_SLOT_BYTES);
-                assert_eq!(u32::from_le_bytes(offer[12..16].try_into().unwrap()) as usize, shared_nv12::SLOTS);
+                assert_eq!(u32::from_le_bytes(offer[12..16].try_into().unwrap()), 4);
                 // No raw frames or descriptors before the receiver confirms mapping.
                 client.set_nonblocking(true).unwrap();
                 assert!(matches!(client.read(&mut tag), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
                 client.set_nonblocking(false).unwrap();
                 let mut ack = Vec::new();
-                push_ext(&mut ack, shared_nv12::READY, &(if decline { 0u64 } else { epoch }).to_le_bytes());
+                push_ext(&mut ack, 0x26, &(if decline { 0u64 } else { epoch }).to_le_bytes());
                 client.write_all(&ack).unwrap();
                 if decline {
                     // A valid offer declined due to mapping/resource failure resumes genuine v1 frames.
@@ -5507,27 +5540,32 @@ mod tests {
                     continue;
                 }
                 let mut leases: Vec<Vec<u8>> = Vec::new();
-                for i in 0..(shared_nv12::SLOTS + 1) {
-                    if i == shared_nv12::SLOTS {
+                for i in 0..if disconnect { 4 } else { 5 } {
+                    if i == 4 {
                         let mut release = Vec::new();
-                        push_ext(&mut release, shared_nv12::RELEASE, &leases[0]);
-                        client.write_all(&release).unwrap();
+                        push_ext(&mut release, 0x27, &leases[0]);
+                        client.write_all(&release[..11]).unwrap();
+                        assert_eq!(poll_one(client.as_fd(), libc::POLLIN, 80, true).unwrap(), 0);
+                        client.write_all(&release[11..]).unwrap();
                     }
                     client.read_exact(&mut tag).unwrap();
-                    assert_eq!(tag, [shared_nv12::FRAME]);
+                    assert_eq!(tag, [5]);
                     let mut body = [0; 28];
                     client.read_exact(&mut body).unwrap();
                     assert_eq!(&body[..8], &epoch.to_le_bytes());
                     let slot = read_u32_le(&body, 16);
                     let seq = u64::from_le_bytes(body[8..16].try_into().unwrap());
                     assert_eq!(seq, (i + 1) as u64);
-                    assert_eq!(slot, (i % shared_nv12::SLOTS) as u32);
+                    assert_eq!(slot, (i % 4) as u32);
+                    assert!(read_i64_le(&body, 20) > 0);
                     leases.push(body[..20].to_vec());
                 }
-                let mut release = Vec::new();
-                push_ext(&mut release, shared_nv12::RELEASE, &leases[0]);
-                client.write_all(&release).unwrap();
-                assert_eq!(client.read(&mut tag).unwrap(), 0, "old token must close without reusing the current lease");
+                if !disconnect {
+                    let mut release = Vec::new();
+                    push_ext(&mut release, 0x27, &leases[0]);
+                    client.write_all(&release).unwrap();
+                    assert_eq!(client.read(&mut tag).unwrap(), 0, "stale release must close the peer");
+                } // Otherwise disconnect with all four slots leased; server.join must not hang.
             }
             drop(client);
             server.join().unwrap();
@@ -5600,8 +5638,16 @@ mod tests {
             push_ext(&mut select, OP_SELECT_ROLE, &[role as u8]);
             peer.write_all(&select).unwrap();
             if role == OC_ROLE_ULTRAWIDE {
+                // Every slot is pinned. A partial RELEASE must neither expose another frame
+                // nor mutate any leased pixels, including the slot named in that prefix.
+                let mut before = vec![0; n * 4];
+                arena_file.read_exact_at(&mut before, 0).unwrap();
+                peer.write_all(&releases[..11]).unwrap();
                 std::thread::sleep(FIRST_FRAME_WAIT + Duration::from_millis(350));
-                peer.write_all(&releases).unwrap();
+                let mut after = vec![0; before.len()];
+                arena_file.read_exact_at(&mut after, 0).unwrap();
+                assert!(before == after, "partial RELEASE changed the pinned arena");
+                peer.write_all(&releases[11..]).unwrap();
             }
             let deadline = Instant::now() + Duration::from_secs(6);
             loop {

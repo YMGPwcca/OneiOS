@@ -5,6 +5,12 @@
 #include <stdlib.h>
 #include "shared_transport.inc"
 
+// The released wire ABI is independent of the current provider definitions.
+_Static_assert(OneIOSSharedOffer == 4 && OneIOSSharedFrame == 5 &&
+               OneIOSSharedReady == 0x26 && OneIOSSharedRelease == 0x27, "wire tags");
+_Static_assert(OneIOSSharedSlots == 4 && OneIOSSharedOfferBytes == 16 &&
+               OneIOSSharedLeaseBytes == 20 && OneIOSSharedFrameBytes == 28, "wire sizes");
+
 // Minimal provider constants for the same startup builder embedded by
 // build_ikernel_guest.rs. Do not parse roles/FPS out of arbitrary raw bytes.
 #define ONEIOS_OP_SELECT_ROLE 0x10u
