@@ -580,9 +580,20 @@ mod logical_integration {
         s.control(shared_nv12::READY, &arena.epoch);
         let mut held = vec![s.descriptor_with_zoom(&arena.epoch, 1000)];
 
+        // The idle Photo preview permits one immediate bounded step. Two
+        // native animation updates in the same batch must use the newest one.
+        let mut burst = vec![OP_GROUP_ZOOM, 4];
+        burst.extend_from_slice(&600u32.to_le_bytes());
+        burst.extend_from_slice(&[OP_GROUP_ZOOM, 4]);
+        burst.extend_from_slice(&3000u32.to_le_bytes());
+        s.peer.write_all(&burst).unwrap();
+        assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)), Some(CameraControl::ZoomRatio(1.1)));
+        // More commands alone cannot consume the same preview again. Wait at
+        // least one nominal period before sending fresh frames.
+        s.control(OP_GROUP_ZOOM, &2800u32.to_le_bytes());
         s.control(OP_GROUP_ZOOM, &3000u32.to_le_bytes());
-        assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,60,false).unwrap(),0, "no extra control before a frame");
-        for (applied, issued) in [(1000,1100),(0,1210),(1100,1331)] {
+        assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,60,false).unwrap(),0,"no extra control before a frame");
+        for (applied, issued) in [(1000,1210),(0,1331),(1100,1465)] {
             s.frame_with_zoom(OC_ROLE_WIDE, applied);
             held.push(s.descriptor_with_zoom(&arena.epoch, applied));
             assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)), Some(CameraControl::ZoomRatio(issued as f32/1000.0)));

@@ -1397,6 +1397,52 @@ fn send_group_zoom(
     Ok(())
 }
 
+/// Spend at most one Photo zoom step per successfully queued preview. An idle
+/// preview leaves its credit available for the next native zoom command instead
+/// of making that command wait for another frame.
+#[derive(Default)]
+struct PhotoZoomPacer {
+    credit: Option<u32>,
+    last_issued: Option<Instant>,
+    immediate: bool,
+}
+
+impl PhotoZoomPacer {
+    fn advance(
+        &mut self,
+        camera: &Camera,
+        controls: &mut ControlState,
+        target: Option<u32>,
+        frame_fps: Option<u32>,
+    ) -> Result<(), i32> {
+        if let Some(fps) = frame_fps {
+            self.credit = Some(fps);
+        }
+        let (Some(fps), Some(target)) = (self.credit, target) else { return Ok(()) };
+        if controls.zoom_ratio == Some(target as f32 / 1000.0) {
+            return Ok(());
+        }
+        // A command may arrive just before the next preview. Do not dispatch
+        // two steps less than a nominal frame apart in that case; ordinary
+        // frame-paced steps retain the existing cadence despite frame jitter.
+        if !self.ready(fps, frame_fps.is_some(), Instant::now()) {
+            return Ok(());
+        }
+        send_group_zoom(camera, controls, Some(target), Some(fps))?;
+        self.credit = None;
+        self.last_issued = Some(Instant::now());
+        self.immediate = frame_fps.is_none();
+        Ok(())
+    }
+
+    fn ready(&self, fps: u32, on_frame: bool, now: Instant) -> bool {
+        (on_frame && !self.immediate)
+            || self
+                .last_issued
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_nanos(1_000_000_000 / u64::from(fps.max(24))))
+    }
+}
+
 /// Replays active user controls (AF mode/region, AE mode/lock/EV bias/region, ISO, duration, flash) onto the
 /// newly selected lens after a live `SelectRole` switch so exposure bias / AE lock / AF settings persist across
 /// 0.5x / 1x / 3x / 5x lens switches. Digital zoom is intentionally not carried across distinct optical lenses.
@@ -2823,7 +2869,8 @@ fn stream_peer(
     let mut private_transport = PrivateTransportStats::default();
     tx.feedback = feedback;
     tx.raw_still = raw_still;
-    let mut logical_target = None; // latest marker14 target, advanced only by real preview frames
+    let mut logical_target = None; // latest marker14 target
+    let mut photo_zoom = PhotoZoomPacer::default();
     let mut last_preview_ts_ns = 0u64;
     let mut last_still_ts_ns = 0u64;
     let mut header_sent = false;
@@ -3333,6 +3380,9 @@ fn stream_peer(
                             peer_closed = true;
                             break;
                         }
+                        // The shutter barrier owns this interval. A later zoom
+                        // may not spend credit left by pre-shutter preview.
+                        photo_zoom = PhotoZoomPacer::default();
                         if !enqueue_still(
                             &session.camera,
                             role,
@@ -3586,6 +3636,17 @@ fn stream_peer(
                 }
             }
             if peer_closed {
+                break;
+            }
+            // Drain the native animation commands first: the newest target gets
+            // the idle Photo frame's credit, never each intermediate update.
+            if tx.logical_photo
+                && tx.applied_zoom
+                && still_deadline.is_none()
+                && notify.state().error == 0
+                && !session.camera.is_gone()
+                && photo_zoom.advance(&session.camera, &mut active_controls, logical_target, None).is_err()
+            {
                 break;
             }
             if (fds[0].revents & libc::POLLOUT) != 0 && tx.is_busy() && tx.flush(peer.as_raw_fd()).is_err() {
@@ -3919,7 +3980,11 @@ fn stream_peer(
                 }
             }
             if still_deadline.is_none()
-                && send_group_zoom(&session.camera, &mut active_controls, logical_target, Some(frame.fps)).is_err()
+                && if tx.logical_photo && tx.applied_zoom {
+                    photo_zoom.advance(&session.camera, &mut active_controls, logical_target, Some(frame.fps)).is_err()
+                } else {
+                    send_group_zoom(&session.camera, &mut active_controls, logical_target, Some(frame.fps)).is_err()
+                }
             {
                 break;
             }
@@ -4186,7 +4251,11 @@ fn stream_peer(
         }
         if tag == 0
             && still_deadline.is_none()
-            && send_group_zoom(&session.camera, &mut active_controls, logical_target, Some(frame.fps)).is_err()
+            && if tx.logical_photo && tx.applied_zoom {
+                photo_zoom.advance(&session.camera, &mut active_controls, logical_target, Some(frame.fps)).is_err()
+            } else {
+                send_group_zoom(&session.camera, &mut active_controls, logical_target, Some(frame.fps)).is_err()
+            }
         {
             break;
         }
@@ -6428,6 +6497,18 @@ mod tests {
             wire.push(GROUP_DIGIT_BASE + ((milli >> (k * 2)) & 3) as u8);
         }
         wire
+    }
+
+    #[test]
+    fn photo_immediate_zoom_does_not_double_step_at_a_nearby_preview() {
+        let t = Instant::now();
+        let mut p = PhotoZoomPacer { credit: Some(30), last_issued: Some(t), immediate: true };
+        assert!(!p.ready(30, true, t + Duration::from_millis(1)));
+        assert!(!p.ready(30, false, t + Duration::from_millis(32)));
+        assert!(p.ready(30, true, t + Duration::from_millis(34)));
+        p.immediate = false;
+        assert!(p.ready(30, true, t + Duration::from_millis(32)), "steady frame pacing stays unmodified");
+        assert!(!p.ready(30, false, t + Duration::from_millis(32)));
     }
 
     #[test]
