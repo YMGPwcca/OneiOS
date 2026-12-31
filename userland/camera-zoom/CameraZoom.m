@@ -450,66 +450,6 @@ static void installCameraFeatureHooks(void)
     free(classes);
 }
 
-// Stock graph diagnostics only. Each getter is called JUST as Camera requested.
-// Return its original result unmodified; do not reinterpret private enum values,
-// call a second getter, manufacture a connection or switch a lens.
-typedef int64_t (*GraphScalarIMP)(id, SEL);
-static _Atomic(GraphScalarIMP) graphOriginal[4];
-static _Atomic int64_t graphLast[4] = {INT64_MIN,INT64_MIN,INT64_MIN,INT64_MIN};
-static atomic_uint graphCount[4];
-
-static int64_t observeGraphGetter(unsigned slot, id receiver, SEL selector)
-{
-    GraphScalarIMP original = atomic_load_explicit(&graphOriginal[slot], memory_order_acquire);
-    int64_t value = original(receiver, selector);
-    // Avoid log spam even if Camera repeatedly queries the same state at 120 Hz.
-    if (atomic_load_explicit(&graphCount[slot], memory_order_relaxed) < 24 &&
-        atomic_exchange_explicit(&graphLast[slot], value, memory_order_relaxed) != value &&
-        atomic_fetch_add_explicit(&graphCount[slot], 1, memory_order_relaxed) < 24)
-        NSLog(@"oneios-camera-graph: stage=%@ getter=%@ value=%lld unchanged",
-              slot < 2 ? @"capture-config" : @"graph-config", slot % 2 ? @"device" : @"mode", (long long)value);
-    return value;
-}
-
-static int64_t captureMode(id r, SEL s) { return observeGraphGetter(0, r, s); }
-static int64_t captureDevice(id r, SEL s) { return observeGraphGetter(1, r, s); }
-static int64_t graphMode(id r, SEL s) { return observeGraphGetter(2, r, s); }
-static int64_t graphDevice(id r, SEL s) { return observeGraphGetter(3, r, s); }
-
-static void observeGraphClasses(void)
-{
-    static const GraphScalarIMP hooks[] = {captureMode, captureDevice, graphMode, graphDevice};
-    static unsigned noted[2];
-    for (unsigned i = 0; i < 2; i++) {
-        Class cls = NSClassFromString(i ? @"CAMCaptureGraphConfiguration" : @"CAMCaptureConfiguration");
-        if (!cls) continue; // another add-image callback may deliver the class
-        unsigned installed = 0;
-        for (unsigned getter = 0; getter < 2; getter++) {
-            unsigned slot = 2*i+getter;
-            if (atomic_load_explicit(&graphOriginal[slot], memory_order_acquire)) { installed++; continue; }
-            SEL selector = sel_registerName(getter ? "device" : "mode");
-            Method m = class_getInstanceMethod(cls, selector);
-            if (!m || method_getNumberOfArguments(m) != 2 ||
-                m == class_getInstanceMethod(class_getSuperclass(cls), selector)) continue;
-            char ret[32] = {0}, selfType[32] = {0}, cmd[32] = {0};
-            method_getReturnType(m, ret, sizeof(ret));
-            method_getArgumentType(m, 0, selfType, sizeof(selfType));
-            method_getArgumentType(m, 1, cmd, sizeof(cmd));
-            if (strcmp(ret, "q") != 0 || !objectType(selfType) || strcmp(cmd, ":") != 0) continue;
-            IMP old = method_getImplementation(m);
-            if (!old || old == (IMP)hooks[slot]) continue;
-            atomic_store_explicit(&graphOriginal[slot], (GraphScalarIMP)old, memory_order_release);
-            method_setImplementation(m, (IMP)hooks[slot]);
-            installed++;
-        }
-        if (noted[i] != installed+1) {
-            noted[i] = installed+1;
-            NSLog(@"oneios-camera-graph: stage=%@ observable-getters=%u/2",
-                  i ? @"graph-config" : @"capture-config", installed);
-        }
-    }
-}
-
 // Register only public AVFoundation notification symbols that are actually
 // present. Do not load extra frameworks, retain sessions, query camera data,
 // include an error description, or assert which private graph emitted an event.
@@ -586,10 +526,7 @@ static void installCameraZoomFactory(void)
         atomic_flag_clear_explicit(&installLock, memory_order_release);
         return;
     }
-    if (uiProfile == ZoomUIProfiled) {
-        observeGraphClasses();
-        observeSessionEvents();
-    }
+    if (uiProfile == ZoomUIProfiled) observeSessionEvents();
     Class pointClass = NSClassFromString(@"CAMZoomPoint");
     SEL selector = sel_registerName("zoomPointsWithFactors:displayZoomFactors:customLensGroup:");
     Method method = pointClass ? class_getClassMethod(pointClass, selector) : NULL;
