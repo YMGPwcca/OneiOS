@@ -2,13 +2,11 @@
 //! Camera socket V2: read-only, connection-local arena for the connection's negotiated tightly packed NV12 wire geometry.
 //! Pixels are never written while a descriptor referring to their slot is in flight.
 //! The socket carries descriptors and exact releases, not pixel bytes.
-use std::fs::File;
 use std::io::{self, IoSlice};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
-use std::os::unix::fs::MetadataExt;
-use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use xh_core::fd::FixedArenaMap;
 
 pub(super) const REQUEST: u8 = 5; // original Wide UHD60-only opt-in
 pub(super) const DYNAMIC_REQUEST: u8 = 7; // independent, legacy-ignored startup option
@@ -30,17 +28,6 @@ pub(super) fn slot_bytes((w, h): (u32, u32)) -> Option<usize> {
 }
 
 pub(super) const SLOTS: usize = 4;
-const SEALS: libc::c_int = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | 0x0010; // F_SEAL_FUTURE_WRITE
-
-// Linux memfd_noexec policies can automatically add F_SEAL_EXEC. It prevents changes to
-// executable permissions, not our already-present camera writer mapping. Require every
-// safety seal but tolerate this additional known-compatible bit. F_SEAL_WRITE (and unknown
-// future sealing modes) is not compatible with this live writable-mapping protocol.
-fn required_seals_present(observed: libc::c_int) -> bool {
-    const F_SEAL_EXEC: libc::c_int = 0x0020;
-    observed >= 0 && observed & SEALS == SEALS && observed & !(SEALS | F_SEAL_EXEC) == 0
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Token {
     pub epoch: u64,
@@ -56,7 +43,7 @@ struct Lease {
 }
 
 pub(super) struct Arena {
-    base: NonNull<u8>,
+    map: FixedArenaMap,
     slot_bytes: usize,
     readonly: OwnedFd,
     epoch: u64,
@@ -75,56 +62,16 @@ impl Arena {
         if !(6..=MAX_SLOT_BYTES).contains(&slot_bytes) || !slot_bytes.is_multiple_of(6) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "camera v2 slot geometry"));
         }
-        let bytes = slot_bytes * SLOTS;
-        let writer = File::from(xh_core::fd::memfd(c"oneios-camera-v2", libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)?);
-        writer.set_len(bytes as u64)?;
-        let fd = writer.as_raw_fd();
-        // File::open reopens read-only with CLOEXEC. Verify identity on the open
-        // descriptors, not just the procfs pathname, before publishing the fd.
-        let readonly = File::open(format!("/proc/self/fd/{fd}"))?;
-        let (a, b) = (writer.metadata()?, readonly.metadata()?);
-        // SAFETY: the read-only descriptor is live and F_GETFL takes no third argument.
-        let access = unsafe { libc::fcntl(readonly.as_raw_fd(), libc::F_GETFL) } & libc::O_ACCMODE;
-        if (a.dev(), a.ino(), a.len()) != (b.dev(), b.ino(), b.len())
-            || a.len() != bytes as u64
-            || access != libc::O_RDONLY
-        {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "camera v2 arena identity"));
-        }
-        // SAFETY: map exclusively owned writable descriptor of verified size. A failed seal never publishes the fd.
-        let at = unsafe {
-            libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
-        };
-        if at == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let Some(base) = NonNull::new(at.cast::<u8>()) else {
-            // SAFETY: mmap succeeded, so even a mapping at address zero is ours to unmap.
-            unsafe { libc::munmap(at, bytes) };
-            return Err(io::Error::other("camera v2 mmap returned NULL"));
-        };
-        // SAFETY: both fds are live; fcntl F_ADD_SEALS takes an integer mask, and
-        // F_GET_SEALS requires no third argument. The mapping remains owned by us.
-        let sealed = unsafe {
-            libc::fcntl(fd, libc::F_ADD_SEALS, SEALS) == 0
-                && required_seals_present(libc::fcntl(readonly.as_raw_fd(), libc::F_GET_SEALS))
-        };
-        if !sealed {
-            // SAFETY: at and bytes describe the live mapping; no peer has received it.
-            unsafe { libc::munmap(at, bytes) };
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "camera v2 fixed read-only arena unavailable"));
-        }
+        let (map, readonly) = FixedArenaMap::create(c"oneios-camera-v2", slot_bytes * SLOTS)?;
         static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
         let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
         if epoch == 0 {
-            // SAFETY: at and bytes describe the owned mapping, not yet published to a peer.
-            unsafe { libc::munmap(at, bytes) };
             return Err(io::Error::other("camera v2 epoch exhausted"));
         }
         Ok(Self {
-            base,
+            map,
             slot_bytes,
-            readonly: readonly.into(),
+            readonly,
             epoch,
             next_sequence: 1,
             offered_at: Instant::now(),
@@ -200,7 +147,7 @@ impl Arena {
             return None;
         }
         // SAFETY: valid mapped range, unleased slot, exclusive &mut self. No guest can read a live descriptor for it.
-        Some(unsafe { std::slice::from_raw_parts_mut(self.base.as_ptr().add(slot * self.slot_bytes), self.slot_bytes) })
+        Some(unsafe { std::slice::from_raw_parts_mut(self.map.as_ptr().add(slot * self.slot_bytes), self.slot_bytes) })
     }
 
     pub fn publish(&mut self, slot: usize, ts: u64, prefix: &mut Vec<u8>) -> Result<Token, ()> {
@@ -240,13 +187,6 @@ impl Arena {
         *slot = None;
         self.lease_hold.note(age);
         Ok(())
-    }
-}
-
-impl Drop for Arena {
-    fn drop(&mut self) {
-        // SAFETY: only our mapping. A peer which still holds its read-only map sees a retired inode, never reused.
-        unsafe { libc::munmap(self.base.as_ptr().cast(), self.slot_bytes * SLOTS) };
     }
 }
 
@@ -332,20 +272,6 @@ mod tests {
     }
 
     #[test]
-    fn hardened_memfd_seal_is_compatible_but_missing_or_conflicting_seals_are_not() {
-        assert_eq!(SEALS, 0x17);
-        assert!(required_seals_present(0x17));
-        assert!(required_seals_present(0x37)); // F_SEAL_EXEC is orthogonal to data access.
-        for bit in [libc::F_SEAL_SEAL, libc::F_SEAL_SHRINK, libc::F_SEAL_GROW, 0x0010] {
-            assert!(!required_seals_present(SEALS & !bit));
-            assert!(!required_seals_present((SEALS | 0x20) & !bit));
-        }
-        assert!(!required_seals_present(-1)); // fcntl syscall failure is never a valid mask
-        assert!(!required_seals_present(SEALS | libc::F_SEAL_WRITE));
-        assert!(!required_seals_present(SEALS | 0x40)); // Unknown new mode: do not speculate.
-    }
-
-    #[test]
     fn descriptor_is_read_only_and_shared_with_live_writer() {
         let (host, guest) = UnixStream::pair().unwrap();
         let mut a = Arena::create(UHD_SLOT_BYTES).unwrap();
@@ -363,7 +289,7 @@ mod tests {
         // SAFETY: rx.fds owns this live descriptor; F_GETFL requires no third argument.
         assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE, libc::O_RDONLY);
         // SAFETY: the same live descriptor supports F_GET_SEALS with no third argument.
-        assert!(required_seals_present(unsafe { libc::fcntl(fd, libc::F_GET_SEALS) }));
+        assert!(xh_core::fd::fixed_arena_seals_valid(unsafe { libc::fcntl(fd, libc::F_GET_SEALS) }));
         let bytes = UHD_SLOT_BYTES * SLOTS;
         // SAFETY: bytes is the verified arena size; the test asks the kernel to reject
         // a writable mapping of a read-only fd and never dereferences this result.

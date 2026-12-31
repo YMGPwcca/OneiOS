@@ -2926,17 +2926,6 @@ impl LinkIo {
         self.open_sync(MSG_ENC_OPEN, &payload, HOST_WAIT_TIMEOUT).unwrap_or((0, VT_ENCODER_MALFUNCTION, 1))
     }
 
-    fn with_route(&self, sid: u32, update: impl FnOnce(&mut SessionShared) -> bool) {
-        let route = self.session_routes.lock().unwrap_or_else(PoisonError::into_inner).get(&sid).cloned();
-        if let Some((_, shared)) = route {
-            let (lock, cv) = &*shared;
-            let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            if update(&mut g) {
-                cv.notify_all();
-            }
-        }
-    }
-
     fn close_route(&self, sid: u32, epoch: &Arc<(Mutex<SessionShared>, Condvar)>) {
         let route = {
             let mut routes = self.session_routes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3077,7 +3066,7 @@ extern "C" fn io_thread_entry(arg: *mut c_void) -> *mut c_void {
 }
 
 fn dispatch_host_message(io: &LinkIo, h: OcdcHeader, payload: &[u8]) {
-    match h.kind {
+    let event = match h.kind {
         MSG_OPENED | MSG_ENC_OPENED => {
             let encoder = h.kind == MSG_ENC_OPENED;
             let bytes = if encoder { 12 } else { 8 };
@@ -3087,49 +3076,50 @@ fn dispatch_host_message(io: &LinkIo, h: OcdcHeader, payload: &[u8]) {
                 let coding = if encoder { u32::from_le_bytes(payload[8..12].try_into().unwrap()) } else { 1 };
                 io.opened(tag, if encoder { MSG_ENC_OPEN } else { MSG_OPEN }, h.session, err, coding);
             }
+            return;
         }
         MSG_FRAME => {
-            if let Some(frame) = HostFrame::decode(payload) {
-                io.with_route(h.session, |g| {
-                    g.events.push_back(SessionEvent::DecodedFrame(frame));
-                    true
-                });
-            }
+            let Some(frame) = HostFrame::decode(payload) else { return };
+            SessionEvent::DecodedFrame(frame)
         }
-        MSG_EOS => io.with_route(h.session, |g| {
-            g.events.push_back(SessionEvent::DecodeEos);
-            true
-        }),
-        MSG_ENC_CODED => {
-            if payload.len() >= 12 {
-                let pts = i64::from_le_bytes(payload[..8].try_into().unwrap());
-                let flags = u32::from_le_bytes(payload[8..12].try_into().unwrap());
-                let data = payload[12..].to_vec();
-                io.with_route(h.session, |g| {
-                    if g.encoder_fault.is_some() {
-                        return false;
-                    }
-                    g.events.push_back(SessionEvent::EncodedPacket { pts, flags, data });
-                    true
-                });
-            }
+        MSG_EOS => SessionEvent::DecodeEos,
+        MSG_ENC_CODED if payload.len() >= 12 => {
+            let pts = i64::from_le_bytes(payload[..8].try_into().unwrap());
+            let flags = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+            SessionEvent::EncodedPacket { pts, flags, data: payload[12..].to_vec() }
         }
-        MSG_ENC_EOS => io.with_route(h.session, |g| {
-            // Claim the explicit drain once, before the worker sees it.
-            // A duplicate or unsolicited EOS must not consume later frames.
-            if g.encoder_fault.is_some() || !g.draining {
-                return false;
-            }
-            g.draining = false;
-            g.events.push_back(SessionEvent::EncodeEos);
-            true
-        }),
+        MSG_ENC_EOS => SessionEvent::EncodeEos,
         MSG_ENC_ERROR => {
             let err = payload.get(..4).map_or(VT_ENCODER_MALFUNCTION, |p| i32::from_le_bytes(p.try_into().unwrap()));
-            io.with_route(h.session, |g| g.fail_encoder(err));
+            SessionEvent::EncodeError(err)
+        }
+        _ => return,
+    };
+    // Don't nest the route-map lock with a session lock. The cloned shared
+    // state belongs to the original epoch even if its route is retired here.
+    let route = io.session_routes.lock().unwrap_or_else(PoisonError::into_inner).get(&h.session).cloned();
+    let Some((_, shared)) = route else { return };
+    let (lock, cv) = &*shared;
+    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    match event {
+        SessionEvent::EncodedPacket { .. } | SessionEvent::EncodeEos if g.encoder_fault.is_some() => return,
+        SessionEvent::EncodeEos => {
+            // Claim the explicit drain once, before the worker sees it.
+            if !g.draining {
+                return;
+            }
+            g.draining = false;
+        }
+        SessionEvent::EncodeError(err) => {
+            if g.fail_encoder(err) {
+                cv.notify_all();
+            }
+            return;
         }
         _ => {}
     }
+    g.events.push_back(event);
+    cv.notify_all();
 }
 
 // ---- Per-Session Delivery Worker (Decode & Encode) ---------------------------------------------------------

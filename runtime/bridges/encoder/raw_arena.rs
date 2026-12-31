@@ -4,79 +4,21 @@
 use crate::backend::{StageTiming, DIRECT_RAW_CHUNK, NATIVE_UHD60_NV12_BYTES};
 use crate::backend_ndk::Layout;
 use crate::copy_pool;
-use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::ptr::NonNull;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{fence, Ordering};
 use std::time::Instant;
+use xh_core::fd::FixedArenaMap;
 use xh_core::strips::Strips;
 
 pub(crate) const FRAME_BYTES: usize = NATIVE_UHD60_NV12_BYTES;
 pub(crate) const SLOTS: usize = 4;
 const BYTES: usize = FRAME_BYTES * SLOTS;
-const SEALS: libc::c_int = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | 0x10;
-const SEAL_EXEC: libc::c_int = 0x20;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Token {
     pub session: u32,
     pub slot: u32,
     pub sequence: u32,
-}
-struct Mapping(NonNull<u8>);
-// SAFETY: the host writer is uniquely borrowed under its state mutex; the
-// helper reader is read-only and processes exactly one descriptor at a time.
-unsafe impl Send for Mapping {}
-impl Mapping {
-    fn open(fd: BorrowedFd<'_>, write: bool) -> io::Result<Self> {
-        // SAFETY: the fd has verified fixed extent; mmap returns our own mapping.
-        let addr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                BYTES,
-                libc::PROT_READ | if write { libc::PROT_WRITE } else { 0 },
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if addr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        if let Some(base) = NonNull::new(addr.cast()) {
-            return Ok(Self(base));
-        }
-        // SAFETY: successful mmap gave our own mapping, even at address zero.
-        unsafe { libc::munmap(addr, BYTES) };
-        Err(io::Error::other("zero encoder arena mapping"))
-    }
-}
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        // SAFETY: exclusively owned mapping of the fixed size.
-        unsafe { libc::munmap(self.0.as_ptr().cast(), BYTES) };
-    }
-}
-fn stat(fd: BorrowedFd<'_>) -> io::Result<libc::stat> {
-    // SAFETY: stat is valid at zero; fd remains borrowed.
-    let mut out: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: valid aligned output record.
-    if unsafe { libc::fstat(fd.as_raw_fd(), &mut out) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(out)
-}
-fn readonly_valid(fd: BorrowedFd<'_>) -> bool {
-    // SAFETY: live descriptor; these two fcntl commands take no extra argument.
-    let (flags, seals) =
-        unsafe { (libc::fcntl(fd.as_raw_fd(), libc::F_GETFL), libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS)) };
-    flags >= 0
-        && flags & libc::O_ACCMODE == libc::O_RDONLY
-        && seals >= 0
-        && seals & SEALS == SEALS
-        && seals & !(SEALS | SEAL_EXEC) == 0
-        && stat(fd).is_ok_and(|s| s.st_size == BYTES as libc::off_t)
 }
 struct Lease {
     token: Token,
@@ -91,7 +33,7 @@ struct PartialInput {
     reads: u64,
 }
 pub(crate) struct Writer {
-    map: Mapping,
+    map: FixedArenaMap,
     readonly: OwnedFd,
     next_sequence: u32,
     leases: [Option<Lease>; SLOTS],
@@ -109,28 +51,7 @@ pub(crate) struct Writer {
 }
 impl Writer {
     pub fn create() -> io::Result<Self> {
-        let fd = xh_core::fd::memfd(c"oneios-encoder-raw-arena", libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)?;
-        // SAFETY: descriptor is owned, and the fixed extent fits off_t.
-        if unsafe { libc::ftruncate(fd.as_raw_fd(), BYTES as libc::off_t) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let map = Mapping::open(fd.as_fd(), true)?;
-        let path = CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap();
-        // SAFETY: NUL-terminated path, a successful open returns an owned fd.
-        let got = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if got < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: successful open returned this unique descriptor.
-        let readonly = unsafe { OwnedFd::from_raw_fd(got) };
-        let (a, b) = (stat(fd.as_fd())?, stat(readonly.as_fd())?);
-        if (a.st_dev, a.st_ino, a.st_size) != (b.st_dev, b.st_ino, BYTES as libc::off_t) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "encoder arena identity"));
-        }
-        // SAFETY: live writer fd; F_ADD_SEALS takes an integer mask.
-        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, SEALS) } != 0 || !readonly_valid(readonly.as_fd()) {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "encoder arena seals"));
-        }
+        let (map, readonly) = FixedArenaMap::create(c"oneios-encoder-raw-arena", BYTES)?;
         Ok(Self {
             map,
             readonly,
@@ -170,7 +91,7 @@ impl Writer {
         let Some(slot) = self.leases.iter().position(Option::is_none) else { return false };
         // SAFETY: this slot has no published lease; only the unique writer can
         // use it. The source prefix is borrowed for this synchronous copy.
-        let out = unsafe { std::slice::from_raw_parts_mut(self.map.0.as_ptr().add(slot * FRAME_BYTES), prefix.len()) };
+        let out = unsafe { std::slice::from_raw_parts_mut(self.map.as_ptr().add(slot * FRAME_BYTES), prefix.len()) };
         out.copy_from_slice(prefix);
         self.partial = Some(PartialInput { session, slot, filled: prefix.len(), prefix: prefix.len(), reads: 0 });
         true
@@ -193,7 +114,7 @@ impl Writer {
         // SAFETY: the reserved slot has not been published to the helper and
         // the unique writer bounds every access to its unfilled suffix.
         let out = unsafe {
-            std::slice::from_raw_parts_mut(self.map.0.as_ptr().add(p.slot * FRAME_BYTES + p.filled), remaining)
+            std::slice::from_raw_parts_mut(self.map.as_ptr().add(p.slot * FRAME_BYTES + p.filled), remaining)
         };
         let n = read(out)?;
         if n > remaining {
@@ -248,7 +169,7 @@ impl Writer {
         let start = Instant::now();
         // SAFETY: fixed free slot, unique writer, and no helper read until the
         // descriptor is sent. Prior lease ended through the exact release token.
-        let out = unsafe { std::slice::from_raw_parts_mut(self.map.0.as_ptr().add(slot * FRAME_BYTES), FRAME_BYTES) };
+        let out = unsafe { std::slice::from_raw_parts_mut(self.map.as_ptr().add(slot * FRAME_BYTES), FRAME_BYTES) };
         // All destination bands finish before publishing the lease.
         if !copy_pool::copy(&self.copies, frame, out, Layout::new(1, 1, 3840, 2160, 3840, 2160)) {
             return Err(libc::EINVAL);
@@ -268,15 +189,12 @@ impl Writer {
     }
 }
 pub(crate) struct Reader {
-    map: Mapping,
+    map: FixedArenaMap,
     last: u32,
 }
 impl Reader {
     pub fn attach(fd: OwnedFd) -> io::Result<Self> {
-        if !readonly_valid(fd.as_fd()) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "encoder arena descriptor"));
-        }
-        Ok(Self { map: Mapping::open(fd.as_fd(), false)?, last: 0 })
+        Ok(Self { map: FixedArenaMap::attach(fd, BYTES)?, last: 0 })
     }
     pub fn frame(&mut self, token: Token) -> Option<&[u8]> {
         let slot = token.slot as usize;
@@ -289,7 +207,7 @@ impl Reader {
         fence(Ordering::Acquire);
         // SAFETY: validated read-only range; host holds lease until the helper
         // has synchronously consumed this exact slice and sends its release.
-        Some(unsafe { std::slice::from_raw_parts(self.map.0.as_ptr().add(slot * FRAME_BYTES), FRAME_BYTES) })
+        Some(unsafe { std::slice::from_raw_parts(self.map.as_ptr().add(slot * FRAME_BYTES), FRAME_BYTES) })
     }
 }
 pub(crate) fn release_fence() {
@@ -398,5 +316,8 @@ mod tests {
     fn unsealed_descriptor_rejected() {
         let fd = xh_core::fd::memfd(c"bad-encoder-arena", libc::MFD_CLOEXEC).unwrap();
         assert!(Reader::attach(fd).is_err());
+        let (small_map, fd) = FixedArenaMap::create(c"wrong-encoder-arena", 4096).unwrap();
+        assert!(Reader::attach(fd).is_err());
+        drop(small_map);
     }
 }
