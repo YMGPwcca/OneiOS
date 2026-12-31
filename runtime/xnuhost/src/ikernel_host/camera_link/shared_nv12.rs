@@ -3,7 +3,7 @@
 //! Pixels are never written while a descriptor referring to their slot is in flight.
 //! The socket carries descriptors and exact releases, not pixel bytes.
 use std::io::{self, IoSlice};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::atomic::{fence, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use xh_core::fd::FixedArenaMap;
@@ -193,6 +193,7 @@ impl Arena {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
 
     #[test]
