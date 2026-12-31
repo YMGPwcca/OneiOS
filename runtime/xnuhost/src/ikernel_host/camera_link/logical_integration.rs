@@ -114,6 +114,7 @@ mod logical_integration {
         None,
         V1,
         V2(u16),
+        DynamicV2(u16),
         LegacyZoomV2(u16),
         Private(u16),
         Photo,
@@ -207,7 +208,7 @@ mod logical_integration {
                 Capability::None => {}
                 Capability::Photo => send(msg::logical_photo_capability(PHOTO), &[], None),
                 Capability::V1 => send(msg::logical_video_capability(u32::from(mask)).unwrap(), &[], None),
-                Capability::V2(bitset) | Capability::LegacyZoomV2(bitset) => {
+                Capability::V2(bitset) | Capability::DynamicV2(bitset) | Capability::LegacyZoomV2(bitset) => {
                     send(msg::logical_video_capability_v2(bitset).unwrap(), &[], None)
                 }
                 Capability::Private(bitset) | Capability::LegacyCompanion(bitset, _) => {
@@ -285,6 +286,10 @@ mod logical_integration {
                     _ => (),
                 }
             }
+            if matches!(capability, Capability::DynamicV2(_)) {
+                assert_eq!(wire.last(), Some(&CMD_OPTIONS_READY));
+                wire.insert(wire.len() - 1, shared_nv12::DYNAMIC_REQUEST);
+            }
             if applied_zoom {
                 assert_eq!(wire.last(), Some(&CMD_OPTIONS_READY));
                 wire.insert(wire.len() - 1, CMD_APPLIED_ZOOM);
@@ -316,7 +321,7 @@ mod logical_integration {
             );
             assert_eq!(
                 m.status,
-                if private || (logical && matches!(self.capability, Capability::V2(_) | Capability::LegacyZoomV2(_))) { self.route.milli } else { 0 },
+                if private || (logical && matches!(self.capability, Capability::V2(_) | Capability::DynamicV2(_) | Capability::LegacyZoomV2(_))) { self.route.milli } else { 0 },
                 "initial framing must reach the same first logical Start"
             );
             assert_eq!(
@@ -508,10 +513,8 @@ mod logical_integration {
         let header=s.read::<16>();
         assert_eq!([0,4,8,12].map(|i|read_u32_le(&header,i)),[pw,ph,sw,sh]);
         assert_eq!(s.read::<3>(),[TAG_PHOTO_GROUP,LOGICAL_REAR_ROLES,OC_ROLE_WIDE as u8]);
-        s.preview(Some(OC_ROLE_WIDE as u8));
         let mut tag=[0];
-        // Wake after draining the first inline frame; this fixture emits no spontaneous frames.
-        s.frame(OC_ROLE_WIDE);
+        // No new frame is published before READY; the saved first sample becomes V2.
         let mut rights=recv_with_fds(s.peer.as_fd(),&mut tag,1,0).unwrap();
         assert_eq!(tag,[shared_nv12::OFFER]);
         let offer=s.read::<16>(); let stride=u64::from(sw*sh*3/2);
@@ -520,6 +523,7 @@ mod logical_integration {
         assert_eq!(arena.file.metadata().unwrap().len(),stride*shared_nv12::SLOTS as u64);
         s.control(shared_nv12::READY,&arena.epoch);
         let mut held=vec![s.descriptor(&arena.epoch)];
+        assert_eq!(arena.pixel(&held[0],0), s.seq as u8);
         // Fig can update this hint again after the first shared preview.
         s.control(OP_SET_FPS,&24u32.to_le_bytes());
         for _ in 1..shared_nv12::SLOTS {
@@ -544,7 +548,7 @@ mod logical_integration {
         let image=s.read::<28>(); assert_eq!(&image[..8],&arena.epoch);
         assert_eq!(read_u32_le(&image,16),read_u32_le(&held[0],16));
         assert_eq!((arena.pixel(&image,0),arena.pixel(&image,stride-1)),(0xb6,0xb6));
-        for (i,body) in held.iter().enumerate().skip(1) { assert_eq!(arena.pixel(body,0),3+i as u8); }
+        for (i,body) in held.iter().enumerate().skip(1) { assert_eq!(arena.pixel(body,0),2+i as u8); }
         assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(5.0)));
         s.control(shared_nv12::RELEASE,&image[..20]); s.frame(OC_ROLE_TELE5);
         let last=s.descriptor(&arena.epoch);
@@ -569,8 +573,6 @@ mod logical_integration {
         let hdr = s.read::<16>();
         assert_eq!([0,4,8,12].map(|i| read_u32_le(&hdr,i)), [pw,ph,sw,sh]);
         assert_eq!(s.read::<3>(),[TAG_PHOTO_GROUP,LOGICAL_REAR_ROLES,OC_ROLE_WIDE as u8]);
-        s.preview_with_zoom(Some(OC_ROLE_WIDE as u8), 1000);
-        s.frame_with_zoom(OC_ROLE_WIDE, 1000);
         let mut tag = [0];
         let mut rights = recv_with_fds(s.peer.as_fd(), &mut tag, 1, 0).unwrap();
         assert_eq!(tag, [shared_nv12::OFFER]);
@@ -579,6 +581,7 @@ mod logical_integration {
         let arena = LiveArena {file: std::fs::File::from(rights.fds.pop().unwrap()), epoch:offer[..8].try_into().unwrap(), slot_bytes:stride};
         s.control(shared_nv12::READY, &arena.epoch);
         let mut held = vec![s.descriptor_with_zoom(&arena.epoch, 1000)];
+        assert_eq!(arena.pixel(&held[0],0), s.seq as u8);
 
         // The idle Photo preview permits one immediate bounded step. Two
         // native animation updates in the same batch must use the newest one.
@@ -620,7 +623,7 @@ mod logical_integration {
         assert_eq!(read_u32_le(&image,16),read_u32_le(&held[0],16));
         assert_eq!((arena.pixel(&image,0),arena.pixel(&image,stride-1)),(0xb6,0xb6));
         for (i,body) in held.iter().enumerate().skip(1) {
-            assert_eq!(arena.pixel(body,0),2+i as u8);
+            assert_eq!(arena.pixel(body,0),1+i as u8);
         }
         s.control(shared_nv12::RELEASE,&image[..20]);
         s.frame_with_zoom(OC_ROLE_TELE3, 3000);
@@ -660,6 +663,74 @@ mod logical_integration {
         s.frame_with_zoom(OC_ROLE_WIDE,1000);
         s.preview_with_zoom(Some(OC_ROLE_WIDE as u8),1000);
         assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,60,false).unwrap(),0,"settled ramp sends no duplicate control");
+        s.close();
+    }
+
+    #[test]
+    fn dynamic_video_keeps_first_sample_and_snapshot_preview_shared_unless_full() {
+        let guest = Guest::compile();
+        let mode = (1280,720,30);
+        let cap = Capability::DynamicV2(msg::logical_video_mode_bit(mode.0,mode.1,mode.2).unwrap());
+        let mut s = Session::mode_with_zoom(&guest,cap,true,mode,WIDE,false,true);
+        s.start(true);
+        s.state(0);
+        s.frame_with_zoom(OC_ROLE_WIDE,1000);
+        s.header();
+        assert_eq!(s.read::<3>(),[TAG_LOGICAL_GROUP,LOGICAL_REAR_ROLES,OC_ROLE_WIDE as u8]);
+        let mut tag=[0];
+        let mut rights=recv_with_fds(s.peer.as_fd(),&mut tag,1,0).unwrap();
+        assert_eq!(tag,[shared_nv12::OFFER],"no inline first preview");
+        let offer=s.read::<16>();
+        let epoch: [u8;8]=offer[..8].try_into().unwrap();
+        let file=std::fs::File::from(rights.fds.pop().unwrap());
+        assert_eq!(poll_one(s.peer.as_fd(),libc::POLLIN,60,false).unwrap(),0);
+        // Newer ring pixels cannot replace the saved first frame while waiting for READY.
+        s.frame_with_zoom(OC_ROLE_WIDE,1100);
+        s.control(shared_nv12::READY,&epoch);
+        let arena = LiveArena{file,epoch,slot_bytes:u64::from(s.w*s.h*3/2)};
+        let first=s.descriptor_with_zoom(&epoch,1000);
+        assert_eq!(arena.pixel(&first,0),1);
+        let second=s.descriptor_with_zoom(&epoch,1100);
+        assert_eq!(arena.pixel(&second,0),2);
+        let mut held=vec![first,second];
+        let mut payload=vec![0; arena.slot_bytes as usize];
+        for (full,applied) in [(false,1200u32),(true,1300u32)] {
+            if full {
+                while held.len()<shared_nv12::SLOTS {
+                    s.frame_with_zoom(OC_ROLE_WIDE,1100);
+                    held.push(s.descriptor_with_zoom(&epoch,1100));
+                }
+            }
+            // On a video lane, GroupZoom does not send before another preview
+            // unless the shutter barrier completes the target first. Observing
+            // that control proves the shutter is dispatched before publishing.
+            s.control(OP_GROUP_ZOOM,&applied.to_le_bytes());
+            s.peer.write_all(&[CMD_STILL]).unwrap();
+            assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(applied as f32/1000.0)));
+            s.frame_with_zoom(OC_ROLE_WIDE,applied);
+            if full {
+                s.preview_with_zoom(None,applied);
+            } else {
+                let preview=s.descriptor_with_zoom(&epoch,applied);
+                assert_eq!(arena.pixel(&preview,0),s.seq as u8);
+                held.push(preview);
+            }
+            s.expect_zoom(applied);
+            assert_eq!(s.read::<1>(),[1], "video snapshot remains inline still");
+            let ts=u64::from_le_bytes(s.read::<8>());
+            assert_eq!(ts,s.seq*(1_000_000_000/u64::from(s.fps)));
+            s.peer.read_exact(&mut payload).unwrap();
+            assert_eq!(payload[0],s.seq as u8);
+            for (idx, body) in held.iter().enumerate() {
+                assert_eq!(arena.pixel(body,0),(idx+1) as u8,"held lease changed");
+            }
+        }
+        for body in held {
+            s.control(shared_nv12::RELEASE,&body[..20]);
+        }
+        s.frame_with_zoom(OC_ROLE_WIDE,1300);
+        let preview=s.descriptor_with_zoom(&epoch,1300);
+        assert_eq!(arena.pixel(&preview,0),s.seq as u8);
         s.close();
     }
 
@@ -733,7 +804,16 @@ mod logical_integration {
         let fallback=s.command(Kind::Start); assert_eq!(fallback.a,route.role);
         assert_eq!(fallback.seq & msg::START_FLAG_RAW_STILL,0,"byte 3 only advertises a RAW reader");
         s.state(0); s.frame_from(route.role,0);
-        assert_eq!(s.read::<16>().len(),16); s.preview(Some(route.role as u8));
+        assert_eq!(s.read::<16>().len(),16);
+        let mut tag=[0];
+        let rights=recv_with_fds(s.peer.as_fd(),&mut tag,1,0).unwrap();
+        assert_eq!(tag,[shared_nv12::OFFER]);
+        assert_eq!(rights.fds.len(),1);
+        s.read::<16>();
+        // A valid but declined arena must return the *same* first physical
+        // preview without waiting for another helper frame.
+        s.control(shared_nv12::READY,&[0;8]);
+        s.preview(Some(route.role as u8));
         s.close();
     }
 

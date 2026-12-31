@@ -2881,6 +2881,9 @@ fn stream_peer(
     // A valid frame read from the stream that only missed the acknowledged mode. The deadline decides
     // whether it is used for the header instead of recycling the helper.
     let mut candidate_frame: Option<HeaderCandidate> = None;
+    // Dynamic V2 offers precede images. Keep the proven first frame in tx.raw
+    // until READY (or decline); don't re-read the ring or lose the first sample.
+    let mut priming_frame = None;
     let mut recycle_helper = false;
     let mut deferred_stills = initial_stills;
     let mut fallback_still_pending = 0u32;
@@ -2978,6 +2981,7 @@ fn stream_peer(
         // In particular a rollback, or a post-header photo lens change, still needs pixels.
         let waiting_for_frame = header_deadline.is_some();
         let queued_ready = stream_start.started
+            && priming_frame.is_none()
             && pending_group == 0
             && !restoring_video
             && still_deadline.is_none()
@@ -3227,6 +3231,7 @@ fn stream_peer(
             // consumed. The helper socket protocol has no per-request State ID.
             // Also let a confirmed rollback complete before trying another lens.
             while !peer_closed
+                && priming_frame.is_none()
                 && pending_group == 0
                 && stream_start.started
                 && !restoring_video
@@ -3852,6 +3857,7 @@ fn stream_peer(
         // ring and leave still_ready and its shutter tag armed until an exact RELEASE.
         if stream_start.started
             && header_sent
+            && priming_frame.is_none()
             && !tx.shared_preview_blocked(tx.shared_photo)
             && notify.still_ready.swap(false, Ordering::AcqRel)
         {
@@ -3895,6 +3901,7 @@ fn stream_peer(
             && header_deadline.is_none()
             && stream_start.header_mode.is_none()
             && candidate_frame.is_none()
+            && priming_frame.is_none()
             && previous_video.is_none()
             && !restoring_video
             && fallback_still_pending == 0
@@ -3991,7 +3998,12 @@ fn stream_peer(
             continue;
         }
         let zoom;
-        if notify.frame_ready.swap(false, Ordering::AcqRel) {
+        if let Some(first) = priming_frame.take() {
+            (frame, zoom) = first;
+            // Earlier ring notifications may have been drained while awaiting
+            // READY. Recheck queued frames/stills after publishing this one.
+            signal_eventfd(notify.wake_fd.as_raw_fd());
+        } else if notify.frame_ready.swap(false, Ordering::AcqRel) {
             if !stream_start.started {
                 // Wait for Kind::State so negotiated still dimensions are known before emitting the header.
                 notify.frame_ready.store(true, Ordering::Release);
@@ -4221,6 +4233,17 @@ fn stream_peer(
                 still_out_w,
                 still_out_h
             );
+            if tx.shared_dynamic && tx.shared_candidate.is_some() {
+                // Like PRIVATE, send the dimensions/ACK separately before the
+                // SCM_RIGHTS offer. Unlike PRIVATE, allocation/READY0 may
+                // decline V2 and deliver this same frame inline.
+                priming_frame = Some((frame, zoom));
+                if tx.flush(peer.as_raw_fd()).is_err() {
+                    break;
+                }
+                signal_eventfd(notify.wake_fd.as_raw_fd());
+                continue;
+            }
         }
         let tag = if fallback_still_pending > 0 {
             fallback_still_pending -= 1;
@@ -4239,11 +4262,14 @@ fn stream_peer(
             if tag == 1 { &mut last_still_ts_ns } else { &mut last_preview_ts_ns },
         );
         let target_dims = if tag == 1 { header_still_dims } else { header_prev_dims };
-        let result = if video_snapshot.is_none() || request_private {
+        let result = if video_snapshot.is_none()
+            || request_private
+            || (tx.shared_dynamic && tx.shared.as_ref().is_some_and(|arena| arena.active() && arena.free().is_some()))
+        {
             tx.send_image(peer.as_raw_fd(), &frame, tag, ts_ns, target_dims, zoom)
         } else {
-            // Snapshot source in tx.raw must survive until both legacy
-            // records drain; never substitute a preview lease for a still.
+            // Preserve the legacy preview/snapshot pair if no dynamic lease is
+            // available. A full arena must not block an inline video shutter.
             tx.send_frame(peer.as_raw_fd(), &frame, tag, ts_ns, target_dims, zoom)
         };
         if result.is_err() {
@@ -5859,11 +5885,6 @@ mod tests {
         let header = wire_read::<16>(&mut peer);
         assert_eq!((read_u32_le(&header, 0), read_u32_le(&header, 4)), (w, h));
         let mut feedback = [0; 6];
-        peer.read_exact(&mut feedback).unwrap();
-        assert_eq!(&feedback[..2], &[2, OC_ROLE_WIDE as u8]);
-        let mut first_image = vec![0; HEADER_LEN + n];
-        peer.read_exact(&mut first_image).unwrap();
-        assert_eq!(first_image[0], 0);
         let mut tag = [0];
         let mut rights = recv_with_fds(peer.as_fd(), &mut tag, 1, 0).unwrap();
         assert_eq!(tag, [shared_nv12::OFFER]);
@@ -5874,8 +5895,11 @@ mod tests {
         assert_eq!(read_u32_le(&offer, 8), n as u32);
         wire_send(&mut peer, shared_nv12::READY, &offer[..8]);
 
-        // Keep one old Wide lease across every handoff. Hold *all* the other
-        // slots on the first switch, including beyond its first-frame deadline.
+        // First feedback/pixels arrive only after READY; the first sample
+        // is already V2. Keep one Wide lease across every handoff.
+        peer.read_exact(&mut feedback).unwrap();
+        assert_eq!(&feedback[..2], &[2, OC_ROLE_WIDE as u8]);
+        // Hold *all* the other slots on the first switch, including beyond its deadline.
         peer.read_exact(&mut tag).unwrap();
         assert_eq!(tag, [shared_nv12::FRAME]);
         let held = wire_read::<28>(&mut peer);
@@ -5937,8 +5961,10 @@ mod tests {
             let header = wire_read::<16>(&mut peer);
             let n = shared_nv12::slot_bytes((read_u32_le(&header, 0), read_u32_le(&header, 4))).unwrap();
             let mut first = vec![0; HEADER_LEN + n];
-            peer.read_exact(&mut first).unwrap();
-            assert_eq!(first[0], 0);
+            if !expect {
+                peer.read_exact(&mut first).unwrap();
+                assert_eq!(first[0], 0);
+            }
             let mut tag = [0];
             let rights = recv_with_fds(peer.as_fd(), &mut tag, 1, 0).unwrap();
             if expect {
