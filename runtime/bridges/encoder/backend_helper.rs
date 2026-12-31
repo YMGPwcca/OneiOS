@@ -172,6 +172,18 @@ impl State {
         self.slots.iter_mut().find(|s| s.used && s.id == id)
     }
 
+    fn raw_writer(&mut self, id: u32) -> Option<&mut raw_arena::Writer> {
+        self.raw.as_mut().filter(|r| r.owner == id && r.ready && !r.closing).map(|r| &mut r.arena)
+    }
+
+    fn encoder_fault(&mut self, id: u32) -> Option<i32> {
+        if !self.alive() {
+            Some(libc::EPIPE)
+        } else {
+            self.slot_of(id).map_or(Some(libc::EPIPE), |s| s.fault)
+        }
+    }
+
     /// A helper that is up and was not killed.
     fn alive(&self) -> bool {
         self.started && !self.gone && !self.killed
@@ -351,18 +363,12 @@ impl Shared {
             let mut st = self.lock();
             let deadline = Instant::now() + Duration::from_millis(u64::from(HELPER_IO_MS));
             loop {
-                if !st.alive() {
-                    return Err(libc::EPIPE);
+                if let Some(err) = st.encoder_fault(id) {
+                    return Err(err);
                 }
-                let Some(slot) = st.slot_of(id) else { return Err(libc::EPIPE) };
-                if let Some(e) = slot.fault {
-                    return Err(e);
-                }
-                let Some(raw) = st.raw.as_mut().filter(|r| r.owner == id && r.ready && !r.closing) else {
-                    return Err(libc::EPIPE);
-                };
-                if raw.arena.has_free() {
-                    break raw.arena.stage(id, frame)?;
+                let arena = st.raw_writer(id).ok_or(libc::EPIPE)?;
+                if arena.has_free() {
+                    break arena.stage(id, frame)?;
                 }
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
@@ -378,13 +384,7 @@ impl Shared {
 
     fn begin_direct(&self, id: u32, bytes: usize, prefix: &[u8]) -> bool {
         let mut st = self.lock();
-        if !st.alive() || !st.slot_of(id).is_some_and(|s| s.fault.is_none()) {
-            return false;
-        }
-        st.raw
-            .as_mut()
-            .filter(|r| r.owner == id && r.ready && !r.closing)
-            .is_some_and(|r| r.arena.reserve(id, bytes, prefix))
+        st.encoder_fault(id).is_none() && st.raw_writer(id).is_some_and(|arena| arena.reserve(id, bytes, prefix))
     }
 
     fn read_direct(
@@ -393,36 +393,26 @@ impl Shared {
         read: &mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>,
     ) -> std::io::Result<usize> {
         let mut st = self.lock();
-        let error = if !st.alive() { Some(libc::EPIPE) } else { st.slot_of(id).map_or(Some(libc::EPIPE), |s| s.fault) };
-        if let Some(err) = error {
+        if let Some(err) = st.encoder_fault(id) {
             // A terminal helper fault may itself be EAGAIN/EINTR; only
             // those errors from the actual guest recv are retryable.
             return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, format!("raw encoder fault errno {err}")));
         }
-        let raw = st
-            .raw
-            .as_mut()
-            .filter(|r| r.owner == id && r.ready && !r.closing)
-            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EPIPE))?;
+        let arena = st.raw_writer(id).ok_or_else(|| std::io::Error::from_raw_os_error(libc::EPIPE))?;
         // No waiting on arena capacity or socket progress under this lock:
         // the caller performs just one bounded nonblocking receive.
-        raw.arena.read_reserved(id, read)
+        arena.read_reserved(id, read)
     }
 
     fn finish_direct(&self, id: u32, pts: i64, force: bool) -> Result<(), i32> {
         let token = {
             let mut st = self.lock();
-            let error =
-                if !st.alive() { Some(libc::EPIPE) } else { st.slot_of(id).map_or(Some(libc::EPIPE), |s| s.fault) };
-            let raw = st.raw.as_mut().filter(|r| r.owner == id && r.ready && !r.closing).ok_or(libc::EPIPE)?;
-            if let Some(err) = error {
-                raw.arena.abort_reserved(id);
-                return Err(err);
-            }
-            match raw.arena.finish_reserved(id) {
+            let error = st.encoder_fault(id);
+            let arena = st.raw_writer(id).ok_or(libc::EPIPE)?;
+            match error.map_or_else(|| arena.finish_reserved(id), Err) {
                 Ok(token) => token,
                 Err(err) => {
-                    raw.arena.abort_reserved(id);
+                    arena.abort_reserved(id);
                     return Err(err);
                 }
             }
@@ -865,14 +855,7 @@ impl DecodeBackend for HelperBackend {
         }
         let open = EncMsg { a: codec, b: width, c: height, ..EncMsg::new(DEC_MSG_OPEN, 0) };
         let (id, coding) = self.open_session(open, &[], Some(sink)).ok()?;
-        Some(Box::new(HelperDecoder(HelperSession {
-            shared: Arc::clone(&self.shared),
-            id,
-            coding,
-            fault_reported: false,
-            terminal_errors: false,
-            raw_input: false,
-        })))
+        Some(Box::new(HelperDecoder(HelperSession::new(&self.shared, id, coding, false))))
     }
 }
 
@@ -1003,14 +986,7 @@ impl HelperBackend {
         };
         let payload = EncOpenPayload::new(input, config);
         let (id, coding) = self.open_session(open, payload.as_bytes(), None)?;
-        let mut session = HelperSession {
-            shared: Arc::clone(&self.shared),
-            id,
-            coding,
-            fault_reported: false,
-            terminal_errors,
-            raw_input: false,
-        };
+        let mut session = HelperSession::new(&self.shared, id, coding, terminal_errors);
         if terminal_errors && uhd_nv12_transport(input, width, height, config) {
             session.raw_input = self.shared.offer_raw(id, config.fps).map_err(|_| Refusal::Hung)?;
         }
@@ -1019,6 +995,10 @@ impl HelperBackend {
 }
 
 impl HelperSession {
+    fn new(shared: &Arc<Shared>, id: u32, coding: Coding, terminal_errors: bool) -> Self {
+        Self { shared: shared.clone(), id, coding, fault_reported: false, terminal_errors, raw_input: false }
+    }
+
     /// A message of this session's; a write that fails on a helper still thought alive kills it (`why`).
     fn send(&self, m: EncMsg, payload: &[u8], why: &str) -> Result<(), i32> {
         {
@@ -1187,14 +1167,8 @@ mod failure_tests {
                 arena: raw_arena::Writer::create().unwrap(),
             });
         }
-        let mut session = HelperSession {
-            shared: shared.clone(),
-            id: 7,
-            coding: Coding::Eight,
-            fault_reported: false,
-            terminal_errors: true,
-            raw_input: true,
-        };
+        let mut session = HelperSession::new(&shared, 7, Coding::Eight, true);
+        session.raw_input = true;
         assert!(session.begin_direct_input(raw_arena::FRAME_BYTES, &[1, 2]));
         {
             let mut st = shared.lock();
@@ -1238,15 +1212,7 @@ mod failure_tests {
         assert_eq!(shared.offer_raw(8, 30), Ok(false));
         assert!(shared.lock().raw.is_none());
         // A successful OPEN from this old helper remains compatible with ordinary FEED.
-        let old = HelperSession {
-            shared: shared.clone(),
-            id: 8,
-            coding: Coding::Eight,
-            fault_reported: false,
-            terminal_errors: true,
-            raw_input: false,
-        };
-        let mut enc = old;
+        let mut enc = HelperSession::new(&shared, 8, Coding::Eight, true);
         let data = vec![0; 32];
         enc.feed(&data, 29, true).unwrap();
         let m = EncMsg::receive(&mut peer).unwrap();
@@ -1387,22 +1353,8 @@ mod failure_tests {
     #[test]
     fn overflow_is_one_terminal_fault_and_never_continues_partial_picture_stream() {
         let backend = HelperBackend::new("unused-in-this-fixture");
-        let mut session = HelperSession {
-            shared: backend.shared.clone(),
-            id: 9,
-            coding: Coding::Eight,
-            fault_reported: false,
-            terminal_errors: true,
-            raw_input: false,
-        };
-        let mut other = HelperSession {
-            shared: backend.shared.clone(),
-            id: 10,
-            coding: Coding::Eight,
-            fault_reported: false,
-            terminal_errors: true,
-            raw_input: false,
-        };
+        let mut session = HelperSession::new(&backend.shared, 9, Coding::Eight, true);
+        let mut other = HelperSession::new(&backend.shared, 10, Coding::Eight, true);
         let mut buf = [0u8; 16];
         {
             let mut st = backend.shared.lock();
@@ -1451,14 +1403,7 @@ mod failure_tests {
         }
         let rx = shared.clone();
         let t = std::thread::spawn(move || rx.receive(host));
-        let session_for = |id| HelperSession {
-            shared: shared.clone(),
-            id,
-            coding: Coding::Eight,
-            fault_reported: false,
-            terminal_errors: true,
-            raw_input: false,
-        };
+        let session_for = |id| HelperSession::new(&shared, id, Coding::Eight, true);
         let mut session = session_for(7);
         let mut check_drain = |session: &mut HelperSession, pts, flags| {
             let id = session.id;
@@ -1508,14 +1453,7 @@ mod failure_tests {
     #[test]
     fn terminal_helper_error_reaches_waiter_once_and_cannot_clear_on_late_eos() {
         let backend = HelperBackend::new("unused-in-this-fixture");
-        let mut session = HelperSession {
-            shared: backend.shared.clone(),
-            id: 5,
-            coding: Coding::Eight,
-            fault_reported: false,
-            terminal_errors: true,
-            raw_input: false,
-        };
+        let mut session = HelperSession::new(&backend.shared, 5, Coding::Eight, true);
         {
             let mut st = backend.shared.lock();
             st.slots[0] = Slot { used: true, id: 5, open_ok: true, terminal_errors: true, ..Slot::default() };

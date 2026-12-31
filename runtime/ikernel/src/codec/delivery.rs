@@ -13,12 +13,6 @@ const FINISH_SLOT_BYTES: usize = 128; // A terminal status is the header plus on
 const CONTROL_BYTES: usize = 256 << 10;
 const HEAD_RECHECK: Duration = Duration::from_millis(10); // Only while data actually waits to enter the ring.
 
-#[derive(Debug, PartialEq, Eq)]
-enum Admission {
-    Busy,
-    Closed,
-}
-
 impl GuestQueue {
     fn live(&self) -> bool {
         self.queue_addr != 0 && self.notify_port != 0
@@ -125,21 +119,23 @@ impl GuestQueue {
         true
     }
 
-    // No ring writes from this group, and no ownership transfer, if Busy.
+    // No ring writes from this group, and no ownership transfer, under backpressure.
     // Once accepted, even a late ACK cannot make the tail of this group vanish.
-    fn admit(&mut self, group: &mut VecDeque<Vec<u8>>, bytes: usize) -> Result<u64, Admission> {
-        if !self.live() {
-            return Err(Admission::Closed);
+    fn admit(&mut self, group: &mut VecDeque<Vec<u8>>, bytes: usize) -> Option<u64> {
+        // send_sample checks live() under the same queue lock before admission.
+        debug_assert!(self.live());
+        if self.awaiting_output.len() >= MAX_MESSAGES - CONTROL_MESSAGES {
+            return None;
         }
         self.pump();
         if !self.fits(group.len(), bytes, true) {
-            return Err(Admission::Busy);
+            return None;
         }
         let last = self.published + self.pending.len() as u64 + group.len() as u64;
         self.pending_bytes += bytes;
         self.pending.append(group);
         self.pump();
-        Ok(last)
+        Some(last)
     }
 }
 
@@ -304,17 +300,12 @@ pub(super) fn send_sample(
             if let Some(last) = admitted {
                 q.pump();
                 last > q.published
+            } else if let Some(last) = q.admit(&mut group, cost) {
+                q.awaiting_output.insert((*uuid, req));
+                admitted = Some(last);
+                last > q.published
             } else {
-                let has_epoch_slot = q.awaiting_output.len() < MAX_MESSAGES - CONTROL_MESSAGES;
-                match if has_epoch_slot { q.admit(&mut group, cost) } else { Err(Admission::Busy) } {
-                    Ok(last) => {
-                        q.awaiting_output.insert((*uuid, req));
-                        admitted = Some(last);
-                        last > q.published
-                    }
-                    Err(Admission::Busy) => true,
-                    Err(Admission::Closed) => break Err(Fault::QueueUnavailable),
-                }
+                true
             }
         };
         let g = lock.lock().unwrap_or_else(PoisonError::into_inner);

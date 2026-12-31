@@ -2444,6 +2444,7 @@ impl Drop for ReadonlyPool {
 
 // ---- `IOSharedDataQueue` Transport (matches `iokit.rs:3626` & `DroidVMVTParavirt.cpp`) ---------------------
 
+#[derive(Default)]
 struct GuestQueue {
     queue_addr: u64,
     notify_port: u32,
@@ -2726,6 +2727,21 @@ enum TxError {
 }
 
 impl LinkIo {
+    fn new(sock: OwnedFd, wake: OwnedFd) -> Self {
+        Self {
+            sock,
+            wake,
+            stop: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+            tx: Mutex::new(VecDeque::new()),
+            tx_waiters: Mutex::new(HashMap::new()),
+            next_tag: AtomicU32::new(1),
+            pending_opens: Mutex::new(HashMap::new()),
+            open_ready: Condvar::new(),
+            session_routes: Mutex::new(HashMap::new()),
+        }
+    }
+
     fn send(&self, bytes: impl Into<Arc<Vec<u8>>>) -> bool {
         self.enqueue_tx(bytes.into(), None).is_ok()
     }
@@ -4196,18 +4212,7 @@ impl Client {
             return Err(kIOReturnError);
         }
         let wake = make_eventfd().ok_or(kIOReturnNoMemory)?;
-        let io = Arc::new(LinkIo {
-            sock,
-            wake,
-            stop: AtomicBool::new(false),
-            dead: AtomicBool::new(false),
-            tx: Mutex::new(VecDeque::new()),
-            tx_waiters: Mutex::new(HashMap::new()),
-            next_tag: AtomicU32::new(1),
-            pending_opens: Mutex::new(HashMap::new()),
-            open_ready: Condvar::new(),
-            session_routes: Mutex::new(HashMap::new()),
-        });
+        let io = Arc::new(LinkIo::new(sock, wake));
         let arg = Box::into_raw(Box::new(IoThreadArg { io: io.clone() }));
         let Some(io_thread) = host_bridge::spawn_host_thread(io_thread_entry, arg.cast()) else {
             // SAFETY: thread failed to spawn; reclaim boxed argument.
@@ -4221,15 +4226,7 @@ impl Client {
             submit_reply_lost: false,
             send_addr: 0,
             send_cap: 0,
-            queue: Arc::new(Mutex::new(GuestQueue {
-                queue_addr: 0,
-                notify_port: 0,
-                pending: VecDeque::new(),
-                pending_bytes: 0,
-                published: 0,
-                awaiting_output: BTreeSet::new(),
-                finish_slots: BTreeMap::new(),
-            })),
+            queue: Arc::default(),
             decode_codecs,
             encode_codecs,
             avconferenced: sender == c"/usr/libexec/avconferenced",

@@ -135,15 +135,7 @@ impl DeliveryFixture {
         let mut backing = vec![0u32; QUEUE_MAP_BYTES as usize / 4].into_boxed_slice();
         backing[0] = QUEUE_CAPACITY;
         let addr = backing.as_mut_ptr() as u64;
-        let queue = Arc::new(Mutex::new(GuestQueue {
-            queue_addr: addr,
-            notify_port: 7,
-            pending: VecDeque::new(),
-            pending_bytes: 0,
-            published: 0,
-            awaiting_output: BTreeSet::new(),
-            finish_slots: BTreeMap::new(),
-        }));
+        let queue = Arc::new(Mutex::new(GuestQueue { queue_addr: addr, notify_port: 1, ..Default::default() }));
         Self { queue, session: Session::new(cc(b"avc1"), true, Arc::new(AtomicU64::new(100))), addr, _backing: backing }
     }
     fn send(&self, data: &[u8], req: u64, budget: Duration) -> Result<(), delivery::Fault> {
@@ -405,18 +397,7 @@ fn stability_mem_fd() -> OwnedFd {
 }
 
 fn stability_mem_io() -> Arc<LinkIo> {
-    Arc::new(LinkIo {
-        sock: stability_mem_fd(),
-        wake: stability_mem_fd(),
-        stop: AtomicBool::new(false),
-        dead: AtomicBool::new(false),
-        tx: Mutex::new(VecDeque::new()),
-        tx_waiters: Mutex::new(HashMap::new()),
-        next_tag: AtomicU32::new(1),
-        pending_opens: Mutex::new(HashMap::new()),
-        open_ready: Condvar::new(),
-        session_routes: Mutex::new(HashMap::new()),
-    })
+    Arc::new(LinkIo::new(stability_mem_fd(), stability_mem_fd()))
 }
 
 #[test]

@@ -2,13 +2,15 @@
 //! Optional helper-local input lane. The guest never maps this memory. One
 //! exact 4K NV12 frame per slot; only a correlated release permits reuse.
 use crate::backend::{StageTiming, DIRECT_RAW_CHUNK, NATIVE_UHD60_NV12_BYTES};
-use crate::copy_pool::{CopyPool, Nv12Geometry};
+use crate::backend_ndk::Layout;
+use crate::copy_pool;
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::atomic::{fence, Ordering};
 use std::time::Instant;
+use xh_core::strips::Strips;
 
 pub(crate) const FRAME_BYTES: usize = NATIVE_UHD60_NV12_BYTES;
 pub(crate) const SLOTS: usize = 4;
@@ -94,7 +96,7 @@ pub(crate) struct Writer {
     next_sequence: u32,
     leases: [Option<Lease>; SLOTS],
     partial: Option<PartialInput>,
-    copies: CopyPool,
+    copies: Strips,
     pub sent: u64,
     pub released: u64,
     pub peak: usize,
@@ -135,7 +137,7 @@ impl Writer {
             next_sequence: 1,
             leases: std::array::from_fn(|_| None),
             partial: None,
-            copies: CopyPool::new("oneios-encoder-raw"),
+            copies: copy_pool::new("oneios-encoder-raw"),
             sent: 0,
             released: 0,
             peak: 0,
@@ -248,7 +250,7 @@ impl Writer {
         // descriptor is sent. Prior lease ended through the exact release token.
         let out = unsafe { std::slice::from_raw_parts_mut(self.map.0.as_ptr().add(slot * FRAME_BYTES), FRAME_BYTES) };
         // All destination bands finish before publishing the lease.
-        if !self.copies.copy(frame, out, Nv12Geometry::packed(3840, 2160)) {
+        if !copy_pool::copy(&self.copies, frame, out, Layout::new(1, 1, 3840, 2160, 3840, 2160)) {
             return Err(libc::EINVAL);
         }
         self.copy.note(start.elapsed());

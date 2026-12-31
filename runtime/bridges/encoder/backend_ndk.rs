@@ -27,8 +27,9 @@
 //! The session's logic ([`CodecSession`], [`Layout`]) is over a [`Codec`]: MediaCodec on Android (`ffi`), a fake in the
 //! host tests.
 use crate::backend::{BitrateMode, Coding, EncoderConfig, InputStageTiming, Polled, Session};
-use crate::copy_pool::{CopyPool, Nv12Geometry};
+use crate::copy_pool;
 use std::sync::atomic::{AtomicU8, Ordering};
+use xh_core::strips::Strips;
 
 /// MediaCodecInfo.EncoderCapabilities bitrate modes (`KEY_BITRATE_MODE`).
 pub const BITRATE_MODE_CQ: i32 = 0;
@@ -538,7 +539,7 @@ pub struct CodecSession<C: Codec> {
     /// the codec was given an end of stream: it takes no frame until it is flushed
     ended: bool,
     input_timing: Option<InputStageTiming>,
-    input_copies: Option<CopyPool>,
+    input_copies: Option<Strips>,
 }
 
 /// The encoders flushed after a drain to code again, this process (the helper's 60 s line).
@@ -601,18 +602,7 @@ impl<C: Codec> Session for CodecSession<C> {
         let start = self.input_timing.as_ref().map(|_| std::time::Instant::now());
         let placed = self.codec.input_buffer(ix).is_some_and(|input| match self.input_copies.as_mut() {
             None => layout.place(frame, input),
-            Some(copies) => copies.copy(
-                frame,
-                input,
-                Nv12Geometry {
-                    width: layout.width as usize,
-                    height: layout.height as usize,
-                    coded_width: layout.coded_width as usize,
-                    coded_height: layout.coded_height as usize,
-                    stride: layout.stride as usize,
-                    slice_height: layout.slice_height as usize,
-                },
-            ),
+            Some(copies) => copy_pool::copy(copies, frame, input, layout),
         });
         if let Some((timing, start)) = self.input_timing.as_mut().zip(start) {
             timing.copy.note(start.elapsed());
@@ -646,7 +636,7 @@ impl<C: Codec> Session for CodecSession<C> {
             && self.layout.input_bytes == 1
             && self.layout.codec_bytes == 1
         {
-            self.input_copies = Some(CopyPool::new("oneios-encoder-input"));
+            self.input_copies = Some(copy_pool::new("oneios-encoder-input"));
         }
     }
 
