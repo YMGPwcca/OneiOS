@@ -227,7 +227,7 @@ mod tests {
     #[test]
     fn logical_probe_requires_the_actual_wide_or_tele_member_on_every_sample() {
         let ns = times();
-        for (member, wrong) in [("wide", b"tele\0".as_slice()), ("tele3", b"wide\0")] {
+        for (member, wrong, reverse) in [("wide", b"tele\0".as_slice(), true), ("tele3", b"wide\0", false)] {
             let good = active(format!("{member}\0").as_bytes());
             let mut audit = Audit::new(Route::Logical(member.into()));
             for (i, &stamp) in ns.iter().enumerate() {
@@ -236,7 +236,7 @@ mod tests {
                 audit.active(i as u32, Some(member), &good);
             }
             assert_eq!(audit.verdict(&ns), Verdict::AwaitingPhysical(ns.len()));
-            for i in (0..59).rev() {
+            for i in (0..59).map(|i| if reverse { 58 - i } else { i }) {
                 audit.active(i, None, &good);
             }
             assert_eq!(audit.verdict(&ns), Verdict::AwaitingPhysical(1));
