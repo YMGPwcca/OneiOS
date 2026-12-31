@@ -81,8 +81,6 @@ pub struct NativeStart {
     feedback: bool,
     logical: bool,
     private: bool,
-    // Historical marker for validation only; cleared before emitting the Start.
-    retired_companion: bool,
     initial_group_zoom: Option<u32>,
 }
 const START_OPTIONS_WINDOW: Duration = Duration::from_millis(40);
@@ -155,6 +153,7 @@ pub struct ControlStreamParser {
     buf: Vec<u8>,
     native_start: Option<NativeStart>,
     native_shared_dynamic: bool,
+    native_retired_companion: bool,
     group_zoom_digits: Option<(u8, u32)>,
     shared_opt_in: bool,
     shared_dynamic: bool,
@@ -317,6 +316,7 @@ impl ControlStreamParser {
                             return Err(());
                         }
                         self.native_shared_dynamic = false;
+                        self.native_retired_companion = false;
                     } else if matches!(b, CMD_LOGICAL_GROUP | CMD_LOGICAL_GROUP_AT | CMD_PRIVATE_GROUP_AT) {
                         if let Some(start) = &mut self.native_start {
                             if start.logical {
@@ -340,19 +340,14 @@ impl ControlStreamParser {
                         self.shared_dynamic = true;
                         self.native_shared_dynamic |= self.native_start.is_some();
                     } else if b == shared_nv12::RETIRED_COMPANION_REQUEST {
-                        if let Some(start) = &mut self.native_start {
-                            if start.retired_companion {
-                                return Err(());
-                            }
-                            start.retired_companion = true;
-                        } else {
-                            // Old peers ignored unknown low bytes. This one
-                            // must not retrofit an already-running socket.
+                        // Marker8 is valid only once per atomic startup; never a live retrofit.
+                        if self.native_start.is_none() || self.native_retired_companion {
                             return Err(());
                         }
+                        self.native_retired_companion = true;
                     } else if b == CMD_OPTIONS_READY {
-                        if let Some(mut start) = self.native_start.take() {
-                            if start.retired_companion
+                        if let Some(start) = self.native_start.take() {
+                            if self.native_retired_companion
                                 && (!start.private
                                     || !start.logical
                                     || start.raw
@@ -363,8 +358,6 @@ impl ControlStreamParser {
                             {
                                 return Err(());
                             }
-                            // A valid legacy optional request still uses ordinary V2.
-                            start.retired_companion = false;
                             if start.private
                                 && (start.initial_group_zoom.is_none()
                                     || !start.feedback
@@ -5203,7 +5196,6 @@ mod tests {
                 feedback: true,
                 logical: false,
                 private: false,
-                retired_companion: false,
                 initial_group_zoom: None,
             })]
         );
@@ -6289,10 +6281,7 @@ mod tests {
             assert!(out.is_empty());
         }
         parser.feed(&[CMD_OPTIONS_READY], &mut out).unwrap();
-        assert!(matches!(
-            &out[..],
-            [GuestCommand::NativeStart(NativeStart { private: true, retired_companion: false, .. })]
-        ));
+        assert!(matches!(&out[..], [GuestCommand::NativeStart(NativeStart { private: true, .. })]));
         for invalid in [
             make(3840, 2160, 60, true, false, false),
             make(3840, 2160, 60, true, true, true),

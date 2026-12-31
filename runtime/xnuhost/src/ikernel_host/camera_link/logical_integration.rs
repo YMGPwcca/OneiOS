@@ -576,7 +576,6 @@ mod logical_integration {
                         feedback: true,
                         logical: true,
                         private: true,
-                        retired_companion: false,
                         initial_group_zoom: Some(milli),
                     })]
                 );
