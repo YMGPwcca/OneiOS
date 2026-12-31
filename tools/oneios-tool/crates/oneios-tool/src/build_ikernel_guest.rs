@@ -1831,12 +1831,15 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         if (arenaFd >= 0) close(arenaFd);
         break;
       }
+      if (tag == OneIOSPhotoStillRole || tag == OneIOSSharedStill) {
+        pthread_mutex_lock(&state->lock);
+        bool pending = photoRequested && state->session == session && state->control && state->shuttersPending;
+        pthread_mutex_unlock(&state->lock);
+        if (!pending) break;
+      }
       if (tag == OneIOSPhotoStillRole) {
         uint8_t role = 0;
-        pthread_mutex_lock(&state->lock);
-        bool pending = state->session == session && state->control && state->shuttersPending;
-        pthread_mutex_unlock(&state->lock);
-        if (!pending || !read_all(fd, &role, 1) || (role && !(OneIOSLogicalRearRoles & oneios_role_bit(role)))) break;
+        if (!read_all(fd, &role, 1) || (role && !(OneIOSLogicalRearRoles & oneios_role_bit(role)))) break;
         stillRole = role;
         continue;
       }
@@ -1873,7 +1876,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
       uint8_t *payload = buf + 8;
       if (shared) {
         int64_t timestamp = 0;
-        if (!sharedEnabled || !read_all(fd, descriptor, sizeof(descriptor))) break;
+        if (!sharedEnabled || !arena.epoch || (sharedStill && (!stillBytes || stillBytes > arena.slotBytes)) ||
+            !read_all(fd, descriptor, sizeof(descriptor))) break;
         payload = oneios_shared_frame(&arena, descriptor, sharedStill ? stillBytes : sharedSlotBytes, &timestamp);
         if (!payload) break;
         memcpy(buf, &timestamp, sizeof(timestamp));
