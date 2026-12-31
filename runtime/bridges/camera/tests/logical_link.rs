@@ -181,3 +181,84 @@ fn private_capability_is_a_disjoint_explicit_non_physical_contract() {
         assert!(!camera.supports_logical_video_at((3840, 2160, 60), 1000, true));
     }
 }
+
+#[test]
+fn photo_requires_its_own_pair_and_positive_started_state() {
+    let pair = ((1440, 1080), (4000, 3000));
+    let cap = msg::logical_photo_capability(pair);
+    let roles = msg::LOGICAL_VIDEO_REAR_ROLES;
+    for (m, mask) in
+        [(Msg { c: msg::pack_dims(1920, 1440), ..cap }, roles), (Msg { seq: 1, ..cap }, roles), (cap, roles & !2)]
+    {
+        assert!(fake_helper([m], mask, 0).0.logical_photo_geometry().is_none());
+    }
+    let (cam, helper) = fake_helper([cap], roles, 0);
+    use onecamera::{
+        proto::{OcFrame, OC_FMT_NV12, OC_FRAME_MAGIC, OC_ROLE_TELE3},
+        ring::{ReadError, RingWriter, CAM_RING_VERSION},
+    };
+    let bytes = 4000 * 3000 * 3 / 2;
+    let mut ring = RingWriter::create_with_still_bytes(2, 1, 64, bytes).unwrap();
+    msg::send(helper.as_fd(), &Msg { a: CAM_RING_VERSION, ..Msg::new(Kind::Hello) }, &[], Some(ring.fd())).unwrap();
+    let mut capture = |sequence: u64, bias: i32| {
+        let slot = ring.begin_still().unwrap();
+        ring.picture(slot)[0] = sequence as u8;
+        let f = OcFrame {
+            magic: OC_FRAME_MAGIC,
+            sequence,
+            timestamp_ns: sequence * 100,
+            width: 4000,
+            height: 3000,
+            stride: 4000,
+            bytes,
+            role: OC_ROLE_TELE3,
+            format: OC_FMT_NV12,
+            reserved: [19, bias as u32],
+            ..Default::default()
+        };
+        ring.commit_still(slot, &f);
+    };
+    capture(1, -500);
+    assert!(!cam.supports_logical_video_at((3840, 2160, 30), 1000, false));
+    assert_eq!(cam.logical_photo_geometry(), Some(pair));
+    assert_eq!(cam.start_logical_photo_at(pair.0, (4000, 2252), 30, 1000), Err(libc::ENOTSUP));
+    assert_eq!(cam.start_logical_photo_at(pair.0, pair.1, 30, 0), Err(libc::ERANGE));
+    cam.start_logical_photo_at(pair.0, pair.1, 30, 3000).unwrap();
+    let mut wire = [0u8; 32];
+    msg::recv(helper.as_fd(), &mut wire).unwrap();
+    let m = Msg::read_from(&wire);
+    assert_eq!(
+        (m.kind, m.a, m.b, m.c, m.d, m.status, m.seq),
+        (Kind::StartLogicalPhoto as u32, OC_ROLE_WIDE, 1440, 1080, 30, cap.c, 3000)
+    );
+    cam.set_torch(OC_ROLE_WIDE, 0).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    cam.listen(Some(std::sync::Arc::new(move |event| {
+        tx.send(event).unwrap();
+    })));
+    for (a, still, active) in
+        [(1, cap.c, false), (msg::LOGICAL_PHOTO_CAP_V1, 0, false), (msg::LOGICAL_PHOTO_CAP_V1, cap.c, true)]
+    {
+        msg::send(
+            helper.as_fd(),
+            &Msg { a, b: 1440, c: 1080, d: 30, seq: u64::from(still), ..Msg::new(Kind::State) },
+            &[],
+            None,
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(cam.logical_photo_running(), active);
+    }
+    let mut dst = vec![0; bytes as usize];
+    let mut f = OcFrame::default();
+    assert_eq!(cam.logical_photo_still(19, &mut f, &mut dst), Err(ReadError::Again)); // before this State
+    cam.set_torch(OC_ROLE_WIDE, 0).unwrap();
+    capture(2, -1250);
+    assert_eq!(cam.logical_photo_still(18, &mut f, &mut dst), Err(ReadError::Again)); // do not consume another tag
+    cam.logical_photo_still(19, &mut f, &mut dst).unwrap();
+    assert_eq!((dst[0], f.sequence, f.role, f.exposure_bias_milli()), (2, 2, OC_ROLE_TELE3, -1250));
+    assert_eq!(cam.logical_photo_still(19, &mut f, &mut dst), Err(ReadError::Again));
+    cam.stop().unwrap();
+    assert!(!cam.logical_photo_running());
+    cam.listen(None);
+}

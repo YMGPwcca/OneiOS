@@ -52,6 +52,10 @@ pub trait FrameSink: Send + Sync {
     }
     /// One full-resolution still capture picture from the dedicated still output stream, tagged with `tag`.
     fn still(&self, _picture: &Yuv<'_>, _timestamp_ns: u64, _bias_milli: i32, _tag: u32) {}
+    /// Actual member from this capture result, zero on an ordinary physical session.
+    fn still_with_member(&self, picture: &Yuv<'_>, timestamp_ns: u64, bias: i32, tag: u32, _member: u32) {
+        self.still(picture, timestamp_ns, bias, tag);
+    }
     /// A calibrated native Bayer still, separate from the processed preview.
     #[allow(clippy::too_many_arguments)]
     fn raw_still(
@@ -147,6 +151,10 @@ pub trait Backend: Send {
     }
     /// Returns an independently verified logical route, never a physical device substituted by role.
     fn logical_video_group(&self, _listed: &CamInfo, _w: i32, _h: i32, _fps: i32) -> Option<LogicalVideoGroup> {
+        None
+    }
+    /// A separately qualified native preview + processed still on the same parent, never inferred from Video.
+    fn logical_photo_group(&self, _listed: &CamInfo) -> Option<LogicalVideoGroup> {
         None
     }
     /// Experimental LGV2-only logical route. Default deny: no global format map or CPU-YUV
@@ -351,6 +359,14 @@ impl Backend for FallbackBackend {
             self.secondary.logical_video_group(listed, w, h, fps)
         } else {
             self.primary.logical_video_group(listed, w, h, fps)
+        }
+    }
+
+    fn logical_photo_group(&self, listed: &CamInfo) -> Option<LogicalVideoGroup> {
+        if self.use_secondary {
+            self.secondary.logical_photo_group(listed)
+        } else {
+            self.primary.logical_photo_group(listed)
         }
     }
 
@@ -711,9 +727,17 @@ impl FrameSink for Stream {
     }
 
     fn still(&self, picture: &Yuv<'_>, timestamp_ns: u64, bias_milli: i32, tag: u32) {
-        self.publish_still((picture.width, picture.height), timestamp_ns, bias_milli, tag, OC_FMT_NV12, |dst| {
-            yuv_to_nv12(picture, dst, picture.width)
-        });
+        self.still_with_member(picture, timestamp_ns, bias_milli, tag, 0);
+    }
+    fn still_with_member(&self, picture: &Yuv<'_>, timestamp_ns: u64, bias_milli: i32, tag: u32, member: u32) {
+        self.publish_still(
+            (picture.width, picture.height),
+            timestamp_ns,
+            bias_milli,
+            tag,
+            (OC_FMT_NV12, member),
+            |dst| yuv_to_nv12(picture, dst, picture.width),
+        );
     }
 
     fn raw_still(
@@ -736,7 +760,7 @@ impl FrameSink for Stream {
         {
             return;
         }
-        self.publish_still((width, height), timestamp_ns, bias_milli, tag, OC_FMT_RAW16, |dst| {
+        self.publish_still((width, height), timestamp_ns, bias_milli, tag, (OC_FMT_RAW16, 0), |dst| {
             let (header, raw) = dst.split_at_mut(OC_RAW_HEADER_BYTES);
             header.copy_from_slice(metadata);
             let row = width * 2;
@@ -769,7 +793,7 @@ impl Stream {
         timestamp_ns: u64,
         bias_milli: i32,
         tag: u32,
-        format: u32,
+        (format, member): (u32, u32),
         write: impl FnOnce(&mut [u8]),
     ) {
         let (sequence, w, h) = {
@@ -803,7 +827,7 @@ impl Stream {
                 stride: if raw { w as u32 * 2 } else { w as u32 },
                 format,
                 bytes: bytes as u32,
-                role: s.role as u32,
+                role: if member == 0 { s.role as u32 } else { member },
                 orientation: s.orientation,
                 fps: s.fps,
                 ..Default::default()
@@ -833,7 +857,7 @@ pub struct Core {
     stream: Arc<Stream>,
     cameras: Vec<CamInfo>,
     running: bool,
-    logical_video_active: bool,
+    logical_active: bool,
     camera: Option<CamInfo>,
     width: i32,
     height: i32,
@@ -900,7 +924,7 @@ impl Core {
             stream,
             cameras: Vec::new(),
             running: false,
-            logical_video_active: false,
+            logical_active: false,
             camera: None,
             width: 0,
             height: 0,
@@ -1021,6 +1045,31 @@ impl Core {
         (group.private_video == private && group.supports_exact_mode(w, h, fps)).then_some(group)
     }
 
+    fn photo_group(&self, index: usize) -> Option<LogicalVideoGroup> {
+        let listed = self.cameras.get(index)?;
+        (listed.role == Role::Wide).then_some(())?;
+        let group = self.backend.logical_photo_group(listed)?;
+        group.valid_mask()?;
+        (!group.private_video).then_some(group)
+    }
+    pub(crate) fn logical_photo_geometry(&self, index: usize) -> Option<crate::msg::PhotoGeometry> {
+        self.photo_group(index)?.parent.logical_photo_geometry()
+    }
+    pub(crate) fn start_logical_photo_at(
+        &mut self,
+        index: usize,
+        pair: crate::msg::PhotoGeometry,
+        fps: u32,
+        zoom_milli: u32,
+    ) -> Result<(), i32> {
+        let group = self.photo_group(index).ok_or(libc::ENOTSUP)?;
+        if fps != 30 || group.parent.logical_photo_geometry() != Some(pair) {
+            return Err(libc::ENOTSUP);
+        }
+        let ((w, h), (sw, sh)) = pair;
+        self.start_group(group, w as i32, h as i32, 30, Some((sw as i32, sh as i32)), zoom_milli)
+    }
+
     /// Original YUV-only logical route.
     pub fn logical_video_roles(&self, index: usize, w: i32, h: i32, fps: i32) -> u8 {
         self.negotiated_logical_group(index, w, h, fps, false).map_or(0, |_| crate::msg::LOGICAL_VIDEO_REAR_ROLES)
@@ -1068,7 +1117,19 @@ impl Core {
         zoom_milli: u32,
         private: bool,
     ) -> Result<(), i32> {
-        let mut group = self.negotiated_logical_group(index, w, h, fps, private).ok_or(libc::ENOTSUP)?;
+        let group = self.negotiated_logical_group(index, w, h, fps, private).ok_or(libc::ENOTSUP)?;
+        self.start_group(group, w, h, fps, None, zoom_milli)
+    }
+
+    fn start_group(
+        &mut self,
+        mut group: LogicalVideoGroup,
+        w: i32,
+        h: i32,
+        fps: i32,
+        still: Option<(i32, i32)>,
+        zoom_milli: u32,
+    ) -> Result<(), i32> {
         group.initial_zoom_milli = zoom_milli;
         // Reject before stopping an existing stream. Do not clamp, select a bound lens, or submit
         // a transient Wide (1×) request before the requested framing is applied.
@@ -1076,15 +1137,16 @@ impl Core {
         if self.running {
             self.stop();
         }
-        self.backend.set_fixed_video(true);
+        let video = still.is_none();
+        self.backend.set_fixed_video(video);
         self.backend.set_raw_still(false);
         let parent = group.parent.clone();
         let private_video = group.private_video;
         self.backend.arm_logical_group(Some(group));
-        let result = self.open_camera(parent, w, h, fps, None, true, true, private_video);
+        let result = self.open_camera(parent, w, h, fps, still, video, video, private_video, !video);
         self.backend.arm_logical_group(None);
         if result.is_ok() {
-            self.logical_video_active = true;
+            self.logical_active = true;
             self.controls.zoom_ratio = Some(zoom);
         }
         result
@@ -1113,9 +1175,21 @@ impl Core {
         self.backend.set_raw_still(raw && still.is_some());
         let fps = if fps == 0 { 30 } else { fps };
         let camera = self.backend.select_for_start(self.cameras.get(index).ok_or(libc::ENODEV)?, None)?;
-        if let Err(err) = self.open_camera(camera, width, height, fps, still, require_fixed_fps, exact_video, false) {
+        if let Err(err) =
+            self.open_camera(camera, width, height, fps, still, require_fixed_fps, exact_video, false, false)
+        {
             let alternate = self.backend.select_for_start(&self.cameras[index], Some(err))?;
-            return self.open_camera(alternate, width, height, fps, still, require_fixed_fps, exact_video, false);
+            return self.open_camera(
+                alternate,
+                width,
+                height,
+                fps,
+                still,
+                require_fixed_fps,
+                exact_video,
+                false,
+                false,
+            );
         }
         Ok(())
     }
@@ -1131,6 +1205,7 @@ impl Core {
         require_fixed_fps: bool,
         exact_video: bool,
         private_video: bool,
+        logical_photo: bool,
     ) -> Result<(), i32> {
         (self.camera, self.width, self.height, self.fps) = (None, 0, 0, 0);
         let (max_width, max_height) = if width > OC_MAX_WIDTH as i32 || height > OC_MAX_HEIGHT as i32 {
@@ -1155,7 +1230,7 @@ impl Core {
             cam_log!("camera {} does not offer exact normal YUV {width}x{height} at [{fps},{fps}]", camera.id);
             return Err(libc::ENOTSUP);
         }
-        let exact_size = exact_video || exact_high_resolution;
+        let exact_size = exact_video || exact_high_resolution || logical_photo;
         let picked = if exact_size {
             (private_video || camera.sizes.contains(&mode)).then_some(mode)
         } else {
@@ -1166,6 +1241,9 @@ impl Core {
             return Err(libc::ENOTSUP);
         };
         let still_picked = still.and_then(|(sw, sh)| camera.pick_still_size(sw, sh));
+        if logical_photo && (still.is_none() || still != still_picked) {
+            return Err(libc::ENOTSUP);
+        }
         self.backend.set_still(still_picked);
         let (lo, hi) = if require_fixed_fps {
             let Some(range) = camera.pick_fixed_fps(fps) else {
@@ -1178,7 +1256,7 @@ impl Core {
         {
             let mut s = self.stream.lock();
             (s.role, s.orientation, s.fps) = (camera.role, camera.orientation as u32, hi as u32);
-            s.fixed_geometry = exact_video.then_some((w as usize, h as usize));
+            s.fixed_geometry = (exact_video || logical_photo).then_some((w as usize, h as usize));
             s.video_rejected = 0;
             (s.frames, s.first_ns, s.last_ns) = (0, 0, 0);
             s.running = true;
@@ -1204,6 +1282,10 @@ impl Core {
             self.stream.lock().running = false;
             self.running = false;
             return Err(e);
+        }
+        if logical_photo && self.backend.still_size() != still {
+            self.stop();
+            return Err(libc::ENOTSUP);
         }
         (self.width, self.height, self.fps) = (w, h, hi);
         if let Some((sw, sh)) = self.backend.still_size() {
@@ -1235,7 +1317,7 @@ impl Core {
 
     /// Closes the camera (`cam_core_stop`); harmless when none runs.
     pub fn stop(&mut self) {
-        self.logical_video_active = false;
+        self.logical_active = false;
         if !self.running {
             return;
         }
@@ -1295,7 +1377,7 @@ impl Core {
 
     /// Applies a live capture control override (AF, AE, exposure bias, ISO, duration, zoom, flash).
     pub fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
-        if self.logical_video_active {
+        if self.logical_active {
             // Unlike best-effort legacy controls, a grouped logical request was checked exactly
             // by the backend. Never remember a failed logical zoom which Reset could resurrect.
             self.backend.set_control(control)?;
@@ -1312,6 +1394,10 @@ impl Core {
 
     pub fn controls(&self) -> ControlState {
         self.controls
+    }
+
+    pub(crate) fn logical_photo_running(&self) -> bool {
+        self.logical_active && self.still_size().is_some()
     }
 
     pub fn running(&self) -> bool {
@@ -1971,6 +2057,8 @@ mod tests {
             initial: Vec<(i32, i32, i32, i32, u32)>,
             private_offered: bool,
             private_started: bool,
+            still: Option<(i32, i32)>,
+            preview_only: bool,
         }
         struct GroupBackend(Arc<Mutex<Observer>>, Option<LogicalVideoGroup>);
         impl Backend for GroupBackend {
@@ -2001,6 +2089,18 @@ mod tests {
                         ("s".into(), Role::Tele5),
                     ],
                 })
+            }
+            fn logical_photo_group(&self, camera: &CamInfo) -> Option<LogicalVideoGroup> {
+                let mut g = self.logical_video_group(camera, 0, 0, 0)?;
+                g.parent.sizes = vec![(1440, 1080), (1920, 1440), (4000, 3000), (4080, 3060)];
+                Some(g)
+            }
+            fn set_still(&mut self, still: Option<(i32, i32)>) {
+                self.0.lock().unwrap().still = still;
+            }
+            fn still_size(&self) -> Option<(i32, i32)> {
+                let o = self.0.lock().unwrap();
+                (!o.preview_only).then_some(o.still).flatten()
             }
             fn private_logical_video_group(
                 &self,
@@ -2135,6 +2235,26 @@ mod tests {
         assert_eq!(core.start_private_logical_video_at(wide, 3840, 2160, 60, 1000), Err(libc::EOPNOTSUPP));
         assert_eq!(obs.lock().unwrap().opens.len(), attempts + 1);
         assert!(!core.running());
+        let geometry = ((1440, 1080), (4080, 3060));
+        assert_eq!(core.logical_photo_geometry(wide), Some(geometry));
+        assert_eq!(core.logical_photo_geometry(front), None);
+        assert_eq!(core.start_logical_photo_at(wide, (geometry.0, (4000, 3000)), 30, 1000), Err(libc::ENOTSUP));
+        assert_eq!(core.start_logical_photo_at(wide, geometry, 60, 1000), Err(libc::ENOTSUP));
+        let n = obs.lock().unwrap().opens.len();
+        assert_eq!(core.start_logical_photo_at(wide, geometry, 30, 3000), Err(libc::EOPNOTSUPP));
+        assert_eq!(obs.lock().unwrap().opens.len(), n + 1); // no lower-res or physical retry
+        obs.lock().unwrap().reject = false;
+        obs.lock().unwrap().preview_only = true;
+        assert_eq!(core.start_logical_photo_at(wide, geometry, 30, 3000), Err(libc::ENOTSUP));
+        assert!(!core.running());
+        obs.lock().unwrap().preview_only = false;
+        core.start_logical_photo_at(wide, geometry, 30, 3000).unwrap();
+        for z in [0.6, 1., 3., 5., 1.] {
+            core.set_control(CameraControl::ZoomRatio(z)).unwrap();
+        }
+        assert!(core.logical_photo_running());
+        assert_eq!(core.still_size(), Some((4080, 3060)));
+        assert_eq!(obs.lock().unwrap().opens[n..], ["logical-rear"; 3]);
     }
 
     #[test]

@@ -830,6 +830,18 @@ impl CamInfo {
         self.pick_size_within(width, height, OC_MAX_WIDTH as i32, OC_MAX_HEIGHT as i32)
     }
 
+    /// Normal processed Photo uses only reported, CPU-readable YUV sizes. Without both native
+    /// 4:3 outputs and a normal preview rate we cannot offer this group for Photo.
+    pub(crate) fn logical_photo_geometry(&self) -> Option<crate::msg::PhotoGeometry> {
+        let sizes = self.sizes.iter().map(|&(w, h)| (w as u32, h as u32));
+        let (lo, hi) = self.pick_fps(30)?;
+        (lo > 0 && lo <= hi && hi == 30).then_some(())?;
+        Some((
+            sizes.clone().filter(|p| crate::msg::photo_preview(*p)).min()?,
+            sizes.filter(|s| crate::msg::photo_still(*s)).max()?,
+        ))
+    }
+
     /// Picks the best dedicated YUV still capture size up to [`CAM_STILL_MAX_WIDTH`] x [`CAM_STILL_MAX_HEIGHT`]
     /// (4096x3072 / 12 MP). Passing `(0, 0)` (or `>= CAM_STILL_MAX_*`) selects the highest advertised even
     /// YUV_420_888 still size that fits the still ring lane (preferring 4:3 on equal area).

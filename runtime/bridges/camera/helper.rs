@@ -86,7 +86,11 @@ fn send_state(channel: BorrowedFd<'_>, core: &Core, status: i32) -> bool {
     let start_floor = stats.sequence.saturating_sub(stats.frames);
     let state = Msg {
         status: status as u32,
-        a: u32::from(core.running()),
+        a: if status == 0 && core.logical_photo_running() {
+            msg::LOGICAL_PHOTO_CAP_V1
+        } else {
+            u32::from(core.running())
+        },
         b: core.width() as u32,
         c: core.height() as u32,
         d: core.fps() as u32,
@@ -217,6 +221,9 @@ pub fn main() -> i32 {
     let mut logical_modes = 0u16;
     let mut private_modes = 0u16;
     if let Some(i) = core.by_role(Role::Wide as u32) {
+        if let Some(geometry) = core.logical_photo_geometry(i) {
+            let _ = msg::send(channel, &msg::logical_photo_capability(geometry), &[], None);
+        }
         for (w, h) in crate::proto::FIXED_VIDEO_SIZES {
             for fps in crate::proto::FIXED_VIDEO_RATES {
                 if core.logical_video_roles(i, w as i32, h as i32, fps as i32) == msg::LOGICAL_VIDEO_REAR_ROLES {
@@ -291,6 +298,19 @@ pub fn main() -> i32 {
             continue;
         }
         match Kind::from_wire(message.kind) {
+            Some(Kind::StartLogicalPhoto) => {
+                let rc = (|| {
+                    if message.a != Role::Wide as u32 {
+                        return Err(libc::EINVAL);
+                    }
+                    let index = core.by_role(message.a).ok_or(libc::ENODEV)?;
+                    let still = msg::unpack_dims(message.status).ok_or(libc::EINVAL)?;
+                    let zoom = u32::try_from(message.seq).map_err(|_| libc::EINVAL)?;
+                    core.start_logical_photo_at(index, ((message.b, message.c), still), message.d, zoom)
+                })();
+                logical_active = rc.is_ok();
+                send_state(channel, &core, rc.err().unwrap_or(0));
+            }
             Some(Kind::Start) => {
                 let still = msg::unpack_dims(message.status).map(|(w, h)| (w as i32, h as i32));
                 let fixed = message.seq & msg::START_FLAG_FIXED_FPS != 0;

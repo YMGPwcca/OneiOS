@@ -35,6 +35,8 @@ pub enum Kind {
     /// Optional helper -> host capability before Cameras. A separate message so old peers ignore it;
     /// LGV1 exact UHD30 or LGV2 independent eligible tuple bitmap.
     LogicalVideo = 11,
+    /// Exact LPH1 preview + processed still; a=Wide, b/c=preview, d=30, status=still dimensions, seq=zoom milli.
+    StartLogicalPhoto = 12,
 }
 
 impl Kind {
@@ -51,6 +53,7 @@ impl Kind {
             Kind::Still,
             Kind::StillFrame,
             Kind::LogicalVideo,
+            Kind::StartLogicalPhoto,
         ]
         .into_iter()
         .find(|k| *k as u32 == kind)
@@ -528,6 +531,41 @@ pub const LOGICAL_VIDEO_REAR_ROLES: u8 = (1 << crate::proto::OC_ROLE_WIDE)
     | (1 << crate::proto::OC_ROLE_ULTRAWIDE)
     | (1 << crate::proto::OC_ROLE_TELE3)
     | (1 << crate::proto::OC_ROLE_TELE5);
+
+/// LPH1 is independent of all recording tuples. It offers a native 4:3 preview and full-size
+/// processed still on the same calibrated rear parent, not proof configureStreams will accept both.
+pub type PhotoGeometry = ((u32, u32), (u32, u32));
+pub const LOGICAL_PHOTO_CAP_V1: u32 = u32::from_le_bytes(*b"LPH1");
+pub(crate) fn photo_preview((w, h): (u32, u32)) -> bool {
+    (1440..=1920).contains(&w) && (1080..=1440).contains(&h) && w % 2 == 0 && h % 2 == 0 && w * 3 == h * 4
+}
+pub(crate) fn photo_still((w, h): (u32, u32)) -> bool {
+    (4000..=crate::meta::CAM_STILL_MAX_WIDTH).contains(&w)
+        && (3000..=crate::meta::CAM_STILL_MAX_HEIGHT).contains(&h)
+        && w % 2 == 0
+        && h % 2 == 0
+        && w * 3 == h * 4
+}
+pub fn logical_photo_capability((p, s): PhotoGeometry) -> Msg {
+    Msg {
+        status: LOGICAL_PHOTO_CAP_V1,
+        a: u32::from(LOGICAL_VIDEO_REAR_ROLES),
+        b: pack_dims(p.0, p.1),
+        c: pack_dims(s.0, s.1),
+        ..Msg::new(Kind::LogicalVideo)
+    }
+}
+pub fn logical_photo_offer(m: &Msg) -> Option<PhotoGeometry> {
+    let pair = (unpack_dims(m.b)?, unpack_dims(m.c)?);
+    (m.kind == Kind::LogicalVideo as u32
+        && m.status == LOGICAL_PHOTO_CAP_V1
+        && m.a == u32::from(LOGICAL_VIDEO_REAR_ROLES)
+        && m.d == 0
+        && m.seq == 0
+        && photo_preview(pair.0)
+        && photo_still(pair.1))
+    .then_some(pair)
+}
 
 /// Only a complete four-member calibrated group qualifies. The advertisement is
 /// a requestability contract, not a measurement of delivered frame cadence.

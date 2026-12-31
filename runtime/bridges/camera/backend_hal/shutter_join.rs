@@ -50,7 +50,7 @@ impl<T> ShutterJoin<T> {
             return;
         }
         self.stamps[frame as usize % STAMPS] = Some((frame, timestamp));
-        if let Some(b) = self.pending.iter_mut().find(|b| b.frame == frame) {
+        for b in self.pending.iter_mut().filter(|b| b.frame == frame) {
             b.stamp = Some(timestamp);
         }
     }
@@ -63,10 +63,27 @@ impl<T> ShutterJoin<T> {
     // Never wait an entire frame period for an optional result. Pixels with valid SHUTTER
     // timestamps remain usable even if this HAL omits or delays its physical member ID.
     pub(super) fn poll_with_evidence(&mut self, now: Instant, evidence: impl FnOnce(u32) -> bool) -> Poll<T> {
+        self.poll_evidence(now, false, evidence)
+    }
+
+    // For a tagged logical Photo, ID and SHUTTER belong to the very same capture. Without
+    // that evidence no pixels may be published under an assumed member or timestamp.
+    pub(super) fn poll_evidence(
+        &mut self,
+        now: Instant,
+        required: bool,
+        evidence: impl FnOnce(u32) -> bool,
+    ) -> Poll<T> {
         let Some(front) = self.pending.front() else { return Poll::Wait(None) };
         if let Some(stamp) = front.stamp {
-            if !evidence(front.frame) && now < front.metadata_until {
-                return Poll::Wait(Some(front.metadata_until - now));
+            if !evidence(front.frame) {
+                let end = if required { front.until } else { front.metadata_until };
+                if now < end {
+                    return Poll::Wait(Some(end - now));
+                }
+                if required {
+                    return Poll::Expired(self.pending.pop_front().unwrap().payload);
+                }
             }
             return Poll::Ready(self.pending.pop_front().unwrap().payload, stamp);
         }
@@ -141,6 +158,21 @@ mod tests {
         assert!(matches!(j.poll_with_evidence(now, |f| f == 8), Poll::Ready('b', 240)));
         j.submit(9, 'c', now).unwrap();
         assert!(matches!(j.poll_with_evidence(now + WAIT, |_| true), Poll::Expired('c')));
+    }
+    #[test]
+    fn photo_joins_both_outputs_to_the_same_shutter_and_requires_this_frames_member() {
+        let now = Instant::now();
+        let mut j = ShutterJoin::new();
+        j.submit(3, "preview", now).unwrap();
+        j.submit(3, "still", now).unwrap();
+        j.shutter(3, 42);
+        assert!(matches!(j.poll_evidence(now + Duration::from_millis(9), true, |_| false), Poll::Wait(Some(_))));
+        for output in ["preview", "still"] {
+            assert!(matches!(j.poll_evidence(now,true,|f|f==3),Poll::Ready(s,42) if s==output));
+        }
+        j.shutter(4, 52);
+        j.submit(4, "no new role", now).unwrap();
+        assert!(matches!(j.poll_evidence(now + WAIT, true, |f| f == 3), Poll::Expired("no new role")));
     }
     #[test]
     fn bounded_flush_releases_every_token_and_forgets_stamps_before_frame_zero_reuse() {

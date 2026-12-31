@@ -1511,21 +1511,30 @@ fn read_one_hal_stream(p: &mut impl Parcel, expected_member: Option<&str>) -> Op
 
 /// configureStreams' answer for 1..=4 configured streams: `(stream_id, HalStream)` pairs.
 pub fn read_hal_streams(p: &mut impl Parcel) -> Option<Vec<(i32, HalStream)>> {
-    read_hal_streams_for(p, None)
+    read_hal_streams_for(p, None, false)
 }
 
-fn read_hal_streams_for(p: &mut impl Parcel, expected_member: Option<&str>) -> Option<Vec<(i32, HalStream)>> {
+fn read_hal_streams_for(
+    p: &mut impl Parcel,
+    expected_member: Option<&str>,
+    logical_photo: bool,
+) -> Option<Vec<(i32, HalStream)>> {
     let count = p.read_i32()?;
-    // The negotiated logical group configures one preview output (id 0).
-    // Do not accept hidden, duplicate or differently bound streams as evidence for that tuple.
-    let logical_preview = expected_member == Some("");
-    if !(1..=4).contains(&count) || (logical_preview && count != 1) {
+    // Unbound Video is exactly [0]; unbound Photo is exactly [0, STILL_STREAM].
+    // A bound, missing, extra or duplicate stream is not proof of the requested session.
+    let logical = expected_member == Some("");
+    if !(1..=4).contains(&count) || (logical && count != if logical_photo { 2 } else { 1 }) {
         return None;
     }
     let mut out = Vec::with_capacity(count as usize);
     for _ in 0..count {
         let row = read_one_hal_stream(p, expected_member)?;
-        if logical_preview && row.0 != 0 {
+        if logical
+            && (row.0 != 0 && !(logical_photo && row.0 == STILL_STREAM) || out.iter().any(|(id, _)| *id == row.0))
+        {
+            return None;
+        }
+        if logical_photo && (row.1.max_buffers <= 0 || row.1.format != FORMAT_YCBCR_420_888) {
             return None;
         }
         out.push(row);
@@ -1543,12 +1552,16 @@ pub fn read_hal_stream(p: &mut impl Parcel) -> Option<HalStream> {
 
 /// configureStreamsV2's answer (AIDL v3+) for 1..=4 configured streams: `ConfigureStreamsRet { HalStream[] halStreams }`.
 pub fn read_configure_streams_ret_streams(p: &mut impl Parcel) -> Option<Vec<(i32, HalStream)>> {
-    read_configure_streams_ret_for(p, None)
+    read_configure_streams_ret_for(p, None, false)
 }
 
-fn read_configure_streams_ret_for(p: &mut impl Parcel, expected_member: Option<&str>) -> Option<Vec<(i32, HalStream)>> {
+fn read_configure_streams_ret_for(
+    p: &mut impl Parcel,
+    expected_member: Option<&str>,
+    logical_photo: bool,
+) -> Option<Vec<(i32, HalStream)>> {
     let end = get_begin(p)?;
-    let streams = read_hal_streams_for(p, expected_member)?;
+    let streams = read_hal_streams_for(p, expected_member, logical_photo)?;
     let _ = p.set_position(end);
     Some(streams)
 }
@@ -2881,9 +2894,9 @@ pub(crate) mod tests {
         for wrap in [false, true] {
             let parse = |p: &mut Fake, expected: Option<&str>| {
                 if wrap {
-                    read_configure_streams_ret_for(p.rewind(), expected)
+                    read_configure_streams_ret_for(p.rewind(), expected, false)
                 } else {
-                    read_hal_streams_for(p.rewind(), expected)
+                    read_hal_streams_for(p.rewind(), expected, false)
                 }
             };
             for (rows, ok) in [
@@ -2895,6 +2908,23 @@ pub(crate) mod tests {
                 (vec![(0, Id("")), (0, Id(""))], false),
             ] {
                 assert_eq!(parse(&mut reply(&rows, wrap), Some("")).is_some(), ok);
+            }
+            for (rows, ok) in [
+                (vec![(STILL_STREAM, Id("")), (0, Id(""))], true),
+                (vec![(0, Id(""))], false),
+                (vec![(0, Id("")), (STILL_STREAM, Id("physical"))], false),
+                (vec![(0, Id("")), (STILL_STREAM, Absent)], false),
+                (vec![(0, Id("")), (STILL_STREAM, Null)], false),
+                (vec![(0, Id("")), (0, Id(""))], false),
+                (vec![(0, Id("")), (STILL_STREAM, Id("")), (2, Id(""))], false),
+            ] {
+                let mut p = reply(&rows, wrap);
+                let result = if wrap {
+                    read_configure_streams_ret_for(p.rewind(), Some(""), true)
+                } else {
+                    read_hal_streams_for(p.rewind(), Some(""), true)
+                };
+                assert_eq!(result.is_some(), ok);
             }
             assert!(parse(&mut reply(&[(0, Null)], wrap), None).is_some()); // Legacy behavior.
             for (ids, ok) in [

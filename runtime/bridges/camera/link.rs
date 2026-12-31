@@ -42,6 +42,9 @@ struct State {
     cameras: Vec<OcCamera>,
     fixed_video_map: Option<u64>,
     logical_video_modes: u16,
+    logical_photo: Option<msg::PhotoGeometry>,
+    photo_requested: bool,
+    photo_running: bool,
     logical_video_v2_modes: u16,
     private_video_modes: u16,
     fixed_video: bool,
@@ -101,6 +104,10 @@ impl Shared {
     fn send_capture_change(&self, message: &Msg) -> Result<(), i32> {
         let mut state = self.lock();
         self.send(message)?;
+        if matches!(Kind::from_wire(message.kind), Some(Kind::Start | Kind::StartLogicalPhoto | Kind::Stop)) {
+            state.photo_requested = message.kind == Kind::StartLogicalPhoto as u32;
+            state.photo_running = false;
+        }
         state.torch_strength = None;
         Ok(())
     }
@@ -133,6 +140,9 @@ impl Shared {
                 Some(Kind::LogicalVideo) => {
                     let mut state = self.lock();
                     if !state.listed && got == std::mem::size_of::<Msg>() && passed.is_none() {
+                        if let Some(pair) = msg::logical_photo_offer(&message) {
+                            state.logical_photo = Some(pair);
+                        }
                         let modes = msg::logical_video_mode_map(&message);
                         state.logical_video_modes |= modes;
                         state.private_video_modes |= msg::private_video_mode_map(&message);
@@ -151,6 +161,9 @@ impl Shared {
                     let rear_roles = state.cameras.iter().fold(0u8, |mask, camera| {
                         mask | (1u8.checked_shl(camera.role).unwrap_or(0) & msg::LOGICAL_VIDEO_REAR_ROLES)
                     });
+                    if rear_roles != msg::LOGICAL_VIDEO_REAR_ROLES {
+                        state.logical_photo = None;
+                    }
                     let offered_private_modes = state.private_video_modes;
                     if state.fixed_video_map.is_none() || rear_roles != msg::LOGICAL_VIDEO_REAR_ROLES {
                         state.logical_video_modes = 0;
@@ -173,8 +186,20 @@ impl Shared {
                     {
                         let mut st = self.lock();
                         st.running = is_running;
+                        st.photo_running = is_running
+                            && st.photo_requested
+                            && message.a == msg::LOGICAL_PHOTO_CAP_V1
+                            && message.d == 30
+                            && still.is_some_and(|s| st.logical_photo == Some(((message.b, message.c), s)));
+                        if st.photo_running {
+                            // No grouped still is requested before the started session is acknowledged.
+                            // Discard any old physical still published while this start was queued.
+                            if let Some(head) = st.ring.as_ref().map(RingReader::newest_still) {
+                                st.last_still = head;
+                            }
+                        }
                         if is_running {
-                            if st.fixed_video && st.fixed_video_map.is_some() {
+                            if st.photo_running || (st.fixed_video && st.fixed_video_map.is_some()) {
                                 if let Some(head) = st.ring.as_ref().map(RingReader::newest) {
                                     // Reconstruct low 32 bits relative to the latest publication, including wrap.
                                     let age = (head as u32).wrapping_sub((message.seq >> 32) as u32);
@@ -282,6 +307,9 @@ impl Camera {
             cameras: Vec::new(),
             fixed_video_map: None,
             logical_video_modes: 0,
+            logical_photo: None,
+            photo_requested: false,
+            photo_running: false,
             logical_video_v2_modes: 0,
             private_video_modes: 0,
             fixed_video: false,
@@ -421,6 +449,38 @@ impl Camera {
         self.start_capture(role, width, height, fps, None, false, true, true, None)
     }
 
+    /// Static permission to try this native unbound pair, not an active session.
+    pub fn logical_photo_geometry(&self) -> Option<msg::PhotoGeometry> {
+        let state = self.shared.lock();
+        (state.listed && !state.gone).then_some(state.logical_photo).flatten()
+    }
+    pub fn start_logical_photo_at(
+        &self,
+        preview: (u32, u32),
+        still: (u32, u32),
+        fps: u32,
+        zoom_milli: u32,
+    ) -> Result<(), i32> {
+        if self.logical_photo_geometry() != Some((preview, still)) || fps != 30 {
+            return Err(libc::ENOTSUP);
+        }
+        if !(600..=5000).contains(&zoom_milli) {
+            return Err(libc::ERANGE);
+        }
+        self.send_start(
+            Msg {
+                a: crate::proto::OC_ROLE_WIDE,
+                b: preview.0,
+                c: preview.1,
+                d: fps,
+                status: msg::pack_dims(still.0, still.1),
+                seq: u64::from(zoom_milli),
+                ..Msg::new(Kind::StartLogicalPhoto)
+            },
+            false,
+        )
+    }
+
     /// Read-only preflight: never retire a working stream based on an LGV1-only
     /// offer if the replacement requests non-neutral global framing.
     pub fn supports_logical_video_at(&self, mode: (u32, u32, u32), zoom_milli: u32, private: bool) -> bool {
@@ -476,6 +536,25 @@ impl Camera {
         exact_video: bool,
         logical_zoom: Option<(u32, bool)>,
     ) -> Result<(), i32> {
+        let still_packed = still.map_or(0, |(w, h)| msg::pack_dims(w, h));
+        self.send_start(
+            Msg {
+                status: logical_zoom.map_or(still_packed, |(zoom, _)| zoom),
+                seq: (u64::from(raw && still.is_some()) * msg::START_FLAG_RAW_STILL)
+                    | if require_fixed_fps { msg::START_FLAG_FIXED_FPS } else { 0 }
+                    | if exact_video { msg::START_FLAG_EXACT_VIDEO } else { 0 }
+                    | if logical_zoom.is_some() { msg::START_FLAG_LOGICAL_VIDEO } else { 0 }
+                    | if logical_zoom.is_some_and(|(_, private)| private) { msg::START_FLAG_PRIVATE_VIDEO } else { 0 },
+                a: role,
+                b: width,
+                c: height,
+                d: fps,
+                ..Msg::new(Kind::Start)
+            },
+            exact_video,
+        )
+    }
+    fn send_start(&self, message: Msg, exact_video: bool) -> Result<(), i32> {
         let gone = {
             let mut state = self.shared.lock();
             state.fixed_video = exact_video;
@@ -490,20 +569,7 @@ impl Camera {
         if gone {
             return Err(libc::EPIPE);
         }
-        let still_packed = still.map_or(0, |(w, h)| msg::pack_dims(w, h));
-        self.shared.send_capture_change(&Msg {
-            status: logical_zoom.map_or(still_packed, |(zoom, _)| zoom),
-            seq: (u64::from(raw && still.is_some()) * msg::START_FLAG_RAW_STILL)
-                | if require_fixed_fps { msg::START_FLAG_FIXED_FPS } else { 0 }
-                | if exact_video { msg::START_FLAG_EXACT_VIDEO } else { 0 }
-                | if logical_zoom.is_some() { msg::START_FLAG_LOGICAL_VIDEO } else { 0 }
-                | if logical_zoom.is_some_and(|(_, private)| private) { msg::START_FLAG_PRIVATE_VIDEO } else { 0 },
-            a: role,
-            b: width,
-            c: height,
-            d: fps,
-            ..Msg::new(Kind::Start)
-        })
+        self.shared.send_capture_change(&message)
     }
 
     /// Requests a still capture on the active stream's dedicated still output (`tag` identifies completion).
@@ -619,6 +685,36 @@ impl Camera {
             Some(ring) => ring.read_for_role(&mut state.last, Some(role), frame, dst),
             None => Err(ReadError::Again),
         }
+    }
+
+    /// LPH1 alone returns the *actual member of this tagged still*, not the Wide preview anchor.
+    pub fn logical_photo_running(&self) -> bool {
+        let st = self.shared.lock();
+        st.photo_running && st.running && !st.gone
+    }
+
+    pub fn logical_photo_still(&self, tag: u32, frame: &mut OcFrame, dst: &mut [u8]) -> Result<(), ReadError> {
+        let mut st = self.shared.lock();
+        let st = &mut *st;
+        if !st.photo_running || !st.running || st.gone || tag == 0 {
+            return Err(ReadError::Again);
+        }
+        let mut cursor = st.last_still;
+        st.ring.as_ref().ok_or(ReadError::Again)?.read_still(&mut cursor, frame, dst)?;
+        if frame.still_tag() != tag {
+            return Err(ReadError::Again);
+        }
+        if frame.timestamp_ns == 0
+            || (frame.width, frame.height) != (st.still_width, st.still_height)
+            || frame.format != crate::proto::OC_FMT_NV12
+            || frame.stride != frame.width
+            || frame.bytes != frame.width * frame.height * 3 / 2
+            || (1_u8.checked_shl(frame.role).unwrap_or(0) & msg::LOGICAL_VIDEO_REAR_ROLES) == 0
+        {
+            return Err(ReadError::Corrupt);
+        }
+        st.last_still = cursor;
+        Ok(())
     }
 
     /// Copies the newest unread still frame from the ring's still lane whose role matches `role`.
