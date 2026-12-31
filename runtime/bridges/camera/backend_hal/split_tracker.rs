@@ -429,28 +429,13 @@ impl Tracker {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn observed_managed_credits_do_not_change_admission() {
-        let mut t = Tracker::new(8, 8, 60).unwrap();
-        assert_eq!(t.managed_credits(), None);
-        assert_eq!(t.enable_managed_window([true; 2], Some(8)), Some(8));
-        assert_eq!(t.extend_managed_window([8, 8]), Some(MAX_MANAGED_PENDING));
-        for i in 0..MAX_MANAGED_PENDING as u32 {
-            assert_eq!(t.managed_credits(), Some(MAX_MANAGED_PENDING - i as usize));
-            assert!(t.issue(i));
-        }
-        assert_eq!(t.managed_credits(), Some(0));
-        assert!(!t.room());
-        assert!(t.loan(0, 0, None));
-        assert!(t.returned(0, 0, 0));
-        assert_eq!(t.managed_credits(), Some(0)); // both outputs required
-        assert!(t.loan(8, 2, None));
-        assert!(t.returned(0, 2, 8));
-        assert_eq!(t.managed_credits(), Some(1));
-        assert!(t.room());
+    use super::*;
+    fn issue_pair(t: &mut Tracker, frame: u32, preview: usize, record: usize) {
+        assert!(t.issue(frame), "issue {frame}");
+        assert!(t.loan(preview, 0, None), "preview {frame}");
+        assert!(t.loan(record, 2, None), "record {frame}");
     }
 
-    use super::*;
     #[test]
     fn live_pts_drops_reordered_and_duplicate_stamps_but_never_rewrites_them() {
         let mut pts = LivePts::default();
@@ -476,9 +461,7 @@ mod tests {
     #[test]
     fn stale_record_is_recycled_without_read_evidence_or_wrong_slot_release() {
         let mut t = Tracker::new(1, 1, 60).unwrap();
-        assert!(t.issue(1));
-        assert!(t.loan(0, 0, None));
-        assert!(t.loan(1, 2, None));
+        issue_pair(&mut t, 1, 0, 1);
         assert!(!t.discard_stale_record(1, 1)); // HAL still owns
         assert!(t.returned(1, 2, 1));
         assert!(t.returned(1, 0, 0));
@@ -523,9 +506,7 @@ mod tests {
         let mut t = Tracker::new(1, 1, 60).unwrap();
         // A successful readback creates frame/PTS evidence, not a sink
         // publication. The reader has finished with the physical buffer.
-        assert!(t.issue(0));
-        assert!(t.loan(0, 0, None));
-        assert!(t.loan(1, 2, None));
+        issue_pair(&mut t, 0, 0, 1);
         assert!(t.returned(0, 0, 0));
         assert!(t.returned(0, 2, 1));
         assert!(t.read(0, 0, 0, 0));
@@ -537,9 +518,7 @@ mod tests {
         // The HAL can request the same gralloc slot for a later capture
         // before the earlier CPU-packed ring reservation finishes. It may
         // even return that new capture while the original sink is publishing.
-        assert!(t.issue(1));
-        assert!(t.loan(0, 0, None));
-        assert!(t.loan(1, 2, None));
+        issue_pair(&mut t, 1, 0, 1);
         assert!(t.returned(1, 2, 1));
         assert!(t.reading(1));
         assert!(!t.can_read(0, 2, 1, 10));
@@ -592,9 +571,7 @@ mod tests {
     fn every_repeating_request_targets_both_and_larger_pool_still_bounded() {
         let mut t = Tracker::new(8, 6, 60).unwrap();
         for frame in 0..6u32 {
-            assert!(t.issue(frame));
-            assert!(t.loan(frame as usize, 0, None));
-            assert!(t.loan(8 + frame as usize, 2, None));
+            issue_pair(&mut t, frame, frame as usize, 8 + frame as usize);
             assert!(t.returned(frame, 0, frame as usize));
             assert!(t.read(frame, 0, frame as usize, 0));
             assert!(t.returned(frame, 2, 8 + frame as usize));
@@ -646,48 +623,56 @@ mod tests {
 
     #[test]
     fn widened_requests_do_not_expand_physical_loans_or_release_readers() {
-        let mut t = Tracker::new(8, 8, 60).unwrap();
-        assert_eq!(t.enable_managed_window([true; 2], Some(8)), Some(8));
-        assert_eq!(t.extend_managed_window([8, 8]), Some(MAX_MANAGED_PENDING));
-        for frame in 0..12 {
-            assert!(t.issue(frame));
+        for (first, second) in [((0, 0), (2, 8)), ((2, 8), (0, 0))] {
+            let mut t = Tracker::new(8, 8, 60).unwrap();
+            assert_eq!(t.managed_credits(), None);
+            assert_eq!(t.enable_managed_window([true; 2], Some(8)), Some(8));
+            assert_eq!(t.extend_managed_window([8, 8]), Some(MAX_MANAGED_PENDING));
+            for frame in 0..MAX_MANAGED_PENDING as u32 {
+                assert_eq!(t.managed_credits(), Some(MAX_MANAGED_PENDING - frame as usize));
+                assert!(t.issue(frame));
+            }
+            assert_eq!(t.managed_credits(), Some(0));
+            assert!(!t.room());
+            assert!(!t.issue(12));
+            for slot in 0..8 {
+                assert!(t.loan(slot, 0, None));
+                assert!(t.loan(slot + 8, 2, None));
+            }
+            assert!(!t.loan(8, 0, None));
+            assert!(!t.loan(16, 2, None));
+            assert!(!t.loan(7, 0, None));
+            assert!(!t.loan(15, 2, None));
+            assert!(t.first_shutter_latency(0).is_some());
+            assert!(t.first_shutter_latency(0).is_none());
+            assert!(t.first_shutter_latency(12).is_none());
+            assert!(t.paired_return_latency(0).is_none());
+            assert!(t.returned(0, first.0, first.1));
+            assert!(t.paired_return_latency(0).is_none());
+            assert_eq!(t.managed_credits(), Some(0));
+            assert!(t.returned(0, second.0, second.1));
+            assert_eq!(t.managed_credits(), Some(1));
+            assert!(t.room());
+            assert!(t.paired_return_latency(0).is_some());
+            assert!(t.paired_return_latency(0).is_none());
+            assert!(t.issue(12));
+            assert!(!t.loan(0, 0, None)); // CPU preview still owns
+            assert!(!t.loan(8, 2, None)); // GPU record still owns
+            assert!(t.read(0, 0, 0, 0));
+            assert!(t.read(0, 2, 8, 42));
+            assert!(t.loan(0, 0, None));
+            assert!(t.loan(8, 2, None));
+            assert_eq!(t.peak_pending(), 12);
+            // Session teardown can discard every outstanding credit without
+            // carrying old lease identities into a fresh configured stream.
+            drop(t);
+            let mut fresh = Tracker::new(8, 8, 60).unwrap();
+            assert_eq!(fresh.enable_managed_window([true; 2], Some(8)), Some(8));
+            assert_eq!(fresh.extend_managed_window([8, 8]), Some(MAX_MANAGED_PENDING));
+            assert_eq!(fresh.managed_credits(), Some(12));
+            assert!(fresh.first_shutter_latency(0).is_none());
+            assert!(!fresh.returned(0, 0, 0));
         }
-        assert!(!t.issue(12));
-        for slot in 0..8 {
-            assert!(t.loan(slot, 0, None));
-            assert!(t.loan(slot + 8, 2, None));
-        }
-        assert!(!t.loan(8, 0, None));
-        assert!(!t.loan(16, 2, None));
-        assert!(!t.loan(7, 0, None));
-        assert!(!t.loan(15, 2, None));
-        assert!(t.first_shutter_latency(0).is_some());
-        assert!(t.first_shutter_latency(0).is_none());
-        assert!(t.first_shutter_latency(12).is_none());
-        assert!(t.paired_return_latency(0).is_none());
-        assert!(t.returned(0, 2, 8)); // cross-stream result order is independent
-        assert!(t.paired_return_latency(0).is_none());
-        assert_eq!(t.managed_credits(), Some(0));
-        assert!(t.returned(0, 0, 0));
-        assert!(t.paired_return_latency(0).is_some());
-        assert!(t.paired_return_latency(0).is_none());
-        assert!(t.issue(12));
-        assert!(!t.loan(0, 0, None)); // CPU preview still owns
-        assert!(!t.loan(8, 2, None)); // GPU record still owns
-        assert!(t.read(0, 0, 0, 0));
-        assert!(t.read(0, 2, 8, 42));
-        assert!(t.loan(0, 0, None));
-        assert!(t.loan(8, 2, None));
-        assert_eq!(t.peak_pending(), 12);
-        // Session teardown can discard every outstanding credit without
-        // carrying old lease identities into a fresh configured stream.
-        drop(t);
-        let mut fresh = Tracker::new(8, 8, 60).unwrap();
-        assert_eq!(fresh.enable_managed_window([true; 2], Some(8)), Some(8));
-        assert_eq!(fresh.extend_managed_window([8, 8]), Some(MAX_MANAGED_PENDING));
-        assert_eq!(fresh.managed_credits(), Some(12));
-        assert!(fresh.first_shutter_latency(0).is_none());
-        assert!(!fresh.returned(0, 0, 0));
     }
 
     #[test]
@@ -713,32 +698,36 @@ mod tests {
     }
 
     #[test]
-    fn widened_window_cannot_age_active_identity_out_of_64_frame_history() {
-        let mut t = Tracker::new(8, 8, 60).unwrap();
-        assert_eq!(t.enable_managed_window([true; 2], Some(8)), Some(8));
-        assert_eq!(t.extend_managed_window([8, 8]), Some(MAX_MANAGED_PENDING));
-        assert!(t.issue(0));
-        assert!(t.loan(0, 0, None));
-        assert!(t.returned(0, 0, 0)); // preview held; record pending
-        for frame in 1..64u32 {
-            assert!(t.issue(frame));
-            assert!(t.loan(1, 0, None));
-            assert!(t.loan(9, 2, None));
-            assert!(t.returned(frame, 0, 1));
-            assert!(t.returned(frame, 2, 9));
-            assert!(t.read(frame, 0, 1, 0));
-            assert!(t.read(frame, 2, 9, u64::from(frame)));
+    fn managed_windows_cannot_age_active_identity_out_of_frame_history() {
+        // Widened sessions bound outstanding identity to the 64-frame history;
+        // the baseline window still guards the 256-entry ledger against wrap.
+        for (pool, history) in [(8, 64u32), (3, 256)] {
+            let mut t = Tracker::new(pool, pool, 60).unwrap();
+            assert_eq!(t.enable_managed_window([true; 2], Some(8)), Some(pool));
+            if pool == 8 {
+                assert_eq!(t.extend_managed_window([8, 8]), Some(MAX_MANAGED_PENDING));
+            }
+            assert!(t.issue(0));
+            assert!(t.loan(0, 0, None));
+            assert!(t.returned(0, 0, 0)); // slow preview reader, record pending
+            for frame in 1..history {
+                issue_pair(&mut t, frame, 1, pool + 1);
+                assert!(t.returned(frame, 0, 1));
+                assert!(t.returned(frame, 2, pool + 1));
+                assert!(t.read(frame, 0, 1, 0));
+                assert!(t.read(frame, 2, pool + 1, u64::from(frame)));
+            }
+            assert!(t.room()); // credits alone are insufficient
+            assert!(!t.issue(history));
+            assert!(t.loan(pool, 2, None));
+            assert!(t.returned(0, 2, pool));
+            assert!(t.paired_return_latency(0).is_some());
+            assert!(t.read(0, 2, pool, 42));
+            assert!(!t.issue(history)); // until the independent preview reader finishes
+            assert!(t.read(0, 0, 0, 0));
+            assert!(t.issue(history));
+            assert!(!t.returned(0, 0, 0));
         }
-        assert!(t.room()); // credits alone aren't sufficient
-        assert!(!t.issue(64));
-        assert!(t.loan(8, 2, None));
-        assert!(t.returned(0, 2, 8));
-        assert!(t.paired_return_latency(0).is_some());
-        assert!(t.read(0, 2, 8, 42));
-        assert!(!t.issue(64)); // until the independent preview reader finishes
-        assert!(t.read(0, 0, 0, 0));
-        assert!(t.issue(64));
-        assert!(!t.returned(0, 0, 0));
     }
 
     #[test]
@@ -763,27 +752,23 @@ mod tests {
             assert!(!t.room()); // original policy counts unfinished readers
             assert!(!t.issue(8));
         }
-        let mut t = Tracker::new(8, 8, 30).unwrap();
-        assert_eq!(t.enable_managed_window([true; 2], Some(8)), Some(8));
-        assert_eq!(t.extend_managed_window([8, 8]), Some(8)); // 30 FPS never extends
-        for frame in 0..8 {
-            assert!(t.issue(frame));
+        for (fps, pool, depth, limit) in [(30, 8, 8, 8), (60, 6, 255, 6)] {
+            let mut t = Tracker::new(8, pool, fps).unwrap();
+            assert_eq!(t.enable_managed_window([true; 2], Some(depth)), Some(limit));
+            assert_eq!(t.managed_pending_limit(), Some(limit));
+            assert_eq!(t.extend_managed_window([8, 8]), Some(limit));
+            for frame in 0..limit as u32 {
+                assert!(t.issue(frame));
+            }
+            assert!(!t.room());
         }
-        assert!(!t.room());
         let mut t = Tracker::new(8, 8, 60).unwrap();
         assert_eq!(t.enable_managed_window([true; 2], Some(8)), Some(8));
-        assert_eq!(t.extend_managed_window([10, 8]), Some(8)); // locally clamped
-        assert_eq!(t.extend_managed_window([8, 10]), Some(8));
+        for negotiated in [[10, 8], [8, 10]] {
+            assert_eq!(t.extend_managed_window(negotiated), Some(8)); // locally clamped
+        }
         assert!(t.issue(0));
         assert_eq!(t.extend_managed_window([8, 8]), Some(8)); // no midstream widening
-        let mut t = Tracker::new(8, 6, 60).unwrap();
-        assert_eq!(t.enable_managed_window([true; 2], Some(255)), Some(6));
-        assert_eq!(t.managed_pending_limit(), Some(6));
-        assert_eq!(t.extend_managed_window([8, 8]), Some(6));
-        for frame in 0..6u32 {
-            assert!(t.issue(frame));
-        }
-        assert!(!t.room());
         let mut t = Tracker::new(1, 1, 60).unwrap();
         assert_eq!(t.enable_managed_window([true; 2], Some(8)), None);
         let mut t = Tracker::new(2, 2, 60).unwrap();
@@ -792,38 +777,9 @@ mod tests {
     }
 
     #[test]
-    fn managed_window_preserves_pending_and_consumer_identity_across_ledger_wrap() {
-        let mut t = Tracker::new(3, 3, 60).unwrap();
-        assert_eq!(t.enable_managed_window([true; 2], Some(8)), Some(3));
-        assert!(t.issue(0)); // provider leaves one target pending
-        assert!(t.loan(0, 0, None));
-        assert!(t.returned(0, 0, 0)); // preview reader is slow too
-        for frame in 1..256u32 {
-            assert!(t.issue(frame));
-            assert!(t.loan(1, 0, None));
-            assert!(t.loan(4, 2, None));
-            assert!(t.returned(frame, 0, 1));
-            assert!(t.returned(frame, 2, 4));
-            assert!(t.read(frame, 0, 1, 0));
-            assert!(t.read(frame, 2, 4, u64::from(frame)));
-        }
-        assert!(t.room());
-        assert!(!t.issue(256)); // no loss of old pending callback identity
-        assert!(t.loan(3, 2, None));
-        assert!(t.returned(0, 2, 3));
-        assert!(t.read(0, 2, 3, 1));
-        assert!(!t.issue(256)); // old preview still held
-        assert!(t.read(0, 0, 0, 0));
-        assert!(t.issue(256));
-        assert!(!t.returned(0, 0, 0));
-    }
-
-    #[test]
     fn live_start_is_not_acknowledged_by_metadata_or_only_one_buffer() {
         let mut t = Tracker::new(1, 1, 60).unwrap();
-        assert!(t.issue(0));
-        assert!(t.loan(0, 0, None));
-        assert!(t.loan(1, 2, None));
+        issue_pair(&mut t, 0, 0, 1);
         assert!(t.returned(0, 2, 1));
         assert!(t.read(0, 2, 1, 10));
         assert!(!t.published(1, 10, true));
@@ -833,9 +789,7 @@ mod tests {
         assert!(t.returned(0, 0, 0));
         assert!(t.read(0, 0, 0, 0));
         assert_eq!(t.first_live_frame(), None);
-        assert!(t.issue(1));
-        assert!(t.loan(0, 0, None));
-        assert!(t.loan(1, 2, None));
+        issue_pair(&mut t, 1, 0, 1);
         assert!(t.returned(1, 2, 1));
         assert!(t.read(1, 2, 1, 20));
         assert!(t.published(1, 20, true));
@@ -852,9 +806,7 @@ mod tests {
         for frame in 0..600u32 {
             let pts = u64::from(frame) + 1;
             times.push(pts);
-            assert!(t.issue(frame));
-            assert!(t.loan(0, 0, None));
-            assert!(t.loan(2, 2, None));
+            issue_pair(&mut t, frame, 0, 2);
             // Record may be returned before preview, but both must match this frame number.
             assert!(t.returned(frame, 2, 2));
             assert!(t.read(frame, 2, 2, pts));
@@ -873,9 +825,7 @@ mod tests {
     fn live_preview_release_only_after_an_accepted_sampled_pair() {
         let mut t = Tracker::new(1, 1, 60).unwrap();
         assert!(t.preview_sample_required());
-        assert!(t.issue(0));
-        assert!(t.loan(0, 0, None));
-        assert!(t.loan(1, 2, None));
+        issue_pair(&mut t, 0, 0, 1);
         assert!(t.returned(0, 0, 0));
         assert!(!t.release_live_preview(0, 0));
         assert!(!t.idle(0));
@@ -889,9 +839,7 @@ mod tests {
         assert_eq!(t.confirm_live_start(1), Some((0, 42)));
         assert!(!t.preview_sample_required());
 
-        assert!(t.issue(1));
-        assert!(t.loan(0, 0, None));
-        assert!(t.loan(1, 2, None));
+        issue_pair(&mut t, 1, 0, 1);
         assert!(!t.release_live_preview(1, 0)); // still HAL-owned
         assert!(t.returned(1, 0, 0));
         assert!(!t.release_live_preview(0, 0)); // stale frame
@@ -912,9 +860,7 @@ mod tests {
         for frame in 0..600u32 {
             let pts = u64::from(frame) + 1;
             record_times.push(pts);
-            assert!(t.issue(frame));
-            assert!(t.loan(0, 0, None));
-            assert!(t.loan(1, 2, None));
+            issue_pair(&mut t, frame, 0, 1);
             assert!(t.returned(frame, 2, 1));
             assert!(t.read(frame, 2, 1, pts));
             assert!(t.published(frame, pts, true));

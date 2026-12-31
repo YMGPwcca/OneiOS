@@ -225,46 +225,30 @@ mod tests {
     }
 
     #[test]
-    fn logical_tele3_requires_actual_tele_member_on_every_sample() {
-        let ts = times();
-        let mut audit = Audit::new(Route::Logical("tele3".into()));
-        for (i, &stamp) in ts.iter().enumerate() {
-            audit.shutter(i as u32, stamp);
-            // A physical child metadata result alone cannot prove what backs
-            // an unbound logical output stream.
-            audit.active(i as u32, Some("tele3"), &active(b"tele3\0"));
+    fn logical_probe_requires_the_actual_wide_or_tele_member_on_every_sample() {
+        let ns = times();
+        for (member, wrong) in [("wide", b"tele\0".as_slice()), ("tele3", b"wide\0")] {
+            let good = active(format!("{member}\0").as_bytes());
+            let mut audit = Audit::new(Route::Logical(member.into()));
+            for (i, &stamp) in ns.iter().enumerate() {
+                audit.shutter(i as u32, stamp);
+                // Physical child metadata alone proves neither lens was active.
+                audit.active(i as u32, Some(member), &good);
+            }
+            assert_eq!(audit.verdict(&ns), Verdict::AwaitingPhysical(ns.len()));
+            for i in (0..59).rev() {
+                audit.active(i, None, &good);
+            }
+            assert_eq!(audit.verdict(&ns), Verdict::AwaitingPhysical(1));
+            audit.active(59, None, &good);
+            assert_eq!(audit.verdict(&ns), Verdict::Verified);
+            audit.active(45, None, &active(wrong));
+            assert!(matches!(audit.verdict(&ns), Verdict::Rejected(_)));
+            audit.active(45, None, &good);
+            assert!(!audit.verifies(&ns));
         }
-        assert_eq!(audit.verdict(&ts), Verdict::AwaitingPhysical(ts.len()));
-        for i in 0..60 {
-            audit.active(i, None, &active(b"tele3\0"));
-        }
-        assert_eq!(audit.verdict(&ts), Verdict::Verified);
-        audit.active(45, None, &active(b"wide\0"));
-        assert!(matches!(audit.verdict(&ts), Verdict::Rejected(_)));
     }
 
-    #[test]
-    fn all_samples_require_contiguous_hal_shutters_and_logical_identity_per_frame() {
-        let ns = times();
-        let mut audit = Audit::new(Route::Logical("wide".into()));
-        let good = active(b"wide\0");
-        let bad = active(b"tele\0");
-        for (i, &ts) in ns.iter().enumerate() {
-            audit.shutter(i as u32, ts);
-            audit.active(i as u32, Some("wide"), &good);
-        }
-        assert!(!audit.verifies(&ns));
-        for i in (0..59).rev() {
-            audit.active(i, None, &good);
-        }
-        assert!(!audit.verifies(&ns));
-        assert_eq!(audit.verdict(&ns), Verdict::AwaitingPhysical(1));
-        audit.active(59, None, &good);
-        assert!(audit.verifies(&ns));
-        audit.active(45, None, &bad);
-        audit.active(45, None, &good);
-        assert!(!audit.verifies(&ns));
-    }
     #[test]
     fn bound_uses_its_own_binding_not_logical_primary_and_rejects_missing_frames() {
         let ns = times();

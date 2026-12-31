@@ -3266,6 +3266,24 @@ pub(crate) mod tests {
         assert!(read_notify_strict(p.rewind()).is_none());
     }
 
+    /// Open an output buffer fixture but leave the release-fence field to
+    /// each test, including missing, corrupt and valid explicit handles.
+    pub(super) fn result_buffer_prefix(
+        p: &mut Fake,
+        stream: i32,
+        id: i64,
+        status: i32,
+        h: Option<&NativeHandle>,
+    ) -> i32 {
+        let start = put_begin(p);
+        p.write_i32(stream);
+        p.write_i64(id);
+        put_handle(p, h);
+        p.write_i32(status);
+        put_handle(p, None);
+        start
+    }
+
     #[test]
     fn strict_result_callback_keeps_fmq_order_and_rejects_cross_boundaries_atomically() {
         fn fixture(malformed: u32) -> Fake {
@@ -3283,14 +3301,7 @@ pub(crate) mod tests {
                     put_metadata(&mut p, &[]);
                 }
                 p.write_i32(1);
-                let output = put_begin(&mut p);
-                p.write_i32(if frame == 0 { 0 } else { 2 });
-                p.write_i64(frame as i64 + 1);
-                put_handle(&mut p, None);
-                p.write_i32(0);
-                put_handle(&mut p, None);
-                put_handle(&mut p, None);
-                put_end(&mut p, output);
+                put_stream_buffer(&mut p, frame * 2, frame as i64 + 1, None);
                 put_stream_buffer(&mut p, -1, 0, None); // no input stream
                 p.write_i32(1); // partial result index
                 p.write_i32(1);
@@ -3352,16 +3363,18 @@ pub(crate) mod tests {
                 put_metadata(&mut p, &[]);
                 p.write_i32(2);
                 for lane in 0..2 {
-                    let output = put_begin(&mut p);
-                    p.write_i32(if lane == 0 { 0 } else { 2 });
                     let row = (frame * 2 + lane) as usize;
                     let is_real = row < real;
                     let id = if is_real { 1 + (frame % 8) as i64 + lane as i64 * 8 } else { 0 };
-                    p.write_i64(id);
                     let bad_handle = NativeHandle { fds: vec![], ints: vec![1] };
-                    put_handle(&mut p, (row == 23 && malformed == 2).then_some(&bad_handle));
-                    p.write_i32(if row == 23 && malformed == 1 { 0 } else { 1 });
-                    put_handle(&mut p, None);
+                    let status = if row == 23 && malformed == 1 { 0 } else { 1 };
+                    let output = result_buffer_prefix(
+                        &mut p,
+                        lane * 2,
+                        id,
+                        status,
+                        (row == 23 && malformed == 2).then_some(&bad_handle),
+                    );
                     put_handle(&mut p, None);
                     put_end(&mut p, output);
                 }
@@ -3413,12 +3426,7 @@ pub(crate) mod tests {
         put_metadata(&mut p, &[42]);
         p.write_i32(2);
         put_stream_buffer(&mut p, 0, 1, None);
-        let output = put_begin(&mut p);
-        p.write_i32(2);
-        p.write_i64(2);
-        put_handle(&mut p, None);
-        p.write_i32(0);
-        put_handle(&mut p, None);
+        let output = result_buffer_prefix(&mut p, 2, 2, 0, None);
         put_handle(&mut p, Some(&handle));
         put_end(&mut p, output);
         put_end(&mut p, result);

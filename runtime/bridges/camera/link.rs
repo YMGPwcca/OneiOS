@@ -662,25 +662,25 @@ mod capture_intent_tests {
     use crate::pod::Pod;
     use crate::proto::{fixed_video_mode_bit, FIXED_VIDEO_MAP_V1, OC_ROLE_WIDE};
 
-    #[test]
-    fn profiled_video_sends_exact_supported_rate_and_never_falls_back_to_30() {
+    fn offered_modes(map: u32, mask: u64) -> (Camera, std::os::fd::OwnedFd, OcCamera) {
         let (client, peer) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
-        // Start is sent synchronously. Never let a missing request hang this test.
+        // Start is sent synchronously. Never let a missing request hang either test.
         xh_core::fd::set_nonblocking(peer.as_fd(), true).unwrap();
         let camera = Camera::from_socket(client, 0).unwrap();
         let optic = OcCamera { role: OC_ROLE_WIDE, ..OcCamera::default() };
+        msg::send(peer.as_fd(), &Msg { a: 1, c: map, seq: mask, ..Msg::new(Kind::Cameras) }, optic.as_bytes(), None)
+            .unwrap();
+        assert_eq!(camera.list(1, Duration::from_secs(2)), vec![optic]);
+        (camera, peer, optic)
+    }
+
+    #[test]
+    fn profiled_video_sends_exact_supported_rate_and_never_falls_back_to_30() {
         // Model a normal-session camera with 1080p24/30/60 and 4K30, but not normal 120.
         let modes = [(1920, 1080, 24), (1920, 1080, 30), (1920, 1080, 60), (3840, 2160, 30)];
         let mask =
-            modes.iter().fold(0, |bits, &(w, h, fps)| bits | fixed_video_mode_bit(optic.role, w, h, fps).unwrap());
-        msg::send(
-            peer.as_fd(),
-            &Msg { a: 1, c: FIXED_VIDEO_MAP_V1, seq: mask, ..Msg::new(Kind::Cameras) },
-            optic.as_bytes(),
-            None,
-        )
-        .unwrap();
-        assert_eq!(camera.list(1, Duration::from_secs(2)), vec![optic]);
+            modes.iter().fold(0, |bits, &(w, h, fps)| bits | fixed_video_mode_bit(OC_ROLE_WIDE, w, h, fps).unwrap());
+        let (camera, peer, optic) = offered_modes(FIXED_VIDEO_MAP_V1, mask);
 
         for (w, h, fps) in modes {
             camera.start_fixed_video(optic.role, w, h, fps).unwrap();
@@ -705,23 +705,9 @@ mod capture_intent_tests {
     #[test]
     fn old_helper_keeps_fixed_ae_photo_and_cannot_accept_a_profiled_video() {
         for supports_v2 in [false, true] {
-            let (client, peer) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
-            let camera = Camera::from_socket(client, 0).unwrap();
-            let optic = OcCamera { role: OC_ROLE_WIDE, ..OcCamera::default() };
             let bit = fixed_video_mode_bit(OC_ROLE_WIDE, 1920, 1080, 30).unwrap();
-            msg::send(
-                peer.as_fd(),
-                &Msg {
-                    a: 1,
-                    c: if supports_v2 { FIXED_VIDEO_MAP_V1 } else { 0 },
-                    seq: if supports_v2 { bit } else { 0 },
-                    ..Msg::new(Kind::Cameras)
-                },
-                optic.as_bytes(),
-                None,
-            )
-            .unwrap();
-            assert_eq!(camera.list(1, Duration::from_secs(2)), vec![optic]);
+            let (map, mask) = if supports_v2 { (FIXED_VIDEO_MAP_V1, bit) } else { (0, 0) };
+            let (camera, peer, _) = offered_modes(map, mask);
             if !supports_v2 {
                 assert_eq!(camera.start_fixed_video(OC_ROLE_WIDE, 1920, 1080, 30), Err(libc::ENOTSUP));
             }

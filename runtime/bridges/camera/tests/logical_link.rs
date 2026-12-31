@@ -29,6 +29,16 @@ fn fake_helper(capabilities: impl IntoIterator<Item = Msg>, list_roles: u8, map_
     (camera, helper)
 }
 
+fn start_message(helper: &OwnedFd) -> Msg {
+    let mut wire = [0; std::mem::size_of::<Msg>()];
+    let (got, fd) = msg::recv(helper.as_fd(), &mut wire).unwrap();
+    assert_eq!(got, wire.len());
+    assert!(fd.is_none());
+    let m = Msg::read_from(&wire);
+    assert_eq!(m.kind, Kind::Start as u32);
+    m
+}
+
 #[test]
 fn group_start_requires_negotiated_exact_mode_and_uses_distinct_start_flag() {
     let roles = msg::LOGICAL_VIDEO_REAR_ROLES;
@@ -40,12 +50,7 @@ fn group_start_requires_negotiated_exact_mode_and_uses_distinct_start_flag() {
     assert!(!camera.supports_logical_video_at((3840, 2160, 30), 3000, false));
     assert_eq!(camera.start_logical_video_at((3840, 2160, 30), 3000, false), Err(libc::ENOTSUP));
     assert_eq!(camera.start_logical_video_at((3840, 2160, 30), 1000, false), Ok(()));
-    let mut wire = [0u8; std::mem::size_of::<Msg>()];
-    let (got, fd) = msg::recv(helper.as_fd(), &mut wire).unwrap();
-    assert_eq!(got, wire.len());
-    assert!(fd.is_none());
-    let message = Msg::read_from(&wire);
-    assert_eq!(message.kind, Kind::Start as u32);
+    let message = start_message(&helper);
     assert_eq!((message.a, message.b, message.c, message.d), (OC_ROLE_WIDE, 3840, 2160, 30));
     assert_eq!(message.status, 0);
     assert_eq!(message.seq, msg::START_FLAG_LOGICAL_VIDEO | msg::START_FLAG_EXACT_VIDEO | msg::START_FLAG_FIXED_FPS);
@@ -97,10 +102,7 @@ fn v2_negotiates_independent_modes_and_keeps_v1_compatibility() {
         assert!(camera.supports_logical_video_at((w, h, fps), 1000, false));
         assert!(camera.supports_logical_video_at((w, h, fps), 3000, false));
         camera.start_logical_video_at((w, h, fps), 3000, false).unwrap();
-        let mut wire = [0; std::mem::size_of::<Msg>()];
-        let (got, _) = msg::recv(helper.as_fd(), &mut wire).unwrap();
-        assert_eq!(got, wire.len());
-        let m = Msg::read_from(&wire);
+        let m = start_message(&helper);
         assert_eq!((m.a, m.b, m.c, m.d), (OC_ROLE_WIDE, w, h, fps));
         assert_eq!(m.status, 3000);
         assert_eq!(m.seq, msg::START_FLAG_LOGICAL_VIDEO | msg::START_FLAG_EXACT_VIDEO | msg::START_FLAG_FIXED_FPS);
@@ -123,9 +125,7 @@ fn malformed_v2_advertisement_cannot_authorize_any_mode() {
     assert!(v2_only.supports_logical_video_at((1920, 1080, 60), 1000, false));
     assert!(!v2_only.supports_logical_video_at((3840, 2160, 30), 1000, false));
     v2_only.start_logical_video_at((1920, 1080, 60), 600, false).unwrap();
-    let mut wire = [0; std::mem::size_of::<Msg>()];
-    msg::recv(helper.as_fd(), &mut wire).unwrap();
-    let actual = Msg::read_from(&wire);
+    let actual = start_message(&helper);
     assert_eq!((actual.a, actual.b, actual.c, actual.d, actual.status), (OC_ROLE_WIDE, 1920, 1080, 60, 600));
     assert!(msg::logical_video_capability_v2(0).is_none());
     assert!(msg::logical_video_capability_v2(1 << 15).is_none());
@@ -154,13 +154,10 @@ fn private_capability_is_a_disjoint_explicit_non_physical_contract() {
     assert_eq!(camera.start_logical_video_at((3840, 2160, 60), 1000, false), Err(libc::ENOTSUP));
     assert_eq!(camera.start_logical_video_at((3840, 2160, 120), 1000, true), Err(libc::ENOTSUP));
     assert_eq!(camera.start_logical_video_at((3840, 2160, 60), 0, true), Err(libc::EINVAL));
-    let mut wire = [0; std::mem::size_of::<Msg>()];
     camera.start_logical_video_at((3840, 2160, 30), 600, false).unwrap();
-    msg::recv(helper.as_fd(), &mut wire).unwrap();
-    assert_eq!(Msg::read_from(&wire).seq & msg::START_FLAG_PRIVATE_VIDEO, 0);
+    assert_eq!(start_message(&helper).seq & msg::START_FLAG_PRIVATE_VIDEO, 0);
     camera.start_logical_video_at((3840, 2160, 60), 5000, true).unwrap();
-    msg::recv(helper.as_fd(), &mut wire).unwrap();
-    let m = Msg::read_from(&wire);
+    let m = start_message(&helper);
     assert_eq!((m.a, m.b, m.c, m.d, m.status), (OC_ROLE_WIDE, 3840, 2160, 60, 5000));
     assert_eq!(
         m.seq,

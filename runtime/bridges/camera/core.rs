@@ -1639,41 +1639,39 @@ mod tests {
         assert_eq!(core.torch_level, 0);
     }
 
+    type Attempt = (String, i32, i32, i32, i32);
+    struct Refusing {
+        attempts: Arc<Mutex<Vec<Attempt>>>,
+        first: i32,
+        second: Result<(), i32>,
+        fixed: bool,
+        expected_fixed: bool,
+    }
+    impl Backend for Refusing {
+        fn name(&self) -> &'static str {
+            "refusing"
+        }
+        fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+            TestBackend::default().list(max)
+        }
+        fn set_fixed_video(&mut self, on: bool) {
+            self.fixed = on;
+        }
+        fn start(&mut self, c: &CamInfo, w: i32, h: i32, lo: i32, hi: i32, _: Arc<dyn FrameSink>) -> Result<(), i32> {
+            assert_eq!(self.fixed, self.expected_fixed);
+            let mut attempts = self.attempts.lock().unwrap();
+            attempts.push((c.id.clone(), w, h, lo, hi));
+            if attempts.len() == 1 {
+                Err(self.first)
+            } else {
+                self.second
+            }
+        }
+        fn stop(&mut self) {}
+    }
+
     #[test]
     fn unsupported_preview_mode_retries_one_smaller_same_lens_mode() {
-        type Attempt = (String, i32, i32, i32, i32);
-        struct Refusing {
-            attempts: Arc<Mutex<Vec<Attempt>>>,
-            first: i32,
-            second: Result<(), i32>,
-        }
-        impl Backend for Refusing {
-            fn name(&self) -> &'static str {
-                "refusing"
-            }
-            fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
-                TestBackend::default().list(max)
-            }
-            fn start(
-                &mut self,
-                c: &CamInfo,
-                w: i32,
-                h: i32,
-                lo: i32,
-                hi: i32,
-                _: Arc<dyn FrameSink>,
-            ) -> Result<(), i32> {
-                let mut attempts = self.attempts.lock().unwrap();
-                attempts.push((c.id.clone(), w, h, lo, hi));
-                if attempts.len() == 1 {
-                    Err(self.first)
-                } else {
-                    self.second
-                }
-            }
-            fn stop(&mut self) {}
-        }
-
         for (first, second, second_attempt, expected) in [
             (libc::EOPNOTSUPP, Ok(()), true, Ok(())),
             (libc::EOPNOTSUPP, Err(libc::EIO), true, Err(libc::EIO)),
@@ -1681,7 +1679,8 @@ mod tests {
             (libc::EBUSY, Ok(()), false, Err(libc::EBUSY)),
         ] {
             let attempts = Arc::new(Mutex::new(Vec::new()));
-            let backend = Refusing { attempts: Arc::clone(&attempts), first, second };
+            let backend =
+                Refusing { attempts: Arc::clone(&attempts), first, second, fixed: false, expected_fixed: false };
             let mut core = Core::with_backend(Box::new(backend), None, None).unwrap();
             core.list().unwrap();
             assert_eq!(core.start(core.find("front").unwrap(), 1920, 1080, 30), expected);
@@ -1714,39 +1713,14 @@ mod tests {
 
     #[test]
     fn exact_video_never_opens_a_smaller_mode_on_refusal() {
-        type ModeAttempt = (i32, i32, i32, i32);
-        #[derive(Default)]
-        struct RefuseExact {
-            calls: Arc<Mutex<Vec<ModeAttempt>>>,
-            fixed: bool,
-        }
-        impl Backend for RefuseExact {
-            fn name(&self) -> &'static str {
-                "refuse"
-            }
-            fn list(&mut self, n: usize) -> Result<Vec<CamInfo>, i32> {
-                TestBackend::default().list(n)
-            }
-            fn set_fixed_video(&mut self, on: bool) {
-                self.fixed = on;
-            }
-            fn start(
-                &mut self,
-                _: &CamInfo,
-                w: i32,
-                h: i32,
-                lo: i32,
-                hi: i32,
-                _: Arc<dyn FrameSink>,
-            ) -> Result<(), i32> {
-                assert!(self.fixed);
-                self.calls.lock().unwrap().push((w, h, lo, hi));
-                Err(libc::EOPNOTSUPP)
-            }
-            fn stop(&mut self) {}
-        }
-        let backend = RefuseExact::default();
-        let calls = Arc::clone(&backend.calls);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let backend = Refusing {
+            attempts: Arc::clone(&calls),
+            first: libc::EOPNOTSUPP,
+            second: Err(libc::EIO),
+            fixed: false,
+            expected_fixed: true,
+        };
         let mut core = Core::with_backend(Box::new(backend), None, None).unwrap();
         core.list().unwrap();
         let index = core.find("wide").unwrap();
@@ -1754,7 +1728,7 @@ mod tests {
         assert_eq!(core.start_fixed_video(index, 1920, 1080, 120), Err(libc::ENOTSUP));
         assert!(calls.lock().unwrap().is_empty());
         assert_eq!(core.start_fixed_video(index, 1920, 1080, 60), Err(libc::EOPNOTSUPP));
-        assert_eq!(*calls.lock().unwrap(), vec![(1920, 1080, 60, 60)]);
+        assert_eq!(*calls.lock().unwrap(), vec![(core.cameras()[index].id.clone(), 1920, 1080, 60, 60)]);
         assert!(!core.running());
     }
 
@@ -1778,140 +1752,97 @@ mod tests {
     }
 
     #[test]
-    fn native_uhd30_packed_sink_matches_staged_nv12_and_rejects_partial_or_stale() {
-        let ordinary = Core::new(Some("test"), None, None).unwrap();
-        let packed = Core::new(Some("test"), None, None).unwrap();
-        let (w, h) = (3840, 2160);
-        for core in [&ordinary, &packed] {
-            let mut s = core.stream.lock();
-            s.running = true;
-            s.fixed_geometry = Some((w, h));
-            s.orientation = 90;
-            s.role = Role::Wide;
-            s.fps = 30;
-        }
-        let mut expected = vec![0; w * h * 3 / 2];
-        let (y, uv) = expected.split_at_mut(w * h);
-        for (i, b) in y.iter_mut().enumerate() {
-            *b = ((i % 251) + 2) as u8;
-        }
-        for (i, px) in uv.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            px[0] = (13 + i % 67) as u8;
-            px[1] = (232 - i % 53) as u8;
-        }
-        let picture =
-            Yuv { y, cb: &uv[..uv.len() - 1], cr: &uv[1..], y_stride: w, c_stride: w, c_step: 2, width: w, height: h };
-        let feedback = (Role::Wide as u32) << 12 | 0x123;
-        let stamp = 33_333_333;
-        let legacy_reader = RingReader::attach(ordinary.ring_fd().unwrap()).unwrap();
-        let packed_reader = RingReader::attach(packed.ring_fd().unwrap()).unwrap();
-        ordinary.stream.frame_with_feedback(&picture, stamp, feedback);
-        assert_eq!(
-            packed.stream.write_packed_nv12((w, h), stamp - 1, &mut |dst| {
-                dst[..4096].fill(0x9a);
-                Err(libc::EIO)
-            }),
-            Err(libc::EIO)
-        );
-        assert_eq!(packed_reader.newest(), 0);
-        assert_eq!(
-            packed.stream.write_packed_nv12((w, h), stamp, &mut |dst| {
-                dst.copy_from_slice(&expected);
-                Ok(feedback)
-            }),
-            Ok(PackedWrite::Committed)
-        );
-        let mut legacy_out = vec![0; expected.len()];
-        let mut packed_out = vec![0; expected.len()];
-        let (mut last_legacy, mut last_packed, mut legacy_frame, mut packed_frame) =
-            (0, 0, OcFrame::default(), OcFrame::default());
-        legacy_reader
-            .read_next_for_role(&mut last_legacy, Some(Role::Wide as u32), &mut legacy_frame, &mut legacy_out)
-            .unwrap();
-        packed_reader
-            .read_next_for_role(&mut last_packed, Some(Role::Wide as u32), &mut packed_frame, &mut packed_out)
-            .unwrap();
-        assert_eq!((last_legacy, last_packed), (1, 1));
-        assert_eq!(packed_frame, legacy_frame);
-        assert_eq!(
-            (
-                packed_frame.fps,
-                packed_frame.orientation,
-                packed_frame.timestamp_ns,
-                packed_frame.still_tag(),
-                packed_frame.reserved[1]
-            ),
-            (30, 90, stamp, 0, feedback)
-        );
-        assert_eq!(legacy_out, expected);
-        assert_eq!(packed_out, expected);
-        assert_eq!(
-            packed.stream.write_packed_nv12((w, h), stamp, &mut |_| panic!("stale producer ran")),
-            Err(libc::EPROTO)
-        );
-        packed.stream.lock().running = false;
-        assert_eq!(
-            packed.stream.write_packed_nv12((w, h), stamp + 1, &mut |_| panic!("stopped producer ran")),
-            Err(libc::ECANCELED)
-        );
-        assert_eq!(packed_reader.newest(), 1);
-    }
-
-    #[test]
-    fn packed_producer_commits_only_successful_current_fixed_frames() {
-        let notes = Arc::new(AtomicU64::new(0));
-        let observed = Arc::clone(&notes);
-        let core =
-            Core::new(Some("test"), Some(Box::new(move |seq| observed.store(seq, Ordering::Release))), None).unwrap();
-        let reader = RingReader::attach(core.ring_fd().unwrap()).unwrap();
-        let sink = &core.stream;
+    fn packed_sink_matches_staged_nv12_and_only_commits_successful_current_frames() {
+        for (w, h, stamp, feedback, partial) in
+            [(4, 2, 12, 0xc000, 3), (3840, 2160, 33_333_333, (Role::Wide as u32) << 12 | 0x123, 4096)]
         {
-            let mut s = sink.lock();
-            s.running = true;
-            s.fixed_geometry = Some((4, 2));
-        }
-        let mut calls = 0;
-        assert_eq!(
-            sink.write_packed_nv12((4, 2), 0, &mut |_| {
-                calls += 1;
-                Ok(0)
-            }),
-            Err(libc::EPROTO)
-        );
-        assert_eq!(
-            sink.write_packed_nv12((2, 2), 10, &mut |_| {
-                calls += 1;
-                Ok(0)
-            }),
-            Err(libc::EPROTO)
-        );
-        assert_eq!(calls, 0);
-        assert_eq!(
-            sink.write_packed_nv12((4, 2), 11, &mut |dst| {
-                assert_eq!(dst.len(), 12);
-                dst[..3].fill(99);
+            let notes = Arc::new(AtomicU64::new(0));
+            let observed = Arc::clone(&notes);
+            let ordinary = Core::new(Some("test"), None, None).unwrap();
+            let packed =
+                Core::new(Some("test"), Some(Box::new(move |seq| observed.store(seq, Ordering::Release))), None)
+                    .unwrap();
+            let sink = &packed.stream;
+            for core in [&ordinary, &packed] {
+                let mut s = core.stream.lock();
+                s.running = true;
+                s.fixed_geometry = Some((w, h));
+                s.orientation = 90;
+                s.role = Role::Wide;
+                s.fps = 30;
+            }
+            let mut expected = vec![0; w * h * 3 / 2];
+            if w == 4 {
+                expected.copy_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7, 17, 235, 18, 234]);
+            } else {
+                let (y, uv) = expected.split_at_mut(w * h);
+                for (i, b) in y.iter_mut().enumerate() {
+                    *b = ((i % 251) + 2) as u8;
+                }
+                for (i, px) in uv.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    px[0] = (13 + i % 67) as u8;
+                    px[1] = (232 - i % 53) as u8;
+                }
+            }
+            let (y, uv) = expected.split_at(w * h);
+            let picture = Yuv {
+                y,
+                cb: &uv[..uv.len() - 1],
+                cr: &uv[1..],
+                y_stride: w,
+                c_stride: w,
+                c_step: 2,
+                width: w,
+                height: h,
+            };
+            let legacy_reader = RingReader::attach(ordinary.ring_fd().unwrap()).unwrap();
+            let reader = RingReader::attach(packed.ring_fd().unwrap()).unwrap();
+            ordinary.stream.frame_with_feedback(&picture, stamp, feedback);
+            for (size, pts) in [((w, h), 0), ((2, 2), 10)] {
+                assert_eq!(
+                    sink.write_packed_nv12(size, pts, &mut |_| panic!("invalid producer ran")),
+                    Err(libc::EPROTO)
+                );
+            }
+            assert_eq!(
+                sink.write_packed_nv12((w, h), stamp - 1, &mut |dst| {
+                    assert_eq!(dst.len(), expected.len());
+                    dst[..partial].fill(99);
+                    Err(libc::EIO)
+                }),
                 Err(libc::EIO)
-            }),
-            Err(libc::EIO)
-        );
-        assert_eq!((reader.newest(), notes.load(Ordering::Acquire)), (0, 0));
-        // No sequence was consumed by the partial write.
-        let expected = [0, 1, 2, 3, 4, 5, 6, 7, 17, 235, 18, 234];
-        assert_eq!(
-            sink.write_packed_nv12((4, 2), 12, &mut |dst| {
-                dst.copy_from_slice(&expected);
-                Ok(0xc000)
-            }),
-            Ok(PackedWrite::Committed)
-        );
-        assert_eq!((reader.newest(), notes.load(Ordering::Acquire)), (1, 1));
-        let (mut last, mut frame, mut out) = (0, OcFrame::default(), [0; 12]);
-        reader.read_next_for_role(&mut last, None, &mut frame, &mut out).unwrap();
-        assert_eq!((last, frame.timestamp_ns, frame.reserved[1], out), (1, 12, 0xc000, expected));
-        assert_eq!(sink.write_packed_nv12((4, 2), 12, &mut |_| panic!("duplicate PTS read")), Err(libc::EPROTO));
-        sink.lock().running = false;
-        assert_eq!(sink.write_packed_nv12((4, 2), 13, &mut |_| panic!("stopped read")), Err(libc::ECANCELED));
-        assert_eq!((reader.newest(), notes.load(Ordering::Acquire)), (1, 1));
+            );
+            assert_eq!((reader.newest(), notes.load(Ordering::Acquire)), (0, 0));
+            assert_eq!(
+                sink.write_packed_nv12((w, h), stamp, &mut |dst| {
+                    dst.copy_from_slice(&expected);
+                    Ok(feedback)
+                }),
+                Ok(PackedWrite::Committed)
+            );
+            assert_eq!((reader.newest(), notes.load(Ordering::Acquire)), (1, 1));
+            let read = |ring: &RingReader, role| {
+                let (mut last, mut frame, mut out) = (0, OcFrame::default(), vec![0; expected.len()]);
+                ring.read_next_for_role(&mut last, role, &mut frame, &mut out).unwrap();
+                assert_eq!(last, 1);
+                assert_eq!(out, expected);
+                frame
+            };
+            let frame = read(&reader, Some(Role::Wide as u32));
+            assert_eq!(frame, read(&legacy_reader, Some(Role::Wide as u32)));
+            assert_eq!(frame, read(&reader, None));
+            assert_eq!(
+                (frame.fps, frame.orientation, frame.timestamp_ns, frame.still_tag(), frame.reserved[1]),
+                (30, 90, stamp, 0, feedback)
+            );
+            assert_eq!(sink.write_packed_nv12((w, h), stamp, &mut |_| panic!("duplicate PTS read")), Err(libc::EPROTO));
+            sink.lock().running = false;
+            assert_eq!(
+                sink.write_packed_nv12((w, h), stamp + 1, &mut |_| panic!("stopped read")),
+                Err(libc::ECANCELED)
+            );
+            assert_eq!((reader.newest(), notes.load(Ordering::Acquire)), (1, 1));
+        }
     }
 
     #[test]

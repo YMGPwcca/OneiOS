@@ -272,7 +272,11 @@ pub fn write_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend_hal::{get_metadata, put_handle, skip_parcelable, tests::Fake, NativeHandle};
+    use crate::backend_hal::{
+        get_metadata, put_handle, skip_parcelable,
+        tests::{result_buffer_prefix, Fake},
+        NativeHandle,
+    };
     use crate::meta::{find, CameraModes, CAM_META_INT32};
 
     fn camera() -> CamInfo {
@@ -304,7 +308,9 @@ mod tests {
         mode().config(&camera(), &template(), 5).unwrap()
     }
     #[test]
-    fn packed_live_uhd30_and_60_without_widening_the_uhd60_experiments() {
+    fn accepts_four_normal_modes_and_packs_live_uhd_without_widening_30fps() {
+        let device = camera();
+        let params = template();
         for (w, h, fps, packed, extra) in [
             (1920, 1080, 30, false, false),
             (1920, 1080, 60, false, false),
@@ -316,20 +322,11 @@ mod tests {
             assert_eq!(mode.live_uhd60(true), extra);
             assert!(!mode.live_packed(false));
             assert!(!mode.live_uhd60(false));
-        }
-    }
-
-    #[test]
-    fn accepts_only_two_sizes_and_two_fixed_rates_when_advertised() {
-        for (w, h) in [PREVIEW_SIZE, (3840, 2160)] {
-            for fps in [30, 60] {
-                let mode = SplitMode::new(w, h, fps).unwrap();
-                assert_eq!(mode.record_size(), (w, h));
-                assert_eq!(mode.fps(), fps);
-                let config = mode.config(&camera(), &template(), 1).unwrap();
-                let rate = find(&config.params, CAM_TAG_AE_TARGET_FPS_RANGE).unwrap();
-                assert_eq!((rate.i32_at(0), rate.i32_at(1)), (fps, fps));
-            }
+            assert_eq!(mode.record_size(), (w, h));
+            assert_eq!(mode.fps(), fps);
+            let config = mode.config(&device, &params, 1).unwrap();
+            let rate = find(&config.params, CAM_TAG_AE_TARGET_FPS_RANGE).unwrap();
+            assert_eq!((rate.i32_at(0), rate.i32_at(1)), (fps, fps));
         }
         for (w, h, fps) in [(1920, 1080, 24), (1920, 1080, 25), (3840, 2160, 120), (1280, 720, 30), (2160, 3840, 60)] {
             assert!(SplitMode::new(w, h, fps).is_none());
@@ -415,12 +412,12 @@ mod tests {
         }
         put_end(p, r);
     }
-    fn reply(v2: bool, ids: [i32; 2], member: Option<&str>) -> Fake {
+    fn reply(v2: bool, ids: [i32; 2], member: Option<&str>, missing_owner: Option<i32>) -> Fake {
         let mut p = Fake::default();
         let outside = v2.then(|| put_begin(&mut p));
         p.write_i32(2);
         for id in ids {
-            row(&mut p, id, member, true);
+            row(&mut p, id, member, missing_owner != Some(id));
         }
         if let Some(outside) = outside {
             p.write_i32(77);
@@ -432,15 +429,7 @@ mod tests {
     fn session_configurable_reply_requires_explicit_ownership_on_each_stream() {
         for missing in [PREVIEW_STREAM, RECORD_STREAM] {
             for v2 in [false, true] {
-                let mut p = Fake::default();
-                let outer = v2.then(|| put_begin(&mut p));
-                p.write_i32(2);
-                for id in [PREVIEW_STREAM, RECORD_STREAM] {
-                    row(&mut p, id, Some(""), id != missing);
-                }
-                if let Some(o) = outer {
-                    put_end(&mut p, o);
-                }
+                let mut p = reply(v2, [PREVIEW_STREAM, RECORD_STREAM], Some(""), Some(missing));
                 assert_eq!(read_reply(p.rewind(), v2).is_some(), !v2);
             }
         }
@@ -450,7 +439,7 @@ mod tests {
         let cfg = config();
         for v2 in [true, false] {
             for ids in [[0, 2], [2, 0]] {
-                let mut p = reply(v2, ids, Some(""));
+                let mut p = reply(v2, ids, Some(""), None);
                 let mut r = read_reply(p.rewind(), v2).unwrap();
                 assert_eq!(p.at, p.data.len());
                 assert_eq!((r.preview_dataspace, r.record_dataspace), (DATASPACE_JFIF, 0x104));
@@ -462,26 +451,26 @@ mod tests {
                 assert!(cfg.allocations(&r).is_none());
             }
             for ids in [[0, 0], [2, 2], [1, 0], [2, 3]] {
-                assert!(read_reply(reply(v2, ids, Some("")).rewind(), v2).is_none());
+                assert!(read_reply(reply(v2, ids, Some(""), None).rewind(), v2).is_none());
             }
             for invalid in [Some("physical"), None] {
-                assert!(read_reply(reply(v2, [2, 0], invalid).rewind(), v2).is_none());
+                assert!(read_reply(reply(v2, [2, 0], invalid, None).rewind(), v2).is_none());
             }
-            let mut p = reply(v2, [2, 0], Some(""));
+            let mut p = reply(v2, [2, 0], Some(""), None);
             let count_off = if v2 { 8 } else { 0 };
             p.data[count_off..count_off + 4].copy_from_slice(&1i32.to_le_bytes());
             assert!(read_reply(p.rewind(), v2).is_none());
-            let mut p = reply(v2, [2, 0], Some(""));
+            let mut p = reply(v2, [2, 0], Some(""), None);
             // Shorten the first child so physicalCameraId actually belongs outside it.
             let size_off = count_off + 8;
             p.data[size_off..size_off + 4].copy_from_slice(&36i32.to_le_bytes());
             assert!(read_reply(p.rewind(), v2).is_none());
         }
-        let mut p = reply(true, [2, 0], Some(""));
+        let mut p = reply(true, [2, 0], Some(""), None);
         p.data[4..8].copy_from_slice(&16i32.to_le_bytes()); // parent shorter than first child
         assert!(read_reply(p.rewind(), true).is_none());
-        let r = read_reply(reply(false, [0, 2], Some("")).rewind(), false).unwrap();
-        for i in 0..8 {
+        let r = read_reply(reply(false, [0, 2], Some(""), None).rewind(), false).unwrap();
+        for i in 0..7 {
             let mut bad = r;
             match i {
                 0 => bad.preview.format = FORMAT_IMPLEMENTATION_DEFINED,
@@ -489,8 +478,7 @@ mod tests {
                 2 => bad.record.producer |= 0x30,
                 3 => bad.record.producer |= PROTECTED_CONTENT as i64,
                 4 => bad.record.consumer = GPU_SAMPLED_IMAGE,
-                5 => bad.record.max_buffers = 0,
-                6 => bad.preview.producer |= PROTECTED_CONTENT as i64,
+                5 => bad.preview.producer |= PROTECTED_CONTENT as i64,
                 _ => bad.preview_dataspace = 0x104,
             }
             assert!(cfg.allocations(&bad).is_none(), "case {i}");
@@ -499,7 +487,7 @@ mod tests {
     #[test]
     fn allocation_never_exceeds_actual_per_stream_max_or_diagnostic_pool_cap() {
         let cfg = config();
-        let mut r = read_reply(reply(true, [0, 2], Some("")).rewind(), true).unwrap();
+        let mut r = read_reply(reply(true, [0, 2], Some(""), None).rewind(), true).unwrap();
         for (preview_max, record_max, preview_len, record_len) in
             [(1, 2, 1, 2), (7, 5, 7, 5), (8, 8, 8, 8), (44, 48, 8, 8), (i32::MAX, i32::MAX, 8, 8)]
         {
@@ -507,8 +495,6 @@ mod tests {
             r.record.max_buffers = record_max;
             let [p, rec] = cfg.allocations(&r).unwrap();
             assert_eq!((p.pool_len, rec.pool_len), (preview_len, record_len));
-            // Keep the actual negotiation available to diagnostics; the local cap is separate.
-            assert_eq!((r.preview.max_buffers, r.record.max_buffers), (preview_max, record_max));
         }
         r.record.max_buffers = 0;
         assert!(cfg.allocations(&r).is_none());
@@ -538,12 +524,7 @@ mod tests {
         // Missing/truncated fence or an unexpected ints payload is never a completed buffer.
         for bad in [0, 1, 2, 3] {
             let mut p = Fake::default();
-            let s = put_begin(&mut p);
-            p.write_i32(RECORD_STREAM);
-            p.write_i64(9);
-            put_handle(&mut p, None);
-            p.write_i32(0);
-            put_handle(&mut p, None);
+            let s = result_buffer_prefix(&mut p, RECORD_STREAM, 9, 0, None);
             match bad {
                 0 => {}
                 1 => p.write_i32(0),
@@ -571,12 +552,7 @@ mod tests {
             }
             let keep_writer = (case != 1).then_some(w);
             let mut p = Fake::default();
-            let start = put_begin(&mut p);
-            p.write_i32(RECORD_STREAM);
-            p.write_i64(21);
-            put_handle(&mut p, None);
-            p.write_i32(0);
-            put_handle(&mut p, None);
+            let start = result_buffer_prefix(&mut p, RECORD_STREAM, 21, 0, None);
             put_handle(&mut p, Some(&NativeHandle { fds: vec![r.into_raw_fd()], ints: vec![] }));
             put_end(&mut p, start);
             let mut got = None;
@@ -605,12 +581,7 @@ mod tests {
                     p.write_i32(1);
                     s
                 });
-                let child = put_begin(&mut p);
-                p.write_i32(RECORD_STREAM);
-                p.write_i64(21);
-                put_handle(&mut p, None);
-                p.write_i32(0);
-                put_handle(&mut p, None);
+                let child = result_buffer_prefix(&mut p, RECORD_STREAM, 21, 0, None);
                 if complete_fence {
                     put_handle(&mut p, None);
                 }
