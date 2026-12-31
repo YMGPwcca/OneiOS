@@ -656,6 +656,11 @@ impl Camera {
         }
     }
 
+    /// Capability of this helper's ring, not proof that every frame reports a ratio.
+    pub fn has_applied_zoom_support(&self) -> bool {
+        self.shared.lock().ring.as_ref().is_some_and(RingReader::has_applied_zoom_support)
+    }
+
     /// True when a fixed recording can try another read without waiting for a fresh camera notification.
     /// Stops busy rearming once the existing ring backlog has drained.
     pub fn has_pending_video(&self) -> bool {

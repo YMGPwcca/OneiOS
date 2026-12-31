@@ -418,6 +418,11 @@ impl RingReader {
         Ok(RingReader { map })
     }
 
+    /// Whether this helper's ring understands the optional frame-applied zoom field.
+    pub fn has_applied_zoom_support(&self) -> bool {
+        self.map.zoom
+    }
+
     pub fn slots(&self) -> u32 {
         self.map.slots
     }
@@ -780,6 +785,7 @@ mod tests {
     fn exact_slot_zoom_survives_seqlock_reads_and_still_is_independent() {
         let mut w = RingWriter::create_with_still(2, 1, 4096).unwrap();
         let r = reader_of(&w);
+        assert!(r.has_applied_zoom_support());
         let mut last = 0;
         let mut still_last = 0;
         let mut f = OcFrame::default();
@@ -809,6 +815,7 @@ mod tests {
         // Ignore every reserved word from a legacy ring without the explicit marker.
         w.map.u32_at(OFF_ZOOM_MARKER).store(0, Ordering::Relaxed);
         let legacy = reader_of(&w);
+        assert!(!legacy.has_applied_zoom_support());
         let slot = w.begin();
         w.commit_with_zoom(slot, &header(4, 128), 622);
         assert_eq!(legacy.read_for_role_with_zoom(&mut last, None, &mut f, &mut buf), Ok(0));
