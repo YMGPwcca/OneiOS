@@ -5346,6 +5346,35 @@ mod tests {
         peer.read_exact(pixels).unwrap();
     }
 
+    fn preview_after_feedback(
+        peer: &mut impl std::io::Read,
+        pixels: &mut [u8],
+        role: u32,
+        timeout_secs: u64,
+        mut feedback: impl FnMut([u8; 5]),
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let mut matched = false;
+        loop {
+            assert!(Instant::now() < deadline, "role {role} did not supply a video frame");
+            match wire_read::<1>(peer) {
+                [2] => {
+                    let body = wire_read::<5>(peer);
+                    feedback(body);
+                    matched = body[0] == role as u8;
+                }
+                [0] => {
+                    wire_read::<8>(peer);
+                    peer.read_exact(pixels).unwrap();
+                    if matched {
+                        break;
+                    }
+                }
+                tag => panic!("unexpected preview tag {tag:?}"),
+            }
+        }
+    }
+
     #[test]
     fn shared_request_is_optional_and_never_changes_native_start_tuple() {
         let legacy = profiled_start(OC_ROLE_WIDE, 3840, 2160, 60);
@@ -5872,7 +5901,6 @@ mod tests {
         client.read_exact(&mut [0; 16]).unwrap();
         let mut frame = vec![0; 1920 * 1080 * 3 / 2 + 8];
         first_inline(&mut client, &mut frame);
-        let mut tag = [0];
 
         // Bare selectors are not a coalescible lens+zoom burst; the first must
         // actually be refused, without applying its error to the second Start.
@@ -5880,23 +5908,9 @@ mod tests {
         push_ext(&mut switches, OP_SELECT_ROLE, &[OC_ROLE_ULTRAWIDE as u8]);
         push_ext(&mut switches, OP_SELECT_ROLE, &[OC_ROLE_TELE5 as u8]);
         client.write_all(&switches).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut tele_confirmed = false;
-        loop {
-            assert!(Instant::now() < deadline, "queued healthy lens never supplied pixels");
-            client.read_exact(&mut tag).unwrap();
-            if tag == [2] {
-                let rest = wire_read::<5>(&mut client);
-                assert_ne!(rest[0], OC_ROLE_ULTRAWIDE as u8, "refused lens must never be published");
-                tele_confirmed = rest[0] == OC_ROLE_TELE5 as u8;
-            } else {
-                assert_eq!(tag, [0]);
-                client.read_exact(&mut frame).unwrap();
-                if tele_confirmed {
-                    break;
-                }
-            }
-        }
+        preview_after_feedback(&mut client, &mut frame[8..], OC_ROLE_TELE5, 5, |rest| {
+            assert_ne!(rest[0], OC_ROLE_ULTRAWIDE as u8, "refused lens must never be published");
+        });
         server.finish(client);
         assert_eq!(live.load(Ordering::Acquire), 0);
     }
@@ -6056,25 +6070,7 @@ mod tests {
             if step != 0 {
                 wire_send(&mut client, OP_SELECT_ROLE, &[role as u8]);
             }
-            let deadline = Instant::now() + Duration::from_secs(6);
-            let mut matched = false;
-            loop {
-                assert!(Instant::now() < deadline, "role {role} did not supply a video frame");
-                let mut tag = [0];
-                client.read_exact(&mut tag).unwrap();
-                if tag == [2] {
-                    let mut feedback = [0; 5];
-                    client.read_exact(&mut feedback).unwrap();
-                    matched = feedback[0] == role as u8;
-                    continue;
-                }
-                assert_eq!(tag, [0]);
-                wire_read::<8>(&mut client);
-                client.read_exact(&mut pixels).unwrap();
-                if matched {
-                    break;
-                }
-            }
+            preview_after_feedback(&mut client, &mut pixels, role, 6, |_| {});
         }
         client.write_all(&[CMD_STILL]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(6);

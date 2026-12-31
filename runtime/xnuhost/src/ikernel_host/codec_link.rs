@@ -983,6 +983,20 @@ impl CodecServer {
                 return None;
             }
         };
+        Self::start_listener(cfg, pool, backend, enc_backend, helper, listener, Vec::new())
+    }
+
+    // The reactor is independent of listener acquisition. Tests can supply
+    // accepted-equivalent connected peers without binding a filesystem path.
+    fn start_listener(
+        cfg: CodecConfig,
+        pool: Arc<Pool>,
+        backend: Arc<dyn DecodeBackend>,
+        enc_backend: Option<Arc<dyn Backend>>,
+        helper: Option<Arc<HelperBackend>>,
+        listener: OwnedFd,
+        peers: Vec<OwnedFd>,
+    ) -> Option<CodecServer> {
         let wake_fd = Arc::new(eventfd().ok()?);
         let stop = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(Counters::default());
@@ -1024,6 +1038,7 @@ impl CodecServer {
             window: (Instant::now(), 0, 0, 0, 0, 0, 0),
             refusals: EncRefusals::default(),
         };
+        lp.accept_peers(peers.into_iter());
         let thread = std::thread::Builder::new().name("xh-codec-link".into()).spawn(move || lp.run()).ok()?;
         Some(CodecServer { wake: wake_fd, stop, thread: Some(thread), path: cfg.socket, counters })
     }
@@ -1161,21 +1176,27 @@ impl Loop {
     }
 
     fn accept(&mut self) {
-        loop {
+        let listener = self.listener.as_raw_fd();
+        self.accept_peers(std::iter::from_fn(|| {
             // SAFETY: nonblocking accept4 on our listener.
             let fd = unsafe {
                 libc::accept4(
-                    self.listener.as_raw_fd(),
+                    listener,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
                 )
             };
             if fd < 0 {
-                return;
+                return None;
             }
             // SAFETY: fresh descriptor owned by us.
-            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        }));
+    }
+
+    fn accept_peers(&mut self, peers: impl Iterator<Item = OwnedFd>) {
+        for fd in peers {
             if !same_user(fd.as_raw_fd()) || self.conns.len() >= MAX_CLIENTS {
                 continue;
             }
@@ -2228,6 +2249,30 @@ mod tests {
         }
     }
 
+    fn paired_encoder(name: &str, backend: Arc<dyn Backend>, count: usize) -> (CodecServer, Vec<Peer>) {
+        let pool = Arc::new(Pool::create(name, 1 << 20).unwrap());
+        let mut hosts = Vec::new();
+        let mut peers = Vec::new();
+        for _ in 0..count {
+            let (guest, host) = UnixStream::pair().unwrap();
+            host.set_nonblocking(true).unwrap();
+            guest.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            peers.push(Peer { s: guest, pool: None, encode_codecs: 0 });
+            hosts.push(host.into());
+        }
+        let srv = CodecServer::start_listener(
+            CodecConfig { codecs: 1, encode_codecs: 3, ..CodecConfig::default() },
+            pool,
+            Arc::new(ChangingFormat),
+            Some(backend),
+            None,
+            eventfd().unwrap(), // never signaled: all peers are preconnected
+            hosts,
+        )
+        .unwrap();
+        (srv, peers)
+    }
+
     #[test]
     fn native_raw_ingress_fragmented_fifo_fallback_disconnect_and_stop() {
         use oneencoder::backend::Polled;
@@ -2384,64 +2429,13 @@ mod tests {
         frame[24..28].copy_from_slice(b"OCDC");
         frame[NATIVE_UHD60_NV12_BYTES - 1] = 0xaa;
         let frame = Arc::new(frame);
-        let pool = Arc::new(Pool::create("direct-input-fixture", 1 << 20).unwrap());
         // Exercise the real reactor on accepted-equivalent socketpairs. Only
         // pathname bind/accept is omitted: some host CI sandboxes forbid bind.
-        let mut conns = BTreeMap::new();
-        let mut peers = Vec::new();
-        for id in 1..=3 {
-            let (guest, host) = UnixStream::pair().unwrap();
-            host.set_nonblocking(true).unwrap();
-            guest.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            peers.push(Peer { s: guest, pool: None, encode_codecs: 0 });
-            conns.insert(
-                id,
-                Conn {
-                    fd: host.into(),
-                    rx: Vec::new(),
-                    rx_started: None,
-                    uhd_sessions: 0,
-                    direct_input: None,
-                    direct_declined: false,
-                    tx: VecDeque::new(),
-                    hello: false,
-                    pool: None,
-                    pool_alloc: PoolAlloc::new(pool.size),
-                },
-            );
-        }
-        let wake_fd = Arc::new(eventfd().unwrap());
-        let stop = Arc::new(AtomicBool::new(false));
-        let counters = Arc::new(Counters::default());
-        let mut lp = Loop {
-            listener: eventfd().unwrap(), // never signaled; all peer sockets are preconnected.
-            wake: wake_fd.clone(),
-            stop: stop.clone(),
-            backend: Arc::new(ChangingFormat),
-            enc_backend: Some(Arc::new(Recorder {
-                trace: trace.clone(),
-                next: AtomicU32::new(0),
-                frame: frame.clone(),
-            })),
-            helper: None,
-            alloc: PoolAlloc::new(pool.size),
-            pool,
-            strips: Strips::new("t-raw-direct", 0),
-            codecs: 1,
-            encode_codecs: 3,
-            events: Arc::default(),
-            conns,
-            sessions: BTreeMap::new(),
-            enc_sessions: BTreeMap::new(),
-            coded_buf: vec![0; CODED_BUF_CAP],
-            next_conn: 4,
-            next_session: 1,
-            counters: counters.clone(),
-            window: (Instant::now(), 0, 0, 0, 0, 0, 0),
-            refusals: EncRefusals::default(),
-        };
-        let thread = std::thread::spawn(move || lp.run());
-        let mut srv = CodecServer { wake: wake_fd, stop, thread: Some(thread), path: String::new(), counters };
+        let (mut srv, peers) = paired_encoder(
+            "direct-input-fixture",
+            Arc::new(Recorder { trace: trace.clone(), next: AtomicU32::new(0), frame: frame.clone() }),
+            3,
+        );
         let mut peers = peers.into_iter();
         let mut p = peers.next().unwrap();
         p.hello_with_backend("changing-format-test");
@@ -3331,16 +3325,8 @@ mod tests {
         // Serialise refusal logging with the end-to-end give-up fixture.
         // It captures all link threads by design.
         let _log = xh_core::log::Capture::start();
-        let pool = Arc::new(Pool::create("oneios-codec-test-hfr", 1 << 20).unwrap());
-        let server = CodecServer::start_with_backends(
-            CodecConfig { socket: path("refused-uhd60"), codecs: 1, ..CodecConfig::default() },
-            pool,
-            Arc::new(ChangingFormat),
-            Some(Arc::new(RateAware(asked.clone()))),
-            None,
-        )
-        .unwrap();
-        let mut p = Peer::connect(&server.path);
+        let (_server, mut peers) = paired_encoder("oneios-codec-test-hfr", Arc::new(RateAware(asked.clone())), 1);
+        let mut p = peers.pop().unwrap();
         p.hello_with_backend("changing-format-test");
         let req =
             EncOpenMsg { codec: 0, width: 3840, height: 2160, fps: 60, bitrate_bps: 60_000_000, ..Default::default() };

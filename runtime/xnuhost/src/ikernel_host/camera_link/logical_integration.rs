@@ -182,20 +182,21 @@ mod logical_integration {
                 Capability::None => {}
                 Capability::V1 => send(msg::logical_video_capability(u32::from(mask)).unwrap(), &[], None),
                 Capability::V2(bitset) => send(msg::logical_video_capability_v2(bitset).unwrap(), &[], None),
-                Capability::Private(bitset) => send(msg::private_video_capability(bitset).unwrap(), &[], None),
-                Capability::LegacyCompanion(bitset, _) => {
+                Capability::Private(bitset) | Capability::LegacyCompanion(bitset, _) => {
                     send(msg::private_video_capability(bitset).unwrap(), &[], None);
-                    send(
-                        Msg {
-                            status: u32::from_le_bytes(*b"LPC1"),
-                            a: u32::from(mask),
-                            seq: u64::from(msg::logical_video_mode_bit(3840, 2160, 60).unwrap()),
-                            ..Msg::new(Kind::LogicalVideo)
-                        },
-                        &[],
-                        None,
-                    );
                 }
+            }
+            if matches!(capability, Capability::LegacyCompanion(..)) {
+                send(
+                    Msg {
+                        status: u32::from_le_bytes(*b"LPC1"),
+                        a: u32::from(mask),
+                        seq: u64::from(msg::logical_video_mode_bit(3840, 2160, 60).unwrap()),
+                        ..Msg::new(Kind::LogicalVideo)
+                    },
+                    &[],
+                    None,
+                );
             }
             let mut fixed = 0;
             let list: Vec<_> = [OC_ROLE_WIDE, OC_ROLE_FRONT, OC_ROLE_ULTRAWIDE, OC_ROLE_TELE3, OC_ROLE_TELE5]
@@ -231,14 +232,7 @@ mod logical_integration {
             // PRIVATE must exercise production C composition: the previously hand-built Rust
             // packet omitted the conflicting RAW flag in the real guest startup sequence.
             let mut wire = if matches!(capability, Capability::Private(_) | Capability::LegacyCompanion(..)) && offer {
-                guest.bytes(&[
-                    "private",
-                    &w.to_string(),
-                    &h.to_string(),
-                    &fps.to_string(),
-                    &route.role.to_string(),
-                    &route.milli.to_string(),
-                ])
+                guest.private_bytes("private", (w, h, fps), route.role, route.milli)
             } else {
                 guest.bytes(&[
                     "open",
@@ -250,20 +244,18 @@ mod logical_integration {
                     &route.milli.to_string(),
                 ])
             };
-            if matches!(capability, Capability::LegacyCompanion(_, old_guest) if old_guest) {
-                // Simulate the actual older guest optional marker independently
-                // of the C fixture, which is updated to no longer offer it.
+            if let Capability::LegacyCompanion(_, old_guest) = capability {
+                // Exercise both a retired marker-bearing guest and the replacement,
+                // independent of which provider revision generated the fixture.
                 assert_eq!(wire.last(), Some(&CMD_OPTIONS_READY));
-                if wire[wire.len() - 2] != shared_nv12::RETIRED_COMPANION_REQUEST {
-                    let terminal = wire.pop().unwrap();
-                    wire.extend([shared_nv12::RETIRED_COMPANION_REQUEST, terminal]);
+                let at = wire.len() - 2;
+                match (old_guest, wire[at] == shared_nv12::RETIRED_COMPANION_REQUEST) {
+                    (true, false) => wire.insert(at + 1, shared_nv12::RETIRED_COMPANION_REQUEST),
+                    (false, true) => {
+                        wire.remove(at);
+                    }
+                    _ => (),
                 }
-            } else if matches!(capability, Capability::LegacyCompanion(..))
-                && wire[wire.len() - 2] == shared_nv12::RETIRED_COMPANION_REQUEST
-            {
-                // Also exercise a new guest on this host, even when reviewing
-                // the host diff before the guest cleanup is cherry-picked.
-                wire.remove(wire.len() - 2);
             }
             if queued_lens_zoom {
                 // CMCapture can replay a lens-relative crop immediately after startup.
@@ -348,17 +340,13 @@ mod logical_integration {
             msg::send(self.helper.as_fd(), &Msg { seq: self.seq, ..Msg::new(Kind::Frame) }, &[], None).unwrap();
         }
         fn header(&mut self) {
-            let mut dims = [0; 16];
-            self.peer.read_exact(&mut dims).unwrap();
             assert_eq!(
-                dims.as_slice(),
+                self.read::<16>().as_slice(),
                 [self.w, self.h, self.w, self.h].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()
             );
         }
         fn read<const N: usize>(&mut self) -> [u8; N] {
-            let mut buf = [0; N];
-            self.peer.read_exact(&mut buf).unwrap();
-            buf
+            wire_read(&mut self.peer)
         }
         fn private_offer(&mut self, member: u32) -> (std::fs::File, [u8; 8]) {
             self.header();
@@ -595,7 +583,7 @@ mod logical_integration {
         let cap = Capability::Private(msg::logical_video_mode_bit(W, H, 60).unwrap());
         let route = Route { role: OC_ROLE_TELE3, milli: 3000, physical: true };
         let mut s = Session::mode(&guest, cap, true, (W, H, 60), route, false);
-        s.peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
         let m = s.command(Kind::Start);
         assert_eq!((m.a, m.b, m.c, m.d, m.status), (OC_ROLE_WIDE, W, H, 60, 3000));
         assert_eq!(
@@ -617,7 +605,7 @@ mod logical_integration {
         s.server.join().unwrap();
 
         let mut reject = Session::mode(&guest, cap, true, (W, H, 60), route, false);
-        reject.peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
         let m = reject.command(Kind::Start);
         assert_ne!(m.seq & msg::START_FLAG_PRIVATE_VIDEO, 0);
         reject.state(libc::ENOTSUP as u32);
@@ -633,7 +621,7 @@ mod logical_integration {
         for old_guest in [false, true] {
             let mut s =
                 Session::mode(&guest, Capability::LegacyCompanion(mode, old_guest), true, (W, H, 60), WIDE, false);
-            s.peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
             let start = s.command(Kind::Start);
             assert_ne!(start.seq & msg::START_FLAG_PRIVATE_VIDEO, 0);
             assert_eq!(start.seq & 32, 0, "retired helper flag cannot be sent");
@@ -661,7 +649,7 @@ mod logical_integration {
         let (w, h, fps) = (1920, 1080, 60);
         let cap = Capability::Private(msg::logical_video_mode_bit(w, h, fps).unwrap());
         let mut s = Session::mode(&guest, cap, true, (w, h, fps), WIDE, false);
-        s.peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
         assert_ne!(s.command(Kind::Start).seq & msg::START_FLAG_PRIVATE_VIDEO, 0);
         let (arena, held) = s.fill_private_arena(false);
         // Production ring retention is independent of the V2 slots. Fixture uses two ring
