@@ -1144,13 +1144,9 @@ fn eligible_logical_video(
     is_s26
         && requested == actual
         && matches!(requested, OC_ROLE_WIDE | OC_ROLE_ULTRAWIDE | OC_ROLE_TELE3 | OC_ROLE_TELE5)
-        && (actual == OC_ROLE_WIDE || zoom.is_some())
+        && ((!private && actual == OC_ROLE_WIDE) || zoom.is_some())
         && fps.is_some_and(|rate| {
-            if private {
-                zoom.is_some_and(|z| session.camera.supports_private_logical_video_at(size.0, size.1, rate, z))
-            } else {
-                session.camera.supports_logical_video_at(size.0, size.1, rate, zoom.unwrap_or(1000))
-            }
+            session.camera.supports_logical_video_at((size.0, size.1, rate), zoom.unwrap_or(1000), private)
         })
 }
 
@@ -2647,11 +2643,10 @@ fn stream_peer(
     // the link will reject non-neutral zoom on an LGV1-only helper.
     let start_milli = initial_group_zoom.unwrap_or(1000);
     let group_started = pending_group != 0
-        && if request_private {
-            session.camera.start_private_logical_video_at(preview_w, preview_h, preview_fps, start_milli).is_ok()
-        } else {
-            session.camera.start_logical_video_at(preview_w, preview_h, preview_fps, start_milli).is_ok()
-        };
+        && session
+            .camera
+            .start_logical_video_at((preview_w, preview_h, preview_fps), start_milli, request_private)
+            .is_ok();
     if group_started {
         role = OC_ROLE_WIDE; // stable helper ring identity, never the reported physical sensor
     } else {

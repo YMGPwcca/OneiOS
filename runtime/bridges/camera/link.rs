@@ -423,22 +423,16 @@ impl Camera {
 
     /// Read-only preflight: never retire a working stream based on an LGV1-only
     /// offer if the replacement requests non-neutral global framing.
-    pub fn supports_logical_video_at(&self, width: u32, height: u32, fps: u32, zoom_milli: u32) -> bool {
-        self.logical_start_status(width, height, fps, zoom_milli, false).is_ok()
-    }
-
-    pub fn supports_private_logical_video_at(&self, width: u32, height: u32, fps: u32, zoom_milli: u32) -> bool {
-        self.logical_start_status(width, height, fps, zoom_milli, true).is_ok()
+    pub fn supports_logical_video_at(&self, mode: (u32, u32, u32), zoom_milli: u32, private: bool) -> bool {
+        self.logical_start_status(mode, zoom_milli, private).is_ok()
     }
 
     fn logical_start_status(
         &self,
-        width: u32,
-        height: u32,
-        fps: u32,
+        (width, height, fps): (u32, u32, u32),
         zoom_milli: u32,
         private: bool,
-    ) -> Result<(u32, bool), i32> {
+    ) -> Result<u32, i32> {
         if !(600..=5000).contains(&zoom_milli) {
             return Err(libc::EINVAL);
         }
@@ -448,14 +442,14 @@ impl Camera {
             return Err(libc::ENOTSUP);
         }
         if private {
-            return if state.private_video_modes & bit != 0 { Ok((zoom_milli, true)) } else { Err(libc::ENOTSUP) };
+            return if state.private_video_modes & bit != 0 { Ok(zoom_milli) } else { Err(libc::ENOTSUP) };
         }
         if state.logical_video_modes & bit == 0 {
             Err(libc::ENOTSUP)
         } else if state.logical_video_v2_modes & bit != 0 {
-            Ok((zoom_milli, false))
+            Ok(zoom_milli)
         } else if zoom_milli == 1000 {
-            Ok((0, false))
+            Ok(0)
         } else {
             Err(libc::ENOTSUP)
         }
@@ -463,20 +457,10 @@ impl Camera {
 
     /// LGV2 can set initial global zoom before the first HAL request. LGV1 receives
     /// its original zero status at 1x only; no silent wrong framing on a legacy helper.
-    pub fn start_logical_video_at(&self, width: u32, height: u32, fps: u32, zoom_milli: u32) -> Result<(), i32> {
-        let status = self.logical_start_status(width, height, fps, zoom_milli, false)?;
-        self.start_capture(crate::proto::OC_ROLE_WIDE, width, height, fps, None, false, true, true, Some(status))
-    }
-
-    pub fn start_private_logical_video_at(
-        &self,
-        width: u32,
-        height: u32,
-        fps: u32,
-        zoom_milli: u32,
-    ) -> Result<(), i32> {
-        let status = self.logical_start_status(width, height, fps, zoom_milli, true)?;
-        self.start_capture(crate::proto::OC_ROLE_WIDE, width, height, fps, None, false, true, true, Some(status))
+    pub fn start_logical_video_at(&self, mode: (u32, u32, u32), zoom_milli: u32, private: bool) -> Result<(), i32> {
+        let intent = (self.logical_start_status(mode, zoom_milli, private)?, private);
+        let (w, h, fps) = mode;
+        self.start_capture(crate::proto::OC_ROLE_WIDE, w, h, fps, None, false, true, true, Some(intent))
     }
 
     #[allow(clippy::too_many_arguments)]
