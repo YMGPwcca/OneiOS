@@ -155,12 +155,9 @@ impl LogicalGroups {
             if !anchor || !same_optics(requested, c) || !accepts(c) {
                 continue;
             }
-            if ROLES.iter().any(|role| p.members.iter().filter(|(_, lens)| lens.as_ref() == Some(role)).count() != 1) {
-                continue;
+            if let Some(group) = Self::resolved(p) {
+                return Some(group);
             }
-            let mut camera = c.clone();
-            camera.role = Role::Wide;
-            return Some((camera, p.members.iter().filter_map(|(id, l)| l.map(|role| (id.clone(), role))).collect()));
         }
         None
     }
@@ -207,11 +204,17 @@ impl LogicalGroups {
             || c.natural_role() != Role::Wide
             || !accepts(c)
             || p.members.len() != ROLES.len()
-            || ROLES.iter().any(|role| p.members.iter().filter(|(_, lens)| lens.as_ref() == Some(role)).count() != 1)
         {
             return None;
         }
-        let mut camera = c.clone();
+        Self::resolved(p)
+    }
+
+    fn resolved(p: &Parent) -> Option<(CamInfo, Vec<(String, Role)>)> {
+        if ROLES.iter().any(|role| p.members.iter().filter(|(_, lens)| lens.as_ref() == Some(role)).count() != 1) {
+            return None;
+        }
+        let mut camera = p.camera.clone();
         camera.role = Role::Wide;
         Some((camera, p.members.iter().filter_map(|(id, l)| l.map(|role| (id.clone(), role))).collect()))
     }

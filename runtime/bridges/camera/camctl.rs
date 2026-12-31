@@ -376,7 +376,6 @@ fn options(args: &[String]) -> Option<Options> {
         explicit_fps: false,
     };
     let mut i = 1;
-    let mut logical_parent = false;
     while i < args.len() {
         let a = args[i].as_str();
         let v = args.get(i + 1).map(String::as_str);
@@ -395,10 +394,6 @@ fn options(args: &[String]) -> Option<Options> {
             ("--camera", Some(v)) => {
                 o.explicit_camera = true;
                 o.which = v.to_owned();
-                i += 1;
-            }
-            ("--logical-parent", Some(v)) if !logical_parent && private_video::valid_parent_id(v) => {
-                logical_parent = true;
                 i += 1;
             }
             ("--size", Some(v)) if parse_size(v).is_some() => {
@@ -423,9 +418,7 @@ fn options(args: &[String]) -> Option<Options> {
                 o.raw = Some(v.to_owned());
                 i += 1;
             }
-            ("list" | "inventory" | "modes" | "probe-private-video" | "probe-video" | "capture", _)
-                if o.command.is_empty() =>
-            {
+            ("list" | "inventory" | "modes" | "probe-video" | "capture", _) if o.command.is_empty() => {
                 o.command = a.to_owned()
             }
             ("helper", Some(v)) if o.command.is_empty() => {
@@ -459,11 +452,7 @@ fn options(args: &[String]) -> Option<Options> {
             || o.zoom != 0.
             || !crate::proto::FIXED_VIDEO_SIZES.contains(&(o.width as u32, o.height as u32))
             || !crate::proto::FIXED_VIDEO_RATES.contains(&(o.fps as u32)));
-    (!bad
-        && !bad_probe
-        && (!logical_parent || o.command == private_video::COMMAND && Role::from_name(&o.which) != Role::Front)
-        && (!o.control_caps || matches!(o.command.as_str(), "inventory" | "probe-video")))
-    .then_some(o)
+    (!bad && !bad_probe && (!o.control_caps || matches!(o.command.as_str(), "inventory" | "probe-video"))).then_some(o)
 }
 
 /// Reads frames until `frames` came, the stream ended, a wait timed out or the time is up: (stats, the last frame,
@@ -987,13 +976,13 @@ pub fn main() -> i32 {
             return 1;
         }
     }
+    if let Some(code) = private_video::try_run(&args) {
+        return code;
+    }
     let Some(o) = options(&args) else {
         eprintln!("{USAGE}");
         return 2;
     };
-    if o.command == private_video::COMMAND {
-        return private_video::run(&args);
-    }
     if matches!(o.command.as_str(), "inventory" | "modes") {
         let cameras = match crate::core::inventory(&o.backend) {
             Ok(cameras) => cameras,

@@ -578,33 +578,25 @@ pub fn configure_uhd60_stream_plan(
 /// Full RECORD templates may contain unrelated, unsupported session keys.
 /// Preserve metadata version and vendor ID. No unadvertised vendor overrides.
 pub fn uhd60_session_params(record: &[u8]) -> Option<Vec<u8>> {
-    fixed_rate_session_params(record, 60)
-}
-fn fixed_rate_session_params(record: &[u8], expected: i32) -> Option<Vec<u8>> {
     use crate::meta::{find, CAM_META_INT32, CAM_TAG_AE_TARGET_FPS_RANGE};
     let fps = find(record, CAM_TAG_AE_TARGET_FPS_RANGE).ok()?;
-    if !matches!(expected, 24 | 30 | 60 | 120)
-        || fps.ty != CAM_META_INT32
-        || fps.count != 2
-        || fps.i32_at(0) != expected
-        || fps.i32_at(1) != expected
-    {
+    if fps.ty != CAM_META_INT32 || fps.count != 2 || fps.i32_at(0) != 60 || fps.i32_at(1) != 60 {
         return None;
     }
-    only_fps_session_params(record, [expected, expected])
+    only_fps_session_params(record, 60)
 }
 
 /// Construct a fresh metadata envelope under the device template's version/vendor ID, containing
 /// only an explicitly supported standard session key, never all vendor preview template settings.
-fn only_fps_session_params(record: &[u8], range: [i32; 2]) -> Option<Vec<u8>> {
-    if range[0] <= 0 || range[1] < range[0] {
+fn only_fps_session_params(record: &[u8], fps: i32) -> Option<Vec<u8>> {
+    if fps <= 0 {
         return None;
     }
     let mut empty = record.get(..48)?.to_vec();
     for (off, value) in [(0, 48u32), (8, 0), (12, 0), (16, 0), (20, 48), (24, 0), (28, 0), (32, 48), (36, 0)] {
         empty[off..off + 4].copy_from_slice(&value.to_ne_bytes());
     }
-    patch_camera_metadata(&empty, &[MetaOverride::i32s(crate::meta::CAM_TAG_AE_TARGET_FPS_RANGE, &range)])
+    patch_camera_metadata(&empty, &[MetaOverride::i32s(crate::meta::CAM_TAG_AE_TARGET_FPS_RANGE, &[fps; 2])])
 }
 
 fn put_output_stream(
@@ -772,6 +764,7 @@ fn strict_skip(p: &mut impl Parcel, outer: i32) -> bool {
     strict_begin(p, outer).is_some_and(|end| p.set_position(end))
 }
 
+#[cfg(any(target_os = "android", test))]
 fn strict_metadata(p: &mut impl Parcel, outer: i32) -> Option<Vec<u8>> {
     let end = strict_begin(p, outer)?;
     let start = p.position();
@@ -902,6 +895,14 @@ pub enum Notify {
     Error { frame: i32, stream: i32, code: i32 },
 }
 
+fn notify_payload(p: &mut impl Parcel, tag: i32) -> Option<Notify> {
+    match tag {
+        0 => Some(Notify::Error { frame: p.read_i32()?, stream: p.read_i32()?, code: p.read_i32()? }),
+        1 => Some(Notify::Shutter { frame: p.read_i32()? as u32, time: p.read_i64()? as u64 }),
+        _ => None,
+    }
+}
+
 /// notify(NotifyMsg[]): the messages, as far as the parcel can be read.
 pub fn read_notify(p: &mut impl Parcel) -> Vec<Notify> {
     let mut out = Vec::new();
@@ -915,15 +916,10 @@ pub fn read_notify(p: &mut impl Parcel) -> Vec<Notify> {
             let end = get_begin(p)?;
             // Both known alternatives require twelve payload bytes; never borrow
             // a missing stream ID or error code from the next NotifyMsg parcel.
-            let msg = if end.saturating_sub(p.position()) < 12 {
-                None
+            let msg = if end.saturating_sub(p.position()) >= 12 && matches!(tag, 0 | 1) {
+                Some(notify_payload(p, tag)?)
             } else {
-                match tag {
-                    1 => Some(Notify::Shutter { frame: p.read_i32()? as u32, time: p.read_i64()? as u64 }),
-                    // Preserve the raw signed stream ID (-1 is not a stream).
-                    0 => Some(Notify::Error { frame: p.read_i32()?, stream: p.read_i32()?, code: p.read_i32()? }),
-                    _ => None,
-                }
+                None
             };
             Some((msg, end))
         })();
@@ -953,18 +949,10 @@ pub fn read_notify_strict(p: &mut impl Parcel) -> Option<Vec<Notify>> {
         if end - p.position() < 12 {
             return None;
         }
-        let frame = p.read_i32()?;
-        let msg = match tag {
-            0 => Notify::Error { frame, stream: p.read_i32()?, code: p.read_i32()? },
-            1 => {
-                let timestamp = p.read_i64()?;
-                if timestamp <= 0 {
-                    return None;
-                }
-                Notify::Shutter { frame: frame as u32, time: timestamp as u64 }
-            }
-            _ => return None,
-        };
+        let msg = notify_payload(p, tag)?;
+        if matches!(msg, Notify::Shutter { time, .. } if time == 0 || time > i64::MAX as u64) {
+            return None;
+        }
         if p.position() > end || !p.set_position(end) {
             return None;
         }
@@ -1010,11 +998,13 @@ fn read_results_with_physical(
 
 // Must match the widest managed pending window; only stopped split callers
 // request this bound. The parser cannot depend on Android-only tracker types.
+#[cfg(any(target_os = "android", test))]
 const MAX_EXTENDED_DRAIN_ROWS: usize = 24;
 
 /// A bufferless ERROR response while draining an extended managed window
 /// must not introduce a new handle, fence, or usable buffer. Only the exact
 /// NativeHandle empty representation is accepted for such placeholders.
+#[cfg(any(target_os = "android", test))]
 fn strict_empty_native_handle(p: &mut impl Parcel, outer: i32) -> bool {
     let Some(end) = strict_begin(p, outer) else { return false };
     end - p.position() == 8 && p.read_i32() == Some(0) && p.read_i32() == Some(0)
@@ -1024,17 +1014,9 @@ fn strict_empty_native_handle(p: &mut impl Parcel, outer: i32) -> bool {
 /// silently strand a slot. Parse the bounded callback before dispatching
 /// buffers and metadata; a short child cannot manufacture evidence from its
 /// neighbour. Every explicit release fence is independently verified.
-pub fn read_results_with_physical_strict(
-    p: &mut impl Parcel,
-    want_meta: bool,
-    on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
-    done: &mut impl FnMut(Returned),
-) -> bool {
-    read_split_results(p, want_meta, &mut |f, id, _, size, bytes| on_meta(f, id, size, bytes), done, false)
-}
+#[cfg(any(target_os = "android", test))]
 fn read_split_results(
     p: &mut impl Parcel,
-    want_meta: bool,
     on_meta: &mut impl FnMut(u32, Option<&str>, Option<u32>, i64, &[u8]),
     done: &mut impl FnMut(Returned),
     extended_drain: bool,
@@ -1071,16 +1053,12 @@ fn read_split_results(
             if !(0..=2 << 20).contains(&fmq_size) {
                 return None;
             }
-            if want_meta {
-                let bytes = strict_metadata(p, end)?;
-                inline_total = inline_total.checked_add(bytes.len())?;
-                if inline_total > 2 << 20 || metadata.len() >= 256 {
-                    return None;
-                }
-                metadata.push(Metadata { frame, physical: None, partial: None, size: fmq_size, bytes });
-            } else if !strict_skip(p, end) {
+            let bytes = strict_metadata(p, end)?;
+            inline_total = inline_total.checked_add(bytes.len())?;
+            if inline_total > 2 << 20 || metadata.len() >= 256 {
                 return None;
             }
+            metadata.push(Metadata { frame, physical: None, partial: None, size: fmq_size, bytes });
             if end - p.position() < 4 {
                 return None;
             }
@@ -1134,7 +1112,7 @@ fn read_split_results(
                     return None;
                 }
             }
-            if want_meta && p.position() < end {
+            if p.position() < end {
                 // inputBuffer, partialResult, physicalCameraMetadata.
                 // The split path has no input stream.
                 let input_end = strict_begin(p, end)?;
@@ -1324,6 +1302,14 @@ pub fn read_buffer_requests(p: &mut impl Parcel) -> Vec<(i32, i32)> {
     out
 }
 
+fn valid_private_requests(rows: &[(i32, i32)]) -> bool {
+    (1..=2).contains(&rows.len())
+        && rows
+            .iter()
+            .enumerate()
+            .all(|(i, &(stream, count))| stream >= 0 && count > 0 && !rows[..i].iter().any(|&(id, _)| id == stream))
+}
+
 /// The diagnostic's two output lanes cannot receive repeated stream IDs,
 /// empty/negative requests or truncated child records. Never manufacture a
 /// shorter, successful array from the readable prefix of a malformed parcel.
@@ -1334,22 +1320,16 @@ pub fn read_buffer_requests_strict(p: &mut impl Parcel) -> Option<Vec<(i32, i32)
     }
     let mut rows = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        if p.read_i32()? != 1 {
+        let end = strict_begin(p, i32::MAX)?;
+        if !(8..=4092).contains(&(end - p.position())) {
             return None;
         }
-        let start = p.position();
-        let size = p.read_i32()?;
-        if !(12..=4096).contains(&size) || size % 4 != 0 {
+        rows.push((p.read_i32()?, p.read_i32()?));
+        if !p.set_position(end) {
             return None;
         }
-        let end = start.checked_add(size)?;
-        let (stream, wanted) = (p.read_i32()?, p.read_i32()?);
-        if stream < 0 || wanted <= 0 || rows.iter().any(|&(id, _)| id == stream) || !p.set_position(end) {
-            return None;
-        }
-        rows.push((stream, wanted));
     }
-    Some(rows)
+    valid_private_requests(&rows).then_some(rows)
 }
 
 /// One of our buffers as the HAL holds it.
@@ -1424,11 +1404,7 @@ pub fn write_buffer_replies_private<'a>(
     // AIDL BufferRequestStatus (OK=0, FAILED_PARTIAL=1, FAILED_CONFIGURING=2,
     // FAILED_ILLEGAL_ARGUMENTS=3, FAILED_UNKNOWN=4).
     // Invalid requests cannot transfer a subset of buffers.
-    let invalid = !(1..=2).contains(&requests.len())
-        || requests
-            .iter()
-            .enumerate()
-            .any(|(i, &(stream, count))| stream < 0 || count <= 0 || requests[..i].iter().any(|&(id, _)| id == stream))
+    let invalid = !valid_private_requests(requests)
         || limits.iter().enumerate().any(|(i, &(stream, max, held))| {
             stream < 0 || max <= 0 || held < 0 || held > max || limits[..i].iter().any(|&(id, _, _)| id == stream)
         });
@@ -1795,6 +1771,18 @@ pub const TAG_CONTROL_ZOOM_RATIO: u32 = 0x0001_002f; // float
 /// `ANDROID_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID`: the physical lens a logical camera's frame came from (a NUL-ended
 /// byte string such as "2").
 pub const TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID: u32 = 0x001a_0002;
+
+/// A missing tag can arrive in another partial result. Malformed IDs are not usable evidence.
+#[cfg(any(target_os = "android", test))]
+fn active_physical_id(metadata: &[u8]) -> Result<&str, crate::meta::MetaError> {
+    use crate::meta::{find, MetaError, CAM_META_BYTE};
+    let value = find(metadata, TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?;
+    if value.ty != CAM_META_BYTE || !(2..=128).contains(&value.count) {
+        return Err(MetaError::Invalid);
+    }
+    std::ffi::CStr::from_bytes_with_nul(value.data).ok().and_then(|v| v.to_str().ok()).ok_or(MetaError::Invalid)
+}
+
 pub const TAG_FLASH_MODE: u32 = 0x0004_0002; // byte (0=OFF, 1=SINGLE, 2=TORCH)
 pub const TAG_LENS_FOCUS_DISTANCE: u32 = 0x0008_0003; // float (diopters)
 pub const TAG_LENS_STATE: u32 = 0x0008_0009; // byte (0=STATIONARY, 1=MOVING)
@@ -1824,12 +1812,7 @@ impl ActivePhysicalTrace {
         if physical_record.is_some() || self.emitted >= 8 || self.frame.is_some_and(|last| frame <= last) {
             return None;
         }
-        let value = crate::meta::find(metadata, TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID).ok()?;
-        // Bound diagnostic state; never log a truncated ID as another lens.
-        if value.ty != crate::meta::CAM_META_BYTE || !(2..=128).contains(&value.count) {
-            return None;
-        }
-        let id = std::ffi::CStr::from_bytes_with_nul(value.data).ok()?.to_str().ok()?;
+        let id = active_physical_id(metadata).ok()?;
         self.frame = Some(frame);
         if self.last == id {
             return None;
@@ -3324,14 +3307,15 @@ pub(crate) mod tests {
             let mut p = fixture(malformed);
             let mut order = Vec::new();
             let mut buffers = Vec::new();
-            let ok = read_results_with_physical_strict(
+            let ok = read_split_results(
                 p.rewind(),
-                true,
-                &mut |f, id, size, bytes| {
+                &mut |f, id, partial, size, bytes| {
+                    assert_eq!(partial, Some(1));
                     assert!(bytes.is_empty());
                     order.push((f, id.map(str::to_owned), size));
                 },
                 &mut |r| buffers.push(r),
+                false,
             );
             assert_eq!(ok, malformed == 0);
             if malformed == 0 {
@@ -3394,13 +3378,8 @@ pub(crate) mod tests {
             let mut p = fixture(frames, real, malformed);
             let mut metadata = 0;
             let mut returned = Vec::new();
-            let ok = read_split_results(
-                p.rewind(),
-                true,
-                &mut |_, _, _, _, _| metadata += 1,
-                &mut |r| returned.push(r),
-                drain,
-            );
+            let ok =
+                read_split_results(p.rewind(), &mut |_, _, _, _, _| metadata += 1, &mut |r| returned.push(r), drain);
             assert_eq!(ok, accepted, "frames={frames} real={real} malformed={malformed} drain={drain}");
             assert_eq!(returned.len(), delivered);
             assert_eq!(metadata, if accepted { frames } else { 0 });
@@ -3433,7 +3412,6 @@ pub(crate) mod tests {
         let events = std::cell::RefCell::new(Vec::new());
         assert!(read_split_results(
             p.rewind(),
-            true,
             &mut |f, id, partial, size, bytes| {
                 assert_eq!((f, id, partial, size, bytes), (7, None, None, 0, &[42][..]));
                 events.borrow_mut().push((0, true));

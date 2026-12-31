@@ -284,6 +284,12 @@ impl CameraModes {
         // a physical camera omits a characteristic advertised by its parent.
         let bytes =
             |tag| meta.entry(tag).and_then(|e| e.of(CAM_META_BYTE, 1)).map(|e| e.data.to_vec()).unwrap_or_default();
+        let int32_keys = |tag| {
+            meta.entry(tag)
+                .and_then(|e| e.of(CAM_META_INT32, 1))
+                .map(|e| (0..e.count as usize).map(|i| e.i32_at(i)).collect())
+                .unwrap_or_default()
+        };
         let positive_floats = |tag| {
             let Some(e) = meta.entry(tag).and_then(|e| e.of(CAM_META_FLOAT, 1)) else { return Vec::new() };
             (0..e.count as usize).map(|i| e.f32_at(i)).filter(|v| v.is_finite() && *v > 0.0).collect()
@@ -305,21 +311,13 @@ impl CameraModes {
                 .filter(|e| e.ty == CAM_META_BYTE && e.count == 1)
                 .and_then(|e| e.data.first().copied())
                 .filter(|&v| v != 0),
-            session_keys: meta
-                .entry(CAM_TAG_AVAILABLE_SESSION_KEYS)
-                .and_then(|e| e.of(CAM_META_INT32, 1))
-                .map(|e| (0..e.count as usize).map(|i| e.i32_at(i)).collect())
-                .unwrap_or_default(),
+            session_keys: int32_keys(CAM_TAG_AVAILABLE_SESSION_KEYS),
             stream_use_cases: meta
                 .entry(CAM_TAG_AVAILABLE_STREAM_USE_CASES)
                 .and_then(|e| e.of(CAM_META_INT64, 1))
                 .map(|e| (0..e.count as usize).map(|i| e.i64_at(i)).collect())
                 .unwrap_or_default(),
-            request_keys: meta
-                .entry(CAM_TAG_AVAILABLE_REQUEST_KEYS)
-                .and_then(|e| e.of(CAM_META_INT32, 1))
-                .map(|e| (0..e.count as usize).map(|i| e.i32_at(i)).collect())
-                .unwrap_or_default(),
+            request_keys: int32_keys(CAM_TAG_AVAILABLE_REQUEST_KEYS),
             ae: bytes(CAM_TAG_AE_AVAILABLE_MODES),
             awb: bytes(0x1001b),
             ois: bytes(0x90003),

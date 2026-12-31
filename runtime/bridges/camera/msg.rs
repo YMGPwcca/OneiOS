@@ -572,7 +572,7 @@ const PRIVATE_VIDEO_ALL_BITS: u16 = {
         let mut j = 0;
         while j < crate::proto::FIXED_VIDEO_RATES.len() {
             let fps = crate::proto::FIXED_VIDEO_RATES[j];
-            if matches!((w, h), (1920, 1080) | (3840, 2160)) && matches!(fps, 30 | 60) {
+            if crate::backend_hal::private_video::SplitMode::new(w as i32, h as i32, fps as i32).is_some() {
                 modes |= 1 << (i * crate::proto::FIXED_VIDEO_RATES.len() + j);
             }
             j += 1;
@@ -582,26 +582,23 @@ const PRIVATE_VIDEO_ALL_BITS: u16 = {
     modes
 };
 
-pub fn private_video_capability(modes: u16) -> Option<Msg> {
-    if modes == 0 || modes & !PRIVATE_VIDEO_ALL_BITS != 0 {
-        return None;
-    }
-    Some(Msg {
-        status: PRIVATE_VIDEO_CAP_V1,
+fn mode_capability(modes: u16, marker: u32, allowed: u16) -> Option<Msg> {
+    (modes != 0 && modes & !allowed == 0).then_some(Msg {
+        status: marker,
         a: u32::from(LOGICAL_VIDEO_REAR_ROLES),
         seq: u64::from(modes),
         ..Msg::new(Kind::LogicalVideo)
     })
 }
 
-pub fn private_video_mode_map(message: &Msg) -> u16 {
+fn mode_map(message: &Msg, marker: u32, allowed: u16) -> u16 {
     if message.kind == Kind::LogicalVideo as u32
-        && message.status == PRIVATE_VIDEO_CAP_V1
+        && message.status == marker
         && message.a == u32::from(LOGICAL_VIDEO_REAR_ROLES)
         && message.b == 0
         && message.c == 0
         && message.d == 0
-        && message.seq & !u64::from(PRIVATE_VIDEO_ALL_BITS) == 0
+        && message.seq & !u64::from(allowed) == 0
     {
         message.seq as u16
     } else {
@@ -609,16 +606,16 @@ pub fn private_video_mode_map(message: &Msg) -> u16 {
     }
 }
 
+pub fn private_video_capability(modes: u16) -> Option<Msg> {
+    mode_capability(modes, PRIVATE_VIDEO_CAP_V1, PRIVATE_VIDEO_ALL_BITS)
+}
+
+pub fn private_video_mode_map(message: &Msg) -> u16 {
+    mode_map(message, PRIVATE_VIDEO_CAP_V1, PRIVATE_VIDEO_ALL_BITS)
+}
+
 pub fn logical_video_capability_v2(modes: u16) -> Option<Msg> {
-    if modes == 0 || modes & !LOGICAL_VIDEO_ALL_BITS != 0 {
-        return None;
-    }
-    Some(Msg {
-        status: LOGICAL_VIDEO_CAP_V2,
-        a: u32::from(LOGICAL_VIDEO_REAR_ROLES),
-        seq: u64::from(modes),
-        ..Msg::new(Kind::LogicalVideo)
-    })
+    mode_capability(modes, LOGICAL_VIDEO_CAP_V2, LOGICAL_VIDEO_ALL_BITS)
 }
 
 /// Old helpers advertise only UHD30. Unknown versions or malformed fields never authorize a Start.
@@ -627,18 +624,7 @@ pub fn logical_video_mode_map(message: &Msg) -> u16 {
         let (w, h, f) = LOGICAL_VIDEO_MODE;
         return logical_video_mode_bit(w, h, f).unwrap_or(0);
     }
-    if message.kind == Kind::LogicalVideo as u32
-        && message.status == LOGICAL_VIDEO_CAP_V2
-        && message.a == u32::from(LOGICAL_VIDEO_REAR_ROLES)
-        && message.b == 0
-        && message.c == 0
-        && message.d == 0
-        && message.seq & !u64::from(LOGICAL_VIDEO_ALL_BITS) == 0
-    {
-        message.seq as u16
-    } else {
-        0
-    }
+    mode_map(message, LOGICAL_VIDEO_CAP_V2, LOGICAL_VIDEO_ALL_BITS)
 }
 
 #[repr(C)]

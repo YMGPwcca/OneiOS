@@ -49,12 +49,12 @@ pub struct SplitMode {
 }
 
 impl SplitMode {
-    pub fn new(width: i32, height: i32, fps: i32) -> Option<Self> {
-        (matches!((width, height), PREVIEW_SIZE | (3840, 2160)) && matches!(fps, 30 | 60)).then_some(Self {
-            width,
-            height,
-            fps,
-        })
+    pub const fn new(width: i32, height: i32, fps: i32) -> Option<Self> {
+        if matches!((width, height), PREVIEW_SIZE | (3840, 2160)) && matches!(fps, 30 | 60) {
+            Some(Self { width, height, fps })
+        } else {
+            None
+        }
     }
 
     pub fn record_size(self) -> (i32, i32) {
@@ -111,7 +111,7 @@ impl SplitMode {
         if !valid_envelope(template) {
             return Err("invalid camera metadata envelope");
         }
-        let params = only_fps_session_params(template, [self.fps; 2]).ok_or("invalid camera metadata envelope")?;
+        let params = only_fps_session_params(template, self.fps).ok_or("invalid camera metadata envelope")?;
         let use_cases = if [STREAM_USE_CASE_PREVIEW, STREAM_USE_CASE_VIDEO_RECORD]
             .iter()
             .all(|usage| camera.modes.stream_use_cases.contains(usage))
@@ -566,9 +566,7 @@ mod tests {
     /// callback must participate in ownership quarantine, not just capture results.
     #[test]
     fn private_result_and_unused_return_strict_entries_do_not_change_legacy_semantics() {
-        use crate::backend_hal::{
-            put_metadata, read_results, read_results_with_physical_strict, read_returned, read_returned_strict,
-        };
+        use crate::backend_hal::{put_metadata, read_results, read_returned, read_returned_strict, read_split_results};
         for returned in [false, true] {
             for complete_fence in [false, true] {
                 let mut p = Fake::default();
@@ -593,11 +591,11 @@ mod tests {
                     let mut got = Vec::new();
                     match (returned, strict) {
                         (false, true) => {
-                            assert!(read_results_with_physical_strict(
+                            assert!(read_split_results(
                                 p.rewind(),
+                                &mut |_, _, _, _, _| {},
+                                &mut |r| got.push(r),
                                 false,
-                                &mut |_, _, _, _| {},
-                                &mut |r| { got.push(r) }
                             ));
                         }
                         (false, false) => read_results(p.rewind(), &mut |r| got.push(r)),

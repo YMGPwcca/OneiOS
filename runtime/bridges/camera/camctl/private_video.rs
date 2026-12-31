@@ -3,12 +3,11 @@
 //! save a frame. This path does not start xnuhost, change services or open another lens.
 use crate::proto::Role;
 
-pub(super) const COMMAND: &str = "probe-private-video";
-const USAGE: &str = "usage: camctl --backend hal --camera wide|ultrawide|tele3|tele5|front --size 1920x1080|3840x2160 --fps 30|60 [--logical-parent ID (rear only)] probe-private-video";
+const COMMAND: &str = "probe-private-video";
 
 // The existing provider inventory represents camera IDs as at most 31 bytes.
 // Preserve exact spelling, do not interpret numeric IDs, and don't accept option-like text.
-pub(super) fn valid_parent_id(id: &str) -> bool {
+fn valid_parent_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 31 && !id.starts_with('-') && id.bytes().all(|b| b.is_ascii_graphic())
 }
 
@@ -275,22 +274,19 @@ fn one_session(req: Request, parent: Option<String>) -> Result<String, String> {
     capture::after_stop(result, backend.stop_private_video_probe())
 }
 
-pub(super) fn run(args: &[String]) -> i32 {
-    let Some((req, parent)) = Request::parse(args) else {
-        eprintln!("{USAGE}");
-        return 2;
-    };
+pub(super) fn try_run(args: &[String]) -> Option<i32> {
+    let (req, parent) = Request::parse(args)?;
     #[cfg(not(target_os = "android"))]
     {
         let _ = (req, parent);
         eprintln!("{COMMAND}: Android S26 Ultra HAL required; no camera opened");
-        1
+        Some(1)
     }
     #[cfg(target_os = "android")]
     {
         eprintln!("{COMMAND}: one exact request role={} logical_parent={parent:?} preview=1920x1080/YUV@capture_requests record={}x{}/PRIVATE@{} unbound=1 encoder_tested=0 timeout_exit=124 (no files)", req.role.name(),req.width,req.height,req.fps);
         let parent = parent.map(str::to_owned);
-        match capture::bounded(std::time::Duration::from_secs(20), move || one_session(req, parent)) {
+        Some(match capture::bounded(std::time::Duration::from_secs(20), move || one_session(req, parent)) {
             // Hard, process-local cutoff. Do not join a stalled binder/GPU callback; do not call
             // vendor destructors, libc atexit handlers, or take Rust's shared stderr lock here.
             // The marker above is written BEFORE starting the worker and documents exit 124.
@@ -304,7 +300,7 @@ pub(super) fn run(args: &[String]) -> i32 {
                 eprintln!("{COMMAND}: unverified: {e}; encoder_tested=0 inventory_changed=0");
                 1
             }
-        }
+        })
     }
 }
 
@@ -323,7 +319,7 @@ mod tests {
             for rate in ["30", "60"] {
                 for role in ["wide", "ultrawide", "tele3", "tele5", "front"] {
                     let line = args(&format!("{COMMAND} --camera {role} --fps {rate} --size {size} --backend hal"));
-                    assert_eq!(crate::camctl::options(&line).unwrap().command, COMMAND);
+                    assert!(crate::camctl::options(&line).is_none());
                     let r = Request::parse(&line).unwrap().0;
                     assert_eq!(r.role.name(), role);
                     assert_eq!(r.width.to_string() + "x" + &r.height.to_string(), size);
@@ -362,7 +358,7 @@ mod tests {
     fn explicit_parent_is_a_rear_diagnostic_filter_not_a_camera_override() {
         for id in ["0", "20", "020", "group.camera-2"] {
             let line = args(&format!("{ROW} --logical-parent {id}"));
-            assert_eq!(crate::camctl::options(&line).unwrap().command, COMMAND);
+            assert!(crate::camctl::options(&line).is_none());
             let (r, parent) = Request::parse(&line).unwrap();
             assert_eq!(r.role, Role::Tele3);
             assert_eq!(parent, Some(id)); // no numeric reinterpretation of "020"

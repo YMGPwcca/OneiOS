@@ -113,18 +113,11 @@ impl Audit {
         // Camera3 partial metadata must report a key in only one partial result.
         // We require the active-ID tag for each sampled frame, and reject any
         // malformed or conflicting tag observed during the bounded audit.
-        let entry = match crate::meta::find(metadata, super::TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) {
-            Ok(entry) => entry,
+        let matched = match super::active_physical_id(metadata) {
+            Ok(id) => id == wanted,
             Err(crate::meta::MetaError::NotFound) => return,
-            Err(crate::meta::MetaError::Invalid) => {
-                self.frame(number).invalid_physical = true;
-                return;
-            }
+            Err(crate::meta::MetaError::Invalid) => false,
         };
-        let matched = entry.ty == crate::meta::CAM_META_BYTE
-            && (2..=128).contains(&entry.count)
-            && std::ffi::CStr::from_bytes_with_nul(entry.data).ok().and_then(|v| v.to_str().ok())
-                == Some(wanted.as_str());
         let f = self.frame(number);
         f.matched |= matched;
         f.invalid_physical |= !matched;

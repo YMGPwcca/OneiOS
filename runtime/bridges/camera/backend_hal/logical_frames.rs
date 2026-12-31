@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Per-frame evidence for unbound logical capture. Neither the last observed member nor a
 //! physical child's metadata identifies which sensor supplied a *different* logical frame.
-use crate::meta::{find, MetaError, CAM_META_BYTE};
+use crate::meta::MetaError;
 use crate::proto::Role;
 
 const SLOTS: usize = 64;
@@ -26,16 +26,10 @@ impl FrameRoles {
         if physical.is_some() {
             return;
         }
-        let role = match find(metadata, super::TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) {
+        let role = match super::active_physical_id(metadata) {
             Err(MetaError::NotFound) => return, // A different partial result can carry the ID.
-            Ok(e) if e.ty == CAM_META_BYTE && (2..=128).contains(&e.count) => {
-                std::ffi::CStr::from_bytes_with_nul(e.data)
-                    .ok()
-                    .and_then(|c| c.to_str().ok())
-                    .and_then(|id| self.members.iter().find(|(member, _)| member == id))
-                    .map(|(_, role)| *role)
-            }
-            _ => None,
+            Ok(id) => self.members.iter().find(|(member, _)| member == id).map(|(_, role)| *role),
+            Err(MetaError::Invalid) => None,
         };
         let slot = &mut self.records[number as usize % SLOTS];
         match *slot {

@@ -558,17 +558,11 @@ pub(super) fn fail(mut st: MutexGuard<'_, Stream>, why: &'static str, err: i32) 
 pub(super) fn allow_loan(st: &Stream, req: &[(i32, i32)]) -> bool {
     let Some(s) = st.split.as_ref() else { return true };
     !s.failed
-        && !req.is_empty()
-        && req.iter().enumerate().all(|(i, &(stream, n))| {
-            if req[..i].iter().any(|&(prior, _)| prior == stream) {
-                return false; // one BufferRequest row per configured stream
-            }
-            n > 0
-                && match stream {
-                    PREVIEW_STREAM => s.managed[0],
-                    RECORD_STREAM => s.managed[1],
-                    _ => false,
-                }
+        && valid_private_requests(req)
+        && req.iter().all(|&(stream, _)| match stream {
+            PREVIEW_STREAM => s.managed[0],
+            RECORD_STREAM => s.managed[1],
+            _ => false,
         })
 }
 /// [pool length, free, consumer-owned] for preview and record, without exposing handles/FDs.
@@ -695,10 +689,7 @@ pub(super) fn note_meta(
         return;
     }
     // Selected scalar standard keys only. Do not print template contents or arbitrary vendor metadata.
-    let active = meta_find(bytes, TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
-        .ok()
-        .filter(|e| e.ty == CAM_META_BYTE && (2..=32).contains(&e.count))
-        .and_then(|e| std::ffi::CStr::from_bytes_with_nul(e.data).ok()?.to_str().ok());
+    let active = active_physical_id(bytes).ok().filter(|id| id.len() <= 31);
     let zoom = meta_find(bytes, TAG_CONTROL_ZOOM_RATIO)
         .ok()
         .filter(|e| e.ty == crate::meta::CAM_META_FLOAT && e.count == 1)
@@ -1164,21 +1155,7 @@ pub(super) fn submit_split() {
         }
         st.next_frame = next;
         let settings = std::mem::take(&mut st.settings);
-        // Preserve the regular direct-HAL AF trigger edge on live recording (reset to IDLE on
-        // the immediately following capture rather than repeatedly submitting START/CANCEL).
-        if st.pending_af_idle_reset && !settings.is_empty() {
-            st.pending_af_idle_reset = false;
-            st.controls.af_trigger = 0;
-            if let Some(idle) = build_control_settings_with_caps(
-                &st.base_settings,
-                &st.effective_controls(),
-                st.torch_level,
-                &st.caps,
-                true,
-            ) {
-                st.settings = idle;
-            }
-        }
+        st.queue_af_idle_reset(&settings);
         if frame < 8 {
             if !settings.is_empty() {
                 note_meta(&st, "request-metadata", frame, None, None, &settings);

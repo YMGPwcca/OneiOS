@@ -239,10 +239,7 @@ pub fn main() -> i32 {
         let _ = msg::send(channel, &capability, &[], None);
     }
     let (w, h, fps) = msg::LOGICAL_VIDEO_MODE;
-    let legacy_group = core
-        .by_role(Role::Wide as u32)
-        .is_some_and(|i| core.logical_video_roles(i, w as i32, h as i32, fps as i32) == msg::LOGICAL_VIDEO_REAR_ROLES);
-    if legacy_group {
+    if msg::logical_video_mode_bit(w, h, fps).is_some_and(|bit| logical_modes & bit != 0) {
         if let Some(capability) = msg::logical_video_capability(u32::from(msg::LOGICAL_VIDEO_REAR_ROLES)) {
             let _ = msg::send(channel, &capability, &[], None);
         }

@@ -223,26 +223,20 @@ impl Tracker {
         if !self.room() || self.frames.iter().any(|p| p.frame == frame) {
             return false;
         }
-        if self.managed_pending_limit == Some(MAX_MANAGED_PENDING) {
-            let outside_history = |old| frame.checked_sub(old).is_none_or(|age| age >= LIVE_HISTORY);
-            if self.frames.iter().any(|p| outside_history(p.frame))
-                || self.slots.iter().any(|o| matches!(o, Owner::Reading(old) if outside_history(*old)))
+        let ledger_slot = frame as usize % self.recent.len();
+        if self.managed_pending_limit.is_some() {
+            // Neither a ledger wrap nor the shorter logical/SHUTTER history in
+            // widened mode may erase an outstanding callback or consumer.
+            let widened = self.managed_pending_limit == Some(MAX_MANAGED_PENDING);
+            let conflicts = |old: u32| {
+                old as usize % self.recent.len() == ledger_slot
+                    || (widened && frame.checked_sub(old).is_none_or(|age| age >= LIVE_HISTORY))
+            };
+            if self.frames.iter().any(|p| conflicts(p.frame))
+                || self.slots.iter().any(|o| matches!(o, Owner::Reading(old) if conflicts(*old)))
             {
-                // The widened window must not lose the original timestamp or
-                // active-member identity if an old result/consumer stalls.
                 return false;
             }
-        }
-        let ledger_slot = frame as usize % self.recent.len();
-        if self.managed_pending_limit.is_some()
-            && (self.frames.iter().any(|p| p.frame as usize % self.recent.len() == ledger_slot)
-                || self
-                    .slots
-                    .iter()
-                    .any(|o| matches!(o, Owner::Reading(old) if *old as usize % self.recent.len() == ledger_slot)))
-        {
-            // A stalled callback/consumer cannot lose its identity to a modulo ledger wrap.
-            return false;
         }
         self.frames.push(Pending { frame, mask: 3 });
         self.peak_pending = self.peak_pending.max(self.frames.len());
@@ -318,11 +312,14 @@ impl Tracker {
         self.slots[index] = Owner::Reading(frame);
         true
     }
-    pub fn can_read(&self, frame: u32, stream: i32, index: usize, time: u64) -> bool {
+    fn owns_return(&self, frame: u32, stream: i32, index: usize) -> bool {
         self.tag(index) == Some(stream)
             && self.slots[index] == Owner::Reading(frame)
             && self.recent[frame as usize % 256].frame == Some(frame)
-            && (stream != 2 || time != 0)
+    }
+
+    pub fn can_read(&self, frame: u32, stream: i32, index: usize, time: u64) -> bool {
+        self.owns_return(frame, stream, index) && (stream != 2 || time != 0)
     }
 
     pub fn read(&mut self, frame: u32, stream: i32, index: usize, time: u64) -> bool {
@@ -343,23 +340,17 @@ impl Tracker {
     /// can be released without CPU mapping, after the caller verifies the result/release fence.
     /// Do not mark these as sampled: dedicated diagnostics and first-frame proof use real reads.
     pub fn release_live_preview(&mut self, frame: u32, index: usize) -> bool {
-        if !self.live_start_proven || self.tag(index) != Some(0) || self.slots[index] != Owner::Reading(frame) {
-            return false;
-        }
-        if self.recent[frame as usize % 256].frame != Some(frame) {
-            return false;
-        }
-        self.slots[index] = Owner::Idle;
-        true
+        self.live_start_proven && self.release_unread(frame, 0, index)
     }
 
     /// Drop a successful, fence-ready returned record with a stale PTS without
     /// mapping, publishing, or marking it as read evidence. Caller is live-only.
     pub fn discard_stale_record(&mut self, frame: u32, index: usize) -> bool {
-        if self.tag(index) != Some(2) || self.slots[index] != Owner::Reading(frame) {
-            return false;
-        }
-        if self.recent[frame as usize % 256].frame != Some(frame) {
+        self.release_unread(frame, 2, index)
+    }
+
+    fn release_unread(&mut self, frame: u32, stream: i32, index: usize) -> bool {
+        if !self.owns_return(frame, stream, index) {
             return false;
         }
         self.slots[index] = Owner::Idle;

@@ -430,6 +430,23 @@ impl Stream {
         self.caps.exposure_settings(self.locked.manual_defaults(self.controls))
     }
 
+    /// One-shot AF_TRIGGER (START/CANCEL) must queue IDLE on the next capture.
+    fn queue_af_idle_reset(&mut self, settings: &[u8]) {
+        if self.pending_af_idle_reset && !settings.is_empty() {
+            self.pending_af_idle_reset = false;
+            self.controls.af_trigger = 0;
+            if let Some(idle_settings) = build_control_settings_with_caps(
+                &self.base_settings,
+                &self.effective_controls(),
+                self.torch_level,
+                &self.caps,
+                true,
+            ) {
+                self.settings = idle_settings;
+            }
+        }
+    }
+
     /// Decide only on the preview submission path. No callback, control
     /// handler or buffer waits for a sensor reading.
     fn take_still(&mut self, frame: u32) -> Option<(i32, u32)> {
@@ -1088,7 +1105,7 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
             };
             let mut done = |r| buffer_done(stream(), r);
             if let Some(extended_drain) = split {
-                if !read_split_results(&mut p, true, &mut result_meta, &mut done, extended_drain) {
+                if !read_split_results(&mut p, &mut result_meta, &mut done, extended_drain) {
                     private_capture::fail(stream(), "malformed PRIVATE capture result parcel", libc::EPROTO);
                 }
             } else {
@@ -1268,19 +1285,7 @@ fn submit() {
                 st.settings = restore;
             }
         }
-        if st.pending_af_idle_reset && !settings.is_empty() {
-            st.pending_af_idle_reset = false;
-            st.controls.af_trigger = 0;
-            if let Some(idle_settings) = build_control_settings_with_caps(
-                &st.base_settings,
-                &st.effective_controls(),
-                st.torch_level,
-                &st.caps,
-                true,
-            ) {
-                st.settings = idle_settings;
-            }
-        }
+        st.queue_af_idle_reset(&settings);
         if let Some(b) = buffer {
             // Before the call: its result can come back before processCaptureRequest returns.
             st.frame_slots.retain(|&(_, _, i)| i != b);
@@ -2640,7 +2645,7 @@ impl HalBackend {
             // Never send the full vendor RECORD template as session parameters
             // on this path, only the verified standard key if advertised.
             if has_fixed_fps_session_key {
-                fixed_rate_session_params(&settings, fps[0]).ok_or_else(|| OpenErr::step("fixed session FPS"))?
+                uhd60_session_params(&settings).ok_or_else(|| OpenErr::step("fixed session FPS"))?
             } else {
                 Vec::new()
             }

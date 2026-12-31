@@ -244,6 +244,22 @@ impl FallbackBackend {
         }
     }
 
+    fn active(&self) -> &dyn Backend {
+        if self.use_secondary {
+            &*self.secondary
+        } else {
+            &*self.primary
+        }
+    }
+
+    fn active_mut(&mut self) -> &mut dyn Backend {
+        if self.use_secondary {
+            &mut *self.secondary
+        } else {
+            &mut *self.primary
+        }
+    }
+
     fn should_fallback_on_start(errno: i32) -> bool {
         matches!(errno, libc::EACCES | libc::EPERM | libc::ENOENT | libc::ENOSYS | libc::ENODEV)
     }
@@ -263,11 +279,7 @@ impl FallbackBackend {
 
 impl Backend for FallbackBackend {
     fn name(&self) -> &'static str {
-        if self.use_secondary {
-            self.secondary.name()
-        } else {
-            self.primary.name()
-        }
+        self.active().name()
     }
 
     fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
@@ -347,27 +359,15 @@ impl Backend for FallbackBackend {
     }
 
     fn logical_video_group(&self, listed: &CamInfo, w: i32, h: i32, fps: i32) -> Option<LogicalVideoGroup> {
-        if self.use_secondary {
-            self.secondary.logical_video_group(listed, w, h, fps)
-        } else {
-            self.primary.logical_video_group(listed, w, h, fps)
-        }
+        self.active().logical_video_group(listed, w, h, fps)
     }
 
     fn private_logical_video_group(&self, listed: &CamInfo, w: i32, h: i32, fps: i32) -> Option<LogicalVideoGroup> {
-        if self.use_secondary {
-            self.secondary.private_logical_video_group(listed, w, h, fps)
-        } else {
-            self.primary.private_logical_video_group(listed, w, h, fps)
-        }
+        self.active().private_logical_video_group(listed, w, h, fps)
     }
 
     fn arm_logical_group(&mut self, group: Option<LogicalVideoGroup>) {
-        if self.use_secondary {
-            self.secondary.arm_logical_group(group);
-        } else {
-            self.primary.arm_logical_group(group);
-        }
+        self.active_mut().arm_logical_group(group);
     }
 
     fn start(
@@ -389,11 +389,7 @@ impl Backend for FallbackBackend {
     }
 
     fn stop(&mut self) {
-        if self.use_secondary {
-            self.secondary.stop();
-        } else {
-            self.primary.stop();
-        }
+        self.active_mut().stop();
     }
 
     fn set_fixed_video(&mut self, enabled: bool) {
@@ -413,19 +409,11 @@ impl Backend for FallbackBackend {
     }
 
     fn still_size(&self) -> Option<(i32, i32)> {
-        if self.use_secondary {
-            self.secondary.still_size()
-        } else {
-            self.primary.still_size()
-        }
+        self.active().still_size()
     }
 
     fn request_still(&mut self, bias_milli: i32, tag: u32) -> Result<(), i32> {
-        if self.use_secondary {
-            self.secondary.request_still(bias_milli, tag)
-        } else {
-            self.primary.request_still(bias_milli, tag)
-        }
+        self.active_mut().request_still(bias_milli, tag)
     }
 
     fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
@@ -444,11 +432,7 @@ impl Backend for FallbackBackend {
     }
 
     fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
-        if self.use_secondary {
-            self.secondary.set_control(control)
-        } else {
-            self.primary.set_control(control)
-        }
+        self.active_mut().set_control(control)
     }
 }
 
@@ -581,6 +565,36 @@ struct StreamState {
     last_ns: u64,
 }
 
+impl StreamState {
+    fn preview_header(&self, (w, h): (usize, usize), bytes: usize, timestamp_ns: u64, sequence: u64) -> OcFrame {
+        OcFrame {
+            magic: OC_FRAME_MAGIC,
+            sequence,
+            timestamp_ns,
+            width: w as u32,
+            height: h as u32,
+            stride: w as u32,
+            format: OC_FMT_NV12,
+            bytes: bytes as u32,
+            role: self.role as u32,
+            orientation: self.orientation,
+            fps: self.fps,
+            ..Default::default()
+        }
+    }
+
+    fn preview_committed(&mut self, frame: &OcFrame) -> bool {
+        self.sequence = frame.sequence;
+        self.frames += 1;
+        let first = self.frames == 1;
+        if first {
+            self.first_ns = frame.timestamp_ns;
+        }
+        self.last_ns = frame.timestamp_ns;
+        first
+    }
+}
+
 struct Stream {
     backend: &'static str,
     state: Mutex<StreamState>,
@@ -593,6 +607,23 @@ impl Stream {
     fn lock(&self) -> MutexGuard<'_, StreamState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn note_preview(&self, frame: &OcFrame, first: bool) {
+        if first && self.backend != "test" {
+            cam_log!(
+                "{}: first frame {}x{} (seq {}, ts={})",
+                self.backend,
+                frame.width,
+                frame.height,
+                frame.sequence,
+                frame.timestamp_ns
+            );
+            let _ = io::Write::flush(&mut io::stderr());
+        }
+        if let Some(note) = &self.on_frame {
+            note(frame.sequence);
+        }
+    }
 }
 
 impl FrameSink for Stream {
@@ -601,7 +632,7 @@ impl FrameSink for Stream {
     }
 
     fn frame_with_feedback(&self, picture: &Yuv<'_>, timestamp_ns: u64, feedback: u32) {
-        let (sequence, first, w, h) = {
+        let (frame, first) = {
             let mut s = self.lock();
             let (w, h) = (picture.width, picture.height);
             if s.running
@@ -620,37 +651,12 @@ impl FrameSink for Stream {
             let slot = s.ring.begin();
             yuv_to_nv12(picture, s.ring.picture(slot), w);
             s.sequence += 1;
-            let frame = OcFrame {
-                magic: OC_FRAME_MAGIC,
-                sequence: s.sequence,
-                timestamp_ns,
-                width: w as u32,
-                height: h as u32,
-                stride: w as u32,
-                format: OC_FMT_NV12,
-                bytes: bytes as u32,
-                role: s.role as u32,
-                orientation: s.orientation,
-                fps: s.fps,
-                reserved: [0, feedback],
-                ..Default::default()
-            };
+            let mut frame = s.preview_header((w, h), bytes, timestamp_ns, s.sequence);
+            frame.reserved[1] = feedback;
             s.ring.commit(slot, &frame);
-            s.frames += 1;
-            let first = s.frames == 1;
-            if first {
-                s.first_ns = timestamp_ns;
-            }
-            s.last_ns = timestamp_ns;
-            (s.sequence, first, w, h)
+            (frame, s.preview_committed(&frame))
         };
-        if first && self.backend != "test" {
-            cam_log!("{}: first frame {w}x{h} (seq {sequence}, ts={timestamp_ns})", self.backend);
-            let _ = io::Write::flush(&mut io::stderr());
-        }
-        if let Some(note) = &self.on_frame {
-            note(sequence);
-        }
+        self.note_preview(&frame, first);
     }
 
     fn write_packed_nv12(
@@ -659,7 +665,7 @@ impl FrameSink for Stream {
         timestamp_ns: u64,
         produce: &mut PackedProducer<'_>,
     ) -> Result<PackedWrite, i32> {
-        let (sequence, first) = {
+        let (frame, first) = {
             let mut s = self.lock();
             if !s.running {
                 return Err(libc::ECANCELED);
@@ -676,41 +682,15 @@ impl FrameSink for Stream {
                 return Err(libc::EMSGSIZE);
             }
             let sequence = s.sequence.checked_add(1).ok_or(libc::EOVERFLOW)?;
-            let mut frame = OcFrame {
-                magic: OC_FRAME_MAGIC,
-                sequence,
-                timestamp_ns,
-                width: w as u32,
-                height: h as u32,
-                stride: w as u32,
-                format: OC_FMT_NV12,
-                bytes: bytes as u32,
-                role: s.role as u32,
-                orientation: s.orientation,
-                fps: s.fps,
-                ..Default::default()
-            };
+            let mut frame = s.preview_header((w, h), bytes, timestamp_ns, sequence);
             // Hold the Core stream mutex through the synchronous producer, so neither
             // stop/restart nor another writer can publish into this reservation.
             let mut reservation = s.ring.reserve_preview();
             frame.reserved[1] = produce(&mut reservation.pixels()[..bytes])?;
             reservation.commit(&frame);
-            s.sequence = sequence;
-            s.frames += 1;
-            let first = s.frames == 1;
-            if first {
-                s.first_ns = timestamp_ns;
-            }
-            s.last_ns = timestamp_ns;
-            (sequence, first)
+            (frame, s.preview_committed(&frame))
         };
-        if first && self.backend != "test" {
-            cam_log!("{}: first frame {w}x{h} (seq {sequence}, ts={timestamp_ns})", self.backend);
-            let _ = io::Write::flush(&mut io::stderr());
-        }
-        if let Some(note) = &self.on_frame {
-            note(sequence);
-        }
+        self.note_preview(&frame, first);
         Ok(PackedWrite::Committed)
     }
 
@@ -1027,12 +1007,12 @@ impl Core {
 
     /// Original YUV-only logical route.
     pub fn logical_video_roles(&self, index: usize, w: i32, h: i32, fps: i32) -> u8 {
-        self.negotiated_logical_group(index, w, h, fps, false).and_then(|g| g.valid_mask()).unwrap_or(0)
+        self.negotiated_logical_group(index, w, h, fps, false).map_or(0, |_| crate::msg::LOGICAL_VIDEO_REAR_ROLES)
     }
 
     /// Explicit LPV1 eligible PRIVATE logical mode. This is permission to try, not measured cadence.
     pub fn private_logical_video_roles(&self, index: usize, w: i32, h: i32, fps: i32) -> u8 {
-        self.negotiated_logical_group(index, w, h, fps, true).and_then(|g| g.valid_mask()).unwrap_or(0)
+        self.negotiated_logical_group(index, w, h, fps, true).map_or(0, |_| crate::msg::LOGICAL_VIDEO_REAR_ROLES)
     }
 
     /// An explicit capability-negotiated recording request. Do not call the physical
