@@ -1848,7 +1848,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
     uint64_t sharedReceived = 0, sharedReleased = 0, legacyPreviewReceived = 0;
     uint64_t sharedStillReceived = 0, inlineStillReceived = 0, rawStillReceived = 0;
     if (sharedRequired && (!sharedEnabled || !stillBytes)) active = false;
-    // Only PRIVATE UHD60 is instrumented; preserve ordinary movie/Photo behavior.
+    // PRIVATE UHD preview delivery only; preserve ordinary movie/Photo behavior.
     struct OneIOSGuestTiming perfRead = {0}, perfAlloc[2] = {0}, perfCopy[2] = {0},
         perfEmit[2] = {0}, perfRelease = {0}, perfFrame = {0};
     uint64_t dualPrepared = 0, splitLeases = 0, areaFrames = 0, halfFrames = 0, areaFallback = 0;
@@ -2018,10 +2018,12 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "      if (active && tag == 0 && state->recordPoolStartup.armed)\n",
             "        oneios_pool_startup_frame(&state->recordPoolStartup, startupPoolCandidate && realtimeBound == 1,\n",
             "                                  session, frameOutputRevision, oneios_record_pool_now());\n",
-            "      const bool timePrivateUHD60 = privateRequested && shared && !tag &&\n",
-            "          frameWidth==3840 && frameHeight==2160 && state->zoomVideoMode==oneios_video_tuple(3840,2160,60);\n",
+            "      const bool privateUHD60 = state->zoomVideoMode==oneios_video_tuple(3840,2160,60);\n",
+            "      const bool timePrivateUHD = privateRequested && shared && !tag &&\n",
+            "          frameWidth==3840 && frameHeight==2160 &&\n",
+            "          (privateUHD60 || state->zoomVideoMode==oneios_video_tuple(3840,2160,30));\n",
             "      const uint64_t privateRecordingSequence = state->recordingObserved.sequence;\n",
-            "      const bool privateRecording = timePrivateUHD60 && privateAck && oneios_private_primary_recording_locked(state,session,frameOutputRevision,privateRecordingSequence);\n",
+            "      const bool privateRecording = timePrivateUHD && privateUHD60 && privateAck && oneios_private_primary_recording_locked(state,session,frameOutputRevision,privateRecordingSequence);\n",
             "      uint32_t feedback = state->previewFeedback;\n",
             "      int frameFocusPosition = (feedback & 0x100) ? (int)(feedback & 255) :\n",
             "          (state->hasFocusPosition ? (int)lroundf(state->focusPosition * 255.0f) : -1);\n",
@@ -2048,12 +2050,12 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
           if (!tag) lastAppliedRole = frameRole;
         }
       }
-      if (timePrivateUHD60) oneios_guest_timing_note(&perfRead, readStarted, torch_now_ns());
+      if (timePrivateUHD) oneios_guest_timing_note(&perfRead, readStarted, torch_now_ns());
       // Prepare both independent Fig pool buffers before returning a shared lease.
       // Callbacks remain serial on the pump; neither can see the arena mapping.
       // A configured StillImage may coexist with the two realtime outputs.
       // The tag filter below excludes it before allocating or deferring a callback.
-      bool splitLease = timePrivateUHD60 && realtimeBound == OneIOSGuestPrivatePairMax;
+      bool splitLease = timePrivateUHD && realtimeBound == OneIOSGuestPrivatePairMax;
       struct { CVPixelBufferRef pixel; FrameHandler emit; unsigned stats; bool first;
                uint64_t privateRetrySequence; } pending[OneIOSGuestPrivatePairMax] = {0};
       unsigned pendingCount = 0;
@@ -2096,11 +2098,11 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "          CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@\"BufferPool\"];\n",
             "          FrameHandler emit = output[@\"PixelBufferHandler\"];\n",
             "          CVPixelBufferRef pixel = NULL;\n",
-            "          uint64_t allocationStart = timePrivateUHD60 ? torch_now_ns() : 0;\n",
+            "          uint64_t allocationStart = timePrivateUHD ? torch_now_ns() : 0;\n",
             "          CVReturn allocation = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(\n",
             "                  NULL, pool, still ? NULL : (CFDictionaryRef)captureLimits, &pixel);\n",
-            "          if (timePrivateUHD60) oneios_guest_timing_note(&perfAlloc[stats], allocationStart, torch_now_ns());\n",
-            r#"          bool privatePrimary = timePrivateUHD60 && stats==0 && [output[@"OneIOSOutputName"] isEqualToString:@"PrimaryScaler"];
+            "          if (timePrivateUHD) oneios_guest_timing_note(&perfAlloc[stats], allocationStart, torch_now_ns());\n",
+            r#"          bool privatePrimary = timePrivateUHD && privateUHD60 && stats==0 && [output[@"OneIOSOutputName"] isEqualToString:@"PrimaryScaler"];
           unsigned privateDeclared=privatePrimary ? oneios_private_primary_minimum(pool) : 0;
           uint64_t privateRetrySequence=0;
           if (privatePrimary && !allocation && pixel)
@@ -2126,7 +2128,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
               NSDictionary *retryAttributes=@{(id)kCVPixelBufferPoolAllocationThresholdKey:@(limit)};
               uint64_t retryStarted=torch_now_ns();
               allocation=CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL,pool,(CFDictionaryRef)retryAttributes,&pixel);
-              if (timePrivateUHD60) oneios_guest_timing_note(&perfAlloc[stats],retryStarted,torch_now_ns());
+              if (timePrivateUHD) oneios_guest_timing_note(&perfAlloc[stats],retryStarted,torch_now_ns());
               if (!allocation && pixel) {
                 size_t bytes=oneios_private_primary_sample_bytes(pixel);
                 unsigned declared=oneios_private_primary_minimum(pool);
@@ -2218,8 +2220,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "            }\n",
             "            continue; // A busy pool must not starve other consumers.\n",
             "          }\n",
-            "          uint64_t copyStarted = timePrivateUHD60 ? torch_now_ns() : 0;\n",
-            "          bool scopedSecondary = timePrivateUHD60 && [output[@\"OneIOSOutputName\"] isEqualToString:@\"SecondaryScaler\"];\n",
+            "          uint64_t copyStarted = timePrivateUHD ? torch_now_ns() : 0;\n",
+            "          bool scopedSecondary = timePrivateUHD && [output[@\"OneIOSOutputName\"] isEqualToString:@\"SecondaryScaler\"];\n",
             "          bool areaFilled = false, halfFilled = false;\n",
             "          if (mosaic) {\n",
             "            uint8_t rendered = 0;\n",
@@ -2234,7 +2236,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "            if (!rendered) { ++frameStats[stats].conversion; CVPixelBufferRelease(pixel); continue; }\n",
             "          } else if (!oneios_processed_nv12_output(pixel) ||\n",
             "                     !((areaFilled=oneios_guest_fill_private_scaled_preview(pixel, payload, frameWidth, frameHeight, scopedSecondary, privateAck, &halfFilled)) ||\n",
-            "                       oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD60) ||\n",
+            "                       oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD) ||\n",
             "                       (fill_nv12(pixel, payload, frameWidth, frameHeight) && (!privateAck || oneios_private_fallback_range(pixel))))) {\n",
             "            ++frameStats[stats].conversion;\n",
             "            CVPixelBufferRelease(pixel);\n",
@@ -2261,7 +2263,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             }
           }
 "#,
-            "          if (timePrivateUHD60) oneios_guest_timing_note(&perfCopy[stats], copyStarted, torch_now_ns());\n",
+            "          if (timePrivateUHD) oneios_guest_timing_note(&perfCopy[stats], copyStarted, torch_now_ns());\n",
             "          // If the logical result is unknown, retain ONLY the graph's transport port;\n",
             "          // lensByRole[0] has no physical EXIF calibration. Never substitute requested role.\n",
             "          NSString *metaPort = $PORT;\n",
@@ -2361,9 +2363,9 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "              Block_release(copiedEmit);\n",
             "            });\n",
             "          } else {\n",
-            "            uint64_t emitStarted = timePrivateUHD60 ? torch_now_ns() : 0;\n",
+            "            uint64_t emitStarted = timePrivateUHD ? torch_now_ns() : 0;\n",
             "            emit(pixel, pts);\n",
-            "            if (timePrivateUHD60) oneios_guest_timing_note(&perfEmit[stats], emitStarted, torch_now_ns());\n",
+            "            if (timePrivateUHD) oneios_guest_timing_note(&perfEmit[stats], emitStarted, torch_now_ns());\n",
             "          }\n",
             "          if (output == outputs.firstObject)\n",
             "            count++;\n",
@@ -2383,13 +2385,13 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
       // this acknowledgment; callbacks only receive their own pool buffers.
       bool released = true;
       if (shared) {
-        uint64_t releaseStarted = timePrivateUHD60 ? torch_now_ns() : 0;
+        uint64_t releaseStarted = timePrivateUHD ? torch_now_ns() : 0;
         __atomic_thread_fence(__ATOMIC_RELEASE);
         pthread_mutex_lock(&state->lock);
         released = state->session == session && state->control != 0 &&
                         oneios_send_ctrl(fd, OneIOSSharedRelease, descriptor, OneIOSSharedLeaseBytes);
         pthread_mutex_unlock(&state->lock);
-        if (timePrivateUHD60) oneios_guest_timing_note(&perfRelease, releaseStarted, torch_now_ns());
+        if (timePrivateUHD) oneios_guest_timing_note(&perfRelease, releaseStarted, torch_now_ns());
         if (released) ++sharedReleased;
       }
       if (splitLease) {
@@ -2423,7 +2425,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         active = state->session == session && state->control != 0;
         pthread_mutex_unlock(&state->lock);
       }
-      if (timePrivateUHD60) oneios_guest_timing_note(&perfFrame, readStarted, torch_now_ns());
+      if (timePrivateUHD) oneios_guest_timing_note(&perfFrame, readStarted, torch_now_ns());
       if (!released) break; // Connection teardown retires all outstanding leases.
 "#,
             "      if ((received[0] + received[1]) % 120 == 0) {\n",
@@ -2481,7 +2483,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             bool nv12 = oneios_processed_nv12_output(pixel);
             uint16_t cropW = frameWidth, cropH = frameHeight;
             bool filled = nv12 ? ((areaFilled=oneios_guest_fill_private_scaled_preview(pixel, payload, frameWidth, frameHeight, scopedSecondary, privateAck, &halfFilled)) ||
-                                  oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD60) ||
+                                  oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD) ||
                                   (fill_nv12(pixel, payload, frameWidth, frameHeight$CROP) && (!privateAck || oneios_private_fallback_range(pixel))))
                                : !still && format == kCVPixelFormatType_32BGRA &&
                                  fill_bgra(pixel, payload, frameWidth, frameHeight, &scratch$CROP);
@@ -3626,7 +3628,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    uint16_t privateModes = oneios_private_movie_mask(profile[@\"iDroidExperimentalPrivateLogicalVideoModes\"]);\n",
             "    uint16_t localModes = oneios_private_movie_mask(device[@\"iDroidExperimentalPrivateLogicalVideoModes\"]);\n",
             "    state->privateLogicalModes = !front && dedicated && privateModes==localModes ? privateModes : 0;\n",
-            "    if (state->privateLogicalModes) os_log(OS_LOG_DEFAULT, \"oneios-camera-private-video-v1 experimental logical modes=%{public}x role=%{public}d\", state->privateLogicalModes,role);\n",
+            "    if (state->privateLogicalModes) os_log(OS_LOG_DEFAULT, \"oneios-camera-private-video-v1 oneios-camera-private-video-24-v1 experimental logical modes=%{public}x role=%{public}d\", state->privateLogicalModes,role);\n",
             "    state->focusSensor = [device[@\"hasAutoFocus\"] boolValue];\n",
             "    id lens = device[@\"iDroidLensProperties\"];\n",
             "    if ([lens isKindOfClass:[NSDictionary class]]) lensByRole[@(role)] = lens;\n",
@@ -6933,7 +6935,8 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert!(patched_provider.contains("oneios_shared_read_tag(fd, &tag, &arenaFd)"));
         assert!(patched_provider.contains("!sensor && !shared && !read_all"));
         assert!(patched_provider.contains("oneios_shared_frame(&arena, descriptor"));
-        assert!(patched_provider.contains("oneios_require_shared(opts, n, sizeof(opts), strict, state->sharedOfferRequested)"));
+        assert!(patched_provider
+            .contains("oneios_require_shared(opts, n, sizeof(opts), strict, state->sharedOfferRequested)"));
         assert!(patched_provider.contains("sharedRequired && mapped != OneIOSSharedMapped"));
         assert!(patched_provider.contains("oneios_required_image_allowed(tag, arena.epoch != 0, shutterPending,"));
         assert!(patched_provider.contains("bool rawAllowed = !state->wireMovieOnly && !privateRequested;"));
@@ -6945,16 +6948,19 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert!(patched_provider.contains("oneios_shared_unmap(&arena)"));
         assert!(patched_provider.contains("privateRequested && shared && !tag &&"));
         assert!(patched_provider.contains("state->zoomVideoMode==oneios_video_tuple(3840,2160,60)"));
+        assert!(patched_provider.contains("(privateUHD60 || state->zoomVideoMode==oneios_video_tuple(3840,2160,30))"));
+        assert!(patched_provider.contains("privatePrimary = timePrivateUHD && privateUHD60 && stats==0"));
         assert!(patched_provider
-            .contains("oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD60)"));
+            .contains("oneios_guest_fill_private_packed(pixel, payload, frameWidth, frameHeight, timePrivateUHD)"));
         assert!(
-            patched_provider.contains("splitLease = timePrivateUHD60 && realtimeBound == OneIOSGuestPrivatePairMax")
+            patched_provider.contains("splitLease = timePrivateUHD && realtimeBound == OneIOSGuestPrivatePairMax")
         );
         assert!(patched_provider.contains("pendingCount >= OneIOSGuestPrivatePairMax"));
         assert!(patched_provider.contains(
             "oneios_guest_fill_private_scaled_preview(pixel, payload, frameWidth, frameHeight, scopedSecondary, privateAck, &halfFilled)"
         ));
         assert!(patched_provider.contains("oneios_private_secondary_defaults_locked(state)"));
+        assert!(patched_provider.contains("oneios-camera-private-video-24-v1"));
         assert!(patched_provider.contains("if (secondaryBase && [key isEqualToString:@\"SecondaryScaler\"])"));
         assert!(patched_provider.contains("oneios-private-secondary: revision="));
         assert!(patched_provider.contains("half_frames=%{public}llu"));
@@ -7638,7 +7644,10 @@ int main(void) {
   assert(oneios_private_startup_options(privatePacket,sizeof(privatePacket),true,ONEIOS_ROLE_WIDE,(int[]){1920,1080,60},1000)==sizeof(privateExpected));
   assert(!memcmp(privatePacket,privateExpected,sizeof(privateExpected)));
   assert(!oneios_private_startup_options(privatePacket,sizeof(privatePacket),true,ONEIOS_ROLE_FRONT,(int[]){1920,1080,60},1000));
-  assert(!oneios_private_startup_options(privatePacket,sizeof(privatePacket),true,ONEIOS_ROLE_WIDE,(int[]){1920,1080,24},1000));
+  assert(oneios_private_startup_options(privatePacket,sizeof(privatePacket),true,ONEIOS_ROLE_WIDE,(int[]){1920,1080,24},1000));
+  assert(privatePacket[13]==24);
+  assert(!oneios_private_startup_options(privatePacket,sizeof(privatePacket),true,ONEIOS_ROLE_WIDE,(int[]){1920,1080,25},1000));
+  assert(!oneios_private_startup_options(privatePacket,sizeof(privatePacket),true,ONEIOS_ROLE_WIDE,(int[]){1920,1080,120},1000));
   assert(!oneios_private_startup_options(privatePacket,sizeof(privatePacket),true,ONEIOS_ROLE_WIDE,(int[]){1920,1080,0},1000));
   assert(!oneios_private_startup_options(privatePacket,sizeof(privatePacket),false,ONEIOS_ROLE_WIDE,(int[]){1920,1080,60},1000));
   // Still capture requests preview dimensions, not a fixed video-only session.
@@ -8165,9 +8174,7 @@ int main(void) {
             assert!(
                 patched.contains("else if (true && strict && state->separateVideoTransport && !state->zoomVideoMode")
             );
-            assert!(patched.contains(
-                "if (state->separateVideoTransport) ++state->shuttersPending"
-            ));
+            assert!(patched.contains("if (state->separateVideoTransport) ++state->shuttersPending"));
             assert!(patched.contains("if (photoAck && tag) { frameRole = (uint8_t)stillRole; stillRole = -1; }"));
             assert!(patched.contains("command == CAMERA_CMD_STILL_FLASH_AUTO ? 3"));
             assert!(patched.contains("stop_stream_internal(stream, true)"));

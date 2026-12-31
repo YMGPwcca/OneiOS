@@ -50,7 +50,7 @@ pub struct SplitMode {
 
 impl SplitMode {
     pub const fn new(width: i32, height: i32, fps: i32) -> Option<Self> {
-        if matches!((width, height), PREVIEW_SIZE | (3840, 2160)) && matches!(fps, 30 | 60) {
+        if matches!((width, height), PREVIEW_SIZE | (3840, 2160)) && matches!(fps, 24 | 30 | 60) {
             Some(Self { width, height, fps })
         } else {
             None
@@ -65,15 +65,15 @@ impl SplitMode {
         self.fps
     }
 
-    /// Both exact live UHD rates already produce packed NV12. Diagnostics and FHD keep the staging path.
+    /// Live UHD30 and both 60 FPS modes produce packed NV12; normal24, FHD30 and diagnostics retain staging.
     #[cfg(any(target_os = "android", test))]
     pub(super) fn live_packed(self, live: bool) -> bool {
-        live && self.record_size() == (3840, 2160)
+        live && (self.fps() == 60 || (self.fps() == 30 && self.record_size() == (3840, 2160)))
     }
 
-    /// Managed headroom remains UHD60-only.
+    /// Both measured S26 Ultra live 60 FPS lanes negotiate the same 8/8 managed pools.
     #[cfg(any(target_os = "android", test))]
-    pub(super) fn live_uhd60(self, live: bool) -> bool {
+    pub(super) fn live_60(self, live: bool) -> bool {
         self.live_packed(live) && self.fps() == 60
     }
 
@@ -97,6 +97,20 @@ impl SplitMode {
         }
         if !modes.outputs.contains(&(FORMAT_IMPLEMENTATION_DEFINED, self.width, self.height)) {
             return Err("exact PRIVATE recording geometry not advertised");
+        }
+        if self.fps == 24 {
+            // The existing 30/60 qualification remains unchanged. For the new
+            // normal 24 lane, both exact configured outputs must also have
+            // unambiguous normal minimum durations compatible with 24Hz.
+            let index = |size: (i32, i32)| {
+                crate::proto::FIXED_VIDEO_SIZES.iter().position(|&(w, h)| (w as i32, h as i32) == size)
+            };
+            let valid = |ns: Option<i64>| ns.is_some_and(|n| n > 0 && n <= 1_000_000_000u64.div_ceil(24) as i64);
+            if !index(PREVIEW_SIZE).is_some_and(|i| valid(modes.logical_yuv_min_ns[i]))
+                || !index(self.record_size()).is_some_and(|i| valid(modes.logical_private_min_ns[i]))
+            {
+                return Err("24 FPS split output minimum duration not advertised");
+            }
         }
         Ok(())
     }
@@ -308,27 +322,29 @@ mod tests {
         mode().config(&camera(), &template(), 5).unwrap()
     }
     #[test]
-    fn accepts_four_normal_modes_and_packs_live_uhd_without_widening_30fps() {
+    fn accepts_four_normal_modes_and_packs_live_60_without_widening_30fps() {
         let device = camera();
         let params = template();
         for (w, h, fps, packed, extra) in [
             (1920, 1080, 30, false, false),
-            (1920, 1080, 60, false, false),
+            (1920, 1080, 60, true, true),
             (3840, 2160, 30, true, false),
             (3840, 2160, 60, true, true),
         ] {
             let mode = SplitMode::new(w, h, fps).unwrap();
             assert_eq!(mode.live_packed(true), packed);
-            assert_eq!(mode.live_uhd60(true), extra);
+            assert_eq!(mode.live_60(true), extra);
             assert!(!mode.live_packed(false));
-            assert!(!mode.live_uhd60(false));
+            assert!(!mode.live_60(false));
             assert_eq!(mode.record_size(), (w, h));
             assert_eq!(mode.fps(), fps);
             let config = mode.config(&device, &params, 1).unwrap();
             let rate = find(&config.params, CAM_TAG_AE_TARGET_FPS_RANGE).unwrap();
             assert_eq!((rate.i32_at(0), rate.i32_at(1)), (fps, fps));
         }
-        for (w, h, fps) in [(1920, 1080, 24), (1920, 1080, 25), (3840, 2160, 120), (1280, 720, 30), (2160, 3840, 60)] {
+        for (w, h, fps) in
+            [(1920, 1080, 25), (1920, 1080, 120), (3840, 2160, 120), (1280, 720, 24), (1280, 720, 30), (2160, 3840, 60)]
+        {
             assert!(SplitMode::new(w, h, fps).is_none());
         }
         for i in 0..5 {
@@ -350,6 +366,31 @@ mod tests {
         c.modes.stream_use_cases = vec![0, 1, 0x1001];
         assert_eq!(mode().config(&c, &template(), 1).unwrap().use_cases, [0, 0]);
         assert!(mode().config(&camera(), &template(), 0).is_err());
+    }
+
+    #[test]
+    fn normal_24_requires_exact_parent_range_and_both_split_durations() {
+        for (w, h) in [(1920, 1080), (3840, 2160)] {
+            let mode = SplitMode::new(w, h, 24).unwrap();
+            assert!(!mode.live_packed(true) && !mode.live_60(true));
+            let mut c = camera();
+            assert!(!mode.advertised(&c)); // 24 not in actual AE range
+            c.fps.push((24, 24));
+            c.modes.logical_yuv_min_ns[1] = Some(16_666_666);
+            c.modes.logical_private_min_ns = [None, Some(16_666_666), Some(33_333_333)];
+            let cfg = mode.config(&c, &template(), 1).unwrap();
+            let rate = find(&cfg.params, CAM_TAG_AE_TARGET_FPS_RANGE).unwrap();
+            assert_eq!((rate.i32_at(0), rate.i32_at(1)), (24, 24));
+            let mut slow = c.clone();
+            slow.modes.logical_yuv_min_ns[1] = Some(43_000_000);
+            assert!(!mode.advertised(&slow));
+            let mut unknown = c.clone();
+            unknown.modes.logical_private_min_ns = [None; 3];
+            assert!(!mode.advertised(&unknown));
+            c.fps.retain(|&(lo, hi)| (lo, hi) != (24, 24));
+            c.fps.push((15, 24));
+            assert!(!mode.advertised(&c)); // variable ceiling isn't exact
+        }
     }
 
     #[test]

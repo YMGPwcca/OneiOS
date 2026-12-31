@@ -40,6 +40,7 @@ static bool mvEveryRow(MovieValue map,bool (*check)(const char *,MovieValue,Movi
     return true;
 }
 #include "movie_inventory.inc"
+static bool readPrivateTripleUHD60(MovieValue profile) {return (readPrivateGraphModes(profile)&8)!=0;}
 static const char* dk[]={"Back Camera","Back Ultra Wide Camera","Back Telephoto Camera","Back Dual Camera","Back Dual Wide Camera","Back Triple Camera","Front Camera"};
 static const char* rk[]={"","1","2","3","4","5"};
 static const unsigned req[]={2,8,48,50,10,58,4};
@@ -83,7 +84,7 @@ static void privateBackingUHD60(MovieValue p,unsigned index,bool triple) {
 }
 int main(void){
     MovieValue p=prof();
-    assert(!readPrivateTripleUHD60(p));
+    assert(!readPrivateTripleUHD60(p) && !readS26NativeOnlyPicker(p));
     const char *key="iDroidExperimentalPrivateLogicalVideoModes";
     MovieValue exact=val(LIST);add(exact,str("1080p30"));add(exact,str("2160p60"));
     put(p,"iDroidNormalMovie30And60Only",flag(true));put(p,key,exact);
@@ -98,11 +99,11 @@ int main(void){
     removeKey(p,"iDroidNormalMovie30And60Only");
     assert(!readPrivateTripleUHD60(p)); // missing authority is not a promotion
     put(p,"iDroidS26UltraMovieInventory",num(1));
-    assert(!readPrivateTripleUHD60(p)); // strict plist Boolean, not integer
+    assert(!readPrivateTripleUHD60(p) && !readS26NativeOnlyPicker(p)); // strict plist Boolean, not integer
     put(p,"iDroidS26UltraMovieInventory",flag(true));
-    assert(readPrivateTripleUHD60(p)); // new inventory without picker opt-out
+    assert(readPrivateTripleUHD60(p) && readS26NativeOnlyPicker(p)); // explicit S26 marker
     // Tool-only upgrade: admit the same exact graph with v27.5's two
-    // compatibility gates still present. They never alter the new picker.
+    // compatibility gates still present. Only the new marker controls PAL.
     put(p,"iDroidMoviePALSupported",flag(false));
     put(p,"iDroidNormalMovie30And60Only",flag(true));
     assert(readPrivateTripleUHD60(p));
@@ -122,5 +123,37 @@ int main(void){
     put(dev(p,1),key,mismatched);assert(!readPrivateTripleUHD60(p));
     put(dev(p,1),key,exact);assert(readPrivateTripleUHD60(p));
     put(dev(p,6),key,exact);assert(!readPrivateTripleUHD60(p));
+    // Real 24 fps rows are exact new tuples, never nominal PAL aliases.
+    p=prof();put(p,"iDroidS26UltraMovieInventory",flag(true));
+    exact=val(LIST);add(exact,str("1080p30"));add(exact,str("1080p24"));add(exact,str("2160p24"));
+    put(p,key,exact);
+    for(unsigned i=0;i<6;i++)if(i<3||i==5){
+        MovieValue d=dev(p,i),ms=mvGet(d,"MultiStream");
+        put(d,key,exact);
+        rowFormat(ms,"1080p24","AVCaptureSessionPreset1080p24",1920,1080,24);
+        rowFormat(ms,"2160p24","AVCaptureSessionPreset2160p24",3840,2160,24);
+        if(i!=5){
+            // UHD24 graph backing (without a physical 24 fps recording preset).
+            removeKey(mvGet(ms,"AVCaptureSessionPresets"),"AVCaptureSessionPreset2160p24");
+            MovieValue standby=val(LIST);add(standby,str("2160p24"));put(d,"iDroidStandbyVideoModes",standby);
+            for(unsigned r=1;r<=5;r++)if(req[i]&(1u<<r))add(mvGet(row(p,i,r),"formats"),str("1080p24"));
+        }
+    }
+    assert(readPrivateGraphModes(p)==(1u|16u|32u));
+    removeKey(p,"iDroidS26UltraMovieInventory");
+    put(p,"iDroidMoviePALSupported",flag(false));put(p,"iDroidNormalMovie30And60Only",flag(true));
+    assert(!readPrivateGraphModes(p) && !readS26NativeOnlyPicker(p));
+    put(p,"iDroidS26UltraMovieInventory",flag(true));
+    assert(readPrivateGraphModes(p)==49);
+    // FHD24 graph-only standby must also map to bit4, not a physical preset.
+    MovieValue d=dev(p,0),ms=mvGet(d,"MultiStream");
+    mvGet(row(p,0,1),"formats")->n--;
+    removeKey(mvGet(ms,"AVCaptureSessionPresets"),"AVCaptureSessionPreset1080p24");
+    add(mvGet(d,"iDroidStandbyVideoModes"),str("1080p24"));
+    assert(readPrivateGraphModes(p)==49);
+    MovieValue hd24=mvGet(mvGet(mvGet(dev(p,0),"MultiStream"),"AVCaptureDeviceFormats"),"1080p24");
+    put(hd24,"MaxFrameRate",num(25));assert(!readPrivateGraphModes(p)); // no 24->25 aliases
+    put(hd24,"MaxFrameRate",num(24));assert(readPrivateGraphModes(p)==49);
+    add(exact,str("2160p120"));assert(!readPrivateGraphModes(p)); // no unverified HFR mode
     return 0;
 }

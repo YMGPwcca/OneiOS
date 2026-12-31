@@ -144,7 +144,9 @@ fn private_capability_is_a_disjoint_explicit_non_physical_contract() {
     let uhd60 = msg::logical_video_mode_bit(3840, 2160, 60).unwrap();
     let uhd30 = msg::logical_video_mode_bit(3840, 2160, 30).unwrap();
     let lgv = msg::logical_video_capability_v2(uhd30).unwrap();
-    let lpv = msg::private_video_capability(uhd30 | uhd60).unwrap();
+    let fhd24 = msg::logical_video_mode_bit(1920, 1080, 24).unwrap();
+    let uhd24 = msg::logical_video_mode_bit(3840, 2160, 24).unwrap();
+    let lpv = msg::private_video_capability(uhd30 | uhd60 | fhd24 | uhd24).unwrap();
     assert_eq!(msg::logical_video_mode_map(&lpv), 0);
     assert_eq!(msg::private_video_mode_map(&lgv), 0);
     let (camera, helper) = fake_helper([lgv, lpv], roles, FIXED_VIDEO_MAP_V1);
@@ -166,8 +168,15 @@ fn private_capability_is_a_disjoint_explicit_non_physical_contract() {
             | msg::START_FLAG_FIXED_FPS
             | msg::START_FLAG_PRIVATE_VIDEO
     );
+    for (w, h) in [(1920, 1080), (3840, 2160)] {
+        assert!(camera.supports_logical_video_at((w, h, 24), 1000, true));
+        camera.start_logical_video_at((w, h, 24), 1000, true).unwrap();
+        let m = start_message(&helper);
+        assert_eq!((m.b, m.c, m.d), (w, h, 24));
+        assert_ne!(m.seq & msg::START_FLAG_PRIVATE_VIDEO, 0);
+    }
     for invalid in [
-        msg::logical_video_mode_bit(1920, 1080, 24).unwrap(),
+        msg::logical_video_mode_bit(1280, 720, 24).unwrap(),
         msg::logical_video_mode_bit(1920, 1080, 120).unwrap(),
         msg::logical_video_mode_bit(1280, 720, 60).unwrap(),
     ] {

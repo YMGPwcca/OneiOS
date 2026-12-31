@@ -272,6 +272,8 @@ pub struct CameraModes {
     /// Exact, unambiguous normal YUV duration per public video size (including rows beyond the
     /// generic inventory's log-size limit). For logical recording only; not measured cadence.
     pub logical_yuv_min_ns: [Option<i64>; crate::proto::FIXED_VIDEO_SIZES.len()],
+    /// Exact normal PRIVATE durations; unlike diagnostic minima, contradictory rows fail closed.
+    pub logical_private_min_ns: [Option<i64>; crate::proto::FIXED_VIDEO_SIZES.len()],
     pub session_keys: Vec<i32>,
     pub stream_use_cases: Vec<i64>,
     /// Normal IMPLEMENTATION_DEFINED 3840x2160 positive duration, only for diagnostics.
@@ -356,7 +358,8 @@ impl CameraModes {
                 }),
             outputs: outputs(CAM_TAG_STREAM_CONFIGURATIONS),
             maximum_outputs: outputs(CAM_TAG_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION),
-            logical_yuv_min_ns: Self::logical_durations(meta),
+            logical_yuv_min_ns: Self::logical_durations(meta, FORMAT_YUV_420_888),
+            logical_private_min_ns: Self::logical_durations(meta, FORMAT_IMPLEMENTATION_DEFINED),
             video_modes: meta
                 .entry(CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS)
                 .and_then(|e| e.of(CAM_META_INT64, 0))
@@ -387,6 +390,7 @@ impl CameraModes {
 
     fn logical_durations(
         meta: &(impl Characteristics + ?Sized),
+        format: i32,
     ) -> [Option<i64>; crate::proto::FIXED_VIDEO_SIZES.len()] {
         let mut result = [None; crate::proto::FIXED_VIDEO_SIZES.len()];
         let Some(e) = meta
@@ -397,7 +401,7 @@ impl CameraModes {
             return result;
         };
         for i in (0..e.count as usize).step_by(4) {
-            if e.i64_at(i) != i64::from(FORMAT_YUV_420_888) {
+            if e.i64_at(i) != i64::from(format) {
                 continue;
             }
             let size = (e.i64_at(i + 1), e.i64_at(i + 2));
@@ -1615,6 +1619,9 @@ pub(crate) mod tests {
         c.read(&meta[..]);
         c.fps = vec![(60, 60)];
         assert_eq!(c.modes.private_uhd_min_ns, Some(16_666_667));
+        // The valid FHD row is retained; contradictory UHD metadata is
+        // a diagnostic only and cannot qualify a new PRIVATE mode.
+        assert_eq!(c.modes.logical_private_min_ns, [None, Some(8_333_334), None]);
         assert!(c.modes.video_modes.is_empty());
         assert!(!c.normal_fixed_request(3840, 2160, 60));
         let diag = c.uhd60_config_diagnostic();

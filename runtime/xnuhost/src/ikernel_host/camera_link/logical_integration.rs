@@ -685,6 +685,92 @@ mod logical_integration {
     }
 
     #[test]
+    fn video_five_times_endpoint_hold_cancels_jitter_but_not_shutter_or_persistent_pinch() {
+        let guest=Guest::compile();
+        let mode=(1280,720,60);
+        let cap=Capability::V2(msg::logical_video_mode_bit(mode.0,mode.1,mode.2).unwrap());
+        let route=Route { milli:5000,..WIDE };
+        let mut s=Session::mode_with_zoom(&guest,cap,true,mode,route,false,true);
+        s.start(true);
+        s.state(0);
+        s.frame_with_zoom(OC_ROLE_TELE5,5000);
+        s.header();
+        assert_eq!(s.read::<3>(),[TAG_LOGICAL_GROUP,LOGICAL_REAR_ROLES,OC_ROLE_TELE5 as u8]);
+        s.preview_with_zoom(Some(OC_ROLE_TELE5 as u8),5000);
+        // Actual HD60/UHD60 small reversals cancel, even when preview advances.
+        for sequence in [&[4973u32,4976][..], &[4961,4966,4973,4979][..]] {
+            s.control(OP_GROUP_ZOOM,&sequence[0].to_le_bytes());
+            s.frame_with_zoom(OC_ROLE_TELE5,5000);
+            s.preview_with_zoom(None,5000);
+            assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,30,false).unwrap(),0);
+            for target in &sequence[1..] { s.control(OP_GROUP_ZOOM,&target.to_le_bytes()); }
+            s.control(OP_GROUP_ZOOM,&5000u32.to_le_bytes());
+            assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,250,false).unwrap(),0);
+        }
+        // No new preview/event is required to apply a deliberate persistent tiny pinch.
+        s.control(OP_GROUP_ZOOM,&4980u32.to_le_bytes());
+        assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,60,false).unwrap(),0);
+        assert_ne!(poll_one(s.helper.as_fd(),libc::POLLIN,200,false).unwrap(),0);
+        assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(4.98)));
+        s.control(OP_GROUP_ZOOM,&5000u32.to_le_bytes());
+        s.frame_with_zoom(OC_ROLE_TELE3,4980);
+        s.preview_with_zoom(Some(OC_ROLE_TELE3 as u8),4980);
+        assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(5.0)));
+        // Leaving the band respects ordinary frame pacing, not the hold.
+        s.control(OP_GROUP_ZOOM,&4961u32.to_le_bytes());
+        s.control(OP_GROUP_ZOOM,&4750u32.to_le_bytes());
+        s.frame_with_zoom(OC_ROLE_TELE5,5000);
+        s.preview_with_zoom(Some(OC_ROLE_TELE5 as u8),5000);
+        assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(4.75)));
+        s.control(OP_GROUP_ZOOM,&5000u32.to_le_bytes());
+        for (applied,issued) in [(4750,4988),(4988,5000)] {
+            s.frame_with_zoom(OC_ROLE_TELE3,applied);
+            s.preview_with_zoom((applied==4750).then_some(OC_ROLE_TELE3 as u8),applied);
+            assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(issued as f32/1000.0)));
+        }
+        // The shutter flushes the latest tiny departure without waiting 220ms.
+        s.control(OP_GROUP_ZOOM,&4961u32.to_le_bytes());
+        s.peer.write_all(&[CMD_STILL]).unwrap();
+        assert_ne!(poll_one(s.helper.as_fd(),libc::POLLIN,150,false).unwrap(),0);
+        assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(4.961)));
+        s.frame_with_zoom(OC_ROLE_TELE3,4961);
+        s.preview_with_zoom(None,4961);
+        s.expect_zoom(4961);
+        assert_eq!(s.read::<1>(),[shared_nv12::STILL]);
+        let still=s.read::<28>();
+        s.control(shared_nv12::RELEASE,&still[..20]);
+        assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,250,false).unwrap(),0);
+        s.control(OP_GROUP_ZOOM,&5000u32.to_le_bytes());
+        s.frame_with_zoom(OC_ROLE_TELE3,4961);
+        s.preview_with_zoom(None,4961);
+        assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(5.0)));
+        s.control(OP_GROUP_ZOOM,&4980u32.to_le_bytes());
+        assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,30,false).unwrap(),0);
+        s.close(); // Stop, never the held zoom, must be the next helper command.
+    }
+
+    #[test]
+    fn video_30fps_endpoint_keeps_normal_frame_pacing() {
+        let guest=Guest::compile();
+        let mode=(1280,720,30);
+        let cap=Capability::V2(msg::logical_video_mode_bit(mode.0,mode.1,mode.2).unwrap());
+        let route=Route { milli:5000,..WIDE };
+        let mut s=Session::mode_with_zoom(&guest,cap,true,mode,route,false,true);
+        s.start(true);
+        s.state(0);
+        s.frame_with_zoom(OC_ROLE_TELE5,5000);
+        s.header();
+        assert_eq!(s.read::<3>(),[TAG_LOGICAL_GROUP,LOGICAL_REAR_ROLES,OC_ROLE_TELE5 as u8]);
+        s.preview_with_zoom(Some(OC_ROLE_TELE5 as u8),5000);
+        s.control(OP_GROUP_ZOOM,&4980u32.to_le_bytes());
+        s.frame_with_zoom(OC_ROLE_TELE5,5000);
+        s.preview_with_zoom(None,5000);
+        assert_ne!(poll_one(s.helper.as_fd(),libc::POLLIN,150,false).unwrap(),0);
+        assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(4.98)));
+        s.close();
+    }
+
+    #[test]
     fn strict_full_lease_handoff_checks_ring_after_release_and_still_times_out_if_empty() {
         let guest=Guest::compile();
         let mut s=Session::mode(&guest,Capability::None,false,(1280,720,30),WIDE,false);
@@ -989,7 +1075,7 @@ mod logical_integration {
     #[test]
     fn real_guest_private_options_are_atomic_and_omit_raw() {
         let guest = Guest::compile();
-        for (w, h, fps) in [(1920u32, 1080u32, 30u32), (1920, 1080, 60), (3840, 2160, 30), (3840, 2160, 60)] {
+        for (w, h, fps) in [(1920u32,1080u32,24u32), (1920,1080,30), (1920,1080,60), (3840,2160,24), (3840,2160,30), (3840,2160,60)] {
             for (role, milli) in
                 [(OC_ROLE_ULTRAWIDE, 600u32), (OC_ROLE_WIDE, 1000), (OC_ROLE_TELE3, 3000), (OC_ROLE_TELE5, 5000)]
             {
@@ -1031,6 +1117,31 @@ mod logical_integration {
         }
     }
 
+    #[test]
+    fn private_24_keeps_exact_rate_and_requires_v2_for_both_geometries() {
+        let guest=Guest::compile();
+        for mode in [(1920,1080,24),(3840,2160,24)] {
+            let cap=Capability::Private(msg::logical_video_mode_bit(mode.0,mode.1,mode.2).unwrap());
+            let mut s=Session::mode(&guest,cap,true,mode,WIDE,false);
+            s.start(true);
+            s.state(0);
+            s.frame(OC_ROLE_WIDE);
+            let (file,epoch)=s.private_offer(OC_ROLE_WIDE);
+            s.control(shared_nv12::READY,&epoch);
+            let arena=LiveArena{file,epoch,slot_bytes:u64::from(mode.0*mode.1*3/2)};
+            s.frame(OC_ROLE_WIDE);
+            let preview=s.descriptor(&epoch);
+            assert_eq!(arena.pixel(&preview,0),s.seq as u8);
+            s.control(shared_nv12::RELEASE,&preview[..20]);
+            s.close();
+            // The same request with no exact 24 capability never falls
+            // back to another rate or a normal YUV route.
+            let unsupported=Capability::Private(msg::logical_video_mode_bit(mode.0,mode.1,30).unwrap());
+            let mut rejected=Session::mode(&guest,unsupported,true,mode,WIDE,false);
+            assert_eq!(rejected.peer.read(&mut [0;1]).unwrap(),0);
+            rejected.server.join().unwrap();
+        }
+    }
     #[test]
     fn private_start_never_falls_back_and_shared_offer_precedes_all_pixels() {
         let guest = Guest::compile();

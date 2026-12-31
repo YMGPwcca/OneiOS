@@ -6,8 +6,8 @@
 static inline bool oneios_guest_fill_private_packed(CVPixelBufferRef pixel,
                                                     const uint8_t *src,
                                                     size_t width, size_t height,
-                                                    bool privateUHD60) {
-  if (!privateUHD60 || !src || width!=3840 || height!=2160 ||
+                                                    bool privateUHD) {
+  if (!privateUHD || !src || width!=3840 || height!=2160 ||
       !oneios_processed_nv12_output(pixel) ||
       CVPixelBufferGetWidthOfPlane(pixel,0)!=width ||
       CVPixelBufferGetHeightOfPlane(pixel,0)!=height ||

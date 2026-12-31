@@ -343,9 +343,9 @@ pub fn merge_video_probe_record(inventory: &str, probe: &str, role: &str) -> Res
     Ok(result)
 }
 
-// A static, typed eligibility receipt is separate from YUV inventory and from
-// the user-provided handset diagnostic logs. IDs select current HAL parent only;
-// no persistent Samsung ID, no measurement assertion, and no image is requested.
+// A typed eligibility receipt is separate from YUV inventory and handset
+// diagnostic logs. Historical 30/60 metadata and 24's settings-aware query
+// are not cadence/encoder measurements. No persistent camera ID is guessed.
 pub fn private_video_receipt(output: &str) -> Option<u8> {
     let output = output.trim();
     if output == "oneios-camera-private-video-v1 result=none" {
@@ -362,7 +362,8 @@ pub fn private_video_receipt(output: &str) -> Option<u8> {
         }
         let mode = words.next()?.strip_prefix("mode=")?;
         let i = crate::camera::PRIVATE_VIDEO_RECEIPT_MODES.iter().position(|m| *m == mode)?;
-        if words.next() != Some("eligibility=static") || words.next().is_some() {
+        let expected = if i < 4 { "eligibility=static" } else { "eligibility=query" };
+        if words.next() != Some(expected) || words.next().is_some() {
             return None;
         }
         Some((parent, i))

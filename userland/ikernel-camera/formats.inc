@@ -22,13 +22,15 @@ static bool oneios_uhd_format_name(id name) {
 }
 // Exact separate list; malformed/duplicate/legacy marker does not enable PRIVATE.
 static uint16_t oneios_private_movie_mask(id list) {
-  if (![list isKindOfClass:[NSArray class]] || [list count]<1 || [list count]>4) return 0;
+  if (![list isKindOfClass:[NSArray class]] || [list count]<1 || [list count]>6) return 0;
   uint16_t mask=0;
   for(id name in list) {
     uint16_t bit=[name isEqual:@"1080p30"]?oneios_video_tuple(1920,1080,30):
       [name isEqual:@"1080p60"]?oneios_video_tuple(1920,1080,60):
       [name isEqual:@"2160p30"]?oneios_video_tuple(3840,2160,30):
-      [name isEqual:@"2160p60"]?oneios_video_tuple(3840,2160,60):0;
+      [name isEqual:@"2160p60"]?oneios_video_tuple(3840,2160,60):
+      [name isEqual:@"1080p24"]?oneios_video_tuple(1920,1080,24):
+      [name isEqual:@"2160p24"]?oneios_video_tuple(3840,2160,24):0;
     if(!bit || (mask&bit))return 0;
     mask|=bit;
   }
@@ -156,7 +158,7 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
   // Do not confuse an unsupported secondary's graph geometry with a photo
   // sensor. The actual physical route table remains the authority for Start.
   if (separateVideo && photoStreamName && [standbyDeclarations isKindOfClass:[NSArray class]] &&
-      [standbyDeclarations count] <= (privateModes?5:3) && outStandbyModes) {
+      [standbyDeclarations count] <= (privateModes?6:3) && outStandbyModes) {
     NSMutableSet *standbyNames = [NSMutableSet set];
     uint16_t standbyModes = 0;
     for (id name in standbyDeclarations) {

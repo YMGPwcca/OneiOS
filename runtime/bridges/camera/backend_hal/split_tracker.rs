@@ -137,7 +137,7 @@ pub(super) struct Tracker {
 }
 impl Tracker {
     pub fn new(preview: usize, record: usize, fps: i32) -> Option<Self> {
-        (matches!(fps, 30 | 60) && (1..=8).contains(&preview) && (1..=8).contains(&record)).then(|| Self {
+        (matches!(fps, 24 | 30 | 60) && (1..=8).contains(&preview) && (1..=8).contains(&record)).then(|| Self {
             preview_count: preview,
             fps,
             slots: vec![Owner::Idle; preview + record],
@@ -148,7 +148,7 @@ impl Tracker {
             peak_pending: 0,
         })
     }
-    /// For the opt-in UHD60 live route *only*, independently limit the number of submitted
+    /// For the opt-in 60 FPS live route *only*, independently limit the number of submitted
     /// captures awaiting outputs when both streams negotiate HAL buffer management. AIDL
     /// maxBuffers limits simultaneously HAL-owned buffers, not the number of queued requests
     /// without buffers. The existing per-stream loan ledger still bounds physical allocation.
@@ -162,7 +162,7 @@ impl Tracker {
     ///
     /// First retain the established empty-pool pending window (at most 8)
     /// for all previously qualified routes. A later narrow opt-in may widen
-    /// it for the measured 8/8 live UHD60 path; neither queue size nor actual
+    /// it for the measured 8/8 live 60 FPS paths; neither queue size nor actual
     /// 60 FPS is an advertised capability.
     pub fn enable_managed_window(&mut self, managed: [bool; 2], depth: Option<u8>) -> Option<usize> {
         if managed != [true; 2] || self.peak_pending != 0 || self.slots.iter().any(|o| *o != Owner::Idle) {
@@ -175,7 +175,7 @@ impl Tracker {
         self.managed_pending_limit = Some(baseline);
         self.managed_pending_limit
     }
-    /// Refine the existing live UHD60 managed window only for the measured
+    /// Refine the existing live 60 FPS managed window only for the measured
     /// negotiated 8/8 maxBuffers shape, not a larger HAL max clamped locally.
     pub fn extend_managed_window(&mut self, negotiated: [i32; 2]) -> Option<usize> {
         if self.fps == 60
@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn preview_returns_must_match_the_record_window_even_after_out_of_order_results() {
-        for fps in [30, 60] {
+        for fps in [24, 30, 60] {
             let mut t = Tracker::new(2, 2, fps).unwrap();
             let mut stamps = Vec::new();
             for f in 7..=126 {
@@ -873,7 +873,7 @@ mod tests {
 
     #[test]
     fn reject_unissued_duplicate_return_and_over_cap() {
-        for args in [(0, 1, 30), (1, 9, 60), (1, 0, 60), (2, 2, 24)] {
+        for args in [(0, 1, 30), (1, 9, 60), (1, 0, 60), (2, 2, 25), (2, 2, 120)] {
             assert!(Tracker::new(args.0, args.1, args.2).is_none());
         }
         let mut t = Tracker::new(1, 1, 60).unwrap();

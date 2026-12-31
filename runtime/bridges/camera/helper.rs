@@ -239,6 +239,16 @@ pub fn main() -> i32 {
     if std::env::var_os("ONEIOS_CAMERA_PRIVATE_VIDEO").as_deref() == Some(std::ffi::OsStr::new("1")) {
         cam_log!("LPV1 static eligible PRIVATE mode mask={private_modes:#05x} (not measured capture)");
     }
+    // An old LPV1 host rejects a mask containing an unknown bit as a
+    // whole. Keep the original 30/60 subset separately before the new
+    // 24 bits, which current hosts merge from the second receipt.
+    let normal24 = msg::logical_video_mode_bit(1920, 1080, 24).unwrap_or(0)
+        | msg::logical_video_mode_bit(3840, 2160, 24).unwrap_or(0);
+    if private_modes & normal24 != 0 {
+        if let Some(legacy) = msg::private_video_capability(private_modes & !normal24) {
+            let _ = msg::send(channel, &legacy, &[], None);
+        }
+    }
     if let Some(capability) = msg::private_video_capability(private_modes) {
         let _ = msg::send(channel, &capability, &[], None);
     }

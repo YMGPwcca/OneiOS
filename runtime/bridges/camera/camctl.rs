@@ -310,7 +310,7 @@ fn report(s: &Stats, f: &OcFrame, nv12: &[u8], out: &str, raw: Option<&str>, ope
     0
 }
 
-const USAGE: &str = "usage: camctl --features | camctl --backend hal query-private-video | camctl [--control-caps] [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [--logical-parent ID (rear probe-private-video only)] [-v | -vv] list | inventory | modes | probe-private-video | probe-video | capture | helper PATH-TO-oneios-camera | torch off|1..100";
+const USAGE: &str = "usage: camctl --features | camctl --backend hal query-private-video[24] | camctl [--control-caps] [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [--logical-parent ID (rear probe-private-video only)] [-v | -vv] list | inventory | modes | probe-private-video | probe-video | capture | helper PATH-TO-oneios-camera | torch off|1..100";
 
 #[derive(Clone)]
 struct Options {
@@ -926,9 +926,12 @@ pub fn main() -> i32 {
         println!("oneios-camera-hal-split-private-probe-v1\noneios-camera-private-video-v1");
         return 0; // query does not enumerate a camera, initialize binder, or open streams
     }
-    if args.iter().any(|c| c == "query-private-video") {
-        if args.len() != 4 || args[1..] != ["--backend", "hal", "query-private-video"] {
-            eprintln!("usage: camctl --backend hal query-private-video");
+    if args.iter().any(|c| matches!(c.as_str(), "query-private-video" | "query-private-video24")) {
+        if args.len() != 4
+            || args[1..3] != ["--backend", "hal"]
+            || !matches!(args[3].as_str(), "query-private-video" | "query-private-video24")
+        {
+            eprintln!("usage: camctl --backend hal query-private-video[24]");
             return 2;
         }
         #[cfg(target_os = "android")]
@@ -938,12 +941,15 @@ pub fn main() -> i32 {
             let Ok(mut cameras) = backend.list(crate::meta::CAM_MAX_LIST) else { return 1 };
             crate::meta::assign_roles(&mut cameras);
             let Some(wide) = cameras.iter().find(|c| c.role == Role::Wide) else { return 1 };
-            // The query is static and single-inventory. Do not combine different logical parents
-            // into one apparent capability; never convert this receipt into per-lens measured rows.
+            // Keep the historical static 30/60 receipt unchanged. The
+            // separately bounded 24 command requires a settings-aware query
+            // without opening a capture session. Neither measures cadence.
+            let normal24 = args[3] == "query-private-video24";
+            let rates: &[i32] = if normal24 { &[24] } else { &[30, 60] };
             let mut parent = None::<String>;
             let mut modes = Vec::new();
             for (w, h) in [(1920, 1080), (3840, 2160)] {
-                for fps in [30, 60] {
+                for &fps in rates {
                     let Some(group) = backend.private_video_inventory(wide, w, h, fps) else { continue };
                     if !group.private_video
                         || !group.supports_exact_mode(w, h, fps)
@@ -966,7 +972,8 @@ pub fn main() -> i32 {
             };
             let parent_hex: String = parent.bytes().map(|b| format!("{b:02x}")).collect();
             for (w, h, fps) in modes {
-                println!("oneios-camera-private-video-v1 parent_hex={parent_hex} roles=3a mode={w}x{h}@{fps} eligibility=static");
+                let eligibility = if normal24 { "query" } else { "static" };
+                println!("oneios-camera-private-video-v1 parent_hex={parent_hex} roles=3a mode={w}x{h}@{fps} eligibility={eligibility}");
             }
             return 0;
         }

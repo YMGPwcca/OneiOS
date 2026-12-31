@@ -1357,6 +1357,18 @@ fn send_group_zoom(
     Ok(())
 }
 
+// At the 5x optical boundary the native button ramp can briefly send 5.0,
+// 4.96..4.99, 5.0. A short, non-extending hold avoids switching Tele5 to
+// Tele3 and back. A genuine stationary pinch inside the band is still applied
+// at the deadline, and larger departures never enter the hold.
+fn video_zoom_endpoint_hold(current: Option<f32>, target: u32, hold: Option<Instant>, now: Instant) -> Option<Instant> {
+    if current == Some(5.0) && (4950..5000).contains(&target) {
+        Some(hold.unwrap_or(now + Duration::from_millis(220)))
+    } else {
+        None
+    }
+}
+
 /// Spend at most one Photo zoom step per successfully queued preview. An idle
 /// preview leaves its credit available for the next native zoom command instead
 /// of making that command wait for another frame.
@@ -2841,6 +2853,7 @@ fn stream_peer(
     tx.feedback = feedback;
     tx.raw_still = raw_still;
     let mut logical_target = None; // latest marker14 target
+    let mut video_zoom_hold: Option<Instant> = None; // S26U logical 60fps movie endpoint debounce
     let mut photo_zoom = PhotoZoomPacer::default();
     let mut last_preview_ts_ns = 0u64;
     let mut last_still_ts_ns = 0u64;
@@ -2917,6 +2930,13 @@ fn stream_peer(
 
     while !stopped.load(Ordering::Acquire) {
         let now = Instant::now();
+        // A committed logical movie owns an immutable tuple on this socket:
+        // reconfiguration closes it, and pre-ACK/physical routes never debounce.
+        let endpoint_video = is_s26 && stream_start.started && header_sent && tx.logical_roles != 0
+            && tx.applied_zoom && !tx.logical_photo && requested_fps.video() == Some(60);
+        if !endpoint_video {
+            video_zoom_hold = None;
+        }
         if request_private {
             private_transport.observe_full(
                 notify.frame_ready.load(Ordering::Acquire)
@@ -3096,6 +3116,11 @@ fn stream_peer(
             let rem = deadline.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32;
             poll_timeout_ms = if poll_timeout_ms < 0 { rem } else { poll_timeout_ms.min(rem) };
         }
+        if let Some(deadline) = video_zoom_hold.filter(|_| still_deadline.is_none()) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let rem = if remaining.is_zero() { 0 } else { remaining.as_millis().max(1) as i32 };
+            poll_timeout_ms = if poll_timeout_ms < 0 { rem } else { poll_timeout_ms.min(rem) };
+        }
         // Lease releases must remain readable even if deferred control work is at its watermark.
         // A separate hard bound below closes an abusive peer instead of growing controls indefinitely.
         let read_peer = cmds.len() < DEFERRED_COMMAND_WATERMARK
@@ -3141,6 +3166,7 @@ fn stream_peer(
                 && first_frame_remaining(header_deadline, Instant::now()) == Some(Duration::ZERO);
             if !queued_ready
                 && !private_packed_ready
+                && !(still_deadline.is_none() && video_zoom_hold.is_some_and(|deadline| Instant::now() >= deadline))
                 && (!first_frame_due || (!notify.frame_ready.load(Ordering::Acquire) && candidate_frame.is_none()))
             {
                 continue;
@@ -3246,6 +3272,11 @@ fn stream_peer(
                         }
                         if tx.applied_zoom {
                             logical_target = Some(z);
+                            if endpoint_video {
+                                video_zoom_hold = video_zoom_endpoint_hold(
+                                    active_controls.zoom_ratio, z, video_zoom_hold, Instant::now(),
+                                );
+                            }
                         } else if send_group_zoom(&session.camera, &mut active_controls, Some(z), None).is_err() {
                             peer_closed = true;
                             break;
@@ -3374,6 +3405,7 @@ fn stream_peer(
                         // The shutter barrier owns this interval. A later zoom
                         // may not spend credit left by pre-shutter preview.
                         photo_zoom = PhotoZoomPacer::default();
+                        video_zoom_hold = None;
                         if !enqueue_still(
                             &session.camera,
                             role,
@@ -3815,6 +3847,16 @@ fn stream_peer(
                 continue;
             }
         }
+        // Dispatch a persistent tiny departure even when no preview is available
+        // (e.g. a full V2 arena). Stop, newer commands and shutter ran first.
+        if endpoint_video && stream_start.started && still_deadline.is_none()
+            && video_zoom_hold.is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            if send_group_zoom(&session.camera, &mut active_controls, logical_target, None).is_err() {
+                break;
+            }
+            video_zoom_hold = None;
+        }
         // While a frame is still draining into `peer`, leave `notify.frame_ready` / `notify.still_ready` armed so
         // redundant preview frames coalesce in the ring (latest-frame-wins) and framing stays intact.
         if tx.is_busy() {
@@ -3977,7 +4019,8 @@ fn stream_peer(
                 && if tx.logical_photo && tx.applied_zoom {
                     photo_zoom.advance(&session.camera, &mut active_controls, logical_target, Some(frame.fps)).is_err()
                 } else {
-                    send_group_zoom(&session.camera, &mut active_controls, logical_target, Some(frame.fps)).is_err()
+                    video_zoom_hold.is_none()
+                        && send_group_zoom(&session.camera, &mut active_controls, logical_target, Some(frame.fps)).is_err()
                 }
             {
                 break;
@@ -4241,7 +4284,8 @@ fn stream_peer(
             && if tx.logical_photo && tx.applied_zoom {
                 photo_zoom.advance(&session.camera, &mut active_controls, logical_target, Some(frame.fps)).is_err()
             } else {
-                send_group_zoom(&session.camera, &mut active_controls, logical_target, Some(frame.fps)).is_err()
+                video_zoom_hold.is_none()
+                    && send_group_zoom(&session.camera, &mut active_controls, logical_target, Some(frame.fps)).is_err()
             }
         {
             break;
@@ -6515,6 +6559,29 @@ mod tests {
         p.immediate = false;
         assert!(p.ready(30, true, t + Duration::from_millis(32)), "steady frame pacing stays unmodified");
         assert!(!p.ready(30, false, t + Duration::from_millis(32)));
+    }
+
+    #[test]
+    fn s26_video_zoom_endpoint_debounce_is_bounded_and_latest_wins() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(220);
+        for sequence in [&[4973, 4976][..], &[4961, 4966, 4973, 4979][..]] {
+            let mut hold = None;
+            for (i, &z) in sequence.iter().enumerate() {
+                hold = video_zoom_endpoint_hold(Some(5.0), z, hold, now + Duration::from_millis(i as u64 * 30));
+                assert_eq!(hold, Some(deadline), "later samples must not extend the initial hold");
+            }
+            assert_eq!(video_zoom_endpoint_hold(Some(5.0), 5000, hold, now + Duration::from_millis(205)), None);
+            assert_eq!(video_zoom_endpoint_hold(Some(5.0), 4750, hold, now + Duration::from_millis(10)), None);
+        }
+        let hold = video_zoom_endpoint_hold(Some(5.0), 4980, None, now).unwrap();
+        assert_eq!(hold, deadline);
+        assert!(now + Duration::from_millis(219) < hold);
+        assert!(now + Duration::from_millis(220) >= hold);
+        assert_eq!(group_zoom_step(5000, 4980, 60), 4980);
+        assert_eq!(video_zoom_endpoint_hold(Some(4.95), 4980, None, now), None); // approaching 5x
+        assert_eq!(video_zoom_endpoint_hold(Some(5.0), 4949, Some(deadline), now), None);
+        assert_eq!(video_zoom_endpoint_hold(Some(5.0), 4950, None, now), Some(deadline));
     }
 
     #[test]

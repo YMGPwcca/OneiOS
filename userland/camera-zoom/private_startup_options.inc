@@ -7,7 +7,7 @@ static inline size_t oneios_private_startup_options(uint8_t *out, size_t capacit
                                                      uint8_t role, const int wire[3], uint32_t milli) {
   if (!eligible || capacity < 32 || !(oneios_role_bit(role) & OneIOSLogicalRearRoles) ||
       !((wire[0] == 1920 && wire[1] == 1080) || (wire[0] == 3840 && wire[1] == 2160)) ||
-      (wire[2] != 30 && wire[2] != 60)) return 0;
+      (wire[2] != 24 && wire[2] != 30 && wire[2] != 60)) return 0;
   size_t initial = oneios_initial_options_with_raw(out, true, role, wire, false);
   size_t logical = oneios_private_logical_offer(out, initial, capacity, true, milli);
   if (logical == initial) return 0;

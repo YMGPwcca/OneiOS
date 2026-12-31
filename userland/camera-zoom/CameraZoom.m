@@ -151,7 +151,8 @@ static bool mvEveryRow(id map, bool (*check)(const char *, MovieValue, MovieValu
     return true;
 }
 #include "movie_inventory.inc"
-static bool profilePrivateTripleUHD60;
+static unsigned profilePrivateMovieModes;
+static bool profileHidesPAL;
 
 static void readProfileZoomPoints(void)
 {
@@ -159,7 +160,8 @@ static void readProfileZoomPoints(void)
     if (![profile isKindOfClass:NSDictionary.class]) return;
     // Require a real plist boolean, not zero, a string or a missing key.
     NSLog(@"oneios-camera-stock-movie-picker-v1: reading verified movie inventory");
-    profilePrivateTripleUHD60 = readPrivateTripleUHD60(profile);
+    profilePrivateMovieModes = readPrivateGraphModes(profile);
+    profileHidesPAL = readS26NativeOnlyPicker(profile);
     id devices = profile[@"AVCaptureDevices"];
     if (![devices isKindOfClass:NSArray.class]) return;
     // The old framing workaround changes process-wide getters. Retain it only on
@@ -517,11 +519,14 @@ static void installCameraZoomFactory(void)
               uiProfile == ZoomUILegacy ? @"legacy" : @"incomplete; leaving stock points");
     });
     if (uiProfile == ZoomUIProfiled) oneiosInstallIdle();
-    if (uiProfile == ZoomUIUnknown && !profilePrivateTripleUHD60) return;
+    if (uiProfile == ZoomUIUnknown && !(profilePrivateMovieModes&56u) && !profileHidesPAL) return;
     if (atomic_flag_test_and_set_explicit(&installLock, memory_order_acquire)) return;
 
-    if (installPrivateMovieUHD60(profilePrivateTripleUHD60))
-        NSLog(@"oneios-camera-ui: verified private triple UHD60 graph enabled");
+    if (installMoviePALGetters(profileHidesPAL))
+        NSLog(@"oneios-camera-ui: native-only S26 Ultra picker; PAL permission getters installed");
+    unsigned installedModes=installPrivateMovieModes(profilePrivateMovieModes);
+    if (installedModes)
+        NSLog(@"oneios-camera-ui-private24-v1: verified private triple movie capability mask=%u", installedModes);
     if (uiProfile == ZoomUIUnknown) {
         atomic_flag_clear_explicit(&installLock, memory_order_release);
         return;

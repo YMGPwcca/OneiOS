@@ -241,7 +241,33 @@ impl HalBackend {
         fps: i32,
     ) -> Option<LogicalVideoGroup> {
         (self.inventory_only && property(c"ro.product.model").starts_with("SM-S948")).then_some(())?;
-        self.private_candidate(listed, w, h, fps)
+        let group = self.private_candidate(listed, w, h, fps)?;
+        if fps == 24 {
+            // New normal 24 profile rows require a positive settings-aware
+            // query on the already-enumerated parent. This does not open a
+            // device session, allocate buffers or begin capture. Use the
+            // actual device metadata header (including its vendor ID) with
+            // only the standard exact FPS session key.
+            let device = self.devices.iter().find(|(id, _)| *id == group.parent.id)?.1 as *mut AIBinder;
+            let version = call(device, METHOD_INTERFACE_VERSION, "PRIVATE inventory device version", |_| {})
+                .and_then(|r| AParcelRef(r.0 .0).read_i32())?;
+            if version < 3 {
+                return None;
+            }
+            let meta = call(device, DEVICE_GET_CHARACTERISTICS, "PRIVATE inventory characteristics", |_| {})
+                .and_then(|r| get_metadata(&mut AParcelRef(r.0 .0)))?;
+            let config = SplitMode::new(w, h, fps)?.config(&group.parent, &meta, 1).ok()?;
+            let supported =
+                call(device, DEVICE_STREAM_COMBINATION_WITH_SETTINGS, "PRIVATE inventory exact normal 24 query", |p| {
+                    config.write(p)
+                })
+                .and_then(|r| AParcelRef(r.0 .0).read_bool());
+            if supported != Some(true) {
+                cam_log!("hal: PRIVATE inventory exact {w}x{h}@24 query not accepted");
+                return None;
+            }
+        }
+        Some(group)
     }
     pub(super) fn private_live_candidate(
         &self,
@@ -395,8 +421,8 @@ impl HalBackend {
         let mut tracker = Tracker::new(preview.pool_len, record.pool_len, mode.fps())
             .ok_or_else(|| OpenErr::step("PRIVATE buffer pool limits"))?;
         let direct_packed = mode.live_packed(self.private_live.is_some());
-        let live_uhd60 = mode.live_uhd60(self.private_live.is_some());
-        let managed_pending_limit = if live_uhd60 {
+        let live_60 = mode.live_60(self.private_live.is_some());
+        let managed_pending_limit = if live_60 {
             tracker.enable_managed_window(managed, camera.modes.pipeline_max_depth);
             tracker.extend_managed_window([ret.preview.max_buffers, ret.record.max_buffers])
         } else {
@@ -917,9 +943,8 @@ pub(super) fn publish() {
                         continue;
                     }
                 }
-                // Target only the exact live UHD30/60 route. Standalone diagnostics and HD
-                // retain the original scratch/read/copy path, never writing a diagnostic sink
-                // directly. An unsupported sink must not call the packed producer.
+                // Exact live UHD30/60 and FHD60 use the packed path; diagnostics and
+                // FHD30 retain staging. An unsupported sink must not call the packed producer.
                 let direct = s.direct_packed;
                 st.copying += 1;
                 drop(st);

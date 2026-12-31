@@ -460,11 +460,14 @@ pub const CAMERA_FHD25_ALIAS_KEY: &str = "iDroidFHD25Alias";
 const S26U_MOVIE_PAL_SUPPORTED: &str = "iDroidMoviePALSupported"; // obsolete UI opt-out
 const S26U_MOVIE_INVENTORY: &str = "iDroidS26UltraMovieInventory";
 pub const CAMERA_PRIVATE_VIDEO_MARKER: &str = "oneios-camera-private-video-v1";
+pub const CAMERA_PRIVATE_VIDEO_24_MARKER: &str = "oneios-camera-private-video-24-v1";
 pub const CAMERA_PRIVATE_VIDEO_KEY: &str = "iDroidExperimentalPrivateLogicalVideoModes";
 const LEGACY_PRIVATE_VIDEO_KEY: &str = "iDroidExperimentalPrivateLogicalUHD60";
-pub const PRIVATE_VIDEO_RECEIPT_MODES: [&str; 4] = ["1920x1080@30", "1920x1080@60", "3840x2160@30", "3840x2160@60"];
-const PRIVATE_VIDEO_TUPLES: [VideoConfiguration; 4] =
-    [(1920, 1080, 30), (1920, 1080, 60), (3840, 2160, 30), (3840, 2160, 60)];
+// Preserve the historical compact bits 0..3; normal 24 uses bits 4/5.
+pub const PRIVATE_VIDEO_RECEIPT_MODES: [&str; 6] =
+    ["1920x1080@30", "1920x1080@60", "3840x2160@30", "3840x2160@60", "1920x1080@24", "3840x2160@24"];
+const PRIVATE_VIDEO_TUPLES: [VideoConfiguration; 6] =
+    [(1920, 1080, 30), (1920, 1080, 60), (3840, 2160, 30), (3840, 2160, 60), (1920, 1080, 24), (3840, 2160, 24)];
 const PRIVATE_REAR_DEVICES: [&str; 4] =
     ["Back Camera", "Back Ultra Wide Camera", "Back Telephoto Camera", "Back Triple Camera"];
 fn private_video_declaration(mask: u8) -> PlistValue {
@@ -1347,7 +1350,11 @@ pub fn configure_camera_profile_with_private_video(
             Some(TelephotoRoute::Shared { .. })
         );
     let private_video =
-        if s26_ultra && standby_video && complete_rear && private_video <= 0xf { private_video } else { 0 };
+        if s26_ultra && standby_video && complete_rear && private_video < 1 << PRIVATE_VIDEO_TUPLES.len() {
+            private_video
+        } else {
+            0
+        };
     let private_modes: Vec<_> = PRIVATE_VIDEO_TUPLES
         .iter()
         .enumerate()
@@ -1883,12 +1890,12 @@ pub fn configure_camera_profile_with_private_video(
     active.extend(mic);
     profile.insert("AVCaptureDevices".into(), PlistValue::Array(active));
     // Qualify evidence for the CameraUI adapter independently of preferences.
-    // Preserve stock normal/PAL picker behavior. A real transport tuple still
-    // needs exact route evidence; never synthesize PAL aliases or HFR formats.
+    // Current S26 UI suppresses PAL aliases but exposes exact qualified 24.
+    // A transport tuple needs actual route evidence; never synthesize HFR.
     // A tool-only upgrade can still be paired with the v27.5 adapter. Its
     // PRIVATE decoder requires both historical booleans before examining
-    // the graph. v27.6 explicitly ignores them as picker policy when the
-    // stock-inventory marker is present. Never add them on unrelated profiles.
+    // the graph. Current adapters ignore them as picker policy with the
+    // stock-inventory marker. Never add them on unrelated profiles.
     if private_video != 0 {
         profile.insert(S26U_MOVIE_PAL_SUPPORTED.into(), b(false));
         profile.insert(S26U_MOVIE_30_60_ONLY.into(), b(true));
@@ -3323,7 +3330,7 @@ pub(super) mod tests {
         // constituent. Only role evidence authorizes native physical capture;
         // dormant graph rows must preserve their marker and not leak into other
         // virtual cameras, front, or the Photo contract.
-        let private_bytes = private(&lenses, "SM-S948B", true, 0b1111);
+        let private_bytes = private(&lenses, "SM-S948B", true, 0b11_1111);
         let experimental = unmarshal(&private_bytes).unwrap();
         let private_dict = experimental.as_dictionary().unwrap();
         assert_eq!(private_dict[S26U_MOVIE_INVENTORY].as_boolean(), Some(true)); // new shim: stock picker
@@ -3356,7 +3363,7 @@ pub(super) mod tests {
                         || b["AVCaptureDeviceFormats"].as_dictionary().unwrap().contains_key(&mode);
                     assert!(movie_graph_row(a, &mode, w, h, fps, native), "{name}: {mode}");
                 }
-                assert_eq!(private_video_mask(&after[CAMERA_PRIVATE_VIDEO_KEY]), Some(15));
+                assert_eq!(private_video_mask(&after[CAMERA_PRIVATE_VIDEO_KEY]), Some(63));
                 if name != "Back Triple Camera" {
                     assert_eq!(a["AVCaptureSessionPresets"], b["AVCaptureSessionPresets"]);
                 }
@@ -3378,6 +3385,17 @@ pub(super) mod tests {
         }
         assert_eq!(generate(&private_bytes, &lenses, "SM-S948B", true), out);
         assert!(s26_movie_profile_current(&out, false));
+        let only24 = private(&lenses, "SM-S948B", true, 0b11_0000);
+        assert!(s26_movie_profile_current(&only24, true));
+        let only24 = unmarshal(&only24).unwrap();
+        assert_eq!(private_video_mask(&only24.as_dictionary().unwrap()[CAMERA_PRIVATE_VIDEO_KEY]), Some(48));
+        let triple = stream_dict(named_device(&only24, "Back Triple Camera"));
+        for (w, h) in [(1920, 1080), (3840, 2160)] {
+            let name = video_format_name(w, h, 24);
+            assert!(movie_graph_row(triple, &name, w, h, 24, true));
+        }
+        let formats = triple["AVCaptureDeviceFormats"].as_dictionary().unwrap();
+        assert!(!formats.contains_key("1080p25") && !formats.contains_key("1080p120"));
         let mut partial_lenses = lenses.clone();
         partial_lenses
             .get_mut("Back Camera")

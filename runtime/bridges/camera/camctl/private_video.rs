@@ -46,6 +46,7 @@ impl Request {
                 }
                 "--fps" if rate.is_none() => {
                     rate = Some(match argv.next()? {
+                        "24" => 24,
                         "30" => 30,
                         "60" => 60,
                         _ => return None,
@@ -61,7 +62,8 @@ impl Request {
     }
     #[cfg(any(target_os = "android", test))]
     fn samples(self) -> usize {
-        2 * self.fps as usize
+        // Physical-ID/shutter evidence requires at least 60 distinct samples.
+        (2 * self.fps as usize).max(60)
     }
 }
 
@@ -170,7 +172,14 @@ mod capture {
             ));
         }
         let stats = probe_stats(stamps, req.fps);
-        if !cadence.valid(stamps, req.fps) {
+        // A ±5% band would accept a 25Hz PAL stream. Require true
+        // 24 cadence while retaining the same physical evidence checks.
+        let valid = if req.fps == 24 {
+            (23.52..=24.48).contains(&stats.fps) && stats.max_ms <= 62.5
+        } else {
+            cadence.valid(stamps, req.fps)
+        };
+        if !valid {
             return Err(format!(
                 "requested {} FPS: captured {:.2} FPS, max interval {:.2} ms",
                 req.fps, stats.fps, stats.max_ms
@@ -316,7 +325,7 @@ mod tests {
     #[test]
     fn only_one_explicit_exact_normal_tuple() {
         for size in ["1920x1080", "3840x2160"] {
-            for rate in ["30", "60"] {
+            for rate in ["24", "30", "60"] {
                 for role in ["wide", "ultrawide", "tele3", "tele5", "front"] {
                     let line = args(&format!("{COMMAND} --camera {role} --fps {rate} --size {size} --backend hal"));
                     assert!(crate::camctl::options(&line).is_none());
@@ -338,7 +347,6 @@ mod tests {
             ("3840x2160", "3840x2160x"),
             ("3840x2160", "1280x720"),
             ("--fps 60", "--fps 60garbage"),
-            ("--fps 60", "--fps 24"),
             ("--fps 60", "--fps 25"),
             ("--fps 60", "--fps 120"),
             ("--fps 60", "--fps 30 --fps 60"),
@@ -400,6 +408,11 @@ mod tests {
         let stamps = (1..=60).map(|i| i * 33_333_333).collect::<Vec<_>>();
         assert!(capture::finish(r30, &stamps, 60, 60).is_ok());
         assert!(capture::finish(r30, &stamps, 30, 60).is_err());
+        let r24 = Request::parse(&args(&ROW.replace("--fps 60", "--fps 24"))).unwrap().0;
+        let exact = (1..=60).map(|i| i * 41_666_667).collect::<Vec<_>>();
+        assert!(capture::finish(r24, &exact, 60, 60).is_ok());
+        let alias = (1..=60).map(|i| i * 40_000_000).collect::<Vec<_>>();
+        assert!(capture::finish(r24, &alias, 60, 60).is_err());
     }
 
     #[test]

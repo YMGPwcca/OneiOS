@@ -1884,9 +1884,11 @@ mod tests {
 
     #[test]
     fn packed_sink_matches_staged_nv12_and_only_commits_successful_current_frames() {
-        for (w, h, stamp, feedback, partial) in
-            [(4, 2, 12, 0xc000, 3), (3840, 2160, 33_333_333, (Role::Wide as u32) << 12 | 0x123, 4096)]
-        {
+        for (w, h, fps, stamp, feedback, partial) in [
+            (4, 2, 30, 12, 0xc000, 3),
+            (1920, 1080, 60, 16_666_666, (Role::Wide as u32) << 12 | 0x123, 4096),
+            (3840, 2160, 30, 33_333_333, (Role::Wide as u32) << 12 | 0x123, 4096),
+        ] {
             let notes = Arc::new(AtomicU64::new(0));
             let observed = Arc::clone(&notes);
             let ordinary = Core::new(Some("test"), None, None).unwrap();
@@ -1900,7 +1902,7 @@ mod tests {
                 s.fixed_geometry = Some((w, h));
                 s.orientation = 90;
                 s.role = Role::Wide;
-                s.fps = 30;
+                s.fps = fps;
             }
             let mut expected = vec![0; w * h * 3 / 2];
             if w == 4 {
@@ -1964,7 +1966,7 @@ mod tests {
             assert_eq!(frame, read(&reader, None));
             assert_eq!(
                 (frame.fps, frame.orientation, frame.timestamp_ns, frame.still_tag(), frame.reserved[1]),
-                (30, 90, stamp, 0, feedback)
+                (fps, 90, stamp, 0, feedback)
             );
             assert_eq!(sink.write_packed_nv12((w, h), stamp, &mut |_| panic!("duplicate PTS read")), Err(libc::EPROTO));
             sink.lock().running = false;
@@ -2168,6 +2170,7 @@ mod tests {
                 group.parent.sizes.retain(|&s| s != (3840, 2160));
                 group.parent.modes.outputs.retain(|&(_, w, h)| (w, h) != (3840, 2160));
                 group.parent.modes.outputs.push((crate::meta::FORMAT_IMPLEMENTATION_DEFINED, 3840, 2160));
+                group.parent.modes.logical_private_min_ns[2] = Some(33_333_333);
                 group.parent.modes.session_keys.push(crate::meta::CAM_TAG_AE_TARGET_FPS_RANGE as i32);
                 Some(group)
             }
@@ -2273,6 +2276,7 @@ mod tests {
         obs.lock().unwrap().private_offered = true;
         assert_eq!(core.logical_video_roles(wide, 3840, 2160, 60), 0);
         assert_eq!(core.private_logical_video_roles(wide, 3840, 2160, 60), 0x3a);
+        assert_eq!(core.private_logical_video_roles(wide, 3840, 2160, 24), 0x3a);
         assert_eq!(core.private_logical_video_roles(wide, 3840, 2160, 120), 0);
         assert_eq!(core.private_logical_video_roles(wide, 1920, 1080, 60), 0); // not advertised PRIVATE
         assert_eq!(core.start_logical_video_at(wide, 3840, 2160, 60, 1000), Err(libc::ENOTSUP));
@@ -2281,6 +2285,9 @@ mod tests {
         core.start_private_logical_video_at(wide, 3840, 2160, 60, 5000).unwrap();
         assert!(obs.lock().unwrap().private_started);
         assert_eq!((core.width(), core.height(), core.fps()), (3840, 2160, 60));
+        core.start_private_logical_video_at(wide, 3840, 2160, 24, 1000).unwrap();
+        assert_eq!((core.width(), core.height(), core.fps()), (3840, 2160, 24));
+        assert!(obs.lock().unwrap().private_started);
         obs.lock().unwrap().reject = true;
         let attempts = obs.lock().unwrap().opens.len();
         assert_eq!(core.start_private_logical_video_at(wide, 3840, 2160, 60, 1000), Err(libc::EOPNOTSUPP));

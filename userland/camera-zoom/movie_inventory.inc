@@ -25,9 +25,9 @@ static int mvModeMask(MovieValue list,const char *const *known,unsigned count) {
     }
     return (int)seen;
 }
-static const char *const privateModeNames[]={"1080p30","1080p60","2160p30","2160p60"};
+static const char *const privateModeNames[]={"1080p30","1080p60","2160p30","2160p60","1080p24","2160p24"};
 static unsigned mvPrivateModeMask(MovieValue list) {
-    int mask=mvModeMask(list,privateModeNames,4);
+    int mask=mvModeMask(list,privateModeNames,6);
     return mask>0?(unsigned)mask:0;
 }
 static unsigned mvVerifiedRoleModes(MovieValue row) {
@@ -36,7 +36,8 @@ static unsigned mvVerifiedRoleModes(MovieValue row) {
     int mask=mvModeMask(mvGet(row,"formats"),known,9);
     // Positively corroborate the ordinary HD30 fallback on every member.
     if(mask<0 || !(mask&(1<<4)) || !mvString(mvGet(row,"inventoryState"),"enumerated"))return 0;
-    return ((unsigned)mask>>4 & 3u)|((unsigned)mask>>5 & 12u);
+    return ((unsigned)mask>>4 & 3u)|((unsigned)mask>>5 & 12u)|
+        ((unsigned)mask<<1 & 16u)|((unsigned)mask>>1 & 32u);
 }
 
 static bool mvExactMovieGraphRow(MovieValue fmts,MovieValue streams,
@@ -66,11 +67,11 @@ static bool mvNoGraphPreset(const char *key,MovieValue row,MovieValue mode) {
     return name && !mvString(mvGet(row,"DeviceFormat"),name);
 }
 static int mvPrivateStandbyMask(MovieValue dev,unsigned privateModes) {
-    static const char *const names[]={"1080p30","1080p60","2160p24","2160p30","2160p60"};
+    static const char *const names[]={"1080p30","1080p60","2160p24","2160p30","2160p60","1080p24"};
     MovieValue standby=mvGet(dev,"iDroidStandbyVideoModes");
-    int mask=standby?mvModeMask(standby,names,5):0;
-    if(mask<0 || ((unsigned)mask&3u&~privateModes))return -1;
-    return (mask&3)|((mask>>1)&12);
+    int mask=standby?mvModeMask(standby,names,6):0;
+    if(mask<0 || ((unsigned)mask&3u&~privateModes) || ((mask&32) && !(privateModes&16u)))return -1;
+    return (mask&3)|((mask>>1)&12)|((mask>>1)&16)|((mask<<3)&32);
 }
 static bool mvExactPrivateBacking(MovieValue fmts,MovieValue streams,MovieValue presets,
                                 const char *mode,const char *preset,int w,int h,int rate)
@@ -81,15 +82,18 @@ static bool mvExactPrivateBacking(MovieValue fmts,MovieValue streams,MovieValue 
 // Validate the complete group, including a matching underlying AV *and* Fig
 // format on every constituent. A dormant member's backing row has no physical
 // preset and is not native support. The role table stays independent.
+static bool readS26NativeOnlyPicker(MovieValue profile) {
+    return mvBool(mvGet(profile,"iDroidS26UltraMovieInventory"),true);
+}
 static unsigned readPrivateGraphModes(MovieValue profile) {
     const char *key="iDroidExperimentalPrivateLogicalVideoModes";
     // New profiles separate verified inventory from legacy picker settings.
     // Keep old opt-in profile compatibility during staged-runtime migrations.
-    if(!mvBool(mvGet(profile,"iDroidS26UltraMovieInventory"),true) &&
+    if(!readS26NativeOnlyPicker(profile) &&
        !(mvBool(mvGet(profile,"iDroidMoviePALSupported"),false) &&
          mvBool(mvGet(profile,"iDroidNormalMovie30And60Only"),true))) return 0;
     unsigned modes=mvPrivateModeMask(mvGet(profile,key));
-    if(!modes)return 0;
+    if(!modes || ((modes&48u) && !readS26NativeOnlyPicker(profile)))return 0;
     MovieValue devices=mvGet(profile,"AVCaptureDevices");
     int count=mvArrayCount(devices);unsigned seen=0;
     if(count<4||count>8)return false;
@@ -103,7 +107,8 @@ static unsigned readPrivateGraphModes(MovieValue profile) {
             MovieValue ms=mvGet(dev,"MultiStream"), fmts=mvGet(ms,"AVCaptureDeviceFormats");
             MovieValue streams=mvGet(ms,"FigCaptureStreamFormats"),presets=mvGet(ms,"AVCaptureSessionPresets");
             static const char *const presetNames[]={"AVCaptureSessionPreset1080p30","AVCaptureSessionPreset1080p60",
-                "AVCaptureSessionPreset2160p30","AVCaptureSessionPreset2160p60"};
+                "AVCaptureSessionPreset2160p30","AVCaptureSessionPreset2160p60",
+                "AVCaptureSessionPreset1080p24","AVCaptureSessionPreset2160p24"};
             unsigned native=modes;
             if(index!=5){
                 static const unsigned masks[]={2,8,48};
@@ -117,8 +122,9 @@ static unsigned readPrivateGraphModes(MovieValue profile) {
                 int standby=mvPrivateStandbyMask(dev,modes);
                 if(standby<0 || ((unsigned)standby&modes)!=(modes&~native))return 0;
             }
-            for(unsigned j=0;j<4;++j)if(modes&(1u<<j)){
-                int w=j<2?1920:3840,h=j<2?1080:2160,rate=(j&1)?60:30;
+            for(unsigned j=0;j<6;++j)if(modes&(1u<<j)){
+                bool hd=j<2 || j==4;
+                int w=hd?1920:3840,h=hd?1080:2160,rate=j>=4?24:(j&1)?60:30;
                 const char *name=privateModeNames[j],*preset=presetNames[j];
                 if(native&(1u<<j) ? !mvExactMovieRow(fmts,streams,presets,name,preset,w,h,rate) :
                     !mvExactPrivateBacking(fmts,streams,presets,name,preset,w,h,rate))return 0;
@@ -127,4 +133,3 @@ static unsigned readPrivateGraphModes(MovieValue profile) {
     }
     return seen==39?modes:0; // Wide, Ultra, Tele and Triple only
 }
-static inline bool readPrivateTripleUHD60(MovieValue profile) { return (readPrivateGraphModes(profile)&8)!=0; }

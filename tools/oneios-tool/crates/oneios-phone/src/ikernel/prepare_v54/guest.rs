@@ -46,6 +46,7 @@ const ZOOM_V27_MARKER: &[u8] = b"oneios-camera-ui-v27-v1";
 const UHD60_VETO_MARKER: &[u8] = b"oneios-camera-uhd60-v1";
 const NORMAL_MOVIE_30_60_MARKER: &[u8] = b"oneios-camera-normal-movie-rates-v1";
 const STOCK_MOVIE_PICKER_MARKER: &[u8] = b"oneios-camera-stock-movie-picker-v1";
+const PRIVATE24_UI_MARKER: &[u8] = b"oneios-camera-ui-private24-v1";
 const MOVIE_MODES_MARKER: &[u8] = b"oneios-camera-movie-modes-v1";
 const MOVIE_PICKER_MARKER: &[u8] = b"oneios-camera-pal-picker-v1";
 const SYSTEM_VERSION: &str = "System/Library/CoreServices/SystemVersion.plist";
@@ -780,7 +781,7 @@ impl Payload {
         if self.stamp.contains(":camera-ui=unavailable") {
             eprintln!("iKernel: optional Camera UI compatibility unavailable in this runtime; retaining stock lens UI");
         } else if self.stamp.contains(":camera-ui=v27.1") {
-            eprintln!("iKernel: staged S26 Ultra camera adapter handles zoom only; retaining stock PAL picker");
+            eprintln!("iKernel: staged S26 Ultra camera adapter; normal movie picker follows the qualified runtime capabilities");
         }
         let base = stage.join(".ikernel-guest-update");
         DirBuilder::new().mode(0o700).create(&base).context("check for an interrupted .ikernel-guest-update")?;
@@ -1190,13 +1191,43 @@ fn private_discovery_result(result: std::io::Result<std::process::Output>) -> Op
     private_video_receipt(std::str::from_utf8(&output.stdout).ok()?)
 }
 
-fn query_private_video(camctl: &Path) -> Option<u8> {
-    let result = Command::new("/system/bin/toybox")
-        .args(["timeout", "-k", "1", "12"])
-        .arg(camctl)
-        .args(["--backend", "hal", "query-private-video"])
-        .output();
-    private_discovery_result(result)
+// Merge only typed receipts for the same current parent. A failed/malformed
+// optional 24 query can never erase the independently discovered 30/60 modes.
+fn merge_private24_receipt(base: &str, extra: &str) -> Option<u8> {
+    let old = private_video_receipt(base)?;
+    let new = private_video_receipt(extra)?;
+    if old & !0xf != 0 || new & 0xf != 0 {
+        return None;
+    }
+    if old == 0 || new == 0 {
+        return Some(old | new);
+    }
+    private_video_receipt(&format!("{}\n{}", base.trim(), extra.trim()))
+}
+
+fn query_private_video(camctl: &Path, normal24: bool) -> Option<u8> {
+    let query = |command| {
+        Command::new("/system/bin/toybox")
+            .args(["timeout", "-k", "1", "12"])
+            .arg(camctl)
+            .args(["--backend", "hal", command])
+            .output()
+    };
+    let base = query("query-private-video").ok()?;
+    let mask = private_discovery_result(Ok(base.clone()))?;
+    if mask & !0xf != 0 {
+        return None;
+    }
+    if !normal24 {
+        return Some(mask);
+    }
+    let extended = query("query-private-video24").ok().filter(|o| o.status.success()).and_then(|o| {
+        merge_private24_receipt(std::str::from_utf8(&base.stdout).ok()?, std::str::from_utf8(&o.stdout).ok()?)
+    });
+    if extended.is_none() {
+        eprintln!("iKernel: exact PRIVATE normal24 query inconclusive; retaining 30/60 receipt only");
+    }
+    Some(extended.unwrap_or(mask))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1270,13 +1301,20 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str, payload: 
     let microphone = std::env::var("ONEIOS_IKERNEL_MIC").as_deref() != Ok("0")
         && fs::read(driver).is_ok_and(|bytes| super::super::driver_has_microphone(&bytes));
     let private_video = if private_video_capable && private_video_requested(model, config)? {
-        query_private_video(&camctl)
+        let provider = stage.join("runtime").join(pack::IKERNEL_GUEST).join(CAMERA_PROVIDER);
+        let adapter24 = payload.camera_zoom
+            && fs::File::open(stage.join("runtime").join(pack::IKERNEL_GUEST).join(pack::IKERNEL_CAMERA_ZOOM))
+                .ok()
+                .is_some_and(|file| binary_has_marker(file, PRIVATE24_UI_MARKER).unwrap_or(false));
+        let normal24 = adapter24
+            && binary_has_marker(fs::File::open(provider)?, camera::CAMERA_PRIVATE_VIDEO_24_MARKER.as_bytes())?;
+        query_private_video(&camctl, normal24)
     } else {
         Some(0)
     };
     if private_video_capable {
         eprintln!(
-            "iKernel: experimental unbound PRIVATE rear-group discovery = {private_video:?} (static only, not an encoder measurement)"
+            "iKernel: experimental unbound PRIVATE rear-group discovery = {private_video:?} (metadata/query only, not cadence or encoder measurement)"
         );
     }
     stage_discovered_camera(private_video, |mask| {
@@ -1668,10 +1706,27 @@ mod tests {
         assert_eq!(private_video_receipt(&valid.replace("parent_hex=30", "parent_hex=3230")), Some(8));
         let all = camera::PRIVATE_VIDEO_RECEIPT_MODES
             .iter()
-            .map(|m| valid.replace("3840x2160@60", m))
+            .enumerate()
+            .map(|(i, m)| {
+                let row = valid.replace("3840x2160@60", m);
+                if i < 4 {
+                    row
+                } else {
+                    row.replace("eligibility=static", "eligibility=query")
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n");
-        assert_eq!(private_video_receipt(&all), Some(15));
+        assert_eq!(private_video_receipt(&all), Some(63));
+        let fhd24 = valid.replace("3840x2160@60", "1920x1080@24").replace("eligibility=static", "eligibility=query");
+        let uhd24 = valid.replace("3840x2160@60", "3840x2160@24").replace("eligibility=static", "eligibility=query");
+        assert_eq!(private_video_receipt(&fhd24), Some(16));
+        assert_eq!(private_video_receipt(&uhd24), Some(32));
+        assert_eq!(private_video_receipt(&fhd24.replace("eligibility=query", "eligibility=static")), None);
+        assert_eq!(merge_private24_receipt(valid, &fhd24), Some(24));
+        assert_eq!(merge_private24_receipt(valid, &fhd24.replace("parent_hex=30", "parent_hex=31")), None);
+        assert_eq!(merge_private24_receipt(valid, "oneios-camera-private-video-v1 result=none"), Some(8));
+        assert_eq!(merge_private24_receipt("oneios-camera-private-video-v1 result=none", &fhd24), Some(16));
         let subset = valid.replace("3840x2160@60", "1920x1080@30");
         assert_eq!(private_video_receipt(&subset), Some(1));
         assert_eq!(private_video_receipt(&format!("{valid}\n{subset}")), Some(9));
@@ -1686,6 +1741,7 @@ mod tests {
             valid.replace("parent_hex=30", "parent_hex=3"),
             valid.replace("roles=3a", "roles=02"),
             valid.replace("mode=3840x2160@60", "mode=1920x1080@120"),
+            valid.replace("mode=3840x2160@60", "mode=1920x1080@25"),
             format!("{valid} extra=1"),
             format!("{valid}\n{valid}"),
         ] {
