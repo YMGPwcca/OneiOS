@@ -43,6 +43,15 @@ static bool mvEveryRow(MovieValue map,bool (*check)(const char *,MovieValue,Movi
 static const char* dk[]={"Back Camera","Back Ultra Wide Camera","Back Telephoto Camera","Back Dual Camera","Back Dual Wide Camera","Back Triple Camera","Front Camera"};
 static const char* rk[]={"","1","2","3","4","5"};
 static const unsigned req[]={2,8,48,50,10,58,4};
+static void rowFormat(MovieValue m,const char *name,const char *presetKey,int w,int h,int rate) {
+    MovieValue fmt=val(MAP),stream=val(MAP),preset=val(MAP);
+    put(mvGet(m,"AVCaptureDeviceFormats"),name,fmt);put(mvGet(m,"FigCaptureStreamFormats"),name,stream);
+    put(mvGet(m,"AVCaptureSessionPresets"),presetKey,preset);
+    put(fmt,"Width",num(w));put(fmt,"Height",num(h));put(fmt,"CaptureStreamFormat",str(name));
+    put(fmt,"MaxFrameRate",num(rate));put(fmt,"MaxFrameRateOverride",num(rate));put(fmt,"MinFrameRate",num(rate));
+    put(stream,"SensorWidth",num(w));put(stream,"SensorHeight",num(h));put(stream,"MaxFrameRate",num(rate));
+    put(preset,"DeviceFormat",str(name));put(preset,"MinFrameRate",num(rate));put(preset,"MaxFrameRate",num(rate));
+}
 static MovieValue prof(void) {
     memset(arena,0,sizeof arena);used=0;
     MovieValue p=val(MAP),d=val(LIST);put(p,"AVCaptureDevices",d);put(p,"iDroidMoviePALSupported",flag(false));
@@ -51,12 +60,7 @@ static MovieValue prof(void) {
         put(v,"uniqueName",str(dk[i]));put(v,"mediaType",str("vide"));if(i<3||i==6)put(v,"iDroidSeparateVideoTransport",flag(true));
         put(v,"iDroidVideoModesByRole",t);put(v,"MultiStream",m);
         put(m,"AVCaptureDeviceFormats",f);put(m,"FigCaptureStreamFormats",st);put(m,"AVCaptureSessionPresets",pre);
-        MovieValue fmt=val(MAP),stream=val(MAP),preset=val(MAP);
-        put(f,"1080p30",fmt);put(st,"1080p30",stream);put(pre,"AVCaptureSessionPreset1080p30",preset);
-        put(fmt,"Width",num(1920));put(fmt,"Height",num(1080));put(fmt,"CaptureStreamFormat",str("1080p30"));
-        put(fmt,"MaxFrameRate",num(30));put(fmt,"MaxFrameRateOverride",num(30));put(fmt,"MinFrameRate",num(30));
-        put(stream,"SensorWidth",num(1920));put(stream,"SensorHeight",num(1080));put(stream,"MaxFrameRate",num(30));
-        put(preset,"DeviceFormat",str("1080p30"));put(preset,"MinFrameRate",num(30));put(preset,"MaxFrameRate",num(30));
+        rowFormat(m,"1080p30","AVCaptureSessionPreset1080p30",1920,1080,30);
         for(unsigned r=1;r<=5;r++)if(req[i]&(1u<<r)){MovieValue row=val(MAP),modes=val(LIST);put(t,rk[r],row);
           put(row,"inventoryState",str("enumerated"));put(row,"formats",modes);add(modes,str("1080p30"));add(modes,str("1080p60"));}
     }
@@ -65,13 +69,7 @@ static MovieValue prof(void) {
 static MovieValue dev(MovieValue p,int i){return mvAt(mvGet(p,"AVCaptureDevices"),i);}
 static MovieValue row(MovieValue p,int i,int r){return mvGet(mvGet(dev(p,i),"iDroidVideoModesByRole"),rk[r]);}
 static void supportUHD60(MovieValue p,unsigned index){
-    MovieValue m=mvGet(dev(p,index),"MultiStream"),f=val(MAP),s=val(MAP),v=val(MAP);
-    put(mvGet(m,"AVCaptureDeviceFormats"),"2160p60",f);put(mvGet(m,"FigCaptureStreamFormats"),"2160p60",s);
-    put(mvGet(m,"AVCaptureSessionPresets"),"AVCaptureSessionPreset2160p60",v);
-    put(f,"CaptureStreamFormat",str("2160p60"));put(f,"Width",num(3840));put(f,"Height",num(2160));
-    put(f,"MinFrameRate",num(60));put(f,"MaxFrameRate",num(60));put(f,"MaxFrameRateOverride",num(60));
-    put(s,"SensorWidth",num(3840));put(s,"SensorHeight",num(2160));put(s,"MaxFrameRate",num(60));
-    put(v,"DeviceFormat",str("2160p60"));put(v,"MinFrameRate",num(60));put(v,"MaxFrameRate",num(60));
+    rowFormat(mvGet(dev(p,index),"MultiStream"),"2160p60","AVCaptureSessionPreset2160p60",3840,2160,60);
     for(unsigned r=1;r<=5;r++)if(req[index]&(1u<<r))add(mvGet(row(p,index,r),"formats"),str("2160p60"));
 }
 static void privateBackingUHD60(MovieValue p,unsigned index,bool triple) {

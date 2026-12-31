@@ -1589,6 +1589,16 @@ mod tests {
         fs::write(root.join(rel), bytes).unwrap();
     }
 
+    fn exec_member(root: &Path, rel: &str, bytes: &[u8]) {
+        member(root, rel, bytes);
+        fs::set_permissions(root.join(rel), Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn install_metal(root: &Path) {
+        exec_member(root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
+        member(root, NATIVEMETAL_PUBLISH, b"1\n");
+    }
+
     fn companion(root: &Path) {
         for (name, _) in pack::IKERNEL_APP_FILES {
             member(root, pack::ikernel_guest_destination(name), b"guest");
@@ -1677,13 +1687,7 @@ mod tests {
             let payload = Payload::preflight(&stage, "", "SM-S928B", build).unwrap();
             assert!(payload.stamp.contains(":cam4"));
             assert!(payload.nativemetal && payload.stamp.contains(":nm"));
-            member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
-            fs::set_permissions(
-                root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
-                Permissions::from_mode(0o755),
-            )
-            .unwrap();
-            member(&root, NATIVEMETAL_PUBLISH, b"1\n");
+            install_metal(&root);
             member(&root, STAMP, payload.stamp.replace(":cam4", ":cam3").as_bytes());
             assert!(!payload.current(&root).unwrap());
             member(&root, STAMP, payload.stamp.as_bytes());
@@ -1779,13 +1783,8 @@ mod tests {
         let payload = Payload::for_root(&stage, config, "SM-S948B", "24C69", &root).unwrap();
         assert!(payload.stamp.contains(CAMERA_PRIVATE_VIDEO_STAMP));
         let release = payload.stamp.clone();
-        let metal = "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal";
-        member(&root, metal, b"macho");
-        member(&root, CAMERA_PROVIDER, provider.as_bytes());
-        for path in [metal, CAMERA_PROVIDER] {
-            fs::set_permissions(root.join(path), Permissions::from_mode(0o755)).unwrap();
-        }
-        member(&root, NATIVEMETAL_PUBLISH, b"1\n");
+        install_metal(&root);
+        exec_member(&root, CAMERA_PROVIDER, provider.as_bytes());
         use oneios_fwprep::plistx::{dict, marshal_binary, s, strs};
         let mut devices = strs(&[]);
         devices.as_array_mut().unwrap().extend(
@@ -2002,37 +2001,19 @@ exec "$@"
         assert!(merged.contains("role=wide"));
         assert!(merged.contains("measuredVideoModes="));
         assert_eq!(merged.lines().nth(1), inventory.lines().nth(1));
-        assert!(merge_video_probe_record(&inventory, &probe.replace("id_hex=30", "id_hex=32"), "wide").is_err());
         assert!(merge_video_probe_record(&inventory, &probe, "tele3").is_err());
-        let old_policy = probe.replace("hal-uhd60-v2", "hal-uhd60-v1");
-        assert!(merge_video_probe_record(&inventory, &old_policy, "wide").is_err());
-        let unversioned = probe.replace(r#""cadencePolicy":"hal-uhd60-v2","#, "");
-        assert!(merge_video_probe_record(&inventory, &unversioned, "wide").is_err());
-        assert!(merge_video_probe_record(
-            &inventory,
-            &probe.replace("\"fixedRequest\":true", "\"fixedRequest\":false"),
-            "wide"
-        )
-        .is_err());
-        assert!(merge_video_probe_record(
-            &inventory,
-            &probe.replace("\"missedFrames\":0", "\"missedFrames\":1"),
-            "wide"
-        )
-        .is_err());
-        assert!(merge_video_probe_record(&inventory, &probe.replace("\"fps\":60", "\"fps\":30"), "wide").is_err());
-        assert!(merge_video_probe_record(
-            &inventory,
-            &probe.replace("\"requestedWidth\":3840", "\"requestedWidth\":1920"),
-            "wide"
-        )
-        .is_err());
-        assert!(merge_video_probe_record(
-            &inventory,
-            &probe.replace("\"frameTimestampsNs\":[16666666,", "\"frameTimestampsNs\":[0,"),
-            "wide"
-        )
-        .is_err());
+        for (from, to) in [
+            ("id_hex=30", "id_hex=32"),
+            ("hal-uhd60-v2", "hal-uhd60-v1"),
+            (r#""cadencePolicy":"hal-uhd60-v2","#, ""),
+            (r#""fixedRequest":true"#, r#""fixedRequest":false"#),
+            (r#""missedFrames":0"#, r#""missedFrames":1"#),
+            (r#""fps":60"#, r#""fps":30"#),
+            (r#""requestedWidth":3840"#, r#""requestedWidth":1920"#),
+            (r#""frameTimestampsNs":[16666666,"#, r#""frameTimestampsNs":[0,"#),
+        ] {
+            assert!(merge_video_probe_record(&inventory, &probe.replace(from, to), "wide").is_err(), "{from} -> {to}");
+        }
         let caps = r#" controlCaps={"autoFocus":true,"manualFocus":false,"manualExposure":false}"#;
         let extended = inventory.replacen('\n', &format!("{caps}\n"), 1);
         assert!(merge_video_probe_record(&extended, &format!("{probe}{caps}"), "wide").is_ok());
@@ -2166,20 +2147,12 @@ exec "$@"
         let unaffected = Payload::preflight(&stage, "", "SM-S928B", "24B156").unwrap();
         assert!(!unaffected.stamp.contains(S26_ZOOM_PROFILE));
         assert!(payload.stamp.contains(S26_ZOOM_PROFILE));
-        member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
-        fs::set_permissions(
-            root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
-            Permissions::from_mode(0o755),
-        )
-        .unwrap();
-        member(&root, NATIVEMETAL_PUBLISH, b"1\n");
+        install_metal(&root);
         member(&root, CAM, &valid_profile());
         member(&root, CAM_ORIG, b"saved stock");
         let shim = pack::IKERNEL_CAMERA_ZOOM;
-        member(&root, shim, b"camera zoom shim");
-        fs::set_permissions(root.join(shim), Permissions::from_mode(0o755)).unwrap();
-        member(&root, CAMERA_PROVIDER, b"guest");
-        fs::set_permissions(root.join(CAMERA_PROVIDER), Permissions::from_mode(0o755)).unwrap();
+        exec_member(&root, shim, b"camera zoom shim");
+        exec_member(&root, CAMERA_PROVIDER, b"guest");
         // Same runtime digest, pre-zoom fwprep. Also stale after this switch's prepare gate.
         member(&root, STAMP, unaffected.stamp.as_bytes());
         assert!(!payload.installed_guest(&root).unwrap().ready(true));
@@ -2289,15 +2262,8 @@ exec "$@"
         assert_eq!(payload.stamp, disabled.stamp);
         assert!(!payload.stamp.ends_with(CAMERA_FHD25_ALIAS_STAMP));
         assert!(Payload::preflight(&stage, config, "SM-S948B", "24C69").is_ok());
-        member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
-        fs::set_permissions(
-            root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
-            Permissions::from_mode(0o755),
-        )
-        .unwrap();
-        member(&root, NATIVEMETAL_PUBLISH, b"1\n");
-        member(&root, CAMERA_PROVIDER, provider);
-        fs::set_permissions(root.join(CAMERA_PROVIDER), Permissions::from_mode(0o755)).unwrap();
+        install_metal(&root);
+        exec_member(&root, CAMERA_PROVIDER, provider);
         member(&root, CAM_ORIG, STOCK_PROFILE);
         member(&root, "private/var/mobile/keep", b"unchanged");
         let mut prior = unmarshal(&valid_profile()).unwrap();
@@ -2361,17 +2327,10 @@ exec "$@"
         let payload = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
         assert!(payload.camera_standby);
         assert!(!Payload::for_root(&stage, "", "SM-S928B", "24C69", &root).unwrap().camera_standby);
-        member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
-        fs::set_permissions(
-            root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
-            Permissions::from_mode(0o755),
-        )
-        .unwrap();
-        member(&root, NATIVEMETAL_PUBLISH, b"1\n");
+        install_metal(&root);
         let old_stamp = payload.stamp.replace(S26_ZOOM_PROFILE, ":s26-zoom-v5=");
         member(&root, STAMP, old_stamp.as_bytes());
-        member(&root, CAMERA_PROVIDER, b"legacy provider");
-        fs::set_permissions(root.join(CAMERA_PROVIDER), Permissions::from_mode(0o755)).unwrap();
+        exec_member(&root, CAMERA_PROVIDER, b"legacy provider");
         assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::Stale);
         member(&root, CAMERA_PROVIDER, provider);
         assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
@@ -2485,23 +2444,18 @@ exec "$@"
         member(&guest, shim, &incomplete);
         attest_zoom(&stage, &guest);
         assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().stamp.contains(":camera-ui=v27.2"));
-        binary.extend_from_slice(UHD60_VETO_MARKER);
-        member(&guest, shim, &binary);
-        assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).is_err());
-        attest_zoom(&stage, &guest);
-        assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().stamp.contains(":camera-ui=v27.3"));
-        // The physical-device mode policy is a different binary capability; do
-        // not promote an old side-getter-only shim just because the tool is new.
-        binary.extend_from_slice(MOVIE_MODES_MARKER);
-        member(&guest, shim, &binary);
-        assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).is_err());
-        attest_zoom(&stage, &guest);
-        assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().stamp.contains(":camera-ui=v27.4"));
-        binary.extend_from_slice(NORMAL_MOVIE_30_60_MARKER);
-        member(&guest, shim, &binary);
-        assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).is_err());
-        attest_zoom(&stage, &guest);
-        assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().stamp.contains(":camera-ui=v27.5"));
+        for (marker, stamp) in [
+            (UHD60_VETO_MARKER, ":camera-ui=v27.3"),
+            (MOVIE_MODES_MARKER, ":camera-ui=v27.4"),
+            (NORMAL_MOVIE_30_60_MARKER, ":camera-ui=v27.5"),
+        ] {
+            binary.extend_from_slice(marker);
+            member(&guest, shim, &binary);
+            // Even a known marker cannot promote a payload before its manifest attestation.
+            assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).is_err(), "{stamp}");
+            attest_zoom(&stage, &guest);
+            assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().stamp.contains(stamp));
+        }
         // The new shim has no negative hooks or predecessor markers.
         member(&guest, shim, STOCK_MOVIE_PICKER_MARKER);
         attest_zoom(&stage, &guest);
@@ -2536,20 +2490,12 @@ exec "$@"
         system_version(&root, "iPhone OS", "27.3", "24C69");
         assert!(Payload::for_root(&stage, "", "SM-S948B", "24B156", &root).is_err());
         let selected = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
-        member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
-        fs::set_permissions(
-            root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
-            Permissions::from_mode(0o755),
-        )
-        .unwrap();
-        member(&root, NATIVEMETAL_PUBLISH, b"1\n");
+        install_metal(&root);
         member(&root, STAMP, selected.stamp.as_bytes());
         assert!(!selected.current(&root).unwrap(), "stamp without shim is stale");
-        member(&root, shim, &binary);
-        fs::set_permissions(root.join(shim), Permissions::from_mode(0o755)).unwrap();
+        exec_member(&root, shim, &binary);
         member(&root, CAM, &valid_profile());
-        member(&root, CAMERA_PROVIDER, b"guest");
-        fs::set_permissions(root.join(CAMERA_PROVIDER), Permissions::from_mode(0o755)).unwrap();
+        exec_member(&root, CAMERA_PROVIDER, b"guest");
         assert!(selected.current(&root).unwrap());
         // All installed files and the current profile match. An older adapter
         // policy stamp alone must require the full verified shim installation.
@@ -2730,13 +2676,7 @@ exec "$@"
         let root = stage.join("root");
         fs::create_dir(&root).unwrap();
         member(&root, STAMP, payload.stamp.as_bytes());
-        member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
-        fs::set_permissions(
-            root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
-            Permissions::from_mode(0o755),
-        )
-        .unwrap();
-        member(&root, NATIVEMETAL_PUBLISH, b"1\n");
+        install_metal(&root);
         assert!(legacy.current(&root).unwrap());
         assert!(!payload.current(&root).unwrap());
         for (rel, mode) in pack::IKERNEL_APP_FILES {

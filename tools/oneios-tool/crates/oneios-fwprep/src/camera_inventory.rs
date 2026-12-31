@@ -427,6 +427,7 @@ pub fn parse_inventory(input: &str) -> Result<HashMap<String, CameraLens>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera::tests::{devices, find_device, named_device, stock_devices};
 
     const WIDE: &str = "oneios-camera-v1 role=wide id_hex=30 parent_hex=- facing=back logical=1 orientation=90 still_w=4080 still_h=3060 min_focus_d=10 equiv35_mm=22 pixel_um=2.4 focal_mm=6.3 aperture=1.7";
     const VIDEO_WIDE: &str = r#"oneios-camera-v1 role=wide id_hex=30 parent_hex=- facing=back logical=1 orientation=90 still_w=4080 still_h=3060 min_focus_d=10 equiv35_mm=22 pixel_um=2.4 focal_mm=6.3 aperture=1.7 videoModes=[{"width":1280,"height":720,"minFrameDurationNs":33333333},{"width":1920,"height":1080,"minFrameDurationNs":33333333},{"width":3840,"height":2160,"minFrameDurationNs":16666667}] fpsRanges=[{"min":24,"max":24},{"min":30,"max":30},{"min":60,"max":60}]"#;
@@ -439,7 +440,7 @@ mod tests {
     fn explicit_focus_and_exposure_caps_are_independent_on_native_ports() {
         use crate::{
             camera::configure_camera_profile,
-            plistx::{b, dict, marshal_binary, s, unmarshal},
+            plistx::{b, unmarshal},
         };
         let mk = |row: &str, caps: &str| format!("{row} controlCaps={caps}");
         let wide = mk(WIDE, r#"{"autoFocus":true,"manualFocus":false,"manualExposure":true}"#);
@@ -447,10 +448,9 @@ mod tests {
         let five = mk(TELE5, r#"{"autoFocus":false,"manualFocus":true}"#);
         let lenses = parse_inventory(&[wide.as_str(), FRONT, three.as_str(), five.as_str()].join("\n")).unwrap();
         let names = ["Back Camera", "Front Camera", "Back Telephoto Camera", "Back Dual Camera"];
-        let ds = names.map(|name| dict([("uniqueName", s(name))]));
-        let src = marshal_binary(&dict([("AVCaptureDevices", plist::Value::Array(ds.to_vec()))])).unwrap();
+        let src = stock_devices(&names);
         let profile = unmarshal(&configure_camera_profile(&src, &lenses, "SM-S948B").unwrap()).unwrap();
-        let devices = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
+        let devices = devices(&profile);
         for (i, (af, mf, me)) in
             [(true, false, true), (false, false, false), (false, true, false), (false, false, false)]
                 .into_iter()
@@ -602,7 +602,7 @@ mod tests {
     #[test]
     fn camera_profiles_match_each_optional_lens_combination_and_fixed_focus_front() {
         use crate::camera::configure_camera_profile;
-        use crate::plistx::{b, dict, int, marshal_binary, s, unmarshal};
+        use crate::plistx::{b, int, unmarshal};
         let names = [
             "Back Camera",
             "Front Ultra Wide Camera",
@@ -612,8 +612,7 @@ mod tests {
             "Back Dual Camera",
             "Back Triple Camera",
         ];
-        let devices = names.map(|name| dict([("uniqueName", s(name))]));
-        let source = marshal_binary(&dict([("AVCaptureDevices", plist::Value::Array(devices.to_vec()))])).unwrap();
+        let source = stock_devices(&names);
         let front = FRONT.replace("min_focus_d=5", "min_focus_d=0").replace("aperture=2.2", "aperture=2.0");
         for mask in 0u8..8 {
             let (ultra, three, five) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
@@ -627,13 +626,7 @@ mod tests {
             let output = configure_camera_profile(&source, &lenses, "unknown").unwrap();
             assert_eq!(configure_camera_profile(&output, &lenses, "unknown").unwrap(), output);
             let profile = unmarshal(&output).unwrap();
-            let devices = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
-            let find = |name: &str| {
-                devices
-                    .iter()
-                    .filter_map(plist::Value::as_dictionary)
-                    .find(|d| d["uniqueName"].as_string() == Some(name))
-            };
+            let find = |name| find_device(&profile, name);
             let front = find("Front Camera").unwrap();
             assert_eq!(front["hasAutoFocus"], b(false));
             assert_eq!(front["manualFocusSupported"], b(false));
@@ -675,29 +668,18 @@ mod tests {
     fn s26_display_stops_and_virtual_client_factors_do_not_replace_native_optics() {
         use crate::{
             camera::{configure_camera_profile, normalize_s26_ultra_stills},
-            plistx::{dict, marshal_binary, s, unmarshal},
+            plistx::unmarshal,
         };
         let names =
             ["Back Camera", "Front Camera", "Back Ultra Wide Camera", "Back Telephoto Camera", "Back Triple Camera"];
-        let src = marshal_binary(&dict([(
-            "AVCaptureDevices",
-            plist::Value::Array(names.map(|name| dict([("uniqueName", s(name))])).to_vec()),
-        )]))
-        .unwrap();
+        let src = stock_devices(&names);
         // Exercises the inventory record path, including two physical roles sharing one V54 tele port.
         let mut lenses = parse_inventory(&[TELE5, WIDE, ULTRA, FRONT, TELE3].join("\n")).unwrap();
         normalize_s26_ultra_stills(&mut lenses);
         for (model, s26) in [("SM-S948B", true), ("SM-S928B", false)] {
             let out = configure_camera_profile(&src, &lenses, model).unwrap();
             let tree = unmarshal(&out).unwrap();
-            let devices = tree.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
-            let device = |name: &str| {
-                devices
-                    .iter()
-                    .filter_map(plist::Value::as_dictionary)
-                    .find(|d| d["uniqueName"].as_string() == Some(name))
-                    .unwrap()
-            };
+            let device = |name| named_device(&tree, name);
             let roles = |name: &str| device(name)["iDroidVideoModesByRole"].as_dictionary().unwrap();
             for (group, ids) in [
                 ("Front Camera", &["2"][..]),

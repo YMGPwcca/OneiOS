@@ -159,38 +159,6 @@ static void original_q7_plane(const uint8_t *src,unsigned sw,unsigned sh,size_t 
   }
 }
 
-// Compare against the original serial per-plane scalar arithmetic and
-// independent destination strides. Include extended rows and row padding in
-// equality checks, then repeat with the vector and parallel combinations.
-static void compare_pair(unsigned sw,unsigned sh,unsigned dw,unsigned dh) {
-  size_t sY=sw+19,sUV=sw+37,dY=dw+33,dUV=dw+57;
-  size_t srcBytes=sY*sh+sUV*(sh/2),yBytes=dY*(dh+4),uvBytes=dUV*(dh/2+3);
-  uint8_t *src=malloc(srcBytes),*y=malloc(yBytes),*uv=malloc(uvBytes),*sy=malloc(yBytes),*suv=malloc(uvBytes);
-  assert(src&&y&&uv&&sy&&suv);
-  for(size_t i=0;i<srcBytes;++i) src[i]=next();
-  memset(sy,0x5a,yBytes);memset(suv,0x5a,uvBytes);
-  original_q7_plane(src,sw,sh,sY,sy,dw,dh,dY,1);
-  original_q7_plane(src+sY*sh,sw/2,sh/2,sUV,suv,dw/2,dh/2,dUV,2);
-  for(unsigned vector=0;vector<=1;++vector) {
-    memset(y,0x5a,yBytes);memset(uv,0x5a,uvBytes);
-    assert(oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,vector!=0,false));
-    assert(!memcmp(sy,y,yBytes)&&!memcmp(suv,uv,uvBytes));
-  }
-  // Limited-range uses the same filter, then maps once; padding and
-  // unused rows stay intact and U/V remain distinct even at saturation.
-  assert(oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,true));
-  for(unsigned r=0;r<dh;++r) for(unsigned x=0;x<dw;++x)
-    assert(y[r*dY+x]==(uint8_t)(16.+219.*sy[r*dY+x]/255.+.5));
-  for(unsigned r=0;r<dh/2;++r) for(unsigned x=0;x<dw;++x)
-    assert(uv[r*dUV+x]==(uint8_t)(128.+224.*((int)suv[r*dUV+x]-128)/255.+.5));
-  assert(oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,false));
-  // A bad geometry must run no strip and must not modify either plane.
-  assert(!oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dw-1,dUV,true,false));
-  assert(!oneios_guest_scale_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dw-1,true,false));
-  assert(!memcmp(sy,y,yBytes)&&!memcmp(suv,uv,uvBytes));
-  free(src);free(y);free(uv);free(sy);free(suv);
-}
-
 // Independent normalized Q7 oracle: horizontal half/half then vertical
 // half/half. A single 4-tap round is not the same at rounding edges.
 static void reference_half(const uint8_t *src,size_t ss,uint8_t *dst,size_t ds,
@@ -202,42 +170,57 @@ static void reference_half(const uint8_t *src,size_t ss,uint8_t *dst,size_t ds,
     dst[(size_t)y*ds+(size_t)x*channels+c]=(uint8_t)((top*64u+bottom*64u+64u)/128u);
   }
 }
-static void compare_half_pair(unsigned sw,unsigned sh) {
-  unsigned dw=sw/2,dh=sh/2;
+// Compare against the original serial per-plane scalar arithmetic and
+// independent destination strides. Include extended rows and row padding in
+// equality checks, then repeat with the vector and parallel combinations.
+static void compare_pair(unsigned sw,unsigned sh,unsigned dw,unsigned dh,bool half) {
   size_t sY=sw+19,sUV=sw+37,dY=dw+33,dUV=dw+57;
   size_t srcBytes=sY*sh+sUV*(sh/2),yBytes=dY*(dh+4),uvBytes=dUV*(dh/2+3);
   uint8_t *src=malloc(srcBytes),*y=malloc(yBytes),*uv=malloc(uvBytes),*sy=malloc(yBytes),*suv=malloc(uvBytes);
   assert(src&&y&&uv&&sy&&suv);
   for(size_t i=0;i<srcBytes;++i) src[i]=next();
-  // Explicit saturated, odd-rounding, distinct U/V patterns on unaligned
-  // UV rows alongside random full-frame values.
-  for(unsigned r=0;r<sh/2;++r) for(unsigned x=0;x<sw;x+=4) {
+  // Half uses explicit saturated and distinct U/V patterns alongside random values.
+  if(half) for(unsigned r=0;r<sh/2;++r) for(unsigned x=0;x<sw;x+=16) {
     uint8_t *p=src+sY*sh+r*sUV+x;
-    if (x%16==0) { p[0]=0;p[1]=255;p[2]=(uint8_t)(r&1u);p[3]=254; }
+    p[0]=0;p[1]=255;p[2]=(uint8_t)(r&1u);p[3]=254;
   }
   memset(sy,0x5a,yBytes);memset(suv,0x5a,uvBytes);
-  reference_half(src,sY,sy,dY,dw,dh,1);
-  reference_half(src+sY*sh,sUV,suv,dUV,dw/2,dh/2,2);
+  if(half) {
+    reference_half(src,sY,sy,dY,dw,dh,1);
+    reference_half(src+sY*sh,sUV,suv,dUV,dw/2,dh/2,2);
+  } else {
+    original_q7_plane(src,sw,sh,sY,sy,dw,dh,dY,1);
+    original_q7_plane(src+sY*sh,sw/2,sh/2,sUV,suv,dw/2,dh/2,dUV,2);
+  }
+  bool (*scale)(const uint8_t*,unsigned,unsigned,size_t,size_t,uint8_t*,uint8_t*,unsigned,unsigned,
+                size_t,size_t,bool,bool)=half?oneios_guest_half_pair:oneios_guest_scale_pair;
   for(unsigned vector=0;vector<=1;++vector) {
     memset(y,0x5a,yBytes);memset(uv,0x5a,uvBytes);
-    assert(oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,vector!=0,false));
+    assert(scale(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,vector!=0,false));
     assert(!memcmp(sy,y,yBytes)&&!memcmp(suv,uv,uvBytes));
   }
-  assert(oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,true));
+  // Limited-range uses the same filter, then maps once; padding and
+  // unused rows stay intact and U/V remain distinct even at saturation.
+  assert(scale(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,true));
   for(unsigned r=0;r<dh;++r) for(unsigned x=0;x<dw;++x)
     assert(y[r*dY+x]==(uint8_t)(16.+219.*sy[r*dY+x]/255.+.5));
   for(unsigned r=0;r<dh/2;++r) for(unsigned x=0;x<dw;++x)
     assert(uv[r*dUV+x]==(uint8_t)(128.+224.*((int)suv[r*dUV+x]-128)/255.+.5));
-  assert(oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,false));
-  assert(!oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dw-1,dUV,true,false));
-  assert(!oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dw-1,true,false));
-  assert(!oneios_guest_half_pair(src,sw,sh,sw-1,sUV,y,uv,dw,dh,dY,dUV,true,false));
-  assert(!oneios_guest_half_pair(src,sw,sh,sY,SIZE_MAX,y,uv,dw,dh,dY,dUV,true,false));
-  assert(!oneios_guest_half_pair(src,sw,sh,sY,sUV,y,uv,dw,dh-2,dY,dUV,true,false));
-  assert(!oneios_guest_half_pair(src,sw,sh,sY,sUV,y,NULL,dw,dh,dY,dUV,true,false));
+  assert(scale(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dUV,true,false));
+  // A bad geometry must run no strip and must not modify either plane.
+  assert(!scale(src,sw,sh,sY,sUV,y,uv,dw,dh,dw-1,dUV,true,false));
+  assert(!scale(src,sw,sh,sY,sUV,y,uv,dw,dh,dY,dw-1,true,false));
+  if(half) {
+    assert(!scale(src,sw,sh,sw-1,sUV,y,uv,dw,dh,dY,dUV,true,false));
+    assert(!scale(src,sw,sh,sY,SIZE_MAX,y,uv,dw,dh,dY,dUV,true,false));
+    assert(!scale(src,sw,sh,sY,sUV,y,uv,dw,dh-2,dY,dUV,true,false));
+    assert(!scale(src,sw,sh,sY,sUV,y,NULL,dw,dh,dY,dUV,true,false));
+  }
   assert(!memcmp(sy,y,yBytes)&&!memcmp(suv,uv,uvBytes));
   free(src);free(y);free(uv);free(sy);free(suv);
 }
+
+
 static void test_half_scope(void) {
   const unsigned sw=3840,sh=2160,dw=1920,dh=1080;
   size_t srcBytes=(size_t)sw*sh*3/2,ds=dw+64;
@@ -331,14 +314,14 @@ int main(void) {
   compare_plane(24,24,16,16,2);
   compare_plane(64,64,48,48,1);
   compare_plane(65,65,64,64,1); // near-unity normalized weights
-  compare_pair(3840,2160,2944,1656);
-  compare_pair(192,192,128,128); // all strip/row boundaries
-  compare_pair(192,96,128,64); // asymmetric heights
-  compare_pair(256,88,192,66); // uneven strip remainder in both planes
-  compare_pair(288,162,256,144); // near-unity
-  compare_half_pair(3840,2160);
-  compare_half_pair(64,16);
-  compare_half_pair(160,12);
+  compare_pair(3840,2160,2944,1656,false);
+  compare_pair(192,192,128,128,false); // all strip/row boundaries
+  compare_pair(192,96,128,64,false); // asymmetric heights
+  compare_pair(256,88,192,66,false); // uneven strip remainder in both planes
+  compare_pair(288,162,256,144,false); // near-unity
+  compare_pair(3840,2160,1920,1080,true);
+  compare_pair(64,16,32,8,true);
+  compare_pair(160,12,80,6,true);
   test_scope();
   test_half_scope();
   return 0;

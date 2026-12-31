@@ -67,6 +67,11 @@ static void test_private_primary(void) {
   }
 }
 
+static void start_epoch(struct OneIOSPoolStartup *s,uint64_t session,uint64_t revision,uint64_t t) {
+  oneios_pool_startup_recording(s,true,false,true,session,revision,t);
+  assert(oneios_pool_startup_recording(s,true,true,true,session,revision,t));
+}
+
 int main(void) {
   test_private_primary();
   assert(oneios_pool_startup_contract(true, true, true, false, true));
@@ -107,27 +112,23 @@ int main(void) {
   assert(!s.armed && s.recording);
   assert(!oneios_pool_startup_recording(&s, true, true, true, 3, 4, t + 20));
   // Explicit Stop/format invalidation clears only the allowance; false -> true is a new edge.
-  oneios_pool_startup_recording(&s, true, false, true, 3, 4, t);
-  assert(oneios_pool_startup_recording(&s, true, true, true, 3, 4, t));
+  start_epoch(&s,3,4,t);
   assert(s.epoch != oldEpoch);
   assert(!oneios_pool_startup_accept(&s, oldEpoch, true, 3, 4, t, pool, nv12));
   assert(s.armed); // old allocation must not invalidate a newer recording
   oneios_pool_startup_cancel(&s);
   assert(!oneios_pool_startup_recording(&s, true, true, true, 5, 6, t));
   assert(!s.armed);
-  oneios_pool_startup_recording(&s, true, false, true, 5, 6, t);
-  assert(oneios_pool_startup_recording(&s, true, true, true, 5, 6, t));
+  start_epoch(&s,5,6,t);
   oneios_pool_startup_frame(&s, true, 5, 6, t);
   assert(!oneios_pool_startup_retry(&s, true, true, 5, 7, t, pool, nv12));
   assert(!s.armed);
-  oneios_pool_startup_recording(&s, true, false, true, 5, 6, t);
-  assert(oneios_pool_startup_recording(&s, true, true, true, 5, 6, t));
+  start_epoch(&s,5,6,t);
   oneios_pool_startup_frame(&s, true, 5, 6, t);
   assert(!oneios_pool_startup_retry(&s, true, true, 7, 6, t, pool, nv12));
   assert(!s.armed);
   // The extra bytes cap is computed from aligned backing size, never a nominal FPS multiplier.
-  oneios_pool_startup_recording(&s, true, false, true, 5, 6, t);
-  assert(oneios_pool_startup_recording(&s, true, true, true, 5, 6, t));
+  start_epoch(&s,5,6,t);
   for (unsigned i = 0; i < OneIOSPoolFrames; ++i) {
     oneios_pool_startup_frame(&s, true, 5, 6, t);
     assert(oneios_pool_startup_retry(&s, true, true, 5, 6, t, pool, OneIOSPoolSampleBytes) ==
@@ -136,20 +137,17 @@ int main(void) {
   assert(!oneios_pool_startup_retry(&s, true, true, 5, 6, t, pool, nv12));
   oneios_pool_startup_frame(&s, true, 5, 6, t);
   assert(!s.armed);
-  oneios_pool_startup_recording(&s, true, false, true, 5, 6, t);
-  assert(oneios_pool_startup_recording(&s, true, true, true, 5, 6, t));
+  start_epoch(&s,5,6,t);
   oneios_pool_startup_frame(&s, true, 5, 6, t);
   assert(!oneios_pool_startup_retry(&s, true, true, 5, 6, second, pool, nv12));
   assert(!s.armed); // strict monotonic deadline
-  oneios_pool_startup_recording(&s, true, false, true, 5, 6, t);
-  assert(oneios_pool_startup_recording(&s, true, true, true, 5, 6, t));
+  start_epoch(&s,5,6,t);
   oneios_pool_startup_frame(&s, true, 5, 6, t);
   assert(!oneios_pool_startup_retry(&s, false, true, 5, 6, t, pool, nv12));
   assert(!s.armed);
   oneios_pool_startup_recording(&s, true, false, true, 5, 6, t);
   assert(!oneios_pool_startup_recording(&s, true, true, true, 5, 6, 0)); // no clock
-  oneios_pool_startup_recording(&s, true, false, true, 5, 6, t);
-  assert(oneios_pool_startup_recording(&s, true, true, true, 5, 6, t));
+  start_epoch(&s,5,6,t);
   oneios_pool_startup_frame(&s, true, 5, 6, t);
   assert(oneios_pool_startup_retry(&s, true, true, 5, 6, t, pool, nv12));
   assert(!oneios_pool_startup_accept(&s, s.epoch, true, 5, 6, second, pool, nv12));
