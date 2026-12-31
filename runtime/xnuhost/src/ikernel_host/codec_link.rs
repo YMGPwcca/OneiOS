@@ -2522,103 +2522,69 @@ mod tests {
         assert_eq!(srv.counters.encode_fed.load(Ordering::Relaxed), 4); // includes old path wrong-size attempt; not aborted frames
     }
 
-    #[test]
-    fn receive_uhd_feed_and_controls_borrow_rx_in_fifo_order() {
-        let mut payload = vec![0x6a; 12 + 3840 * 2160 * 3 / 2];
-        payload[..8].copy_from_slice(&42i64.to_le_bytes());
-        payload[8..12].copy_from_slice(&1u32.to_le_bytes());
-        let raw = message(MSG_ENC_FEED, 7, &payload);
-        let close = message(MSG_ENC_CLOSE, 7, &[]);
-        let next = message(MSG_ENC_SET_BITRATE, 8, &123u32.to_le_bytes());
+    // One dispatch contract, exercised with an in-memory full UHD frame and actual socket recv.
+    // Split the header, every UHD chunk, and a following control; check call order and zero-copy
+    // pointer identity before the next message compacts the receive buffer.
+    fn fragmented_rx(mut append: impl FnMut(&mut Vec<u8>, &[u8]), messages: [(u16, u32, &[u8]); 3], split: usize) {
+        let raw = message(messages[0].0, messages[0].1, messages[0].2);
+        let close = message(messages[1].0, messages[1].1, messages[1].2);
+        let next = message(messages[2].0, messages[2].1, messages[2].2);
         let mut rx = Vec::new();
-        let mut calls = 0;
-        // Split both the wire header and a full UHD payload across reads.
-        rx.extend_from_slice(&raw[..7]);
+        append(&mut rx, &raw[..7]);
         assert!(dispatch_rx(&mut rx, |_, _| panic!("incomplete header")));
         for chunk in raw[7..raw.len() - 1].chunks(64 * 1024) {
-            rx.extend_from_slice(chunk);
+            append(&mut rx, chunk);
             assert!(dispatch_rx(&mut rx, |_, _| panic!("incomplete raw frame")));
         }
-        rx.extend_from_slice(&raw[raw.len() - 1..]);
-        rx.extend_from_slice(&close);
-        rx.extend_from_slice(&next[..HEADER_LEN + 1]);
-        let raw_payload_ptr = rx.as_ptr().wrapping_add(HEADER_LEN);
-        assert!(dispatch_rx(&mut rx, |h, b| {
-            match calls {
-                0 => {
-                    assert_eq!((h.kind, h.session), (MSG_ENC_FEED, 7));
-                    assert_eq!(b, payload);
-                    // The exact receive allocation is passed to the backend.
-                    assert_eq!(b.as_ptr(), raw_payload_ptr);
-                }
-                1 => {
-                    assert_eq!((h.kind, h.session, b.len()), (MSG_ENC_CLOSE, 7, 0));
-                }
-                _ => panic!("incomplete following message"),
+        let tail = [&raw[raw.len() - 1..], &close, &next[..split]].concat();
+        append(&mut rx, &tail);
+        let raw_ptr = rx.as_ptr().wrapping_add(HEADER_LEN);
+        let mut calls = 0;
+        let mut check = |h: Header, b: &[u8]| {
+            assert_eq!((h.kind, h.session, b), messages[calls]);
+            if calls == 0 {
+                assert_eq!(b.as_ptr(), raw_ptr);
             }
             calls += 1;
             true
-        }));
-        assert_eq!(calls, 2);
-        assert_eq!(rx, next[..HEADER_LEN + 1]);
-        rx.extend_from_slice(&next[HEADER_LEN + 1..]);
-        assert!(dispatch_rx(&mut rx, |h, b| {
-            assert_eq!((h.kind, h.session), (MSG_ENC_SET_BITRATE, 8));
-            assert_eq!(b, &123u32.to_le_bytes());
-            calls += 1;
-            true
-        }));
+        };
+        assert!(dispatch_rx(&mut rx, &mut check));
+        assert_eq!(rx, next[..split]);
+        append(&mut rx, &next[split..]);
+        assert!(dispatch_rx(&mut rx, check));
         assert_eq!(calls, 3);
         assert!(rx.is_empty());
     }
 
     #[test]
+    fn receive_uhd_feed_and_controls_borrow_rx_in_fifo_order() {
+        let mut payload = vec![0x6a; 12 + 3840 * 2160 * 3 / 2];
+        payload[..8].copy_from_slice(&42i64.to_le_bytes());
+        payload[8..12].copy_from_slice(&1u32.to_le_bytes());
+        fragmented_rx(
+            Vec::extend_from_slice,
+            [(MSG_ENC_FEED, 7, &payload), (MSG_ENC_CLOSE, 7, &[]), (MSG_ENC_SET_BITRATE, 8, &123u32.to_le_bytes())],
+            HEADER_LEN + 1,
+        );
+    }
+
+    #[test]
     fn direct_socket_receive_preserves_fragmented_and_coalesced_message_order() {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::net::UnixStream;
         let (mut send, recv) = UnixStream::pair().unwrap();
-        let first = message(MSG_ENC_FEED, 7, &[42; 48]);
-        let second = message(MSG_ENC_SET_BITRATE, 7, &123u32.to_le_bytes());
-        let third = message(MSG_ENC_DRAIN, 7, &[]);
-        let mut rx = Vec::new();
-        let read_written = |rx: &mut Vec<u8>, received: usize| {
-            let before = rx.len();
-            while rx.len() - before < received {
-                assert!(rx_buffer::receive(recv.as_raw_fd(), rx).unwrap() > 0);
-            }
-            assert_eq!(rx.len() - before, received);
-        };
-        send.write_all(&first[..7]).unwrap();
-        read_written(&mut rx, 7);
-        assert!(dispatch_rx(&mut rx, |_, _| panic!("incomplete header")));
-        let mut next = first[7..].to_vec();
-        next.extend_from_slice(&second);
-        next.extend_from_slice(&third[..5]);
-        send.write_all(&next).unwrap();
-        read_written(&mut rx, next.len());
-        let mut order = Vec::new();
-        let raw_ptr = rx.as_ptr().wrapping_add(HEADER_LEN);
-        assert!(dispatch_rx(&mut rx, |h, p| {
-            order.push((h.kind, h.session));
-            if h.kind == MSG_ENC_FEED {
-                assert_eq!(p.as_ptr(), raw_ptr);
-                assert_eq!(p, &[42; 48]);
-            } else {
-                assert_eq!(p, &123u32.to_le_bytes());
-            }
-            true
-        }));
-        assert_eq!(rx, third[..5]);
-        assert_eq!(order, [(MSG_ENC_FEED, 7), (MSG_ENC_SET_BITRATE, 7)]);
-        send.write_all(&third[5..]).unwrap();
-        read_written(&mut rx, third.len() - 5);
-        assert!(dispatch_rx(&mut rx, |h, p| {
-            assert_eq!((h.kind, h.session, p.len()), (MSG_ENC_DRAIN, 7, 0));
-            true
-        }));
-        assert!(rx.is_empty());
+        fragmented_rx(
+            |rx, bytes| {
+                send.write_all(bytes).unwrap();
+                let before = rx.len();
+                while rx.len() - before < bytes.len() {
+                    assert!(rx_buffer::receive(recv.as_raw_fd(), rx).unwrap() > 0);
+                }
+                assert_eq!(rx.len() - before, bytes.len());
+            },
+            [(MSG_ENC_FEED, 7, &[42; 48]), (MSG_ENC_SET_BITRATE, 7, &123u32.to_le_bytes()), (MSG_ENC_DRAIN, 7, &[])],
+            5,
+        );
         drop(send);
-        assert_eq!(rx_buffer::receive(recv.as_raw_fd(), &mut rx).unwrap(), 0);
+        assert_eq!(rx_buffer::receive(recv.as_raw_fd(), &mut Vec::new()).unwrap(), 0);
     }
 
     #[test]
