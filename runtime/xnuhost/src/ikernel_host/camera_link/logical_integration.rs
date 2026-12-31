@@ -72,18 +72,7 @@ mod logical_integration {
         let log = starts.clone();
         let (mut peer, server) = paired_stream_for_model(
             Box::new(move || {
-                spawn_inproc_helper_full(
-                    false,
-                    |_| true,
-                    Arc::default(),
-                    Arc::default(),
-                    workers.clone(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(log.clone()),
-                )
+                spawn_helper(workers.clone(), HelperOptions {raw_starts: Some(log.clone()), ..Default::default()})
             }),
             Some("SM-S928B"),
         );
@@ -366,6 +355,38 @@ mod logical_integration {
             self.peer.read_exact(&mut buf).unwrap();
             buf
         }
+        fn private_offer(&mut self, member: u32) -> (std::fs::File, [u8; 8]) {
+            self.header();
+            assert_eq!(self.read::<3>(), [TAG_PRIVATE_GROUP, msg::LOGICAL_VIDEO_REAR_ROLES, member as u8]);
+            let mut tag = [0];
+            let mut rights = recv_with_fds(self.peer.as_fd(), &mut tag, 1, 0).unwrap();
+            assert_eq!(tag, [shared_nv12::OFFER], "PRIVATE must never send inline first pixels");
+            assert!(!rights.truncated);
+            assert_eq!(rights.fds.len(), 1);
+            let file = std::fs::File::from(rights.fds.pop().unwrap());
+            let offer = self.read::<16>();
+            let n = self.w * self.h * 3 / 2;
+            assert_eq!(read_u32_le(&offer, 8), n);
+            assert_eq!(read_u32_le(&offer, 12), shared_nv12::SLOTS as u32);
+            assert_eq!(file.metadata().unwrap().len(), u64::from(n) * shared_nv12::SLOTS as u64);
+            (file, offer[..8].try_into().unwrap())
+        }
+        fn control(&mut self, op: u8, payload: &[u8]) {
+            let mut wire = Vec::new();
+            push_ext(&mut wire, op, payload);
+            self.peer.write_all(&wire).unwrap();
+        }
+        fn descriptor(&mut self, epoch: &[u8; 8]) -> [u8; 28] {
+            let mut tag = self.read::<1>();
+            if tag == [2] {
+                self.read::<5>();
+                tag = self.read::<1>();
+            }
+            assert_eq!(tag, [shared_nv12::FRAME], "never inline");
+            let body = self.read::<28>();
+            assert_eq!(&body[..8], epoch);
+            body
+        }
         fn preview(&mut self, feedback: Option<u8>) {
             if let Some(role) = feedback {
                 assert_eq!(self.read::<2>(), [2, role], "feedback must follow actual frame, not request");
@@ -581,17 +602,8 @@ mod logical_integration {
         s.frame(0);
         assert_eq!(poll_one(s.peer.as_fd(), libc::POLLIN, 100, false).unwrap(), 0);
         s.frame(OC_ROLE_TELE3);
-        s.header();
-        assert_eq!(s.read::<3>(), [TAG_PRIVATE_GROUP, msg::LOGICAL_VIDEO_REAR_ROLES, OC_ROLE_TELE3 as u8]);
-        let mut tag = [0];
-        let rights = recv_with_fds(s.peer.as_fd(), &mut tag, 1, 0).unwrap();
-        assert_eq!(tag, [shared_nv12::OFFER], "PRIVATE must never send inline first pixels");
-        assert_eq!(rights.fds.len(), 1);
-        let offer = s.read::<16>();
-        assert_eq!(read_u32_le(&offer, 8), W * H * 3 / 2);
-        let mut reply = Vec::new();
-        push_ext(&mut reply, shared_nv12::READY, &0u64.to_le_bytes());
-        s.peer.write_all(&reply).unwrap();
+        let _offered = s.private_offer(OC_ROLE_TELE3);
+        s.control(shared_nv12::READY, &0u64.to_le_bytes());
         s.command(Kind::Stop);
         msg::send(s.helper.as_fd(), &Msg::new(Kind::State), &[], None).unwrap();
         assert_eq!(s.peer.read(&mut [0; 1]).unwrap(), 0);
@@ -621,31 +633,14 @@ mod logical_integration {
             assert_eq!(start.seq & 32, 0, "retired helper flag cannot be sent");
             s.state(0);
             s.frame(OC_ROLE_WIDE); // first proven image only commits header
-            s.header();
-            assert_eq!(s.read::<3>(), [TAG_PRIVATE_GROUP, msg::LOGICAL_VIDEO_REAR_ROLES, OC_ROLE_WIDE as u8]);
-            let mut tag = [0];
-            let mut rights = recv_with_fds(s.peer.as_fd(), &mut tag, 1, 0).unwrap();
-            assert_eq!(tag, [shared_nv12::OFFER]);
-            assert_eq!(rights.fds.len(), 1);
-            let file = std::fs::File::from(rights.fds.pop().unwrap());
-            let offer = s.read::<16>();
-            let slot_bytes = read_u32_le(&offer, 8) as usize;
-            assert_eq!(slot_bytes, proto::PRIVATE_UHD_BYTES);
-            assert_eq!(file.metadata().unwrap().len() as usize, slot_bytes * shared_nv12::SLOTS);
-            let mut ready = Vec::new();
-            push_ext(&mut ready, shared_nv12::READY, &offer[..8]);
-            s.peer.write_all(&ready).unwrap();
+            let (file, epoch) = s.private_offer(OC_ROLE_WIDE);
+            let slot_bytes = proto::PRIVATE_UHD_BYTES;
+            assert_eq!(slot_bytes, (W * H * 3 / 2) as usize);
+            s.control(shared_nv12::READY, &epoch);
             let mut held = Vec::new();
             for _ in 0..shared_nv12::SLOTS {
                 s.frame(OC_ROLE_WIDE);
-                let mut tag = s.read::<1>();
-                if tag == [2] {
-                    s.read::<5>();
-                    tag = s.read::<1>();
-                }
-                assert_eq!(tag, [shared_nv12::FRAME]);
-                let body = s.read::<28>();
-                assert_eq!(&body[..8], &offer[..8]);
+                let body = s.descriptor(&epoch);
                 let slot = read_u32_le(&body, 16) as usize;
                 let offset = (slot * slot_bytes) as u64;
                 let mut pixel = [0];
@@ -664,9 +659,7 @@ mod logical_integration {
                 assert_eq!(pix, [*seq]);
             }
             for (body, _, _) in held {
-                let mut release = Vec::new();
-                push_ext(&mut release, shared_nv12::RELEASE, &body[..20]);
-                s.peer.write_all(&release).unwrap();
+                s.control(shared_nv12::RELEASE, &body[..20]);
             }
             // A retained frame may now be sent; stop retires any outstanding
             // lease. Existing stop command remains live.
@@ -684,47 +677,19 @@ mod logical_integration {
         assert_ne!(s.command(Kind::Start).seq & msg::START_FLAG_PRIVATE_VIDEO, 0);
         s.state(0);
         s.frame(OC_ROLE_WIDE);
-        s.header();
-        assert_eq!(s.read::<3>(), [TAG_PRIVATE_GROUP, msg::LOGICAL_VIDEO_REAR_ROLES, OC_ROLE_WIDE as u8]);
-        let mut tag = [0];
-        let mut rights = recv_with_fds(s.peer.as_fd(), &mut tag, 1, 0).unwrap();
-        assert_eq!(tag, [shared_nv12::OFFER]);
-        assert_eq!(rights.fds.len(), 1);
-        let file = std::fs::File::from(rights.fds.pop().unwrap());
-        let offer = s.read::<16>();
-        let slot_bytes = read_u32_le(&offer, 8);
-        assert_eq!(slot_bytes, w * h * 3 / 2);
-        let mut ready = Vec::new();
-        push_ext(&mut ready, shared_nv12::READY, &offer[..8]);
-        s.peer.write_all(&ready).unwrap();
-
-        let descriptor = |s: &mut Session| {
-            let mut tag = s.read::<1>();
-            if tag == [2] {
-                s.read::<5>();
-                tag = s.read::<1>();
-            }
-            assert_eq!(tag, [shared_nv12::FRAME], "never inline");
-            let body = s.read::<28>();
-            assert_eq!(&body[..8], &offer[..8]);
-            body
-        };
+        let (file, epoch) = s.private_offer(OC_ROLE_WIDE);
+        let slot_bytes = w * h * 3 / 2;
+        s.control(shared_nv12::READY, &epoch);
         use std::os::unix::fs::FileExt;
         let pixel = |body: &[u8]| {
             let mut byte = [0];
             file.read_exact_at(&mut byte, u64::from(read_u32_le(body, 16)) * u64::from(slot_bytes)).unwrap();
             byte[0]
         };
-        let release = |s: &mut Session, body: &[u8]| {
-            let mut bytes = Vec::new();
-            push_ext(&mut bytes, shared_nv12::RELEASE, &body[..20]);
-            s.peer.write_all(&bytes).unwrap();
-        };
-        // Fill each arena slot with its own pinned frame. No frame-replacement is allowed.
         let mut held = Vec::new();
         for _ in 0..shared_nv12::SLOTS {
             s.frame(OC_ROLE_WIDE);
-            let body = descriptor(&mut s);
+            let body = s.descriptor(&epoch);
             assert_eq!(pixel(&body), s.seq as u8);
             held.push(body);
         }
@@ -735,16 +700,14 @@ mod logical_integration {
         s.frame(OC_ROLE_WIDE);
         let newest = s.seq as u8;
         assert_eq!(poll_one(s.peer.as_fd(), libc::POLLIN, 100, false).unwrap(), 0);
-        let mut zoom = Vec::new();
-        push_ext(&mut zoom, OP_GROUP_ZOOM, &3000u32.to_le_bytes());
-        s.peer.write_all(&zoom).unwrap();
+        s.control(OP_GROUP_ZOOM, &3000u32.to_le_bytes());
         assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)), Some(CameraControl::ZoomRatio(3.0)));
         // Releasing two slots opens the producer/consumer backlog. Both retained frames
         // must arrive in order without a new helper Frame event or fabricated duplicate.
-        release(&mut s, &held[0]);
-        release(&mut s, &held[1]);
-        let a = descriptor(&mut s);
-        let b = descriptor(&mut s);
+        s.control(shared_nv12::RELEASE, &held[0][..20]);
+        s.control(shared_nv12::RELEASE, &held[1][..20]);
+        let a = s.descriptor(&epoch);
+        let b = s.descriptor(&epoch);
         assert_eq!((pixel(&a), pixel(&b)), (oldest, newest));
         // Stop must remain responsive with every arena lease held (no hidden busy loop).
         s.close();

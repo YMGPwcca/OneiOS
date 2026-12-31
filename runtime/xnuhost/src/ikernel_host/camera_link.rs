@@ -4582,19 +4582,20 @@ mod tests {
         state_override: Option<(u32, u32, u32)>,
         raw_starts: Option<Arc<Mutex<Vec<bool>>>>,
     ) -> Option<Camera> {
-        spawn_inproc_helper_routes(
-            hang_on_start,
-            allow_still,
-            spawns,
-            live,
+        spawn_helper(
             joins,
-            controls_log,
-            torch_log,
-            frame_gate,
-            state_override,
-            raw_starts,
-            None,
-            None,
+            HelperOptions {
+                hang_on_start,
+                allow_still: Some(allow_still),
+                spawns,
+                live,
+                controls_log,
+                torch_log,
+                frame_gate,
+                state_override,
+                raw_starts,
+                ..Default::default()
+            },
         )
     }
 
@@ -4604,13 +4605,12 @@ mod tests {
         Silent(u32),
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_inproc_helper_routes(
+    #[derive(Default)]
+    struct HelperOptions {
         hang_on_start: bool,
-        allow_still: fn(u32) -> bool,
+        allow_still: Option<fn(u32) -> bool>,
         spawns: Arc<AtomicU64>,
         live: Arc<AtomicU64>,
-        joins: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
         controls_log: Option<ControlLog>,
         torch_log: Option<TorchLog>,
         frame_gate: Option<Arc<AtomicBool>>,
@@ -4618,7 +4618,23 @@ mod tests {
         raw_starts: Option<Arc<Mutex<Vec<bool>>>>,
         fault: Option<TestLensFault>,
         first_start_gate: Option<StartGate>,
-    ) -> Option<Camera> {
+    }
+
+    fn spawn_helper(joins: Arc<Mutex<Vec<JoinHandle<()>>>>, options: HelperOptions) -> Option<Camera> {
+        let HelperOptions {
+            hang_on_start,
+            allow_still,
+            spawns,
+            live,
+            controls_log,
+            torch_log,
+            frame_gate,
+            state_override,
+            raw_starts,
+            fault,
+            first_start_gate,
+        } = options;
+        let allow_still = allow_still.unwrap_or(|_| true);
         use onecamera::core::Core;
         use onecamera::msg::{self, Kind, Msg};
         use onecamera::pod::Pod;
@@ -5696,16 +5712,7 @@ mod tests {
             let t = joins.clone();
             let (mut peer, server) = paired_stream_for_model(
                 Box::new(move || {
-                    spawn_inproc_helper_opts(
-                        false,
-                        |_| false,
-                        Arc::default(),
-                        Arc::default(),
-                        t.clone(),
-                        None,
-                        None,
-                        None,
-                    )
+                    spawn_helper(t.clone(), HelperOptions { allow_still: Some(|_| false), ..Default::default() })
                 }),
                 Some(model),
             );
@@ -5816,19 +5823,15 @@ mod tests {
             let controls: ControlLog = Arc::new(Mutex::new(Vec::new()));
             let controls_f = controls.clone();
             let (mut client, server) = paired_stream(Box::new(move || {
-                spawn_inproc_helper_routes(
-                    false,
-                    |_| true,
-                    spawns_f.clone(),
-                    live_f.clone(),
+                spawn_helper(
                     joins_f.clone(),
-                    Some(controls_f.clone()),
-                    None,
-                    None,
-                    None,
-                    None,
-                    mode_fails_in_hal.then_some(TestLensFault::Refuse(OC_ROLE_ULTRAWIDE)),
-                    None,
+                    HelperOptions {
+                        spawns: spawns_f.clone(),
+                        live: live_f.clone(),
+                        controls_log: Some(controls_f.clone()),
+                        fault: mode_fails_in_hal.then_some(TestLensFault::Refuse(OC_ROLE_ULTRAWIDE)),
+                        ..Default::default()
+                    },
                 )
             }));
             let mut req = vec![MODE_BACK];
@@ -6042,19 +6045,13 @@ mod tests {
         let live = Arc::new(AtomicU64::new(0));
         let live_f = live.clone();
         let (mut client, server) = paired_stream(Box::new(move || {
-            spawn_inproc_helper_routes(
-                false,
-                |_| true,
-                Arc::new(AtomicU64::new(0)),
-                live_f.clone(),
+            spawn_helper(
                 joins_f.clone(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(TestLensFault::Refuse(OC_ROLE_ULTRAWIDE)),
-                None,
+                HelperOptions {
+                    live: live_f.clone(),
+                    fault: Some(TestLensFault::Refuse(OC_ROLE_ULTRAWIDE)),
+                    ..Default::default()
+                },
             )
         }));
         let mut req = vec![MODE_BACK];
@@ -6110,19 +6107,9 @@ mod tests {
         let gate = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
         let helper_gate = gate.clone();
         let (mut client, server) = paired_stream(Box::new(move || {
-            spawn_inproc_helper_routes(
-                false,
-                |_| true,
-                Arc::new(AtomicU64::new(0)),
-                Arc::new(AtomicU64::new(0)),
+            spawn_helper(
                 joins_f.clone(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(helper_gate.clone()),
+                HelperOptions { first_start_gate: Some(helper_gate.clone()), ..Default::default() },
             )
         }));
         let mut req = vec![MODE_BACK];
@@ -6159,19 +6146,13 @@ mod tests {
         let starts = Arc::new(Mutex::new(Vec::new()));
         let starts_f = starts.clone();
         let (mut peer, server) = paired_stream(Box::new(move || {
-            spawn_inproc_helper_routes(
-                false,
-                |_| true,
-                Arc::default(),
-                Arc::default(),
+            spawn_helper(
                 joins_f.clone(),
-                None,
-                None,
-                None,
-                None,
-                Some(starts_f.clone()),
-                Some(TestLensFault::Silent(OC_ROLE_ULTRAWIDE)),
-                None,
+                HelperOptions {
+                    raw_starts: Some(starts_f.clone()),
+                    fault: Some(TestLensFault::Silent(OC_ROLE_ULTRAWIDE)),
+                    ..Default::default()
+                },
             )
         }));
         let (w, h) = (1920, 1080);
@@ -6245,19 +6226,14 @@ mod tests {
         let live = Arc::new(AtomicU64::new(0));
         let live_f = live.clone();
         let (mut client, server) = paired_stream(Box::new(move || {
-            spawn_inproc_helper_routes(
-                false,
-                |_| true,
-                Arc::new(AtomicU64::new(0)),
-                live_f.clone(),
+            spawn_helper(
                 joins_f.clone(),
-                None,
-                None,
-                Some(gate_f.clone()),
-                None,
-                None,
-                Some(TestLensFault::Refuse(OC_ROLE_ULTRAWIDE)),
-                None,
+                HelperOptions {
+                    live: live_f.clone(),
+                    frame_gate: Some(gate_f.clone()),
+                    fault: Some(TestLensFault::Refuse(OC_ROLE_ULTRAWIDE)),
+                    ..Default::default()
+                },
             )
         }));
         let mut req = vec![MODE_BACK];
@@ -6412,18 +6388,7 @@ mod tests {
         let joins = Arc::new(Mutex::new(Vec::new()));
         let joins_f = joins.clone();
         let (mut client, server) = paired_stream(Box::new(move || {
-            spawn_inproc_helper_full(
-                false,
-                |_| true,
-                Arc::new(AtomicU64::new(0)),
-                Arc::new(AtomicU64::new(0)),
-                joins_f.clone(),
-                None,
-                None,
-                None,
-                Some((640, 480, 24)),
-                None,
-            )
+            spawn_helper(joins_f.clone(), HelperOptions { state_override: Some((640, 480, 24)), ..Default::default() })
         }));
         let mut req = vec![MODE_BACK];
         req.extend(profiled_start(OC_ROLE_WIDE, 1280, 720, 30));
