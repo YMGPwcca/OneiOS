@@ -66,10 +66,8 @@ pub(super) struct Arena {
     retired: bool,
     leases: [Option<Lease>; SLOTS],
     pub sent: u64,
-    pub released: u64,
     pub peak_inflight: usize,
-    pub lease_age_sum: Duration,
-    pub lease_age_max: Duration,
+    pub lease_hold: super::StageTiming,
 }
 
 impl Arena {
@@ -134,10 +132,8 @@ impl Arena {
             retired: false,
             leases: [None; SLOTS],
             sent: 0,
-            released: 0,
             peak_inflight: 0,
-            lease_age_sum: Duration::ZERO,
-            lease_age_max: Duration::ZERO,
+            lease_hold: super::StageTiming::default(),
         })
     }
 
@@ -242,9 +238,7 @@ impl Arena {
         let age = lease.since.elapsed();
         fence(Ordering::Acquire);
         *slot = None;
-        self.released += 1;
-        self.lease_age_sum = self.lease_age_sum.saturating_add(age);
-        self.lease_age_max = self.lease_age_max.max(age);
+        self.lease_hold.note(age);
         Ok(())
     }
 }

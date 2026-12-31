@@ -36,6 +36,7 @@ use onecamera::proto::{
 #[cfg(test)]
 use onecamera::proto::{OC_MAX_HEIGHT, OC_MAX_WIDTH};
 use onecamera::ring::ReadError;
+use oneencoder::backend::StageTiming;
 use xh_core::{loge, logi};
 
 mod shared_nv12;
@@ -2380,9 +2381,7 @@ fn listen_camera(session: &HelperSession, coalesce_private: bool) -> Option<Arc<
 /// while full wait measures unread readiness blocked by the bounded arena; neither is sensor FPS.
 #[derive(Default)]
 struct PrivateTransportStats {
-    ring_read_attempts: u64,
-    ring_read_sum: Duration,
-    ring_read_max: Duration,
+    ring_read: StageTiming,
     full_since: Option<Instant>,
     full_periods: u64,
     full_wait: Duration,
@@ -2391,12 +2390,6 @@ struct PrivateTransportStats {
 }
 
 impl PrivateTransportStats {
-    fn ring_read(&mut self, elapsed: Duration) {
-        self.ring_read_attempts += 1;
-        self.ring_read_sum = self.ring_read_sum.saturating_add(elapsed);
-        self.ring_read_max = self.ring_read_max.max(elapsed);
-    }
-
     fn observe_full(&mut self, full_with_pending: bool, now: Instant) {
         if full_with_pending {
             if self.full_since.is_none() {
@@ -2409,17 +2402,15 @@ impl PrivateTransportStats {
     }
 
     fn report(&self, notify: &StreamNotify, arena: Option<&shared_nv12::Arena>) {
-        let (peak, released, lease_sum_us, lease_max_us) = arena.map_or((0, 0, 0, 0), |a| {
-            (a.peak_inflight, a.released, a.lease_age_sum.as_micros(), a.lease_age_max.as_micros())
-        });
+        let [reads, read_mean_us, read_max_us] = self.ring_read.summary();
+        let (peak, [released, lease_mean_us, lease_max_us]) =
+            arena.map_or((0, [0; 3]), |a| (a.peak_inflight, a.lease_hold.summary()));
         logi!(
             "ikernel: camera: PRIVATE transport frame_notes={} frame_wakes={} local_rearms={} immediate_polls={} ring_read_attempts={} ring_read_mean_us={} ring_read_max_us={} peak_leases={} releases={} lease_hold_mean_us={} lease_hold_max_us={} pending_full_periods={} pending_full_observed_ms={}",
             notify.private_frame_notes.load(Ordering::Relaxed),
             notify.private_frame_wakes.load(Ordering::Relaxed),
-            self.local_rearms,self.immediate_polls,self.ring_read_attempts,
-            self.ring_read_sum.as_micros()/u128::from(self.ring_read_attempts.max(1)),
-            self.ring_read_max.as_micros(),peak,released,
-            lease_sum_us/u128::from(released.max(1)),lease_max_us,
+            self.local_rearms,self.immediate_polls,reads,read_mean_us,read_max_us,
+            peak,released,lease_mean_us,lease_max_us,
             self.full_periods,self.full_wait.as_millis()
         );
     }
@@ -3658,7 +3649,7 @@ fn stream_peer(
             let dst = arena.writable(slot).expect("unleased camera slot");
             let result = session.camera.frame_for_role(role, &mut frame, dst);
             if let Some(begin) = read_begin {
-                private_transport.ring_read(begin.elapsed());
+                private_transport.ring_read.note(begin.elapsed());
             }
             // A successful packed read can drain its retained backlog without a second
             // eventfd write. A racing/torn read waits for the producer's next note,
@@ -3955,7 +3946,7 @@ fn stream_peer(
         private_transport.report(&notify, tx.shared.as_ref());
     }
     if let Some(arena) = &tx.shared {
-        logi!("ikernel: camera: final shared NV12 sent={} released={}", arena.sent, arena.released);
+        logi!("ikernel: camera: final shared NV12 sent={} released={}", arena.sent, arena.lease_hold.summary()[0]);
     }
     if requested_fps.video().is_some() {
         logi!(
