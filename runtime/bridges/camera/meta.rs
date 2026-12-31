@@ -838,7 +838,8 @@ impl CamInfo {
         (lo > 0 && lo <= hi && hi == 30).then_some(())?;
         Some((
             sizes.clone().filter(|p| crate::msg::photo_preview(*p)).min()?,
-            sizes.filter(|s| crate::msg::photo_still(*s)).max()?,
+            // Prefer the stock 12 MP geometry if reported; otherwise keep the largest native 4:3 still.
+            sizes.filter(|s| crate::msg::photo_still(*s)).max_by_key(|&s| (s == (4000, 3000), s))?,
         ))
     }
 

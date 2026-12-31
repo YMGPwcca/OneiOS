@@ -2235,10 +2235,10 @@ mod tests {
         assert_eq!(core.start_private_logical_video_at(wide, 3840, 2160, 60, 1000), Err(libc::EOPNOTSUPP));
         assert_eq!(obs.lock().unwrap().opens.len(), attempts + 1);
         assert!(!core.running());
-        let geometry = ((1440, 1080), (4080, 3060));
+        let geometry = ((1440, 1080), (4000, 3000));
         assert_eq!(core.logical_photo_geometry(wide), Some(geometry));
         assert_eq!(core.logical_photo_geometry(front), None);
-        assert_eq!(core.start_logical_photo_at(wide, (geometry.0, (4000, 3000)), 30, 1000), Err(libc::ENOTSUP));
+        assert_eq!(core.start_logical_photo_at(wide, (geometry.0, (4080, 3060)), 30, 1000), Err(libc::ENOTSUP));
         assert_eq!(core.start_logical_photo_at(wide, geometry, 60, 1000), Err(libc::ENOTSUP));
         let n = obs.lock().unwrap().opens.len();
         assert_eq!(core.start_logical_photo_at(wide, geometry, 30, 3000), Err(libc::EOPNOTSUPP));
@@ -2253,7 +2253,7 @@ mod tests {
             core.set_control(CameraControl::ZoomRatio(z)).unwrap();
         }
         assert!(core.logical_photo_running());
-        assert_eq!(core.still_size(), Some((4080, 3060)));
+        assert_eq!(core.still_size(), Some((4000, 3000)));
         assert_eq!(obs.lock().unwrap().opens[n..], ["logical-rear"; 3]);
     }
 
