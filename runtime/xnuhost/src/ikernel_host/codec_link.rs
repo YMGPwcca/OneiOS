@@ -1068,6 +1068,11 @@ fn dispatch_rx(rx: &mut Vec<u8>, mut dispatch: impl FnMut(Header, &[u8]) -> bool
     true
 }
 
+fn decode_enc_feed(payload: &[u8]) -> Option<(i64, bool, &[u8])> {
+    let (head, frame) = payload.split_at_checked(12)?;
+    Some((i64::from_le_bytes(head[..8].try_into().unwrap()), head[8] & 1 != 0, frame))
+}
+
 // An incomplete exact UHD packet after FIFO dispatch. The parser already
 // verified the fixed header; only the first bounded prefix can be copied
 // into a reservation. Header flags retain the existing interpretation.
@@ -1082,9 +1087,8 @@ fn direct_prefix(rx: &[u8]) -> Option<(Header, i64, bool, &[u8])> {
     {
         return None;
     }
-    let pts = i64::from_le_bytes(rx[HEADER_LEN..HEADER_LEN + 8].try_into().ok()?);
-    let force = u32::from_le_bytes(rx[HEADER_LEN + 8..PREFIX].try_into().ok()?) & 1 != 0;
-    Some((h, pts, force, &rx[PREFIX..]))
+    let (pts, force, prefix) = decode_enc_feed(&rx[HEADER_LEN..])?;
+    Some((h, pts, force, prefix))
 }
 
 impl Loop {
@@ -1246,10 +1250,7 @@ impl Loop {
                     t.direct_reads = t.direct_reads.saturating_add(input.reads);
                 }
                 self.submit_encode(id, input.session, input.pts, input.force, EncoderInput::Direct);
-                if !self.conns.contains_key(&id) {
-                    return false;
-                }
-                continue; // Any coalesced control or next header is still in the socket.
+                continue; // The next loop checks the connection before reading a coalesced control/header.
             }
             match rx_buffer::receive(c.fd.as_raw_fd(), &mut c.rx) {
                 Ok(0) => return false,
@@ -1458,13 +1459,8 @@ impl Loop {
                 self.send(id, &message(MSG_ENC_OPENED, session, &reply));
             }
             MSG_ENC_FEED => {
-                if p.len() < 12 {
-                    return false;
-                }
-                let pts_us = i64::from_le_bytes(p[0..8].try_into().unwrap());
-                let flags = u32::from_le_bytes(p[8..12].try_into().unwrap());
-                let force_key = (flags & 1) != 0;
-                self.submit_encode(id, h.session, pts_us, force_key, EncoderInput::Buffered(&p[12..]));
+                let Some((pts, force, frame)) = decode_enc_feed(p) else { return false };
+                self.submit_encode(id, h.session, pts, force, EncoderInput::Buffered(frame));
             }
             MSG_ENC_DRAIN => {
                 if let Some(s) = self.enc_sessions.get_mut(&h.session).filter(|s| s.conn == id) {

@@ -2,9 +2,10 @@
 //! Camera socket V2: read-only, connection-local arena for the connection's negotiated tightly packed NV12 wire geometry.
 //! Pixels are never written while a descriptor referring to their slot is in flight.
 //! The socket carries descriptors and exact releases, not pixel bytes.
-use std::ffi::CString;
+use std::fs::File;
 use std::io::{self, IoSlice};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -77,36 +78,19 @@ impl Arena {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "camera v2 slot geometry"));
         }
         let bytes = slot_bytes * SLOTS;
-        let writer = xh_core::fd::memfd(c"oneios-camera-v2", libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)?;
+        let writer = File::from(xh_core::fd::memfd(c"oneios-camera-v2", libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)?);
+        writer.set_len(bytes as u64)?;
         let fd = writer.as_raw_fd();
-        // Verify the read-only reopening refers to the same inode before it can be passed.
-        let proc_path = CString::new(format!("/proc/self/fd/{fd}")).unwrap();
-        // SAFETY: fd is a live, owned memfd; bytes is bounded above. proc_path is
-        // NUL-terminated, and a successful open returns a new fd we uniquely own.
-        let readonly = unsafe {
-            if libc::ftruncate(fd, bytes as libc::off_t) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let ro = libc::open(proc_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
-            if ro < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            OwnedFd::from_raw_fd(ro)
-        };
-        // SAFETY: both descriptors are live. stat is a C struct valid at zero, and
-        // fstat writes into its correctly sized, aligned storage before fields are read.
-        let valid = unsafe {
-            let mut a: libc::stat = std::mem::zeroed();
-            let mut b: libc::stat = std::mem::zeroed();
-            libc::fstat(fd, &mut a) == 0
-                && libc::fstat(readonly.as_raw_fd(), &mut b) == 0
-                && a.st_dev == b.st_dev
-                && a.st_ino == b.st_ino
-                && a.st_size == bytes as libc::off_t
-                && b.st_size == a.st_size
-                && (libc::fcntl(readonly.as_raw_fd(), libc::F_GETFL) & libc::O_ACCMODE) == libc::O_RDONLY
-        };
-        if !valid {
+        // File::open reopens read-only with CLOEXEC. Verify identity on the open
+        // descriptors, not just the procfs pathname, before publishing the fd.
+        let readonly = File::open(format!("/proc/self/fd/{fd}"))?;
+        let (a, b) = (writer.metadata()?, readonly.metadata()?);
+        // SAFETY: the read-only descriptor is live and F_GETFL takes no third argument.
+        let access = unsafe { libc::fcntl(readonly.as_raw_fd(), libc::F_GETFL) } & libc::O_ACCMODE;
+        if (a.dev(), a.ino(), a.len()) != (b.dev(), b.ino(), b.len())
+            || a.len() != bytes as u64
+            || access != libc::O_RDONLY
+        {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "camera v2 arena identity"));
         }
         // SAFETY: map exclusively owned writable descriptor of verified size. A failed seal never publishes the fd.
@@ -142,7 +126,7 @@ impl Arena {
         Ok(Self {
             base,
             slot_bytes,
-            readonly,
+            readonly: readonly.into(),
             epoch,
             next_sequence: 1,
             offered_at: Instant::now(),
