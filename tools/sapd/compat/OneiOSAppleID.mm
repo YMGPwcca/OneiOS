@@ -71,6 +71,10 @@ static IMP oneios_original_acd_mgr_add;
 static IMP oneios_original_acd_mgr_set;
 static IMP oneios_original_array_for_key;
 static IMP oneios_original_bag_value;
+static IMP oneios_original_fairplay_agent;
+static IMP oneios_original_ss_fairplay_device_type;
+static IMP oneios_original_ic_fairplay_device_type;
+static IMP oneios_original_ic_fairplay_device_type_priv;
 static Class oneios_bag_value_class;
 static Class oneios_failing_bag_value_class;
 static IMP oneios_frozen_bag_value_imp;
@@ -82,6 +86,11 @@ static BOOL oneios_bag_array_hooked;
 static BOOL oneios_bag_value_hooked;
 static BOOL oneios_fairplay_agent_hooked;
 static BOOL oneios_ss_fairplay_device_type_hooked;
+static BOOL oneios_ic_fairplay_device_type_hooked;
+static BOOL oneios_ic_fairplay_device_type_priv_hooked;
+static volatile int oneios_fairplay_direct_bypass = 1;
+static volatile int oneios_fairplay_native_failed = 0;
+static volatile int oneios_ic_fairplay_dt_logged = 0;
 
 /* Store hooks (ported from ios-redfin libmescal.m). */
 static IMP oneios_original_ssv_signature_with_data;
@@ -330,16 +339,103 @@ static id oneios_bag_value_for_key(id self, SEL selector, id key, NSUInteger val
     return result;
 }
 
-static id oneios_fairplay_device_type(id self, SEL selector)
+static NSString *oneios_fairplay_fallback_dt(void)
 {
-    (void)self;
-    (void)selector;
     static NSString *deviceType;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         deviceType = [NSString stringWithUTF8String:oneios_fairplay_device_type_c()];
     });
     return deviceType;
+}
+
+static id oneios_fairplay_device_type_impl(id self, SEL selector, IMP *originalSlot)
+{
+    if (__atomic_load_n(&oneios_fairplay_direct_bypass, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&oneios_fairplay_native_failed, __ATOMIC_ACQUIRE))
+        return oneios_fairplay_fallback_dt();
+    IMP orig = originalSlot ? __atomic_load_n(originalSlot, __ATOMIC_ACQUIRE) : NULL;
+    if (orig) {
+        id native = reinterpret_cast<id (*)(id, SEL)>(orig)(self, selector);
+        if ([native isKindOfClass:NSString.class] && static_cast<NSString *>(native).length > 0)
+            return native;
+    }
+    if (__atomic_exchange_n(&oneios_fairplay_native_failed, 1, __ATOMIC_ACQ_REL) == 0) {
+#if !ONEIOS_APPLEID_TEST
+        const char *proc = getprogname();
+        os_log(OS_LOG_DEFAULT,
+               "OneiOSAppleID: native FairPlay device type unavailable in %{public}s, using %{public}s",
+               proc ? proc : "?", oneios_fairplay_device_type_c());
+#endif
+    }
+    return oneios_fairplay_fallback_dt();
+}
+
+static id oneios_fairplay_device_type_ams(id self, SEL selector)
+{
+    return oneios_fairplay_device_type_impl(self, selector, &oneios_original_fairplay_agent);
+}
+
+static id oneios_fairplay_device_type_ss(id self, SEL selector)
+{
+    return oneios_fairplay_device_type_impl(self, selector, &oneios_original_ss_fairplay_device_type);
+}
+
+static long oneios_fairplay_device_type_ic_int_impl(id self, SEL selector, IMP *originalSlot)
+{
+    if (__atomic_load_n(&oneios_fairplay_direct_bypass, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&oneios_fairplay_native_failed, __ATOMIC_ACQUIRE))
+        return 1;
+    IMP orig = originalSlot ? __atomic_load_n(originalSlot, __ATOMIC_ACQUIRE) : NULL;
+    long native = orig ? reinterpret_cast<long (*)(id, SEL)>(orig)(self, selector) : 0;
+    if (native <= 0) {
+        if (__atomic_exchange_n(&oneios_fairplay_native_failed, 1, __ATOMIC_ACQ_REL) == 0) {
+#if !ONEIOS_APPLEID_TEST
+            const char *proc = getprogname();
+            os_log(OS_LOG_DEFAULT,
+                   "OneiOSAppleID: native ICDeviceInfo FairPlay device type unavailable in %{public}s (got %ld), "
+                   "using dt:1",
+                   proc ? proc : "?", native);
+#endif
+        }
+        return 1;
+    }
+    if (native != 1 && oneios_ic_sap_sign_data_hooked) {
+        if (__atomic_exchange_n(&oneios_ic_fairplay_dt_logged, 1, __ATOMIC_ACQ_REL) == 0) {
+#if !ONEIOS_APPLEID_TEST
+            const char *proc = getprogname();
+            os_log(OS_LOG_DEFAULT,
+                   "OneiOSAppleID: aligning ICDeviceInfo FairPlay device type %ld -> 1 in %{public}s for sapd dt:1",
+                   native, proc ? proc : "?");
+#endif
+        }
+        return 1;
+    }
+    return native;
+}
+
+static long oneios_fairplay_device_type_ic_int(id self, SEL selector)
+{
+    return oneios_fairplay_device_type_ic_int_impl(self, selector, &oneios_original_ic_fairplay_device_type);
+}
+
+static long oneios_fairplay_device_type_ic_priv_int(id self, SEL selector)
+{
+    return oneios_fairplay_device_type_ic_int_impl(self, selector, &oneios_original_ic_fairplay_device_type_priv);
+}
+
+static id oneios_fairplay_device_type_ic_obj(id self, SEL selector)
+{
+    IMP orig = __atomic_load_n(&oneios_original_ic_fairplay_device_type, __ATOMIC_ACQUIRE);
+    id native = (!__atomic_load_n(&oneios_fairplay_direct_bypass, __ATOMIC_ACQUIRE) &&
+                 !__atomic_load_n(&oneios_fairplay_native_failed, __ATOMIC_ACQUIRE) && orig)
+                    ? reinterpret_cast<id (*)(id, SEL)>(orig)(self, selector)
+                    : nil;
+    if ([native isKindOfClass:NSNumber.class])
+        return oneios_ic_sap_sign_data_hooked ? @1 : native;
+    if ([native isKindOfClass:NSString.class] && static_cast<NSString *>(native).length > 0)
+        return oneios_ic_sap_sign_data_hooked ? oneios_fairplay_fallback_dt() : native;
+    return @1;
 }
 
 static BOOL oneios_is_own_method(Class cls, Method method, SEL selector)
@@ -506,8 +602,9 @@ BOOL oneios_appleid_activate_fairplay_agent(Class userAgent, NSError **error)
     os_unfair_lock_lock(&oneios_appleid_lock);
     BOOL ok = oneios_replace_method(
         userAgent, "_sharedComponentFairPlayDeviceType", "@", kFairPlayArgs,
-        sizeof(kFairPlayArgs) / sizeof(kFairPlayArgs[0]), reinterpret_cast<IMP>(oneios_fairplay_device_type), NULL,
-        &oneios_fairplay_agent_hooked, @"-[AMSUserAgent _sharedComponentFairPlayDeviceType]", error);
+        sizeof(kFairPlayArgs) / sizeof(kFairPlayArgs[0]), reinterpret_cast<IMP>(oneios_fairplay_device_type_ams),
+        &oneios_original_fairplay_agent, &oneios_fairplay_agent_hooked,
+        @"-[AMSUserAgent _sharedComponentFairPlayDeviceType]", error);
     os_unfair_lock_unlock(&oneios_appleid_lock);
     return ok;
 }
@@ -520,8 +617,55 @@ BOOL oneios_appleid_activate_ss_fairplay_device_type(Class ssDevice, NSError **e
     os_unfair_lock_lock(&oneios_appleid_lock);
     BOOL ok = oneios_replace_method(
         ssDevice, "_fairPlayDeviceTypeString", "@", kFairPlayArgs,
-        sizeof(kFairPlayArgs) / sizeof(kFairPlayArgs[0]), reinterpret_cast<IMP>(oneios_fairplay_device_type), NULL,
-        &oneios_ss_fairplay_device_type_hooked, @"-[SSDevice _fairPlayDeviceTypeString]", error);
+        sizeof(kFairPlayArgs) / sizeof(kFairPlayArgs[0]), reinterpret_cast<IMP>(oneios_fairplay_device_type_ss),
+        &oneios_original_ss_fairplay_device_type, &oneios_ss_fairplay_device_type_hooked,
+        @"-[SSDevice _fairPlayDeviceTypeString]", error);
+    os_unfair_lock_unlock(&oneios_appleid_lock);
+    return ok;
+}
+
+BOOL oneios_appleid_activate_ic_fairplay_device_type(Class icDeviceInfo, NSError **error)
+{
+    if (!icDeviceInfo)
+        return YES;
+    static const char *const kFairPlayArgs[] = {"@", ":"};
+    os_unfair_lock_lock(&oneios_appleid_lock);
+    BOOL ok = YES;
+    auto hookSelector = [&](const char *selName, IMP intImp, IMP objImp, IMP *origSlot, BOOL *hookedSlot) {
+        if (*hookedSlot)
+            return;
+        SEL sel = sel_registerName(selName);
+        Class target = icDeviceInfo;
+        Method m = class_getInstanceMethod(icDeviceInfo, sel);
+        if (!m) {
+            target = object_getClass(icDeviceInfo);
+            m = class_getInstanceMethod(target, sel);
+        }
+        if (!m || method_getNumberOfArguments(m) != 2)
+            return;
+        char *ret = method_copyReturnType(m);
+        BOOL isInt = oneios_type_is_integer_c(ret) ? YES : NO;
+        BOOL isObj = (!isInt && ret && ret[0] == '@');
+        free(ret);
+        if (!isInt && !isObj)
+            return;
+        ok &= oneios_replace_method(
+            target, selName, isInt ? "INT" : "@", kFairPlayArgs,
+            sizeof(kFairPlayArgs) / sizeof(kFairPlayArgs[0]), isInt ? intImp : objImp, origSlot, hookedSlot,
+            [NSString stringWithFormat:@"%s[ICDeviceInfo %s]", target == icDeviceInfo ? "-" : "+", selName], error);
+#if !ONEIOS_APPLEID_TEST
+        if (*hookedSlot) {
+            os_log(OS_LOG_DEFAULT, "OneiOSAppleID: hooked %s[ICDeviceInfo %{public}s] (%s)",
+                   target == icDeviceInfo ? "-" : "+", selName, isInt ? "int" : "obj");
+        }
+#endif
+    };
+    hookSelector("fairPlayDeviceType", reinterpret_cast<IMP>(oneios_fairplay_device_type_ic_int),
+                 reinterpret_cast<IMP>(oneios_fairplay_device_type_ic_obj),
+                 &oneios_original_ic_fairplay_device_type, &oneios_ic_fairplay_device_type_hooked);
+    hookSelector("_fairPlayDeviceType", reinterpret_cast<IMP>(oneios_fairplay_device_type_ic_priv_int),
+                 reinterpret_cast<IMP>(oneios_fairplay_device_type_ic_obj),
+                 &oneios_original_ic_fairplay_device_type_priv, &oneios_ic_fairplay_device_type_priv_hooked);
     os_unfair_lock_unlock(&oneios_appleid_lock);
     return ok;
 }
@@ -536,8 +680,8 @@ BOOL oneios_appleid_activate_ss_fairplay_device_type(Class ssDevice, NSError **e
 static NSString *const oneios_store_error_domain = @"org.oneios.compat.appleid.store";
 /* Consumer Mac App Store client (dt:1, matching sapd flavor=macos SAP-200) for
  * POST auth.itunes.apple.com/auth/v1/native/fast and Music/StoreKit/Store session requests.
- * Configurator/2.21 is kept strictly for volumeStoreDownloadProduct / buyProduct iOS-only
- * purchases (or full rollback when ONEIOS_STORE_AUTH_FAST=0 / ONEIOS_STORE_AUTH_MODE=configurator). */
+ * Configurator/2.21 is the App Store's client, for its sign-in and its purchases of iOS-only apps
+ * (oneios_store_request_use_fast_c), or everyone's with ONEIOS_STORE_AUTH_FAST=0. */
 static NSString *const oneios_store_macappstore_default_user_agent =
     @"MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)";
 static NSString *const oneios_store_default_user_agent = @"iTunes/12.13 (Macintosh; OS X 14.5)";
@@ -674,6 +818,11 @@ static NSData *oneios_sapd_sign_sync(NSData *data, NSError *__autoreleasing *err
     return signature;
 }
 
+NSData *oneios_signin_sap_signature(NSData *data)
+{
+    return data.length > 0 ? oneios_sapd_sign_sync(data, nil) : nil;
+}
+
 static NSURLSession *oneios_store_session(void)
 {
     static NSURLSession *session;
@@ -733,9 +882,11 @@ static NSData *oneios_store_http_sync(NSURLRequest *request, NSTimeInterval time
     return timedOut ? nil : result;
 }
 
-static BOOL oneios_store_auth_use_fast(void)
+static BOOL oneios_store_request_use_fast(NSURLRequest *request)
 {
-    return oneios_store_auth_use_fast_c(getenv("ONEIOS_STORE_AUTH_MODE"), getenv("ONEIOS_STORE_AUTH_FAST")) != 0;
+    return oneios_store_request_use_fast_c(getenv("ONEIOS_STORE_AUTH_MODE"), getenv("ONEIOS_STORE_AUTH_FAST"),
+                                           getprogname(), request.URL.path.UTF8String,
+                                           [request valueForHTTPHeaderField:@"User-Agent"].UTF8String) != 0;
 }
 
 static NSString *oneios_store_macappstore_user_agent(void)
@@ -2055,7 +2206,7 @@ static id oneios_media_token_store_retrieve(id self, SEL selector)
     return tok;
 }
 
-/* --- Store User-Agent alignment (MacAppStore dt:1 for auth/session, Configurator/2.21 for purchases) --- */
+/* --- Store User-Agent alignment (Configurator/2.21 for the App Store, MacAppStore dt:1 for the rest) --- */
 static BOOL oneios_inspect_store_auth(NSURLRequest *request, BOOL *hasXTokenOut, BOOL *hasDsidOut, BOOL *hasCookieOut)
 {
     BOOL hasXToken = [request valueForHTTPHeaderField:@"X-Token"].length > 0;
@@ -2146,7 +2297,10 @@ static id oneios_maybe_rewrite_store_request(id request)
     BOOL hasStoreCookie = NO;
     BOOL hasStoreAuth = oneios_inspect_store_auth(originalRequest, &hasXToken, &hasDsid, &hasStoreCookie);
     BOOL hasAMD = [originalRequest valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0;
-    BOOL useFast = oneios_store_auth_use_fast();
+    BOOL useFast = oneios_store_request_use_fast(originalRequest);
+    /* The program that asked, before its user agent is replaced below. */
+    NSString *requesterAgent = [originalRequest valueForHTTPHeaderField:@"User-Agent"];
+    NSString *requester = [requesterAgent componentsSeparatedByString:@"/"].firstObject;
     int uaMode = oneios_store_request_ua_mode_ex_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0,
                                                    useFast ? 1 : 0);
     BOOL wantsUserAgent = (uaMode != kOneiOSStoreUAKeepNative);
@@ -2154,7 +2308,8 @@ static id oneios_maybe_rewrite_store_request(id request)
                                                              hasAMD ? 1 : 0) != 0;
     BOOL isConfirmBuy = [host isEqualToString:@"buylite.itunes.apple.com"] &&
                         oneios_store_is_confirm_buy_c(path.UTF8String);
-    if ((!wantsUserAgent && !wantsAMD && !isConfirmBuy) || oneios_store_is_account_wizard_c(path.UTF8String))
+    if ((!wantsUserAgent && !wantsAMD && !isConfirmBuy) || (oneios_store_is_account_wizard_c(path.UTF8String) &&
+                                                            !oneios_store_is_convert_wizard_c(path.UTF8String)))
         return request;
     NSString *userAgent = oneios_store_user_agent_for_mode(uaMode);
     NSString *purchaseUserAgent = oneios_store_configurator_user_agent();
@@ -2229,7 +2384,7 @@ static id oneios_maybe_rewrite_store_request(id request)
         }
     }
 #if !ONEIOS_APPLEID_TEST
-    if (wantsUserAgent) {
+    if (wantsUserAgent || wantsAMD) {
         NSString *existingGuid = [rewritten valueForHTTPHeaderField:@"X-Guid"];
         BOOL hasQueryGuid = originalRequest.URL.query.length > 0 &&
                             oneios_query_has_guid_param_c(originalRequest.URL.query.UTF8String);
@@ -2295,10 +2450,11 @@ static id oneios_maybe_rewrite_store_request(id request)
             NSString *clientLabel = [userAgent hasPrefix:@"MacAppStore"]
                                         ? @"MacAppStore(dt:1)"
                                         : ([userAgent hasPrefix:@"Configurator"] ? @"Configurator" : @"custom");
-            oneios_signin_note([NSString stringWithFormat:@"store sign-in: sent to %@ as %@ (store machine %d, store GUID %d)",
+            oneios_signin_note([NSString stringWithFormat:@"store sign-in: sent to %@ as %@ (store machine %d, "
+                                                          @"store GUID %d) for %@",
                                                           rewritten.URL.path ?: @"/auth/v1/native", clientLabel,
                                                           [rewritten valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0,
-                                                          oneios_store_guid_known()]);
+                                                          oneios_store_guid_known(), requester ?: @"(unknown)"]);
         }
     }
     if ([path containsString:@"buyProduct"])
@@ -2429,7 +2585,7 @@ static id oneios_align_session_request_headers(id request)
     BOOL hasStoreAuth = oneios_inspect_store_auth(originalRequest, &hasXToken, &hasDsid, &hasStoreCookie);
     BOOL hasAMD = [originalRequest valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0;
     int uaMode = oneios_store_request_ua_mode_ex_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0,
-                                                   oneios_store_auth_use_fast() ? 1 : 0);
+                                                   oneios_store_request_use_fast(originalRequest) ? 1 : 0);
     BOOL wantsUA = (uaMode != kOneiOSStoreUAKeepNative);
     BOOL wantsAMD = oneios_store_request_needs_amd_headers_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0,
                                                              hasAMD ? 1 : 0) != 0;
@@ -2445,7 +2601,7 @@ static id oneios_align_session_request_headers(id request)
 #if !ONEIOS_APPLEID_TEST
     BOOL hasQueryGuid =
         originalRequest.URL.query.length > 0 && oneios_query_has_guid_param_c(originalRequest.URL.query.UTF8String);
-    if (wantsUA && (existingGuid.length > 0 || hasQueryGuid)) {
+    if ((wantsUA || wantsAMD) && (existingGuid.length > 0 || hasQueryGuid)) {
         storeGuid = oneios_store_guid_value();
         if (storeGuid.length > 0 && hasQueryGuid)
             alignedURL = oneios_url_with_aligned_guid(originalRequest.URL, storeGuid);
@@ -3174,8 +3330,12 @@ void oneios_appleid_reset_for_test(void)
     oneios_acd_mgr_set_hooked = NO;
     oneios_bag_array_hooked = NO;
     oneios_bag_value_hooked = NO;
+    oneios_original_fairplay_agent = NULL;
+    oneios_original_ss_fairplay_device_type = NULL;
     oneios_fairplay_agent_hooked = NO;
     oneios_ss_fairplay_device_type_hooked = NO;
+    __atomic_store_n(&oneios_fairplay_direct_bypass, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&oneios_fairplay_native_failed, 0, __ATOMIC_RELEASE);
     oneios_original_ssv_signature_with_data = NULL;
     oneios_original_ssv_sign_data_completion = NULL;
     oneios_original_ic_sap_sign_data = NULL;
@@ -5288,9 +5448,11 @@ static void oneios_appleid_apply(void)
                 objc_getClass("AMSMediaTokenService") || objc_getClass("SSDevice")) {
                 discovered |= kOneiOSAppleIDRoleStore | kOneiOSAppleIDRoleBagShim;
                 const char *envOverride = getenv("ONEIOS_APPLEID_BYPASS_FAIRPLAY");
-                if (oneios_appleid_should_bypass_fairplay_agent_with_daemons_c(
-                        oneios_kernel_has_fairplay_bridge() ? 1 : 0,
-                        oneios_fp_daemon_plists_effectively_present() ? 1 : 0, envOverride))
+                int directBypass = oneios_appleid_should_bypass_fairplay_agent_with_daemons_c(
+                    oneios_kernel_has_fairplay_bridge() ? 1 : 0,
+                    oneios_fp_daemon_plists_effectively_present() ? 1 : 0, envOverride);
+                __atomic_store_n(&oneios_fairplay_direct_bypass, directBypass, __ATOMIC_RELEASE);
+                if (!envOverride || strcmp(envOverride, "0") != 0)
                     discovered |= kOneiOSAppleIDRoleFairPlay;
             }
             if (objc_getClass("ACDKeychain") || objc_getClass("ACDKeychainManager") ||
@@ -5345,6 +5507,11 @@ static void oneios_appleid_apply(void)
             !oneios_appleid_activate_ss_fairplay_device_type(objc_getClass("SSDevice"), &error)) {
             os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(ss-fairplay): %{public}@", error);
         }
+        error = nil;
+        if ((roles & kOneiOSAppleIDRoleFairPlay) &&
+            !oneios_appleid_activate_ic_fairplay_device_type(objc_getClass("ICDeviceInfo"), &error)) {
+            os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(ic-fairplay): %{public}@", error);
+        }
         if (roles & kOneiOSAppleIDRoleStore) {
             /* 1. SSV and iTunesCloud FairPlay SAP signing -> loopback sapd. */
             error = nil;
@@ -5373,6 +5540,9 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_store_signin_activate(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-signin): %{public}@", error);
+            error = nil;
+            if (!oneios_store_review_activate(&error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-review): %{public}@", error);
             /* 3. Storefront normalization (,13, ,32 and ,34 -> ,29): kills the storefront ping-pong
              *    bag-invalidation loop after MZAuth. */
             error = nil;
@@ -5435,15 +5605,20 @@ __attribute__((constructor)) static void oneios_appleid_start(void)
         BOOL hasBridge = oneios_kernel_has_fairplay_bridge();
         BOOL hasDaemons = oneios_fp_daemon_plists_effectively_present() ? YES : NO;
         const char *envOverride = getenv("ONEIOS_APPLEID_BYPASS_FAIRPLAY");
-        if (oneios_appleid_should_bypass_fairplay_agent_with_daemons_c(
-                hasBridge ? 1 : 0, hasDaemons ? 1 : 0, envOverride)) {
-            roles |= kOneiOSAppleIDRoleFairPlay;
-        } else if (roles & kOneiOSAppleIDRoleFairPlay) {
+        int directBypass = oneios_appleid_should_bypass_fairplay_agent_with_daemons_c(
+            hasBridge ? 1 : 0, hasDaemons ? 1 : 0, envOverride);
+        __atomic_store_n(&oneios_fairplay_direct_bypass, directBypass, __ATOMIC_RELEASE);
+        if (envOverride && !strcmp(envOverride, "0")) {
             roles &= ~kOneiOSAppleIDRoleFairPlay;
             os_log(OS_LOG_DEFAULT,
                    "OneiOSAppleID: keeping native AMSUserAgent FairPlay device type in %{public}s "
-                   "(kernel 0118 FairPlay bridge present=%d, fairplayd plists active=%d)",
-                   name ? name : "?", hasBridge ? 1 : 0, hasDaemons ? 1 : 0);
+                   "(ONEIOS_APPLEID_BYPASS_FAIRPLAY=0)",
+                   name ? name : "?");
+        } else {
+            /* Always install the dt:1 hook so that when fairplayd.H2 exits into oneios-fairplay-stub
+             * (-42605), AMSUserAgent and SSDevice fall back to dt:1 on the first failure instead of
+             * dropping (dt:1) from every native User-Agent. */
+            roles |= kOneiOSAppleIDRoleFairPlay;
         }
     }
     __atomic_store_n(&oneios_active_roles, roles, __ATOMIC_RELAXED);

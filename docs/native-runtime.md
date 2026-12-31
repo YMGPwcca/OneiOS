@@ -677,6 +677,11 @@ is missing, its digest was lost, the Android build fingerprint changed or the
 guest stamp changed. It skips roots already covered. After a failure each root
 gets one automatic retry.
 
+Each saved root uses its own guest stamp. The active root tracks the selected
+guest payload, camera tool and installer. An unrelated host runtime change no
+longer invalidates the guest installation. Full installation integrity checks
+still apply when replacing the payload.
+
 Host-tested only. The preparation log reports `security.sehash present`
 when the command succeeds and the directory has a 20-byte digest. The message
 alone cannot confirm a match. On failure the tool reports the command status
@@ -950,6 +955,16 @@ The contributor reported on the SM-S918B with the v0.1.114-based branch: no `aks
 minutes, and the Phone app drew its keypad. This backport has not been booted on a phone. The
 `serve_version_and_user_clients` unit test covers the unsupported reply and checks the existing keybag operations.
 Calls, SMS and mobile data were not tested.
+
+iOS 27.3 also makes a Kyber key at start: `identityservicesd` asks for it in `KyberObjCAdapter` and traps when it gets
+none, so a refusal put it in a crash loop, `callservicesd` stopped answering and incoming calls were never shown.
+Selector 43 now carries key encapsulation keys in software: Kyber round 3 (`kt` 9 and 10) and ML-KEM (`kt` 13 and 14),
+768 and 1024 each, with `oke` and `okd` (`mlkem.rs`). The numbers and reply formats are those of 24C69's CryptoTokenKit
+and AppleKeyStore. ML-KEM is checked against OpenSSL 3.6; round 3 has only its own round trips. The failure line now
+names the operation and key type.
+
+Phone-booted (SM-S918B, iOS 27.3 `24C69`, 2026-12-30): 14 to 16 `identityservicesd` crashes in each of three sessions
+before, none in the first two minutes after, and an incoming call was shown.
 
 ### Always-On Display on existing V54 and V68 registries
 

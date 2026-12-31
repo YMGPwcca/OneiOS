@@ -110,6 +110,7 @@ impl InstalledGuest {
 pub(super) struct Payload {
     files: Vec<(PathBuf, String, u32)>,
     stamp: String,
+    manifest_hash: String,
     camera_zoom: bool,
     camera_standby: bool,
     cellular_host: CellularHost,
@@ -361,6 +362,40 @@ fn staged_camera_ui(runtime: &Path, sums: &str) -> Result<StagedCameraUi> {
     Ok(revision)
 }
 
+// Updating an Android helper, runtime.json or a boot add-on does not change
+// the installed System tree. Keep the installer itself in the key because it
+// generates launchd, registry and preference updates, and camctl supplies the
+// lens inventory. The full manifest still guards changes during preparation.
+fn guest_stamp(
+    runtime: &Path,
+    files: &[(PathBuf, String, u32)],
+    sums: &str,
+    model: &str,
+    build: &str,
+) -> Result<String> {
+    let mut inputs = std::collections::BTreeSet::new();
+    for (source, _, _) in files {
+        inputs.insert(source.strip_prefix(runtime)?.to_str().context("guest file name")?);
+    }
+    let mut entries = Vec::new();
+    for line in sums.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(hash), Some(path), None) = (fields.next(), fields.next(), fields.next()) else {
+            // Keep the conservative whole-manifest behavior for nonstandard manifests.
+            return Ok(oneios_common::sha256_hex(sums.as_bytes()));
+        };
+        if inputs.contains(path) || matches!(path, "bin/oneios-tool" | "bin/camctl") {
+            entries.push((path, hash));
+        }
+    }
+    entries.sort_unstable();
+    let mut key = format!("v54\n{model}\n{build}\n");
+    for (path, hash) in entries {
+        key.push_str(&format!("{hash}  {path}\n"));
+    }
+    Ok(oneios_common::sha256_hex(key.as_bytes()))
+}
+
 impl Payload {
     /// Package checks before the target firmware has been extracted. Do not use this
     /// payload's stamp for an installed root; bind selection to the verified target below.
@@ -453,7 +488,8 @@ impl Payload {
             "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal".to_owned(),
             0o755,
         ));
-        let mut stamp = oneios_common::sha256_hex(sums.as_bytes());
+        let manifest_hash = oneios_common::sha256_hex(sums.as_bytes());
+        let mut stamp = guest_stamp(&runtime, &files, &sums, model, os_build)?;
         // Invalidate cam3 profiles once: cam4 adds per-route formats/controls and processed photo output.
         stamp.push_str(if std::env::var("ONEIOS_IKERNEL_MIC").as_deref() == Ok("0") { ":cam4-muted" } else { ":cam4" });
         if nativemetal {
@@ -511,6 +547,7 @@ impl Payload {
         Ok(Self {
             files,
             stamp,
+            manifest_hash,
             camera_zoom,
             camera_standby,
             cellular_host,
@@ -542,7 +579,7 @@ impl Payload {
             unreachable!()
         };
         ensure!(
-            self.stamp.split(':').next() == Some(oneios_common::sha256_hex(sums.as_bytes()).as_str()),
+            self.manifest_hash == oneios_common::sha256_hex(sums.as_bytes()),
             "runtime changed during iOS preparation. Try again"
         );
         Ok(sums)
@@ -1510,6 +1547,7 @@ mod tests {
             native_cellular,
             jailbreak: false,
             nativemetal: false,
+            manifest_hash: String::new(),
             synthesized_sums: false,
         };
         member(&root, STAMP, disabled.as_bytes());
@@ -2814,6 +2852,7 @@ exec "$@"
             native_cellular: false,
             jailbreak: false,
             nativemetal: false,
+            manifest_hash: String::new(),
             synthesized_sums: false,
         };
         member(&root, STAMP, payload.stamp.as_bytes());
@@ -2877,6 +2916,7 @@ exec "$@"
             native_cellular: false,
             jailbreak: false,
             nativemetal: false,
+            manifest_hash: String::new(),
             synthesized_sums: false,
         };
         assert!(!payload.current(&root).unwrap());
@@ -2886,6 +2926,35 @@ exec "$@"
         assert!(payload.current(&root).unwrap());
         payload.stamp = "upgrade".into();
         assert!(!payload.current(&root).unwrap());
+    }
+
+    #[test]
+    fn only_installed_guest_inputs_invalidate_the_guest_but_all_manifest_changes_abort_an_install() {
+        let (stage, _guard) = super::super::tests::fixture();
+        legacy_kit(&stage);
+        let runtime = stage.join("runtime");
+        let load = || {
+            write_runtime_sha256(&runtime, &stage.join("runtime.sha256")).unwrap();
+            Payload::preflight(&stage, "", "SM-S928B", "24C69").unwrap()
+        };
+        let original = load();
+        for path in ["runtime.json", "kernel/24C69/gpuaddon", "bin/xnuhost", "bin/ikernel"] {
+            member(&runtime, path, b"new");
+            assert_eq!(load().stamp, original.stamp);
+            assert!(original.runtime_sums(&stage).unwrap_err().to_string().contains("runtime changed"));
+        }
+        let mut before = original.stamp;
+        for path in [
+            "bin/oneios-tool",
+            "bin/camctl",
+            "lib/guest/reims-graphics.bundle/reims-graphics",
+            "lib/guest/24C69/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
+        ] {
+            member(&runtime, path, b"new");
+            let after = load().stamp;
+            assert_ne!(before, after, "{path}");
+            before = after;
+        }
     }
 
     #[test]
