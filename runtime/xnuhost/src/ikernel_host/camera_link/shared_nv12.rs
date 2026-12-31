@@ -11,8 +11,10 @@ use xh_core::fd::FixedArenaMap;
 pub(super) const REQUEST: u8 = 5; // original Wide UHD60-only opt-in
 pub(super) const DYNAMIC_REQUEST: u8 = 7; // independent, legacy-ignored startup option
 pub(super) const RETIRED_COMPANION_REQUEST: u8 = 8; // compatibility: old atomic PRIVATE UHD60 START, primary V2 only
+pub(super) const PHOTO_REQUEST: u8 = 12; // after marker 7 within a non-fixed atomic Photo start
 pub(super) const OFFER: u8 = 4; // SCM_RIGHTS on tag byte only
 pub(super) const FRAME: u8 = 5;
+pub(super) const STILL: u8 = 6; // identical lease body; immutable still header determines the payload extent
 pub(super) const READY: u8 = 0x26;
 pub(super) const RELEASE: u8 = 0x27;
 pub(super) const UHD_SLOT_BYTES: usize = onecamera::proto::PRIVATE_UHD_BYTES;
@@ -150,7 +152,7 @@ impl Arena {
         Some(unsafe { std::slice::from_raw_parts_mut(self.map.as_ptr().add(slot * self.slot_bytes), self.slot_bytes) })
     }
 
-    pub fn publish(&mut self, slot: usize, ts: u64, prefix: &mut Vec<u8>) -> Result<Token, ()> {
+    pub fn publish(&mut self, slot: usize, ts: u64, still: bool, prefix: &mut Vec<u8>) -> Result<Token, ()> {
         if !self.active() || slot >= SLOTS || self.leases[slot].is_some() || ts == 0 || ts > i64::MAX as u64 {
             return Err(());
         }
@@ -160,7 +162,7 @@ impl Arena {
         fence(Ordering::Release);
         self.leases[slot] = Some(Lease { token, since: Instant::now(), announced: false });
         self.peak_inflight = self.peak_inflight.max(self.leases.iter().flatten().count());
-        prefix.push(FRAME);
+        prefix.push(if still { STILL } else { FRAME });
         prefix.extend_from_slice(&token.epoch.to_le_bytes());
         prefix.extend_from_slice(&token.sequence.to_le_bytes());
         prefix.extend_from_slice(&token.slot.to_le_bytes());
@@ -246,7 +248,7 @@ mod tests {
         for i in 0..SLOTS {
             assert_eq!(a.free(), Some(i));
             a.writable(i).unwrap()[0] = i as u8;
-            tokens.push(a.publish(i, 42 + i as u64, &mut Vec::new()).unwrap());
+            tokens.push(a.publish(i, 42 + i as u64, false, &mut Vec::new()).unwrap());
             assert!(a.writable(i).is_none());
             assert!(a.release(tokens[i]).is_err(), "cannot release a partial descriptor");
             a.announced(tokens[i]).unwrap();
@@ -259,13 +261,13 @@ mod tests {
         assert!(a.timeout(Duration::ZERO, Instant::now()).unwrap().is_zero());
         a.release(tokens[0]).unwrap();
         assert_eq!(a.free(), Some(0));
-        let new = a.publish(0, 100, &mut Vec::new()).unwrap();
+        let new = a.publish(0, 100, false, &mut Vec::new()).unwrap();
         assert!(new.sequence > tokens[3].sequence);
         assert!(a.release(tokens[0]).is_err());
         a.announced(new).unwrap();
         a.release(tokens[1]).unwrap();
         a.next_sequence = u64::MAX;
-        assert!(a.publish(1, 101, &mut Vec::new()).is_err());
+        assert!(a.publish(1, 101, false, &mut Vec::new()).is_err());
         assert_eq!(a.free(), Some(1), "failed wrap must not take a lease");
         a.retire();
         a.release(new).unwrap();
@@ -302,7 +304,7 @@ mod tests {
         assert_ne!(read, libc::MAP_FAILED);
         a.confirm(a.epoch).unwrap();
         a.writable(2).unwrap()[0] = 99;
-        let token = a.publish(2, 100, &mut Vec::new()).unwrap();
+        let token = a.publish(2, 100, false, &mut Vec::new()).unwrap();
         // SAFETY: the read-only mapping succeeded, slot 2 is in bounds, and no
         // writer can alter its published bytes until the corresponding lease is released.
         assert_eq!(unsafe { *read.cast::<u8>().add(UHD_SLOT_BYTES * 2) }, 99);

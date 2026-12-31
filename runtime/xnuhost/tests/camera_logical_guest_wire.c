@@ -16,6 +16,7 @@ enum { ONEIOS_ROLE_WIDE=1, ONEIOS_ROLE_FRONT=2, ONEIOS_ROLE_ULTRAWIDE=3,
 #include "../../../userland/camera-zoom/route_inventory.inc"
 #include "../../../userland/ikernel-camera/shared_transport.inc"
 #include "../../../userland/camera-zoom/private_startup_options.inc"
+#include "../../../userland/camera-zoom/photo_startup_options.inc"
 
 int main(int argc, char **argv) {
   if (argc == 7 && (!strcmp(argv[1], "private") || !strcmp(argv[1], "private-raw"))) {
@@ -33,6 +34,13 @@ int main(int argc, char **argv) {
     } else n=oneios_private_startup_options(out,sizeof(out),true,role,mode,milli);
     if (!n) return 2;
     return fputc(5,stdout)==EOF || fwrite(out,1,n,stdout)!=n;
+  }
+  if (argc == 8 && !strcmp(argv[1], "photo")) {
+    const int mode[3] = {atoi(argv[3]), atoi(argv[4]), atoi(argv[5])};
+    uint8_t out[48]; bool requested;
+    size_t n = oneios_photo_startup_options(out, sizeof(out), (uint8_t)atoi(argv[6]), mode,
+                                            atoi(argv[2]) != 0, (uint32_t)atoi(argv[7]), &requested);
+    return !n || fputc(5, stdout) == EOF || fwrite(out, 1, n, stdout) != n;
   }
   if (argc == 8 && !strcmp(argv[1], "open")) {
     const int mode[3] = {atoi(argv[3]), atoi(argv[4]), atoi(argv[5])};

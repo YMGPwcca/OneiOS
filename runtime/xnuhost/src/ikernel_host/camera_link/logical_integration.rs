@@ -18,6 +18,7 @@ mod logical_integration {
 
     const W: u32 = 3840;
     const H: u32 = 2160;
+    const PHOTO: msg::PhotoGeometry = ((1440, 1080), (4000, 3000));
     #[derive(Clone, Copy)]
     struct Route {
         role: u32,
@@ -114,6 +115,7 @@ mod logical_integration {
         V1,
         V2(u16),
         Private(u16),
+        Photo,
         LegacyCompanion(u16, bool), // old helper, including optionally old guest marker8
     }
 
@@ -170,7 +172,11 @@ mod logical_integration {
             );
             // An old helper used larger slots; an old LPC1 announcement must not
             // change the primary-only V2 contract to the guest.
-            let ring = if matches!(capability, Capability::LegacyCompanion(..)) {
+            let photo = matches!(capability, Capability::Photo);
+            let (sw, sh) = PHOTO.1;
+            let ring = if photo {
+                RingWriter::create_with_still_bytes(2, 1, w * h * 3 / 2, sw * sh * 3 / 2).unwrap()
+            } else if matches!(capability, Capability::LegacyCompanion(..)) {
                 RingWriter::create(4, (proto::PRIVATE_UHD_BYTES + 1920 * 1080 * 3 / 2) as u32).unwrap()
             } else {
                 RingWriter::create(2, w * h * 3 / 2).unwrap()
@@ -180,6 +186,7 @@ mod logical_integration {
             let mask = msg::LOGICAL_VIDEO_REAR_ROLES;
             match capability {
                 Capability::None => {}
+                Capability::Photo => send(msg::logical_photo_capability(PHOTO), &[], None),
                 Capability::V1 => send(msg::logical_video_capability(u32::from(mask)).unwrap(), &[], None),
                 Capability::V2(bitset) => send(msg::logical_video_capability_v2(bitset).unwrap(), &[], None),
                 Capability::Private(bitset) | Capability::LegacyCompanion(bitset, _) => {
@@ -203,7 +210,7 @@ mod logical_integration {
                 .into_iter()
                 .map(|role| {
                     if role != route.role || route.physical {
-                        fixed |= proto::fixed_video_mode_bit(role, w, h, fps).unwrap();
+                        fixed |= proto::fixed_video_mode_bit(role, w, h, fps).unwrap_or(0);
                     }
                     OcCamera {
                         role,
@@ -235,11 +242,11 @@ mod logical_integration {
                 guest.private_bytes("private", (w, h, fps), route.role, route.milli)
             } else {
                 guest.bytes(&[
-                    "open",
+                    if photo { "photo" } else { "open" },
                     if offer { "1" } else { "0" },
                     &w.to_string(),
                     &h.to_string(),
-                    &fps.to_string(),
+                    &(if photo { 0 } else { fps }).to_string(),
                     &route.role.to_string(),
                     &route.milli.to_string(),
                 ])
@@ -434,6 +441,99 @@ mod logical_integration {
     }
 
     #[test]
+    fn raw_capable_photo_negotiates_one_parent_and_keeps_shutter_across_full_arena_and_zoom() {
+        let guest = Guest::compile();
+        let (pw,ph)=PHOTO.0; let (sw,sh)=PHOTO.1;
+        let mut s=Session::mode(&guest,Capability::Photo,true,(pw,ph,30),WIDE,false);
+        let start=s.command(Kind::StartLogicalPhoto);
+        assert_eq!((start.a,start.b,start.c,start.d,start.status,start.seq),
+            (OC_ROLE_WIDE,pw,ph,30,msg::pack_dims(sw,sh),1000));
+        msg::send(s.helper.as_fd(),&Msg{a:msg::LOGICAL_PHOTO_CAP_V1,b:pw,c:ph,d:30,
+            seq:u64::from(start.status),..Msg::new(Kind::State)},&[],None).unwrap();
+        s.frame(0);
+        assert_eq!(poll_one(s.peer.as_fd(),libc::POLLIN,60,false).unwrap(),0,"no evidence, no Photo ACK");
+        s.frame(OC_ROLE_WIDE);
+        let header=s.read::<16>();
+        assert_eq!([0,4,8,12].map(|i|read_u32_le(&header,i)),[pw,ph,sw,sh]);
+        assert_eq!(s.read::<3>(),[TAG_PHOTO_GROUP,LOGICAL_REAR_ROLES,OC_ROLE_WIDE as u8]);
+        s.preview(Some(OC_ROLE_WIDE as u8));
+        let mut tag=[0];
+        // Wake after draining the first inline frame; this fixture emits no spontaneous frames.
+        s.frame(OC_ROLE_WIDE);
+        let mut rights=recv_with_fds(s.peer.as_fd(),&mut tag,1,0).unwrap();
+        assert_eq!(tag,[shared_nv12::OFFER]);
+        let offer=s.read::<16>(); let stride=u64::from(sw*sh*3/2);
+        let arena=LiveArena{file:std::fs::File::from(rights.fds.pop().unwrap()),epoch:offer[..8].try_into().unwrap(),slot_bytes:stride};
+        assert_eq!(u64::from(read_u32_le(&offer,8)),stride);
+        assert_eq!(arena.file.metadata().unwrap().len(),stride*shared_nv12::SLOTS as u64);
+        s.control(shared_nv12::READY,&arena.epoch);
+        let mut held=vec![s.descriptor(&arena.epoch)];
+        for _ in 1..shared_nv12::SLOTS {
+            s.frame(OC_ROLE_WIDE);
+            held.push(s.descriptor(&arena.epoch));
+        }
+        s.peer.write_all(&[CMD_STILL]).unwrap();
+        let shot=s.command(Kind::Still);
+        assert_eq!(shot.a,OC_ROLE_WIDE); assert_ne!(shot.c,0);
+        // The last preview was Wide; capture evidence says Tele3. Never reuse preview EXIF.
+        let slot=s.ring.begin_still().unwrap();
+        s.ring.picture(slot).fill(0xb6);
+        let frame=OcFrame{magic:OC_FRAME_MAGIC,sequence:1,timestamp_ns:800_000_000,width:sw,height:sh,
+            stride:sw,format:OC_FMT_NV12,bytes:stride as u32,role:OC_ROLE_TELE3,orientation:90,
+            fps:30,reserved:[shot.c,0],..Default::default()};
+        s.ring.commit_still(slot,&frame);
+        msg::send(s.helper.as_fd(),&Msg{a:shot.c,seq:1,..Msg::new(Kind::StillFrame)},&[],None).unwrap();
+        s.control(OP_GROUP_ZOOM,&5000u32.to_le_bytes());
+        assert_eq!(poll_one(s.peer.as_fd(),libc::POLLIN,60,false).unwrap(),0,"pinned slots must not be reused");
+        s.control(shared_nv12::RELEASE,&held[0][..20]);
+        assert_eq!(s.read::<3>(),[TAG_STILL_ROLE,OC_ROLE_TELE3 as u8,shared_nv12::STILL]);
+        let image=s.read::<28>(); assert_eq!(&image[..8],&arena.epoch);
+        assert_eq!(read_u32_le(&image,16),read_u32_le(&held[0],16));
+        assert_eq!((arena.pixel(&image,0),arena.pixel(&image,stride-1)),(0xb6,0xb6));
+        for (i,body) in held.iter().enumerate().skip(1) { assert_eq!(arena.pixel(body,0),3+i as u8); }
+        assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(5.0)));
+        s.control(shared_nv12::RELEASE,&image[..20]); s.frame(OC_ROLE_TELE5);
+        let last=s.descriptor(&arena.epoch);
+        // A wrong-member frame after ACK must yield Stop, never a fallback physical Start.
+        s.control(shared_nv12::RELEASE,&last[..20]); s.frame(OC_ROLE_FRONT);
+        s.command(Kind::Stop);
+        msg::send(s.helper.as_fd(),&Msg::new(Kind::State),&[],None).unwrap();
+        assert_eq!(s.peer.read(&mut tag).unwrap(),0);
+        s.server.join().unwrap();
+    }
+
+    #[test]
+    fn force_raw_photo_keeps_the_physical_role_even_with_lph1() {
+        // A process-local override exercises the real environment policy without racing parallel tests.
+        if std::env::var_os("ONEIOS_CAMERA_RAW").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            assert!(Command::new(std::env::current_exe().unwrap()).arg("force_raw_photo_keeps_the_physical_role_even_with_lph1")
+                .env("ONEIOS_CAMERA_RAW","1").status().unwrap().success());
+            return;
+        }
+        let guest=Guest::compile(); let (pw,ph)=PHOTO.0;
+        let route=Route{role:OC_ROLE_TELE3,milli:3000,physical:true};
+        let s=Session::mode(&guest,Capability::Photo,true,(pw,ph,30),route,false);
+        let start=s.command(Kind::Start);
+        assert_eq!(start.a,route.role);
+        assert_ne!(start.seq & msg::START_FLAG_RAW_STILL,0);
+        s.state(0); s.close();
+    }
+
+    #[test]
+    fn logical_photo_refuses_legacy_state_before_ack_and_reopens_only_the_requested_lens() {
+        let guest=Guest::compile(); let (pw,ph)=PHOTO.0;
+        let route=Route{role:OC_ROLE_ULTRAWIDE,milli:600,physical:true};
+        let mut s=Session::mode(&guest,Capability::Photo,true,(pw,ph,30),route,false);
+        assert_eq!(s.command(Kind::StartLogicalPhoto).seq,600);
+        s.state(0); // plausible preview size, but no LPH1 State and no simultaneous still
+        let fallback=s.command(Kind::Start); assert_eq!(fallback.a,route.role);
+        assert_eq!(fallback.seq & msg::START_FLAG_RAW_STILL,0,"byte 3 only advertises a RAW reader");
+        s.state(0); s.frame_from(route.role,0);
+        assert_eq!(s.read::<16>().len(),16); s.preview(Some(route.role as u8));
+        s.close();
+    }
+
+    #[test]
     fn guest_and_host_negotiate_zoom_without_fake_physical_lens_or_restart() {
         let guest = Guest::compile();
         // A legacy/partial ACK never enables the new guest control.
@@ -548,6 +648,8 @@ mod logical_integration {
                         size: Some((w, h)),
                         fps: Some(fps),
                         raw: false,
+                        shared_photo: false,
+                        photo_group: false,
                         feedback: true,
                         logical: true,
                         private: true,
