@@ -10,7 +10,7 @@
 // guest replays a previously stored Photo AE hint.
 struct StreamState {
   int control, requestedMaxFps, videoFPS, maxFrameRate, wireFPS;
-  bool hasModeTable, separateVideoTransport, namedVideo, wireNativeStart;
+  bool hasModeTable, separateVideoTransport, namedVideo, wireNativeStart, photoStillRequested;
 };
 static bool oneios_profiled_movie_locked(const struct StreamState *s) {
   return oneios_has_movie_contract(s->hasModeTable, s->separateVideoTransport, s->namedVideo);
@@ -62,12 +62,25 @@ static void stale_photo_ae_must_not_override_movie_start(void) {
   assert(sent == 2 && last == 30 && s.wireFPS == 30);
   send_target_fps_locked(&s);
   assert(sent == 2); // unchanged wire rate stays coalesced
-  s.namedVideo = true; s.separateVideoTransport = false; s.wireFPS = 0;
+  // New atomic Photo starts without fixed FPS; even before an optional ACK,
+  // its cached 24..30 AE bounds must never generate a native SET_FPS command.
+  s.wireNativeStart = true; s.photoStillRequested = true; s.wireFPS = 0;
   send_target_fps_locked(&s);
-  assert(sent == 3 && last == 30); // shared legacy Photo/Video still accepts AE
+  assert(sent == 2 && s.wireFPS == 0);
+  s.requestedMaxFps = 24;
+  send_target_fps_locked(&s);
+  assert(sent == 2 && s.wireFPS == 0);
+  // Negotiation is per connection. The older physical/native-Photo startup
+  // without marker12 keeps its existing AE hint behavior.
+  s.photoStillRequested = false; s.requestedMaxFps = 30;
+  send_target_fps_locked(&s);
+  assert(sent == 3 && last == 30 && s.wireFPS == 30);
+  s.namedVideo = true; s.separateVideoTransport = false; s.wireNativeStart = false; s.wireFPS = 0;
+  send_target_fps_locked(&s);
+  assert(sent == 4 && last == 30); // shared legacy Photo/Video still accepts AE
   s.wireNativeStart = true; s.wireFPS = 0;
   send_target_fps_locked(&s);
-  assert(sent == 3 && s.wireFPS == 0); // native shared startup stays still-capable
+  assert(sent == 4 && s.wireFPS == 0); // native shared startup stays still-capable
 }
 
 int main(void) {
