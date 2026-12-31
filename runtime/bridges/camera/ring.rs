@@ -352,9 +352,9 @@ impl RingReader {
         let size = st.st_size as usize;
         // Read-only: the reader never writes, and a wrong helper cannot be handed a way into xnuhost.
         let at = Mapping::map(fd.as_fd(), size, false)?;
-        let mut header = [0u8; 48];
+        let mut header = [0u8; 44];
         // SAFETY: the first page is mapped (size >= 2 pages).
-        unsafe { std::ptr::copy_nonoverlapping(at.as_ptr(), header.as_mut_ptr(), header.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(at.as_ptr(), header.as_mut_ptr(), 44) };
         let word = |o: usize| ne::u32(&header, o);
         let (version, slots, slot_bytes, still_slots, raw_still_bytes) = (
             word(OFF_VERSION),

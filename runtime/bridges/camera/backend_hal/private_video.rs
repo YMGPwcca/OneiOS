@@ -367,18 +367,7 @@ mod tests {
             (PREVIEW_STREAM, 1920, 1080, 0x23, USAGE_CPU_READ_OFTEN, 1),
             (RECORD_STREAM, 3840, 2160, 0x22, GPU_SAMPLED_IMAGE, 3),
         ] {
-            let e = get_begin(&mut p).unwrap();
-            assert_eq!(
-                [p.read_i32(), p.read_i32(), p.read_i32(), p.read_i32(), p.read_i32()],
-                [Some(id), Some(0), Some(width), Some(height), Some(format)]
-            );
-            assert_eq!(p.read_i64(), Some(usage));
-            assert_eq!(p.read_i32(), Some(DATASPACE_JFIF));
-            assert_eq!(p.read_i32(), Some(0));
-            assert_eq!(p.read_nullable_string(), Some(Some(String::new())));
-            assert_eq!([p.read_i32(), p.read_i32(), p.read_i32(), p.read_i32()], [Some(0), Some(-1), Some(1), Some(0)]);
-            assert_eq!((p.read_i64(), p.read_i64(), p.read_i32()), (Some(1), Some(use_case), Some(-1)));
-            assert_eq!(p.position(), e);
+            super::super::tests::assert_output_stream(&mut p, (id, width, height, format), usage, "", use_case);
         }
         assert_eq!(p.read_i32(), Some(0)); // NORMAL
         let m = get_metadata(&mut p).unwrap();

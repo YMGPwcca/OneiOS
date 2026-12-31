@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Bounded, observational telemetry for one split PRIVATE session. No timings
 //! participate in admission, fence validation, metadata or shutter decisions.
+use std::time::Duration;
+use xh_core::time::StageTiming;
 pub(super) const SHUTTER_BUCKETS_US: [u64; 8] = [8_500, 16_000, 17_000, 20_000, 25_000, 34_000, 50_000, 100_000];
 
 fn bucket<const N: usize>(elapsed_ns: u64, bounds_us: &[u64; N]) -> usize {
@@ -17,9 +19,7 @@ pub(super) struct ShutterTelemetry {
     pub out_of_order: u64,
     pub skipped: u64,
     pub nonmonotonic: u64,
-    pub count: u64,
-    total_ns: u64,
-    max_ns: u64,
+    timing: StageTiming,
     pub histogram: [u64; 9],
 }
 impl ShutterTelemetry {
@@ -36,9 +36,7 @@ impl ShutterTelemetry {
                 self.nonmonotonic = self.nonmonotonic.saturating_add(1);
             } else {
                 let elapsed = stamp - prior_stamp;
-                self.count = self.count.saturating_add(1);
-                self.total_ns = self.total_ns.saturating_add(elapsed);
-                self.max_ns = self.max_ns.max(elapsed);
+                self.timing.note(Duration::from_nanos(elapsed));
                 let bin = bucket(elapsed, &SHUTTER_BUCKETS_US);
                 self.histogram[bin] = self.histogram[bin].saturating_add(1);
             }
@@ -46,7 +44,7 @@ impl ShutterTelemetry {
         self.last = Some((frame, stamp));
     }
     pub(super) fn summary(&self) -> [u64; 3] {
-        [self.count, self.total_ns.checked_div(self.count).unwrap_or(0) / 1_000, self.max_ns / 1_000]
+        self.timing.summary()
     }
 }
 

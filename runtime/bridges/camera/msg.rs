@@ -556,9 +556,8 @@ pub fn logical_video_roles(message: &Msg) -> u8 {
 pub const LOGICAL_VIDEO_ALL_BITS: u16 =
     (1 << (crate::proto::FIXED_VIDEO_SIZES.len() * crate::proto::FIXED_VIDEO_RATES.len())) - 1;
 pub fn logical_video_mode_bit(width: u32, height: u32, fps: u32) -> Option<u16> {
-    let size = crate::proto::FIXED_VIDEO_SIZES.iter().position(|&wh| wh == (width, height))?;
-    let rate = crate::proto::FIXED_VIDEO_RATES.iter().position(|&f| f == fps)?;
-    Some(1 << (size * crate::proto::FIXED_VIDEO_RATES.len() + rate))
+    let bit = crate::proto::fixed_video_mode_bit(crate::proto::OC_ROLE_WIDE, width, height, fps)?;
+    u16::try_from(bit).ok()
 }
 
 /// Experimental PRIVATE session capability is a disjoint marker and never augments LGV2 or the

@@ -993,7 +993,73 @@ fn read_results_with_physical(
     on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
     done: &mut impl FnMut(Returned),
 ) {
-    read_results_legacy(p, want_meta, on_meta, done);
+    let Some(count) = p.read_i32() else { return };
+    for _ in 0..count.max(0) {
+        let Some(end) = get_begin(p) else { return };
+        // CaptureResult { frameNumber, fmqResultSize, result, outputBuffers, ... }
+        let head = (|| {
+            let frame = p.read_i32()?;
+            let fmq_size = p.read_i64()?;
+            if want_meta {
+                let meta = get_metadata(p)?;
+                on_meta(frame as u32, None, fmq_size, &meta);
+            } else {
+                skip_parcelable(p).then_some(())?;
+            }
+            Some((frame, p.read_i32()?))
+        })();
+        let Some((frame, buffers)) = head else { return };
+        // A physical camera's color calibration follows the buffers on the
+        // wire. Apply it before handing the associated RAW image to the sink.
+        let mut pending = [None; 2];
+        for slot in 0..buffers.max(0) {
+            if !take_stream_buffer::<false>(p, frame as u32, true, &mut |r| {
+                if let Some(entry) = pending.get_mut(slot as usize) {
+                    *entry = Some(r);
+                } else {
+                    done(r);
+                }
+            }) {
+                for r in pending.into_iter().flatten() {
+                    done(r);
+                }
+                return;
+            }
+        }
+        if want_meta && p.position() < end {
+            // inputBuffer, partialResult, PhysicalCameraMetadata[]
+            let tail = (|| {
+                skip_parcelable(p).then_some(())?;
+                p.read_i32()?;
+                if p.position() == end {
+                    return Some(());
+                }
+                let count = p.read_i32()?;
+                (0..=crate::meta::CAM_MAX_LIST as i32).contains(&count).then_some(())?;
+                for _ in 0..count {
+                    let limit = get_begin(p)?;
+                    (limit <= end).then_some(())?;
+                    let size = p.read_i64()?;
+                    let id = p.read_string()?;
+                    let meta = get_metadata(p)?;
+                    (p.position() <= limit && p.set_position(limit)).then_some(())?;
+                    on_meta(frame as u32, Some(&id), size, &meta);
+                }
+                Some(())
+            })();
+            if tail.is_none() {
+                // The next queue offset is unknowable. Retire the queue
+                // but continue returning buffers and inline metadata.
+                on_meta(frame as u32, Some(""), -1, &[]);
+            }
+        }
+        for r in pending.into_iter().flatten() {
+            done(r);
+        }
+        if !p.set_position(end) {
+            return;
+        }
+    }
 }
 
 // Must match the widest managed pending window; only stopped split callers
@@ -1176,81 +1242,6 @@ fn read_split_results(
         done(r);
     }
     true
-}
-
-fn read_results_legacy(
-    p: &mut impl Parcel,
-    want_meta: bool,
-    on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
-    done: &mut impl FnMut(Returned),
-) {
-    let Some(count) = p.read_i32() else { return };
-    for _ in 0..count.max(0) {
-        let Some(end) = get_begin(p) else { return };
-        // CaptureResult { frameNumber, fmqResultSize, result, outputBuffers, ... }
-        let head = (|| {
-            let frame = p.read_i32()?;
-            let fmq_size = p.read_i64()?;
-            if want_meta {
-                let meta = get_metadata(p)?;
-                on_meta(frame as u32, None, fmq_size, &meta);
-            } else {
-                skip_parcelable(p).then_some(())?;
-            }
-            Some((frame, p.read_i32()?))
-        })();
-        let Some((frame, buffers)) = head else { return };
-        // A physical camera's color calibration follows the buffers on the
-        // wire. Apply it before handing the associated RAW image to the sink.
-        let mut pending = [None; 2];
-        for slot in 0..buffers.max(0) {
-            if !take_stream_buffer::<false>(p, frame as u32, true, &mut |r| {
-                if let Some(entry) = pending.get_mut(slot as usize) {
-                    *entry = Some(r);
-                } else {
-                    done(r);
-                }
-            }) {
-                for r in pending.into_iter().flatten() {
-                    done(r);
-                }
-                return;
-            }
-        }
-        if want_meta && p.position() < end {
-            // inputBuffer, partialResult, PhysicalCameraMetadata[]
-            let tail = (|| {
-                skip_parcelable(p).then_some(())?;
-                p.read_i32()?;
-                if p.position() == end {
-                    return Some(());
-                }
-                let count = p.read_i32()?;
-                (0..=crate::meta::CAM_MAX_LIST as i32).contains(&count).then_some(())?;
-                for _ in 0..count {
-                    let limit = get_begin(p)?;
-                    (limit <= end).then_some(())?;
-                    let size = p.read_i64()?;
-                    let id = p.read_string()?;
-                    let meta = get_metadata(p)?;
-                    (p.position() <= limit && p.set_position(limit)).then_some(())?;
-                    on_meta(frame as u32, Some(&id), size, &meta);
-                }
-                Some(())
-            })();
-            if tail.is_none() {
-                // The next queue offset is unknowable. Retire the queue
-                // but continue returning buffers and inline metadata.
-                on_meta(frame as u32, Some(""), -1, &[]);
-            }
-        }
-        for r in pending.into_iter().flatten() {
-            done(r);
-        }
-        if !p.set_position(end) {
-            return;
-        }
-    }
 }
 
 /// returnStreamBuffers(StreamBuffer[]): unused buffers coming back.
@@ -3714,6 +3705,26 @@ pub(crate) mod tests {
         assert_eq!(p.position(), config_end);
     }
 
+    pub(super) fn assert_output_stream(
+        p: &mut Fake,
+        (id, w, h, format): (i32, i32, i32, i32),
+        usage: i64,
+        member: &str,
+        use_case: i64,
+    ) {
+        let end = get_begin(p).unwrap();
+        assert_eq!(
+            [p.read_i32(), p.read_i32(), p.read_i32(), p.read_i32(), p.read_i32()],
+            [Some(id), Some(0), Some(w), Some(h), Some(format)]
+        );
+        assert_eq!(p.read_i64(), Some(usage));
+        assert_eq!((p.read_i32(), p.read_i32()), (Some(DATASPACE_JFIF), Some(0)));
+        assert_eq!(p.read_nullable_string(), Some(Some(member.to_owned())));
+        assert_eq!([p.read_i32(), p.read_i32(), p.read_i32(), p.read_i32()], [Some(0), Some(-1), Some(1), Some(0)]);
+        assert_eq!((p.read_i64(), p.read_i64(), p.read_i32()), (Some(1), Some(use_case), Some(-1)));
+        assert_eq!(p.position(), end);
+    }
+
     #[test]
     fn uhd60_serializes_only_verified_standard_fps_and_video_usecase_on_bound_yuv_stream() {
         use crate::meta::tests::Builder;
@@ -3743,16 +3754,13 @@ pub(crate) mod tests {
         p.rewind();
         let end = get_begin(&mut p).unwrap();
         assert_eq!(p.read_i32(), Some(1));
-        let stream_end = get_begin(&mut p).unwrap();
-        assert_eq!((0..5).map(|_| p.read_i32().unwrap()).collect::<Vec<_>>(), [0, 0, 3840, 2160, FORMAT_YCBCR_420_888]);
-        assert_eq!(p.read_i64(), Some(USAGE_CPU_READ_OFTEN));
-        assert_eq!((p.read_i32(), p.read_i32()), (Some(DATASPACE_JFIF), Some(0)));
-        assert_eq!(p.read_string().as_deref(), Some("6"));
-        assert_eq!((p.read_i32(), p.read_i32()), (Some(0), Some(-1)));
-        assert_eq!(p.read_i32(), Some(1)); // one sensorPixelMode
-        assert_eq!(p.read_i32(), Some(0)); // DEFAULT
-        assert_eq!((p.read_i64(), p.read_i64()), (Some(1), Some(STREAM_USE_CASE_VIDEO_RECORD)));
-        assert!(p.set_position(stream_end));
+        assert_output_stream(
+            &mut p,
+            (0, 3840, 2160, FORMAT_YCBCR_420_888),
+            USAGE_CPU_READ_OFTEN,
+            "6",
+            STREAM_USE_CASE_VIDEO_RECORD,
+        );
         assert_eq!(p.read_i32(), Some(0)); // NORMAL session, not constrained high speed
         assert_eq!(get_metadata(&mut p).unwrap(), session);
         assert_eq!((p.read_i32(), p.read_bool(), p.read_i64()), (Some(1), Some(false), Some(0)));

@@ -113,17 +113,9 @@ pub(super) struct Target {
     pub(super) member: Option<String>,
     pub(super) zoom: Option<f32>,
 }
-pub(super) struct Split {
-    tracker: Tracker,
-    live: bool,
-    direct_packed: bool,
-    progress: Option<Arc<AtomicUsize>>,
-    pts: LivePts,
-    managed: [bool; 2],
-    max_buffers: [i32; 2],
-    gpu_ready: bool,
-    dataspace: i32,
-    pub(super) failed: bool,
+/// Observational counters and timings only; no grants, evidence or admission state.
+#[derive(Default)]
+struct SplitStats {
     loan_requests: u32,
     returned_buffers: u32,
     record_reads: u32,
@@ -145,19 +137,33 @@ pub(super) struct Split {
     loan_shortages: u32,
     peak_hal_loans: [usize; 2],
     peak_reader_held: [usize; 2],
-    submit_lifecycle: SubmitLifecycle,
     stop_preflush_rejected: u32,
     direct_ring_reads: u32,
+}
+
+pub(super) struct Split {
+    tracker: Tracker,
+    live: bool,
+    direct_packed: bool,
+    progress: Option<Arc<AtomicUsize>>,
+    pts: LivePts,
+    managed: [bool; 2],
+    max_buffers: [i32; 2],
+    gpu_ready: bool,
+    dataspace: i32,
+    pub(super) failed: bool,
+    stats: SplitStats,
+    submit_lifecycle: SubmitLifecycle,
     accepted_requests: u32,
 }
 impl Split {
     pub(super) fn note_shutter(&mut self, frame: u32, stamp: u64) {
-        self.shutter_telemetry.observe(frame, stamp);
+        self.stats.shutter_telemetry.observe(frame, stamp);
         if stamp == 0 {
             return;
         }
         if let Some(age) = self.tracker.first_shutter_latency(frame) {
-            self.issue_to_shutter.note(age);
+            self.stats.issue_to_shutter.note(age);
         }
     }
     pub(super) fn extended_drain(&self) -> bool {
@@ -168,13 +174,14 @@ impl Split {
         self.submit_lifecycle.request_stop_preflush(widened)
     }
     pub(super) fn log_timings(&self) {
+        let stats = &self.stats;
         // Durations are CPU-observed stage elapsed times, not isolated sensor or GPU counters.
         // A successful whole-session standalone diagnostic still verifies every preview sample.
         cam_log!("hal: PRIVATE stages live={} accepted={} preview_sampled={} preview_released_unread={} record_read={} direct_ring_reads={} stale_sensor_pts={} preview_lock_read_unlock_calls_avg_max_us={:?} gpu_readback_calls_avg_max_us={:?} sink_publish_calls_avg_max_us={:?} submit_rpc_calls_avg_max_us={:?} room_wait_calls_avg_max_us={:?} managed_pending_limit={:?} peak_pending_requests={}",
-            self.live, self.accepted_requests, self.preview_reads, self.preview_released_unread,
-            self.record_reads, self.direct_ring_reads, self.pts.rejected(), self.preview_timing.summary(),
-            self.readback_timing.summary(), self.publish_timing.summary(), self.submit_timing.summary(), self.room_wait_timing.summary(), self.tracker.managed_pending_limit(), self.tracker.peak_pending());
-        let shutters = &self.shutter_telemetry;
+            self.live, self.accepted_requests, stats.preview_reads, stats.preview_released_unread,
+            stats.record_reads, stats.direct_ring_reads, self.pts.rejected(), stats.preview_timing.summary(),
+            stats.readback_timing.summary(), stats.publish_timing.summary(), stats.submit_timing.summary(), stats.room_wait_timing.summary(), self.tracker.managed_pending_limit(), self.tracker.peak_pending());
+        let shutters = &stats.shutter_telemetry;
         cam_log!("hal: PRIVATE shutter seen={} contiguous_count_avg_max_us={:?} out_of_order_or_duplicate={} skipped_on_arrival={} nonmonotonic={}",
             shutters.seen, shutters.summary(), shutters.out_of_order, shutters.skipped, shutters.nonmonotonic);
         cam_log!("hal: PRIVATE shutter histogram={:?} bounds_us={SHUTTER_BUCKETS_US:?}", shutters.histogram);
@@ -182,23 +189,23 @@ impl Split {
             "hal: PRIVATE pending managed_limit={:?} peak_pending_requests={} credits_before_submit_histogram_0_to_{MAX_MANAGED_PENDING}={:?}",
             self.tracker.managed_pending_limit(),
             self.tracker.peak_pending(),
-            self.credits_at_submit
+            stats.credits_at_submit
         );
         cam_log!(
             "hal: PRIVATE pending pending_cap_wait_calls={} other_room_wait_calls={} issue_observed_to_shutter_calls_avg_max_us={:?} issue_observed_to_both_outputs_calls_avg_max_us={:?} preflush_submit_not_accepted={}",
-            self.pending_cap_waits,
-            self.other_room_waits,
-            self.issue_to_shutter.summary(),
-            self.issue_to_pair.summary(),
-            self.stop_preflush_rejected
+            stats.pending_cap_waits,
+            stats.other_room_waits,
+            stats.issue_to_shutter.summary(),
+            stats.issue_to_pair.summary(),
+            stats.stop_preflush_rejected
         );
         cam_log!(
             "hal: PRIVATE loans complete_calls={} shortage_calls={} peak_hal_loans_preview_record={:?} peak_reader_held_at_loan_preview_record={:?} reader_wait_calls_avg_max_us={:?}",
-            self.loan_grants,
-            self.loan_shortages,
-            self.peak_hal_loans,
-            self.peak_reader_held,
-            self.loan_reader_wait.summary()
+            stats.loan_grants,
+            stats.loan_shortages,
+            stats.peak_hal_loans,
+            stats.peak_reader_held,
+            stats.loan_reader_wait.summary()
         );
     }
 }
@@ -408,30 +415,8 @@ impl HalBackend {
             gpu_ready: false,
             dataspace: ret.record_dataspace,
             failed: false,
-            loan_requests: 0,
-            returned_buffers: 0,
-            record_reads: 0,
-            preview_reads: 0,
-            preview_released_unread: 0,
-            preview_timing: StageTiming::default(),
-            readback_timing: StageTiming::default(),
-            publish_timing: StageTiming::default(),
-            submit_timing: StageTiming::default(),
-            room_wait_timing: StageTiming::default(),
-            shutter_telemetry: ShutterTelemetry::default(),
-            credits_at_submit: [0; MAX_MANAGED_PENDING + 1],
-            issue_to_shutter: StageTiming::default(),
-            issue_to_pair: StageTiming::default(),
-            loan_reader_wait: StageTiming::default(),
-            pending_cap_waits: 0,
-            other_room_waits: 0,
-            loan_grants: 0,
-            loan_shortages: 0,
-            peak_hal_loans: [0; 2],
-            peak_reader_held: [0; 2],
+            stats: SplitStats::default(),
             submit_lifecycle: SubmitLifecycle::default(),
-            stop_preflush_rejected: 0,
-            direct_ring_reads: 0,
             accepted_requests: 0,
         });
         cam_log!("hal: PRIVATE config device={:?} device_v={version} session_v={session_version} configure_v2={v2} size={:?} fps={} preview(id=0 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) record(id=2 format={:#x} usage={:#x} ds={:#x} hal_max={} local_pool={}) managed={managed:?} exact_query=true unbound=true both_targets_every_request=true pipeline_depth={:?} managed_pending_limit={managed_pending_limit:?}",camera.id,mode.record_size(),mode.fps(),preview.format,preview.usage,ret.preview_dataspace,ret.preview.max_buffers,preview.pool_len,record.format,record.usage,ret.record_dataspace,ret.record.max_buffers,record.pool_len,camera.modes.pipeline_max_depth);
@@ -549,7 +534,7 @@ pub(super) fn fail(mut st: MutexGuard<'_, Stream>, why: &'static str, err: i32) 
     WAKE.notify_all();
     // Raw notify context is logged at the callback (HAL codes are not POSIX errno).
     let split = st.split.as_ref().unwrap();
-    cam_log!("hal: PRIVATE probe aborted: {why} ({err}); next_frame={} accepted={} loans={} returned={} preview_reads={} record_reads={} pool={:?}; slots held until flush/close", st.next_frame, split.accepted_requests, split.loan_requests, split.returned_buffers, split.preview_reads, split.record_reads, pool_counts(&st));
+    cam_log!("hal: PRIVATE probe aborted: {why} ({err}); next_frame={} accepted={} loans={} returned={} preview_reads={} record_reads={} pool={:?}; slots held until flush/close", st.next_frame, split.accepted_requests, split.stats.loan_requests, split.stats.returned_buffers, split.stats.preview_reads, split.stats.record_reads, pool_counts(&st));
     stream_error(st, err.saturating_abs().max(1));
 }
 
@@ -624,7 +609,7 @@ pub(super) fn await_loan_room(mut st: MutexGuard<'static, Stream>, req: &[(i32, 
         let start = Instant::now();
         st = WAKE.wait_timeout(st, time).unwrap_or_else(PoisonError::into_inner).0;
         if let Some(s) = st.split.as_mut() {
-            s.loan_reader_wait.note(start.elapsed());
+            s.stats.loan_reader_wait.note(start.elapsed());
         }
     }
     st
@@ -633,8 +618,8 @@ pub(super) fn await_loan_room(mut st: MutexGuard<'static, Stream>, req: &[(i32, 
 /// First eight requests and any response shortage are enough to locate prefetch errors without a flood.
 pub(super) fn note_loans(st: &mut Stream, req: &[(i32, i32)], states: &[BufferState], running: bool, status: i32) {
     let Some(s) = st.split.as_mut() else { return };
-    s.loan_requests = s.loan_requests.saturating_add(1);
-    let seq = s.loan_requests;
+    s.stats.loan_requests = s.stats.loan_requests.saturating_add(1);
+    let seq = s.stats.loan_requests;
     let given = req
         .iter()
         .map(|&(id, _)| {
@@ -650,9 +635,9 @@ pub(super) fn note_loans(st: &mut Stream, req: &[(i32, i32)], states: &[BufferSt
     let complete = running && req.iter().zip(&given).all(|(&(_, n), &(_, count))| n > 0 && n as usize == count);
     if running {
         if complete {
-            s.loan_grants = s.loan_grants.saturating_add(1);
+            s.stats.loan_grants = s.stats.loan_grants.saturating_add(1);
         } else {
-            s.loan_shortages = s.loan_shortages.saturating_add(1);
+            s.stats.loan_shortages = s.stats.loan_shortages.saturating_add(1);
         }
         // The callback has serialized its granted states, but no ledger loan
         // has been installed yet. New held slots are necessarily HAL-owned;
@@ -668,8 +653,8 @@ pub(super) fn note_loans(st: &mut Stream, req: &[(i32, i32)], states: &[BufferSt
             }
         }
         for lane in 0..2 {
-            s.peak_hal_loans[lane] = s.peak_hal_loans[lane].max(hal[lane]);
-            s.peak_reader_held[lane] = s.peak_reader_held[lane].max(reading[lane]);
+            s.stats.peak_hal_loans[lane] = s.stats.peak_hal_loans[lane].max(hal[lane]);
+            s.stats.peak_reader_held[lane] = s.stats.peak_reader_held[lane].max(reading[lane]);
         }
     }
     if seq <= 8 || (!complete && st.running) {
@@ -775,8 +760,8 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
         return;
     }
     let s = st.split.as_mut().unwrap();
-    s.returned_buffers = s.returned_buffers.saturating_add(1);
-    if s.returned_buffers <= 16 || !r.fence_ready || (r.result && !r.picture) {
+    s.stats.returned_buffers = s.stats.returned_buffers.saturating_add(1);
+    if s.stats.returned_buffers <= 16 || !r.fence_ready || (r.result && !r.picture) {
         cam_log!(
             "hal: PRIVATE buffer returned frame={} stream={} id={} result={} picture={} fence_ready={}",
             r.frame,
@@ -808,7 +793,7 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
         return fail(st, "failed, duplicate or unissued output", libc::EPROTO);
     }
     if let Some(age) = st.split.as_mut().unwrap().tracker.paired_return_latency(r.frame) {
-        st.split.as_mut().unwrap().issue_to_pair.note(age);
+        st.split.as_mut().unwrap().stats.issue_to_pair.note(age);
     }
     let buffer = st.buffers[i].buffer;
     if r.stream == PREVIEW_STREAM {
@@ -821,7 +806,7 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
             if !split.tracker.release_live_preview(r.frame, i) {
                 return fail(st, "invalid unsampled live preview release", libc::EPROTO);
             }
-            split.preview_released_unread = split.preview_released_unread.saturating_add(1);
+            split.stats.preview_released_unread = split.stats.preview_released_unread.saturating_add(1);
             st.buffers[i].state.held = false;
             WAKE.notify_all();
             return;
@@ -834,7 +819,7 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
         st = stream();
         st.copying -= 1;
         if let Some(split) = st.split.as_mut() {
-            split.preview_timing.note(elapsed);
+            split.stats.preview_timing.note(elapsed);
         }
         WAKE.notify_all();
         if !ok || !st.split.as_mut().is_some_and(|s| s.tracker.read(r.frame, r.stream, i, 0)) {
@@ -843,7 +828,7 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
         }
         st.buffers[i].state.held = false;
         let s = st.split.as_mut().unwrap();
-        s.preview_reads = s.preview_reads.saturating_add(1);
+        s.stats.preview_reads = s.stats.preview_reads.saturating_add(1);
     } else {
         let job = CopyJob {
             frame: r.frame,
@@ -872,8 +857,8 @@ fn complete_readback(st: &mut Stream, job: &CopyJob, stamp: u64, bytes: usize) -
     if s.live && !s.pts.commit(stamp) {
         return Err("PRIVATE live sensor timestamp changed while reading");
     }
-    s.record_reads = s.record_reads.saturating_add(1);
-    if s.record_reads <= 8 {
+    s.stats.record_reads = s.stats.record_reads.saturating_add(1);
+    if s.stats.record_reads <= 8 {
         cam_log!("hal: PRIVATE readback frame={} sensor_time={stamp} bytes={bytes}", job.frame);
     }
     st.buffers[job.index].state.held = false;
@@ -955,7 +940,7 @@ pub(super) fn publish() {
                     gpu_elapsed = Some(elapsed);
                     let mut st = stream();
                     if let Some(s) = st.split.as_mut() {
-                        s.readback_timing.note(elapsed);
+                        s.stats.readback_timing.note(elapsed);
                     }
                     if let Err(err) = read {
                         why = "failed to import/read negotiated PRIVATE AHB";
@@ -1050,12 +1035,12 @@ pub(super) fn publish() {
                         // capture. Never inspect or release it again here.
                         let s = st.split.as_mut().unwrap();
                         if was_direct {
-                            s.direct_ring_reads = s.direct_ring_reads.saturating_add(1);
+                            s.stats.direct_ring_reads = s.stats.direct_ring_reads.saturating_add(1);
                         }
                         if published {
                             // Direct producer elapsed excludes GL readback; includes ring
                             // reservation, real member lookup, ownership and publication.
-                            s.publish_timing.note(publish_elapsed);
+                            s.stats.publish_timing.note(publish_elapsed);
                             if s.live && !s.tracker.published(job.frame, stamp, actual.is_some()) {
                                 return fail(st, "PRIVATE live sink publication lost frame identity", libc::EPROTO);
                             }
@@ -1112,11 +1097,11 @@ pub(super) fn submit_split() {
             let start = Instant::now();
             st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
             if let Some(s) = st.split.as_mut() {
-                s.room_wait_timing.note(start.elapsed());
+                s.stats.room_wait_timing.note(start.elapsed());
                 if pending_cap {
-                    s.pending_cap_waits = s.pending_cap_waits.saturating_add(1);
+                    s.stats.pending_cap_waits = s.stats.pending_cap_waits.saturating_add(1);
                 } else {
-                    s.other_room_waits = s.other_room_waits.saturating_add(1);
+                    s.stats.other_room_waits = s.stats.other_room_waits.saturating_add(1);
                 }
             }
             continue;
@@ -1131,7 +1116,7 @@ pub(super) fn submit_split() {
             return fail(st, "invalid issued frame", libc::EPROTO);
         }
         if let Some(credits) = credits {
-            split.credits_at_submit[credits] = split.credits_at_submit[credits].saturating_add(1);
+            split.stats.credits_at_submit[credits] = split.stats.credits_at_submit[credits].saturating_add(1);
         }
         for i in 0..2 {
             if managed[i] {
@@ -1176,7 +1161,7 @@ pub(super) fn submit_split() {
         let elapsed = start.elapsed();
         st = stream();
         if let Some(s) = st.split.as_mut() {
-            s.submit_timing.note(elapsed);
+            s.stats.submit_timing.note(elapsed);
         }
         let accepted = reply.is_some_and(|r| accepted_single_request(&mut AParcelRef(r.0 .0)));
         let stopping = !st.running && !st.submitting;
@@ -1187,7 +1172,7 @@ pub(super) fn submit_split() {
                 // A deliberately canceled/failed stop RPC is not a live
                 // picture, accepted request, or reusable lease. No reissue:
                 // authoritative final FLUSH/CLOSE still runs after this join.
-                s.stop_preflush_rejected = s.stop_preflush_rejected.saturating_add(1);
+                s.stats.stop_preflush_rejected = s.stats.stop_preflush_rejected.saturating_add(1);
                 WAKE.notify_all();
                 return;
             }

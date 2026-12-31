@@ -244,22 +244,6 @@ impl FallbackBackend {
         }
     }
 
-    fn active(&self) -> &dyn Backend {
-        if self.use_secondary {
-            &*self.secondary
-        } else {
-            &*self.primary
-        }
-    }
-
-    fn active_mut(&mut self) -> &mut dyn Backend {
-        if self.use_secondary {
-            &mut *self.secondary
-        } else {
-            &mut *self.primary
-        }
-    }
-
     fn should_fallback_on_start(errno: i32) -> bool {
         matches!(errno, libc::EACCES | libc::EPERM | libc::ENOENT | libc::ENOSYS | libc::ENODEV)
     }
@@ -279,7 +263,11 @@ impl FallbackBackend {
 
 impl Backend for FallbackBackend {
     fn name(&self) -> &'static str {
-        self.active().name()
+        if self.use_secondary {
+            self.secondary.name()
+        } else {
+            self.primary.name()
+        }
     }
 
     fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
@@ -359,15 +347,27 @@ impl Backend for FallbackBackend {
     }
 
     fn logical_video_group(&self, listed: &CamInfo, w: i32, h: i32, fps: i32) -> Option<LogicalVideoGroup> {
-        self.active().logical_video_group(listed, w, h, fps)
+        if self.use_secondary {
+            self.secondary.logical_video_group(listed, w, h, fps)
+        } else {
+            self.primary.logical_video_group(listed, w, h, fps)
+        }
     }
 
     fn private_logical_video_group(&self, listed: &CamInfo, w: i32, h: i32, fps: i32) -> Option<LogicalVideoGroup> {
-        self.active().private_logical_video_group(listed, w, h, fps)
+        if self.use_secondary {
+            self.secondary.private_logical_video_group(listed, w, h, fps)
+        } else {
+            self.primary.private_logical_video_group(listed, w, h, fps)
+        }
     }
 
     fn arm_logical_group(&mut self, group: Option<LogicalVideoGroup>) {
-        self.active_mut().arm_logical_group(group);
+        if self.use_secondary {
+            self.secondary.arm_logical_group(group);
+        } else {
+            self.primary.arm_logical_group(group);
+        }
     }
 
     fn start(
@@ -389,7 +389,11 @@ impl Backend for FallbackBackend {
     }
 
     fn stop(&mut self) {
-        self.active_mut().stop();
+        if self.use_secondary {
+            self.secondary.stop();
+        } else {
+            self.primary.stop();
+        }
     }
 
     fn set_fixed_video(&mut self, enabled: bool) {
@@ -409,11 +413,19 @@ impl Backend for FallbackBackend {
     }
 
     fn still_size(&self) -> Option<(i32, i32)> {
-        self.active().still_size()
+        if self.use_secondary {
+            self.secondary.still_size()
+        } else {
+            self.primary.still_size()
+        }
     }
 
     fn request_still(&mut self, bias_milli: i32, tag: u32) -> Result<(), i32> {
-        self.active_mut().request_still(bias_milli, tag)
+        if self.use_secondary {
+            self.secondary.request_still(bias_milli, tag)
+        } else {
+            self.primary.request_still(bias_milli, tag)
+        }
     }
 
     fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
@@ -432,7 +444,11 @@ impl Backend for FallbackBackend {
     }
 
     fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
-        self.active_mut().set_control(control)
+        if self.use_secondary {
+            self.secondary.set_control(control)
+        } else {
+            self.primary.set_control(control)
+        }
     }
 }
 
@@ -1619,39 +1635,45 @@ mod tests {
         assert_eq!(core.torch_level, 0);
     }
 
-    type Attempt = (String, i32, i32, i32, i32);
-    struct Refusing {
-        attempts: Arc<Mutex<Vec<Attempt>>>,
-        first: i32,
-        second: Result<(), i32>,
-        fixed: bool,
-        expected_fixed: bool,
-    }
-    impl Backend for Refusing {
-        fn name(&self) -> &'static str {
-            "refusing"
-        }
-        fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
-            TestBackend::default().list(max)
-        }
-        fn set_fixed_video(&mut self, on: bool) {
-            self.fixed = on;
-        }
-        fn start(&mut self, c: &CamInfo, w: i32, h: i32, lo: i32, hi: i32, _: Arc<dyn FrameSink>) -> Result<(), i32> {
-            assert_eq!(self.fixed, self.expected_fixed);
-            let mut attempts = self.attempts.lock().unwrap();
-            attempts.push((c.id.clone(), w, h, lo, hi));
-            if attempts.len() == 1 {
-                Err(self.first)
-            } else {
-                self.second
-            }
-        }
-        fn stop(&mut self) {}
-    }
-
     #[test]
     fn unsupported_preview_mode_retries_one_smaller_same_lens_mode() {
+        type Attempt = (String, i32, i32, i32, i32, bool);
+        struct Refusing {
+            attempts: Arc<Mutex<Vec<Attempt>>>,
+            first: i32,
+            second: Result<(), i32>,
+            fixed: bool,
+        }
+        impl Backend for Refusing {
+            fn name(&self) -> &'static str {
+                "refusing"
+            }
+            fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+                TestBackend::default().list(max)
+            }
+            fn set_fixed_video(&mut self, on: bool) {
+                self.fixed = on;
+            }
+            fn start(
+                &mut self,
+                c: &CamInfo,
+                w: i32,
+                h: i32,
+                lo: i32,
+                hi: i32,
+                _: Arc<dyn FrameSink>,
+            ) -> Result<(), i32> {
+                let mut attempts = self.attempts.lock().unwrap();
+                attempts.push((c.id.clone(), w, h, lo, hi, self.fixed));
+                if attempts.len() == 1 {
+                    Err(self.first)
+                } else {
+                    self.second
+                }
+            }
+            fn stop(&mut self) {}
+        }
+
         for (first, second, second_attempt, expected) in [
             (libc::EOPNOTSUPP, Ok(()), true, Ok(())),
             (libc::EOPNOTSUPP, Err(libc::EIO), true, Err(libc::EIO)),
@@ -1659,13 +1681,12 @@ mod tests {
             (libc::EBUSY, Ok(()), false, Err(libc::EBUSY)),
         ] {
             let attempts = Arc::new(Mutex::new(Vec::new()));
-            let backend =
-                Refusing { attempts: Arc::clone(&attempts), first, second, fixed: false, expected_fixed: false };
+            let backend = Refusing { attempts: Arc::clone(&attempts), first, second, fixed: false };
             let mut core = Core::with_backend(Box::new(backend), None, None).unwrap();
             core.list().unwrap();
             assert_eq!(core.start(core.find("front").unwrap(), 1920, 1080, 30), expected);
-            let original = ("1".into(), 1920, 1080, 30, 30);
-            let fallback = ("1".into(), 1280, 720, 30, 30);
+            let original = ("1".into(), 1920, 1080, 30, 30, false);
+            let fallback = ("1".into(), 1280, 720, 30, 30, false);
             assert_eq!(
                 *attempts.lock().unwrap(),
                 if second_attempt { vec![original, fallback] } else { vec![original] }
@@ -1673,6 +1694,20 @@ mod tests {
             assert_eq!(core.running(), expected.is_ok());
             assert_eq!((core.width(), core.height()), if expected.is_ok() { (1280, 720) } else { (0, 0) });
         }
+
+        // Unlike preview, exact video must refuse an unsupported tuple without fallback.
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let backend =
+            Refusing { attempts: Arc::clone(&calls), first: libc::EOPNOTSUPP, second: Err(libc::EIO), fixed: false };
+        let mut core = Core::with_backend(Box::new(backend), None, None).unwrap();
+        core.list().unwrap();
+        let index = core.find("wide").unwrap();
+        assert_eq!(core.start_fixed_video(index, 1440, 810, 30), Err(libc::ENOTSUP));
+        assert_eq!(core.start_fixed_video(index, 1920, 1080, 120), Err(libc::ENOTSUP));
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(core.start_fixed_video(index, 1920, 1080, 60), Err(libc::EOPNOTSUPP));
+        assert_eq!(*calls.lock().unwrap(), vec![(core.cameras()[index].id.clone(), 1920, 1080, 60, 60, true)]);
+        assert!(!core.running());
     }
 
     #[test]
@@ -1689,27 +1724,6 @@ mod tests {
             c.start_with_raw_still_and_fps(i, 1440, 1080, 24, Some((4000, 3000)), false, true),
             Err(libc::ENOTSUP)
         );
-    }
-
-    #[test]
-    fn exact_video_never_opens_a_smaller_mode_on_refusal() {
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let backend = Refusing {
-            attempts: Arc::clone(&calls),
-            first: libc::EOPNOTSUPP,
-            second: Err(libc::EIO),
-            fixed: false,
-            expected_fixed: true,
-        };
-        let mut core = Core::with_backend(Box::new(backend), None, None).unwrap();
-        core.list().unwrap();
-        let index = core.find("wide").unwrap();
-        assert_eq!(core.start_fixed_video(index, 1440, 810, 30), Err(libc::ENOTSUP));
-        assert_eq!(core.start_fixed_video(index, 1920, 1080, 120), Err(libc::ENOTSUP));
-        assert!(calls.lock().unwrap().is_empty());
-        assert_eq!(core.start_fixed_video(index, 1920, 1080, 60), Err(libc::EOPNOTSUPP));
-        assert_eq!(*calls.lock().unwrap(), vec![(core.cameras()[index].id.clone(), 1920, 1080, 60, 60)]);
-        assert!(!core.running());
     }
 
     #[test]
