@@ -679,7 +679,7 @@ mod tests {
         for (model, s26) in [("SM-S948B", true), ("SM-S928B", false)] {
             let out = configure_camera_profile(&src, &lenses, model).unwrap();
             let tree = unmarshal(&out).unwrap();
-            let device = |name| named_device(&tree, name);
+            let device = |name: &str| named_device(&tree, name);
             let roles = |name: &str| device(name)["iDroidVideoModesByRole"].as_dictionary().unwrap();
             for (group, ids) in [
                 ("Front Camera", &["2"][..]),
