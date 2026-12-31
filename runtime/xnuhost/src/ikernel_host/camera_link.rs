@@ -5482,6 +5482,7 @@ mod tests {
     #[test]
     fn shared_transport_real_host_peer_negotiates_and_rejects_stale_release() {
         use std::io::{Read, Write};
+        use std::os::unix::fs::FileExt;
         for (opt_in, decline, disconnect) in
             [(false, false, false), (true, true, false), (true, false, false), (true, false, true)]
         {
@@ -5516,7 +5517,7 @@ mod tests {
             let mut raw = vec![0; 8 + shared_nv12::UHD_SLOT_BYTES];
             client.read_exact(&mut raw).unwrap();
 
-            let r = recv_with_fds(client.as_fd(), &mut tag, 1, 0).unwrap();
+            let mut r = recv_with_fds(client.as_fd(), &mut tag, 1, 0).unwrap();
             assert!(!r.truncated);
             if !opt_in {
                 assert_eq!(tag, [0]);
@@ -5525,6 +5526,7 @@ mod tests {
             } else {
                 assert_eq!(tag, [4]);
                 assert_eq!(r.fds.len(), 1);
+                let arena = std::fs::File::from(r.fds.pop().unwrap());
                 let mut offer = [0; 16];
                 client.read_exact(&mut offer).unwrap();
                 let epoch = u64::from_le_bytes(offer[..8].try_into().unwrap());
@@ -5555,8 +5557,14 @@ mod tests {
                     if i == 4 {
                         let mut release = Vec::new();
                         push_ext(&mut release, 0x27, &leases[0]);
+                        // Full arena: neither a frame nor a changed byte until the complete RELEASE arrives.
+                        let mut before = vec![0; 4 * shared_nv12::UHD_SLOT_BYTES];
+                        arena.read_exact_at(&mut before, 0).unwrap();
                         client.write_all(&release[..11]).unwrap();
                         assert_eq!(poll_one(client.as_fd(), libc::POLLIN, 80, true).unwrap(), 0);
+                        let mut after = vec![0; before.len()];
+                        arena.read_exact_at(&mut after, 0).unwrap();
+                        assert!(before == after, "partial RELEASE changed the pinned arena");
                         client.write_all(&release[11..]).unwrap();
                     }
                     client.read_exact(&mut tag).unwrap();
@@ -5649,16 +5657,8 @@ mod tests {
             push_ext(&mut select, OP_SELECT_ROLE, &[role as u8]);
             peer.write_all(&select).unwrap();
             if role == OC_ROLE_ULTRAWIDE {
-                // Every slot is pinned. A partial RELEASE must neither expose another frame
-                // nor mutate any leased pixels, including the slot named in that prefix.
-                let mut before = vec![0; n * 4];
-                arena_file.read_exact_at(&mut before, 0).unwrap();
-                peer.write_all(&releases[..11]).unwrap();
                 std::thread::sleep(FIRST_FRAME_WAIT + Duration::from_millis(350));
-                let mut after = vec![0; before.len()];
-                arena_file.read_exact_at(&mut after, 0).unwrap();
-                assert!(before == after, "partial RELEASE changed the pinned arena");
-                peer.write_all(&releases[11..]).unwrap();
+                peer.write_all(&releases).unwrap();
             }
             let deadline = Instant::now() + Duration::from_secs(6);
             loop {
