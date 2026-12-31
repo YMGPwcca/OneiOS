@@ -21,9 +21,20 @@ by the HAL may differ from the requested zoom, especially in poor light.
 LGV2 sends the initial wide-relative zoom with the Start, before the first
 request, so entering Video with a previously selected non-Wide rear lens need
 not show a transient 1× image. Older helpers negotiate their original UHD30
-lane only and require a 1× initial start. Photo retains its dedicated still/RAW capture routing: normal
-single-stream YUV/RAW metadata alone cannot establish a simultaneous logical
-preview-and-still session.
+lane only and require a 1× initial start. Normal processed Photo separately
+negotiates LPH1: an unbound rear parent with exact preview and native still
+YUV streams configured together, first preview physical-member evidence, and
+actual request-correlated still member metadata. Never infer dual-stream
+support from single-stream metadata. Physical fallback is allowed only before
+logical acknowledgement. RAW16 still routing remains separate.
+
+The guest's Photo V2 option extends the existing read-only arena to the
+larger negotiated preview/still geometry (bounded by 4096×3072); the still
+descriptor retains independent geometry and the original shutter matching.
+Older peers can use V1 stills, and RAW16 and video snapshots retain their
+existing paths. Stock One UI provided a single logical session with four
+saved 12MP shots; OneiOS dual-stream acceptance, zoom cadence and audible
+lens switching require a handset run.
 
 Stage the camera helper, xnuhost and ISP provider from the same build. This
 experiment needs handset checks of the available Video modes at 0.6×, 1×,
