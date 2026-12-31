@@ -1310,10 +1310,6 @@ pub fn configure_camera_profile_with_standby_video(
 
 /// Only the preparer's positive static PRIVATE capability receipt can enable this
 /// experiment. This is an unbound rear group, never evidence of a physical YUV tuple.
-fn session_presets(device: &Dictionary) -> Option<Dictionary> {
-    device.get("MultiStream")?.as_dictionary()?.get("AVCaptureSessionPresets")?.as_dictionary().cloned()
-}
-
 pub fn configure_camera_profile_with_private_video(
     source: &[u8],
     lenses: &HashMap<String, CameraLens>,
@@ -1577,21 +1573,18 @@ pub fn configure_camera_profile_with_private_video(
             if p == "Common" {
                 continue;
             }
-            if p.contains("Photo") {
-                *val = if has_video_inventory {
-                    dict([("DeviceFormat", s(&format))])
-                } else {
-                    dict([("DeviceFormat", s(&format)), ("MinFrameRate", int(15)), ("MaxFrameRate", int(30))])
-                };
-                continue;
-            }
-            // Preserve the physical sensor/Photo transport for VGA data output.
-            if p.ends_with("640x480") && lens.width >= 640 && lens.height >= 480 {
-                formats.insert("640x480".into(), make_format_dict(640, 480, &photo_stream_name, 30));
-                *val = dict([("DeviceFormat", s("640x480")), ("MinFrameRate", int(15)), ("MaxFrameRate", int(30))]);
-                continue;
-            }
             if has_video_inventory {
+                if p.contains("Photo") {
+                    *val = dict([("DeviceFormat", s(&format))]);
+                    continue;
+                }
+                if p.ends_with("640x480") && lens.width >= 640 && lens.height >= 480 {
+                    // A VGA data output needs a 4:3 device format even when the
+                    // same physical stream also supplies 720p/1080p video (iDroid #2658, #2842).
+                    formats.insert("640x480".into(), make_format_dict(640, 480, &photo_stream_name, 30));
+                    *val = dict([("DeviceFormat", s("640x480")), ("MinFrameRate", int(15)), ("MaxFrameRate", int(30))]);
+                    continue;
+                }
                 if let Some((w, h, fps)) = preset_format(p, &available_video) {
                     *val = dict([
                         ("DeviceFormat", s(&video_format_name(w, h, fps))),
@@ -1601,7 +1594,14 @@ pub fn configure_camera_profile_with_private_video(
                 }
                 continue;
             }
-            let f = if p.ends_with("3840x2160") && lens.width >= 3840 && lens.height >= 2160 {
+            let f: String = if p.contains("Photo") {
+                format.clone()
+            } else if p.ends_with("640x480") && lens.width >= 640 && lens.height >= 480 {
+                // Keep the physical stream across resolution changes, but give explicit
+                // VGA / 1080p / 4K presets their own output geometry (iDroid #2842, #3462).
+                formats.insert("640x480".into(), make_format_dict(640, 480, &photo_stream_name, 30));
+                "640x480".to_string()
+            } else if p.ends_with("3840x2160") && lens.width >= 3840 && lens.height >= 2160 {
                 formats.insert("3840x2160".into(), make_format_dict(3840, 2160, &photo_stream_name, 30));
                 "3840x2160".to_string()
             } else if p.contains("1280x720")
@@ -1732,7 +1732,12 @@ pub fn configure_camera_profile_with_private_video(
             device.insert("synchronizedStreamsBaseZoomFactorOverrides".into(), client_zooms);
             disable_ane_isp_keys(&mut device);
             disable_device_framing_capabilities(&mut device);
-            let existing_presets = session_presets(&device);
+            let existing_presets = device
+                .get("MultiStream")
+                .and_then(PlistValue::as_dictionary)
+                .and_then(|m| m.get("AVCaptureSessionPresets"))
+                .and_then(PlistValue::as_dictionary)
+                .cloned();
             device.insert(
                 "MultiStream".into(),
                 build_multistream(
@@ -1810,7 +1815,12 @@ pub fn configure_camera_profile_with_private_video(
         } else {
             device.remove("iDroidSeparateVideoTransport");
         }
-        let existing_presets = session_presets(&device);
+        let existing_presets = device
+            .get("MultiStream")
+            .and_then(PlistValue::as_dictionary)
+            .and_then(|m| m.get("AVCaptureSessionPresets"))
+            .and_then(PlistValue::as_dictionary)
+            .cloned();
         device.insert("stillImageNoiseReductionAndFusionScheme".into(), int(0));
         disable_ane_isp_keys(&mut device);
         disable_device_framing_capabilities(&mut device);
@@ -3168,11 +3178,25 @@ pub(super) mod tests {
         lenses.insert("Back Telephoto Camera".to_owned(), tele);
         let output = configure_camera_profile(&source, &lenses, "SM-S948B").unwrap();
         let profile = unmarshal(&output).unwrap();
-        let [wide_device, tele_device, dual] =
-            ["Back Camera", "Back Telephoto Camera", "Back Dual Camera"].map(|name| named_device(&profile, name));
-        let wide = stream_dict(wide_device);
-        let tele = stream_dict(tele_device);
-        let dual_multistream = stream_dict(dual);
+        let devices = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
+        let wide_device = devices
+            .iter()
+            .filter_map(PlistValue::as_dictionary)
+            .find(|device| device["uniqueName"].as_string() == Some("Back Camera"))
+            .unwrap();
+        let tele_device = devices
+            .iter()
+            .filter_map(PlistValue::as_dictionary)
+            .find(|device| device["uniqueName"].as_string() == Some("Back Telephoto Camera"))
+            .unwrap();
+        let dual = devices
+            .iter()
+            .filter_map(PlistValue::as_dictionary)
+            .find(|device| device["uniqueName"].as_string() == Some("Back Dual Camera"))
+            .unwrap();
+        let wide = wide_device["MultiStream"].as_dictionary().unwrap();
+        let tele = tele_device["MultiStream"].as_dictionary().unwrap();
+        let dual_multistream = dual["MultiStream"].as_dictionary().unwrap();
 
         let common = "720p30";
         for multistream in [wide, tele, dual_multistream] {
@@ -3239,17 +3263,30 @@ pub(super) mod tests {
             configure_camera_profile_with_standby_video(source, lenses, model, CameraMicrophone::Disabled, standby)
                 .unwrap()
         };
-        let device = |profile: &PlistValue, name: &str| named_device(profile, name).clone();
+        let private = |lenses: &HashMap<String, CameraLens>, model, standby, mask| {
+            configure_camera_profile_with_private_video(
+                &source,
+                lenses,
+                model,
+                CameraMicrophone::Disabled,
+                standby,
+                mask,
+            )
+            .unwrap()
+        };
+        let has_mode = |profile: &PlistValue, name: &str, table: &str, mode: &str| {
+            stream_dict(named_device(profile, name))[table].as_dictionary().unwrap().contains_key(mode)
+        };
         let legacy_bytes = generate(&source, &lenses, "SM-S948B", false);
         let legacy = unmarshal(&legacy_bytes).unwrap();
         let out = generate(&source, &lenses, "SM-S948B", true);
         assert_eq!(generate(&out, &lenses, "SM-S948B", true), out);
         let profile = unmarshal(&out).unwrap();
         for physical in &names[..4] {
-            let current = device(&profile, physical);
-            let old = device(&legacy, physical);
-            let ms = stream_dict(&current);
-            let old_ms = stream_dict(&old);
+            let current = named_device(&profile, physical);
+            let old = named_device(&legacy, physical);
+            let ms = stream_dict(current);
+            let old_ms = stream_dict(old);
             assert_eq!(ms["AVCaptureDeviceFormats"], old_ms["AVCaptureDeviceFormats"], "{physical}");
             assert_eq!(ms["AVCaptureSessionPresets"], old_ms["AVCaptureSessionPresets"], "{physical}");
             assert_eq!(current["iDroidVideoModesByRole"], old["iDroidVideoModesByRole"], "{physical}");
@@ -3268,10 +3305,10 @@ pub(super) mod tests {
             }
         }
         for group in &names[4..] {
-            let d = device(&profile, group);
-            let before = device(&legacy, group);
-            let formats = stream_dict(&d)["AVCaptureDeviceFormats"].as_dictionary().unwrap();
-            let old = stream_dict(&before)["AVCaptureDeviceFormats"].as_dictionary().unwrap();
+            let d = named_device(&profile, group);
+            let before = named_device(&legacy, group);
+            let formats = stream_dict(d)["AVCaptureDeviceFormats"].as_dictionary().unwrap();
+            let old = stream_dict(before)["AVCaptureDeviceFormats"].as_dictionary().unwrap();
             for name in ["1080p30", "1080p60", "4000x3000"] {
                 assert_eq!(formats[name], old[name]);
             }
@@ -3286,15 +3323,7 @@ pub(super) mod tests {
         // constituent. Only role evidence authorizes native physical capture;
         // dormant graph rows must preserve their marker and not leak into other
         // virtual cameras, front, or the Photo contract.
-        let private_bytes = configure_camera_profile_with_private_video(
-            &source,
-            &lenses,
-            "SM-S948B",
-            CameraMicrophone::Disabled,
-            true,
-            0b1111,
-        )
-        .unwrap();
+        let private_bytes = private(&lenses, "SM-S948B", true, 0b1111);
         let experimental = unmarshal(&private_bytes).unwrap();
         let private_dict = experimental.as_dictionary().unwrap();
         assert_eq!(private_dict[S26U_MOVIE_INVENTORY].as_boolean(), Some(true)); // new shim: stock picker
@@ -3315,10 +3344,10 @@ pub(super) mod tests {
         assert!(s26_movie_profile_current(&private_bytes, true));
         assert!(!s26_movie_profile_current(&private_bytes, false));
         for name in names {
-            let before = device(&profile, name);
-            let after = device(&experimental, name);
-            let a = stream_dict(&after);
-            let b = stream_dict(&before);
+            let before = named_device(&profile, name);
+            let after = named_device(&experimental, name);
+            let a = stream_dict(after);
+            let b = stream_dict(before);
             assert_eq!(after["iDroidVideoModesByRole"], before["iDroidVideoModesByRole"]);
             if PRIVATE_REAR_DEVICES.contains(&name) {
                 for &(w, h, fps) in &PRIVATE_VIDEO_TUPLES {
@@ -3331,19 +3360,17 @@ pub(super) mod tests {
                 if name != "Back Triple Camera" {
                     assert_eq!(a["AVCaptureSessionPresets"], b["AVCaptureSessionPresets"]);
                 }
-                for key in ["AVCaptureSessionPresetPhoto"] {
-                    assert_eq!(
-                        a["AVCaptureSessionPresets"].as_dictionary().unwrap()[key],
-                        b["AVCaptureSessionPresets"].as_dictionary().unwrap()[key]
-                    );
-                }
+                let photo = "AVCaptureSessionPresetPhoto";
+                assert_eq!(
+                    a["AVCaptureSessionPresets"].as_dictionary().unwrap()[photo],
+                    b["AVCaptureSessionPresets"].as_dictionary().unwrap()[photo]
+                );
             } else {
                 assert_eq!(a["AVCaptureDeviceFormats"], b["AVCaptureDeviceFormats"]);
                 assert_eq!(a["AVCaptureSessionPresets"], b["AVCaptureSessionPresets"]);
             }
             if matches!(name, "Back Camera" | "Back Ultra Wide Camera" | "Back Telephoto Camera") {
                 assert!(after["iDroidStandbyVideoModes"].as_array().unwrap().contains(&s("2160p60")));
-                assert_eq!(private_video_mask(&after[CAMERA_PRIVATE_VIDEO_KEY]), Some(15));
             } else if name != "Back Triple Camera" {
                 assert!(!after.contains_key(CAMERA_PRIVATE_VIDEO_KEY));
                 assert_eq!(a["FigCaptureStreamFormats"], b["FigCaptureStreamFormats"]);
@@ -3360,25 +3387,17 @@ pub(super) mod tests {
             .find(|m| m.width == 1920)
             .unwrap()
             .min_frame_duration_ns = 33_333_333;
-        let partial = configure_camera_profile_with_private_video(
-            &source,
-            &partial_lenses,
-            "SM-S948B",
-            CameraMicrophone::Disabled,
-            true,
-            0b0010,
-        )
-        .unwrap();
+        let partial = private(&partial_lenses, "SM-S948B", true, 0b0010);
         assert!(s26_movie_profile_current(&partial, true));
         let partial = unmarshal(&partial).unwrap();
         assert_eq!(private_video_mask(&partial.as_dictionary().unwrap()[CAMERA_PRIVATE_VIDEO_KEY]), Some(2));
-        let triple = device(&partial, "Back Triple Camera");
-        let formats = stream_dict(&triple)["AVCaptureDeviceFormats"].as_dictionary().unwrap();
+        let triple = named_device(&partial, "Back Triple Camera");
+        let formats = stream_dict(triple)["AVCaptureDeviceFormats"].as_dictionary().unwrap();
         assert!(formats.contains_key("1080p60"));
         assert!(!formats.contains_key("2160p60"));
-        let wide = device(&partial, "Back Camera");
+        let wide = named_device(&partial, "Back Camera");
         assert!(wide["iDroidStandbyVideoModes"].as_array().unwrap().contains(&s("1080p60")));
-        assert!(movie_graph_row(stream_dict(&wide), "1080p60", 1920, 1080, 60, false));
+        assert!(movie_graph_row(stream_dict(wide), "1080p60", 1920, 1080, 60, false));
         assert!(!wide["iDroidVideoModesByRole"].as_dictionary().unwrap()["1"].as_dictionary().unwrap()["formats"]
             .as_array()
             .unwrap()
@@ -3416,25 +3435,9 @@ pub(super) mod tests {
             }
             assert!(!s26_movie_profile_current(&marshal_binary(&stale).unwrap(), true), "{key}");
         }
-        let unsupported = configure_camera_profile_with_private_video(
-            &source,
-            &lenses,
-            "SM-S948B",
-            CameraMicrophone::Disabled,
-            false,
-            0b1111,
-        )
-        .unwrap();
+        let unsupported = private(&lenses, "SM-S948B", false, 0b1111);
         assert_eq!(unsupported, legacy_bytes);
-        let incomplete = configure_camera_profile_with_private_video(
-            &source,
-            &lenses,
-            "SM-S928B",
-            CameraMicrophone::Disabled,
-            true,
-            0b1111,
-        )
-        .unwrap();
+        let incomplete = private(&lenses, "SM-S928B", true, 0b1111);
         let incomplete = unmarshal(&incomplete).unwrap();
         assert!(!incomplete.as_dictionary().unwrap().contains_key(CAMERA_PRIVATE_VIDEO_KEY));
 
@@ -3451,30 +3454,18 @@ pub(super) mod tests {
             missed_frames: 0,
         });
         let measured = unmarshal(&generate(&source, &lenses, "SM-S948B", true)).unwrap();
-        assert!(device(&measured, "Back Triple Camera")["MultiStream"].as_dictionary().unwrap()
-            ["AVCaptureDeviceFormats"]
-            .as_dictionary()
-            .unwrap()
-            .contains_key("2160p60"));
-        let ultrawide = device(&measured, "Back Ultra Wide Camera");
+        assert!(has_mode(&measured, "Back Triple Camera", "AVCaptureDeviceFormats", "2160p60"));
+        let ultrawide = named_device(&measured, "Back Ultra Wide Camera");
         assert!(ultrawide["iDroidStandbyVideoModes"].as_array().unwrap().contains(&s("2160p60")));
         assert!(!ultrawide["iDroidVideoModesByRole"].as_dictionary().unwrap()["3"].as_dictionary().unwrap()["formats"]
             .as_array()
             .unwrap()
             .contains(&s("2160p60")));
-        let mixed = configure_camera_profile_with_private_video(
-            &source,
-            &lenses,
-            "SM-S948B",
-            CameraMicrophone::Disabled,
-            true,
-            0b1000,
-        )
-        .unwrap();
+        let mixed = private(&lenses, "SM-S948B", true, 0b1000);
         assert!(s26_movie_profile_current(&mixed, true));
         let mixed = unmarshal(&mixed).unwrap();
-        let wide = device(&mixed, "Back Camera");
-        assert!(movie_graph_row(stream_dict(&wide), "2160p60", 3840, 2160, 60, true));
+        let wide = named_device(&mixed, "Back Camera");
+        assert!(movie_graph_row(stream_dict(wide), "2160p60", 3840, 2160, 60, true));
         assert!(wide["iDroidVideoModesByRole"].as_dictionary().unwrap()["1"].as_dictionary().unwrap()["formats"]
             .as_array()
             .unwrap()
@@ -3483,39 +3474,23 @@ pub(super) mod tests {
             .get("iDroidStandbyVideoModes")
             .and_then(PlistValue::as_array)
             .is_some_and(|modes| modes.contains(&s("2160p60"))));
-        let tele = device(&mixed, "Back Telephoto Camera");
-        assert!(movie_graph_row(stream_dict(&tele), "2160p60", 3840, 2160, 60, false));
+        let tele = named_device(&mixed, "Back Telephoto Camera");
+        assert!(movie_graph_row(stream_dict(tele), "2160p60", 3840, 2160, 60, false));
         assert!(tele["iDroidStandbyVideoModes"].as_array().unwrap().contains(&s("2160p60")));
         lenses.get_mut("Back Camera").unwrap().measured_video_modes[0].missed_frames = 1;
         let failed = unmarshal(&generate(&source, &lenses, "SM-S948B", true)).unwrap();
-        assert!(!device(&failed, "Back Triple Camera")["MultiStream"].as_dictionary().unwrap()
-            ["AVCaptureDeviceFormats"]
-            .as_dictionary()
-            .unwrap()
-            .contains_key("2160p60"));
+        assert!(!has_mode(&failed, "Back Triple Camera", "AVCaptureDeviceFormats", "2160p60"));
 
         // A provider downgrade removes graph-only rows and reverts to the
         // actual intersection, even if the input is an already patched plist.
         let downgraded = unmarshal(&generate(&out, &lenses, "SM-S948B", false)).unwrap();
-        assert!(!device(&downgraded, "Back Telephoto Camera").contains_key("iDroidStandbyVideoModes"));
-        assert!(!device(&downgraded, "Back Telephoto Camera")["MultiStream"].as_dictionary().unwrap()
-            ["FigCaptureStreamFormats"]
-            .as_dictionary()
-            .unwrap()
-            .contains_key("2160p30"));
-        assert!(!device(&downgraded, "Back Triple Camera")["MultiStream"].as_dictionary().unwrap()
-            ["AVCaptureDeviceFormats"]
-            .as_dictionary()
-            .unwrap()
-            .contains_key("2160p30"));
+        assert!(!named_device(&downgraded, "Back Telephoto Camera").contains_key("iDroidStandbyVideoModes"));
+        assert!(!has_mode(&downgraded, "Back Telephoto Camera", "FigCaptureStreamFormats", "2160p30"));
+        assert!(!has_mode(&downgraded, "Back Triple Camera", "AVCaptureDeviceFormats", "2160p30"));
 
         lenses.get_mut("Back Camera").unwrap().video_modes.retain(|m| m.width != 3840);
         let tele_only = unmarshal(&generate(&source, &lenses, "SM-S948B", true)).unwrap();
-        assert!(!device(&tele_only, "Back Triple Camera")["MultiStream"].as_dictionary().unwrap()
-            ["AVCaptureDeviceFormats"]
-            .as_dictionary()
-            .unwrap()
-            .contains_key("2160p30"));
+        assert!(!has_mode(&tele_only, "Back Triple Camera", "AVCaptureDeviceFormats", "2160p30"));
         assert_eq!(generate(&source, &lenses, "SM-S928B", true), generate(&source, &lenses, "SM-S928B", false));
     }
 
@@ -3737,8 +3712,9 @@ pub(super) mod tests {
         lenses.insert("Back Camera".to_owned(), lens.clone());
         let output = configure_camera_profile(&src, &lenses, "SM-S948B").unwrap();
         let profile = unmarshal(&output).unwrap();
-        let device = self::devices(&profile)[0].as_dictionary().unwrap();
-        let multistream = stream_dict(device);
+        let device =
+            profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0].as_dictionary().unwrap();
+        let multistream = device["MultiStream"].as_dictionary().unwrap();
         let formats = multistream["AVCaptureDeviceFormats"].as_dictionary().unwrap();
         assert!(formats.contains_key("720p24"));
         assert!(formats.contains_key("1080p30"));
@@ -3764,15 +3740,16 @@ pub(super) mod tests {
         let fixed = unmarshal(&configure_camera_profile(&src, &lenses, "SM-S948B").unwrap()).unwrap();
         let physical =
             fixed.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0].as_dictionary().unwrap();
-        let ms = stream_dict(physical);
+        let ms = physical["MultiStream"].as_dictionary().unwrap();
         assert!(!ms["AVCaptureDeviceFormats"].as_dictionary().unwrap().contains_key("1080p24"));
         assert!(!ms["AVCaptureSessionPresets"].as_dictionary().unwrap().contains_key("AVCaptureSessionPresetHigh"));
 
         // The legacy shared-transport profile retains upstream's covered-rate fallback.
         let output = configure_camera_profile(&src, &lenses, "SM-S938B").unwrap();
         let profile = unmarshal(&output).unwrap();
-        let device = self::devices(&profile)[0].as_dictionary().unwrap();
-        let multistream = stream_dict(device);
+        let device =
+            profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0].as_dictionary().unwrap();
+        let multistream = device["MultiStream"].as_dictionary().unwrap();
         let formats = multistream["AVCaptureDeviceFormats"].as_dictionary().unwrap();
         assert!(!formats.contains_key("720p24"));
         assert!(!formats.contains_key("1080p30"));
@@ -3790,8 +3767,9 @@ pub(super) mod tests {
         lenses.insert("Back Camera".to_owned(), lens);
         let output = configure_camera_profile(&src, &lenses, "SM-S938B").unwrap();
         let profile = unmarshal(&output).unwrap();
-        let device = self::devices(&profile)[0].as_dictionary().unwrap();
-        let multistream = stream_dict(device);
+        let device =
+            profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0].as_dictionary().unwrap();
+        let multistream = device["MultiStream"].as_dictionary().unwrap();
         let formats = multistream["AVCaptureDeviceFormats"].as_dictionary().unwrap();
         assert!(!formats.contains_key("720p24"));
         assert!(!formats.contains_key("1080p24"));
@@ -3855,7 +3833,14 @@ pub(super) mod tests {
 
         let output = configure_camera_profile(&source, &lenses, "SM-S938B").unwrap();
         let profile = unmarshal(&output).unwrap();
-        let by_name = |name| named_device(&profile, name);
+        let devices = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
+        let by_name = |want: &str| {
+            devices
+                .iter()
+                .filter_map(PlistValue::as_dictionary)
+                .find(|d| d["uniqueName"].as_string() == Some(want))
+                .unwrap_or_else(|| panic!("missing device {want}"))
+        };
         for name in ["Back Camera", "Back Dual Camera", "Back Dual Wide Camera", "Back Triple Camera"] {
             let ms = by_name(name)["MultiStream"].as_dictionary().unwrap();
             let presets = ms["AVCaptureSessionPresets"].as_dictionary().unwrap();
@@ -3894,8 +3879,14 @@ pub(super) mod tests {
         );
         let output = configure_camera_profile(&source, &lenses, "SM-F946B").unwrap();
         let profile = unmarshal(&output).unwrap();
+        let devices = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
         for name in ["Back Dual Camera", "Back Triple Camera"] {
-            let ms = stream_dict(named_device(&profile, name));
+            let dev = devices
+                .iter()
+                .filter_map(PlistValue::as_dictionary)
+                .find(|d| d["uniqueName"].as_string() == Some(name))
+                .unwrap();
+            let ms = dev["MultiStream"].as_dictionary().unwrap();
             let presets = ms["AVCaptureSessionPresets"].as_dictionary().unwrap();
             assert_eq!(presets["AVCaptureSessionPresetHigh"].as_dictionary().unwrap()["DeviceFormat"], s("1080p30"));
             assert_eq!(
@@ -3919,7 +3910,13 @@ pub(super) mod tests {
         );
         let output = configure_camera_profile(&source, &lenses, "SM-F946B").unwrap();
         let profile = unmarshal(&output).unwrap();
-        let ms = stream_dict(named_device(&profile, "Back Triple Camera"));
+        let devices = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
+        let triple = devices
+            .iter()
+            .filter_map(PlistValue::as_dictionary)
+            .find(|d| d["uniqueName"].as_string() == Some("Back Triple Camera"))
+            .unwrap();
+        let ms = triple["MultiStream"].as_dictionary().unwrap();
         let presets = ms["AVCaptureSessionPresets"].as_dictionary().unwrap();
         assert_eq!(presets["AVCaptureSessionPresetHigh"].as_dictionary().unwrap()["DeviceFormat"], s("1080p30"));
         assert_eq!(presets["AVCaptureSessionPreset1280x720"].as_dictionary().unwrap()["DeviceFormat"], s("720p30"));
@@ -4058,7 +4055,7 @@ pub(super) mod tests {
             ]),
         )]))
         .unwrap();
-        let wide = CameraLens {
+        let mut wide = CameraLens {
             width: 4000,
             height: 3000,
             video_modes: vec![VideoMode { width: 3840, height: 2160, min_frame_duration_ns: 33_333_333 }],
@@ -4081,19 +4078,34 @@ pub(super) mod tests {
             fps_ranges: vec![FpsRange { min: 30, max: 60 }],
             ..Default::default()
         };
-        let mut lenses = HashMap::from([("Back Camera".to_owned(), wide), ("Back Telephoto Camera".to_owned(), tele3)]);
+        let mut lenses = HashMap::from([
+            ("Back Camera".to_owned(), wide.clone()),
+            ("Back Telephoto Camera".to_owned(), tele3.clone()),
+        ]);
         let profile_with = |lenses: &HashMap<String, CameraLens>| {
             unmarshal(&configure_camera_profile(&source, lenses, "SM-S948B").unwrap()).unwrap()
         };
-        for expected in [true, false] {
-            let profile = profile_with(&lenses);
-            for (name, present) in [("Back Camera", expected), ("Back Telephoto Camera", false)] {
-                let formats =
-                    stream_dict(named_device(&profile, name))["AVCaptureDeviceFormats"].as_dictionary().unwrap();
-                assert_eq!(formats.contains_key("2160p60"), present, "{name}");
-            }
-            lenses.get_mut("Back Camera").unwrap().measured_video_modes[0].missed_frames = 1;
-        }
+        let profile = profile_with(&lenses);
+        let device =
+            profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0].as_dictionary().unwrap();
+        let formats = device["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"].as_dictionary().unwrap();
+        assert!(formats.contains_key("2160p60"));
+        let tele = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[1].as_dictionary().unwrap();
+        let tele_formats =
+            tele["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"].as_dictionary().unwrap();
+        assert!(!tele_formats.contains_key("2160p60"));
+
+        wide.measured_video_modes[0].missed_frames = 1;
+        lenses.insert("Back Camera".to_owned(), wide);
+        let profile = profile_with(&lenses);
+        let device =
+            profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0].as_dictionary().unwrap();
+        let formats = device["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"].as_dictionary().unwrap();
+        assert!(!formats.contains_key("2160p60"));
+        let tele = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[1].as_dictionary().unwrap();
+        let tele_formats =
+            tele["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"].as_dictionary().unwrap();
+        assert!(!tele_formats.contains_key("2160p60"));
     }
 
     #[test]

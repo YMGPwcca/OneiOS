@@ -155,36 +155,25 @@ fn parse_record(line: &str) -> Result<Record<'_>> {
     Ok(Record { fields, role, id, parent, logical, lens })
 }
 
-fn mode_rows(raw: &str, field: &str) -> Result<Vec<JsonValue>> {
+fn parse_video_modes(raw: &str) -> Result<Vec<VideoMode>> {
     if raw == "-" {
         return Ok(Vec::new());
     }
-    match serde_json::from_str(raw).map_err(|_| errorf!("invalid {field} JSON"))? {
-        JsonValue::Array(rows) => Ok(rows),
-        _ => Err(errorf!("{field} must be an array")),
-    }
-}
-
-fn signed_field(row: &serde_json::Map<String, JsonValue>, key: &str, name: &str) -> Result<i64> {
-    row.get(key).and_then(JsonValue::as_i64).ok_or_else(|| errorf!("invalid {name}"))
-}
-
-fn unsigned_field(row: &serde_json::Map<String, JsonValue>, key: &str, name: &str) -> Result<u32> {
-    row.get(key)
-        .and_then(JsonValue::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| errorf!("invalid {name}"))
-}
-
-fn parse_video_modes(raw: &str) -> Result<Vec<VideoMode>> {
-    let modes = mode_rows(raw, "videoModes")?;
+    let value = serde_json::from_str::<JsonValue>(raw).map_err(|_| errorf!("invalid videoModes JSON"))?;
+    let modes = value.as_array().ok_or_else(|| errorf!("videoModes must be an array"))?;
     let mut parsed = Vec::with_capacity(modes.len());
     let mut seen = std::collections::HashSet::new();
     for value in modes {
         let object = value.as_object().ok_or_else(|| errorf!("invalid video mode"))?;
         let mode = VideoMode {
-            width: signed_field(object, "width", "video mode width")?,
-            height: signed_field(object, "height", "video mode height")?,
+            width: object
+                .get("width")
+                .and_then(JsonValue::as_i64)
+                .ok_or_else(|| errorf!("invalid video mode width"))?,
+            height: object
+                .get("height")
+                .and_then(JsonValue::as_i64)
+                .ok_or_else(|| errorf!("invalid video mode height"))?,
             min_frame_duration_ns: object
                 .get("minFrameDurationNs")
                 .and_then(JsonValue::as_u64)
@@ -206,13 +195,23 @@ fn parse_video_modes(raw: &str) -> Result<Vec<VideoMode>> {
 /// requested dimensions must match exactly. Timestamps are monotonic sensor times,
 /// not wall-clock estimates. Probe records belong to their enclosing role record.
 fn parse_measured_video_modes(raw: &str) -> Result<Vec<MeasuredVideoMode>> {
-    let modes = mode_rows(raw, "measuredVideoModes")?;
+    if raw == "-" {
+        return Ok(Vec::new());
+    }
+    let value = serde_json::from_str::<JsonValue>(raw).map_err(|_| errorf!("invalid measuredVideoModes JSON"))?;
+    let modes = value.as_array().ok_or_else(|| errorf!("measuredVideoModes must be an array"))?;
     let mut parsed = Vec::with_capacity(modes.len());
     let mut seen = std::collections::HashSet::new();
     for value in modes {
         let object = value.as_object().ok_or_else(|| errorf!("invalid measured video mode"))?;
-        let requested_width = signed_field(object, "requestedWidth", "requested video width")?;
-        let requested_height = signed_field(object, "requestedHeight", "requested video height")?;
+        let requested_width = object
+            .get("requestedWidth")
+            .and_then(JsonValue::as_i64)
+            .ok_or_else(|| errorf!("invalid requested video width"))?;
+        let requested_height = object
+            .get("requestedHeight")
+            .and_then(JsonValue::as_i64)
+            .ok_or_else(|| errorf!("invalid requested video height"))?;
         let timestamps = object
             .get("frameTimestampsNs")
             .and_then(JsonValue::as_array)
@@ -225,9 +224,19 @@ fn parse_measured_video_modes(raw: &str) -> Result<Vec<MeasuredVideoMode>> {
             frame_timestamps_ns.push(timestamp.as_u64().ok_or_else(|| errorf!("invalid frame timestamp"))?);
         }
         let mode = MeasuredVideoMode {
-            width: signed_field(object, "width", "measured video width")?,
-            height: signed_field(object, "height", "measured video height")?,
-            fps: unsigned_field(object, "fps", "measured video FPS")?,
+            width: object
+                .get("width")
+                .and_then(JsonValue::as_i64)
+                .ok_or_else(|| errorf!("invalid measured video width"))?,
+            height: object
+                .get("height")
+                .and_then(JsonValue::as_i64)
+                .ok_or_else(|| errorf!("invalid measured video height"))?,
+            fps: object
+                .get("fps")
+                .and_then(JsonValue::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| errorf!("invalid measured video FPS"))?,
             fixed_request: match object.get("fixedRequest") {
                 None => false, // Existing auto probes remain readable; not fixed-session evidence.
                 Some(v) => v.as_bool().ok_or_else(|| errorf!("invalid measured fixed-request flag"))?,
@@ -238,7 +247,11 @@ fn parse_measured_video_modes(raw: &str) -> Result<Vec<MeasuredVideoMode>> {
                 _ => return Err(errorf!("unknown measured video cadence policy")),
             },
             frame_timestamps_ns,
-            missed_frames: unsigned_field(object, "missedFrames", "missed frame count")?,
+            missed_frames: object
+                .get("missedFrames")
+                .and_then(JsonValue::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| errorf!("invalid missed frame count"))?,
         };
         if !(2..=16384).contains(&mode.width)
             || !(2..=16384).contains(&mode.height)
@@ -257,14 +270,26 @@ fn parse_measured_video_modes(raw: &str) -> Result<Vec<MeasuredVideoMode>> {
 }
 
 fn parse_fps_ranges(raw: &str) -> Result<Vec<FpsRange>> {
-    let ranges = mode_rows(raw, "fpsRanges")?;
+    if raw == "-" {
+        return Ok(Vec::new());
+    }
+    let value = serde_json::from_str::<JsonValue>(raw).map_err(|_| errorf!("invalid fpsRanges JSON"))?;
+    let ranges = value.as_array().ok_or_else(|| errorf!("fpsRanges must be an array"))?;
     let mut parsed = Vec::with_capacity(ranges.len());
     let mut seen = std::collections::HashSet::new();
     for value in ranges {
         let object = value.as_object().ok_or_else(|| errorf!("invalid FPS range"))?;
         let range = FpsRange {
-            min: unsigned_field(object, "min", "minimum FPS")?,
-            max: unsigned_field(object, "max", "maximum FPS")?,
+            min: object
+                .get("min")
+                .and_then(JsonValue::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| errorf!("invalid minimum FPS"))?,
+            max: object
+                .get("max")
+                .and_then(JsonValue::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| errorf!("invalid maximum FPS"))?,
         };
         if range.min == 0 || range.min > range.max || range.max > 1000 || !seen.insert((range.min, range.max)) {
             return Err(errorf!("invalid or duplicate FPS range"));
@@ -402,7 +427,7 @@ pub fn parse_inventory(input: &str) -> Result<HashMap<String, CameraLens>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::camera::tests::{devices, find_device, named_device, stock_devices};
+    use crate::camera::tests::{devices, named_device, stock_devices};
 
     const WIDE: &str = "oneios-camera-v1 role=wide id_hex=30 parent_hex=- facing=back logical=1 orientation=90 still_w=4080 still_h=3060 min_focus_d=10 equiv35_mm=22 pixel_um=2.4 focal_mm=6.3 aperture=1.7";
     const VIDEO_WIDE: &str = r#"oneios-camera-v1 role=wide id_hex=30 parent_hex=- facing=back logical=1 orientation=90 still_w=4080 still_h=3060 min_focus_d=10 equiv35_mm=22 pixel_um=2.4 focal_mm=6.3 aperture=1.7 videoModes=[{"width":1280,"height":720,"minFrameDurationNs":33333333},{"width":1920,"height":1080,"minFrameDurationNs":33333333},{"width":3840,"height":2160,"minFrameDurationNs":16666667}] fpsRanges=[{"min":24,"max":24},{"min":30,"max":30},{"min":60,"max":60}]"#;
@@ -577,7 +602,7 @@ mod tests {
     #[test]
     fn camera_profiles_match_each_optional_lens_combination_and_fixed_focus_front() {
         use crate::camera::configure_camera_profile;
-        use crate::plistx::{b, int, unmarshal};
+        use crate::plistx::{b, dict, int, marshal_binary, s, unmarshal};
         let names = [
             "Back Camera",
             "Front Ultra Wide Camera",
@@ -587,7 +612,8 @@ mod tests {
             "Back Dual Camera",
             "Back Triple Camera",
         ];
-        let source = stock_devices(&names);
+        let devices = names.map(|name| dict([("uniqueName", s(name))]));
+        let source = marshal_binary(&dict([("AVCaptureDevices", plist::Value::Array(devices.to_vec()))])).unwrap();
         let front = FRONT.replace("min_focus_d=5", "min_focus_d=0").replace("aperture=2.2", "aperture=2.0");
         for mask in 0u8..8 {
             let (ultra, three, five) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
@@ -601,7 +627,13 @@ mod tests {
             let output = configure_camera_profile(&source, &lenses, "unknown").unwrap();
             assert_eq!(configure_camera_profile(&output, &lenses, "unknown").unwrap(), output);
             let profile = unmarshal(&output).unwrap();
-            let find = |name| find_device(&profile, name);
+            let devices = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
+            let find = |name: &str| {
+                devices
+                    .iter()
+                    .filter_map(plist::Value::as_dictionary)
+                    .find(|d| d["uniqueName"].as_string() == Some(name))
+            };
             let front = find("Front Camera").unwrap();
             assert_eq!(front["hasAutoFocus"], b(false));
             assert_eq!(front["manualFocusSupported"], b(false));

@@ -1641,7 +1641,13 @@ mod tests {
             let payload = Payload::preflight(&stage, "", "SM-S928B", build).unwrap();
             assert!(payload.stamp.contains(":cam4"));
             assert!(payload.nativemetal && payload.stamp.contains(":nm"));
-            install_metal(&root);
+            member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
+            fs::set_permissions(
+                root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
+                Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            member(&root, NATIVEMETAL_PUBLISH, b"1\n");
             member(&root, STAMP, payload.stamp.replace(":cam4", ":cam3").as_bytes());
             assert!(!payload.current(&root).unwrap());
             member(&root, STAMP, payload.stamp.as_bytes());
@@ -1723,16 +1729,7 @@ mod tests {
         let provider = [camera::CAMERA_STANDBY_VIDEO_MARKER, marker].join(" ");
         member(&guest, CAMERA_PROVIDER, provider.as_bytes());
         member(&stage, "runtime/bin/camctl", marker.as_bytes());
-        let rel = format!("{}/{CAMERA_PROVIDER}", pack::IKERNEL_GUEST);
-        fs::write(
-            stage.join("runtime.sha256"),
-            format!(
-                "{}  {rel}\n{}  bin/camctl\n",
-                oneios_common::sha256_hex(provider.as_bytes()),
-                oneios_common::sha256_hex(marker.as_bytes()),
-            ),
-        )
-        .unwrap();
+        attest(&stage, &[&format!("{}/{CAMERA_PROVIDER}", pack::IKERNEL_GUEST), "bin/camctl"]);
         let config = "ikernel-camera-private-video=1";
         let payload = Payload::for_root(&stage, config, "SM-S948B", "24C69", &root).unwrap();
         assert!(payload.stamp.contains(CAMERA_PRIVATE_VIDEO_STAMP));
@@ -2096,7 +2093,7 @@ exec "$@"
         member(&guest, pack::IKERNEL_CAMERA_ZOOM, b"camera zoom shim");
         let root = stage.join("root");
         system_version(&root, "iPhone OS", "27.2.1", "24B156");
-        attest_zoom(&stage, &guest);
+        attest_zoom(&stage);
         let payload = Payload::for_root(&stage, "", "SM-S948B", "24B156", &root).unwrap();
         let unaffected = Payload::preflight(&stage, "", "SM-S928B", "24B156").unwrap();
         assert!(!unaffected.stamp.contains(S26_ZOOM_PROFILE));
@@ -2208,8 +2205,7 @@ exec "$@"
         let provider = camera::CAMERA_STANDBY_VIDEO_MARKER.as_bytes();
         member(&guest, CAMERA_PROVIDER, provider);
         let rel = format!("{}/{}", pack::IKERNEL_GUEST, CAMERA_PROVIDER);
-        let digest = oneios_common::sha256_file(guest.join(CAMERA_PROVIDER)).unwrap().1;
-        fs::write(stage.join("runtime.sha256"), format!("{digest}  {rel}\n")).unwrap();
+        attest(&stage, &[&rel]);
         let config = "ikernel-camera-fhd25-alias=1\n";
         let payload = Payload::for_root(&stage, config, "SM-S948B", "24C69", &root).unwrap();
         let disabled = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
@@ -2257,14 +2253,18 @@ exec "$@"
         assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::Stale);
     }
 
-    fn attest_zoom(stage: &Path, guest: &Path) {
-        let path = guest.join(pack::IKERNEL_CAMERA_ZOOM);
-        let digest = oneios_common::sha256_file(&path).unwrap().1;
-        fs::write(
-            stage.join("runtime.sha256"),
-            format!("{digest}  {}/{}\n", pack::IKERNEL_GUEST, pack::IKERNEL_CAMERA_ZOOM),
-        )
-        .unwrap();
+    // Attest only the stated files, never silently include a deliberately orphaned kit member.
+    fn attest(stage: &Path, paths: &[&str]) {
+        let mut sums = String::new();
+        for rel in paths {
+            let digest = oneios_common::sha256_file(stage.join("runtime").join(rel)).unwrap().1;
+            sums.push_str(&format!("{digest}  {rel}\n"));
+        }
+        fs::write(stage.join("runtime.sha256"), sums).unwrap();
+    }
+
+    fn attest_zoom(stage: &Path) {
+        attest(stage, &[&format!("{}/{}", pack::IKERNEL_GUEST, pack::IKERNEL_CAMERA_ZOOM)]);
     }
 
     #[test]
@@ -2276,8 +2276,7 @@ exec "$@"
         let provider = camera::CAMERA_STANDBY_VIDEO_MARKER.as_bytes();
         member(&guest, CAMERA_PROVIDER, provider);
         let rel = format!("{}/{}", pack::IKERNEL_GUEST, CAMERA_PROVIDER);
-        let digest = oneios_common::sha256_file(guest.join(CAMERA_PROVIDER)).unwrap().1;
-        fs::write(stage.join("runtime.sha256"), format!("{digest}  {rel}\n")).unwrap();
+        attest(&stage, &[&rel]);
         let payload = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
         assert!(payload.camera_standby);
         assert!(!Payload::for_root(&stage, "", "SM-S928B", "24C69", &root).unwrap().camera_standby);
@@ -2325,8 +2324,7 @@ exec "$@"
         assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).is_err());
 
         member(&guest, CAMERA_PROVIDER, b"old");
-        let old_digest = oneios_common::sha256_file(guest.join(CAMERA_PROVIDER)).unwrap().1;
-        fs::write(stage.join("runtime.sha256"), format!("{old_digest}  {rel}\n")).unwrap();
+        attest(&stage, &[&rel]);
         let old = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
         assert!(!old.camera_standby);
         let tmp = stage.join("camera-downgrade");
@@ -2355,7 +2353,7 @@ exec "$@"
         assert!(changes.is_empty() && !tmp.join(STAMP).exists());
         // Restore the matching staged kit before exercising profile-only retry.
         member(&guest, CAMERA_PROVIDER, provider);
-        fs::write(stage.join("runtime.sha256"), format!("{digest}  {rel}\n")).unwrap();
+        attest(&stage, &[&rel]);
         let payload = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
         member(&root, STAMP, payload.stamp.as_bytes());
         // A compatible, matching provider can keep the old exact profile pending.
@@ -2373,7 +2371,7 @@ exec "$@"
         let mut binary = vec![0; 16 * 1024 - 5];
         binary.extend_from_slice(ZOOM_V27_MARKER);
         member(&guest, shim, &binary);
-        attest_zoom(&stage, &guest);
+        attest_zoom(&stage);
         for (build, version) in [("24A1", "27"), ("24A1", "27.0"), ("24C69", "27.3"), ("99Z99", "27.99.1")] {
             system_version(&root, "iPhone OS", version, build);
             let selected = Payload::for_root(&stage, "", "SM-S948B", build, &root).unwrap();
@@ -2388,7 +2386,7 @@ exec "$@"
         // An older attested shim still handles zoom, but never claim the PAL feature from the host tool alone.
         binary.extend_from_slice(MOVIE_PICKER_MARKER);
         member(&guest, shim, &binary);
-        attest_zoom(&stage, &guest);
+        attest_zoom(&stage);
         system_version(&root, "iPhone OS", "27.3", "24C69");
         assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().stamp.contains(":camera-ui=v27.2"));
         // An orphan movie-mode marker without the earlier UHD60 hooks does
@@ -2396,7 +2394,7 @@ exec "$@"
         let mut incomplete = binary.clone();
         incomplete.extend_from_slice(MOVIE_MODES_MARKER);
         member(&guest, shim, &incomplete);
-        attest_zoom(&stage, &guest);
+        attest_zoom(&stage);
         assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().stamp.contains(":camera-ui=v27.2"));
         for (marker, stamp) in [
             (UHD60_VETO_MARKER, ":camera-ui=v27.3"),
@@ -2407,12 +2405,12 @@ exec "$@"
             member(&guest, shim, &binary);
             // Even a known marker cannot promote a payload before its manifest attestation.
             assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).is_err(), "{stamp}");
-            attest_zoom(&stage, &guest);
+            attest_zoom(&stage);
             assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().stamp.contains(stamp));
         }
         // The new shim has no negative hooks or predecessor markers.
         member(&guest, shim, STOCK_MOVIE_PICKER_MARKER);
-        attest_zoom(&stage, &guest);
+        attest_zoom(&stage);
         assert!(
             staged_camera_ui(&stage.join("runtime"), &fs::read_to_string(stage.join("runtime.sha256")).unwrap())
                 .unwrap()
@@ -2420,7 +2418,7 @@ exec "$@"
         );
         binary = [ZOOM_V27_MARKER, STOCK_MOVIE_PICKER_MARKER].concat();
         member(&guest, shim, &binary);
-        attest_zoom(&stage, &guest);
+        attest_zoom(&stage);
         assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().stamp.contains(":camera-ui=v27.6"));
         assert!(!Payload::for_root(&stage, "", "SM-S942B", "24C69", &root).unwrap().camera_zoom);
         for (platform, version) in [
@@ -2504,7 +2502,7 @@ exec "$@"
         member(&guest, pack::IKERNEL_CAMERA_ZOOM, b"legacy binary");
         let orphan = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
         assert!(!orphan.camera_zoom && orphan.stamp.contains(":camera-ui=unavailable"));
-        attest_zoom(&stage, &guest);
+        attest_zoom(&stage);
         let old = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
         assert!(!old.camera_zoom && !old.files.iter().any(|(_, rel, _)| rel == pack::IKERNEL_CAMERA_ZOOM));
         system_version(&root, "iPhone OS", "27.2.1", "24B156");
