@@ -4600,7 +4600,7 @@ mod tests {
         Silent(u32),
     }
 
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct HelperOptions {
         hang_on_start: bool,
         allow_still: Option<fn(u32) -> bool>,
@@ -5398,10 +5398,6 @@ mod tests {
 
     // Exercise the real protocol, parser, stream loop, ring and HAL fixture over connected
     // Unix sockets. No pathname listener, ambient Android device or global test socket needed.
-    fn paired_stream(factory: HelperFactory) -> (std::os::unix::net::UnixStream, JoinHandle<()>) {
-        paired_stream_for_model(factory, None)
-    }
-
     fn paired_stream_for_model(
         factory: HelperFactory,
         model: Option<&'static str>,
@@ -5427,6 +5423,45 @@ mod tests {
             close_helper(&mut helper, &source);
         });
         (client, worker)
+    }
+
+    struct TestWorkers(JoinHandle<()>, Arc<Mutex<Vec<JoinHandle<()>>>>);
+
+    impl TestWorkers {
+        fn finish(self, peer: std::os::unix::net::UnixStream) {
+            drop(peer);
+            self.0.join().unwrap();
+            for h in self.1.lock().unwrap().drain(..) {
+                h.join().unwrap();
+            }
+        }
+    }
+
+    fn paired_helper(
+        model: Option<&'static str>,
+        options: HelperOptions,
+    ) -> (std::os::unix::net::UnixStream, TestWorkers) {
+        let joins = Arc::new(Mutex::new(Vec::new()));
+        let workers = joins.clone();
+        let (peer, host) =
+            paired_stream_for_model(Box::new(move || spawn_helper(workers.clone(), options.clone())), model);
+        (peer, TestWorkers(host, joins))
+    }
+
+    fn wire_read<const N: usize>(peer: &mut impl std::io::Read) -> [u8; N] {
+        let mut bytes = [0; N];
+        peer.read_exact(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn fixed_movie(peer: &mut impl std::io::Write, role: u32, (w, h, fps): (u32, u32, u32)) {
+        peer.write_all(&[vec![MODE_BACK], profiled_start(role, w, h, fps)].concat()).unwrap();
+    }
+
+    fn first_inline(peer: &mut impl std::io::Read, pixels: &mut [u8]) {
+        assert_eq!(&wire_read::<6>(peer)[..2], &[2, OC_ROLE_WIDE as u8]);
+        assert_eq!(wire_read::<1>(peer), [0]);
+        peer.read_exact(pixels).unwrap();
     }
 
     #[test]
@@ -5486,30 +5521,16 @@ mod tests {
         for (opt_in, decline, disconnect) in
             [(false, false, false), (true, true, false), (true, false, false), (true, false, true)]
         {
-            let joins = Arc::new(Mutex::new(Vec::new()));
-            let joins_f = joins.clone();
-            let (mut client, server) = paired_stream_for_model(
-                Box::new(move || {
-                    spawn_inproc_helper(
-                        false,
-                        Arc::new(AtomicU64::new(0)),
-                        Arc::new(AtomicU64::new(0)),
-                        joins_f.clone(),
-                    )
-                }),
-                Some("SM-S948B"),
-            );
+            let (mut client, server) = paired_helper(Some("SM-S948B"), HelperOptions::default());
             let mut start = vec![MODE_BACK];
             start.extend(profiled_start(OC_ROLE_WIDE, 3840, 2160, 60));
             if opt_in {
                 start.insert(start.len() - 1, shared_nv12::REQUEST);
             }
             client.write_all(&start).unwrap();
-            let mut header = [0; 16];
-            client.read_exact(&mut header).unwrap();
+            let header = wire_read::<16>(&mut client);
             assert_eq!(&header[..8], &[3840u32.to_le_bytes(), 2160u32.to_le_bytes()].concat());
-            let mut feedback = [0; 6];
-            client.read_exact(&mut feedback).unwrap();
+            let feedback = wire_read::<6>(&mut client);
             assert_eq!(&feedback[..2], &[2, OC_ROLE_WIDE as u8]);
             let mut tag = [0];
             client.read_exact(&mut tag).unwrap();
@@ -5527,8 +5548,7 @@ mod tests {
                 assert_eq!(tag, [4]);
                 assert_eq!(r.fds.len(), 1);
                 let arena = std::fs::File::from(r.fds.pop().unwrap());
-                let mut offer = [0; 16];
-                client.read_exact(&mut offer).unwrap();
+                let offer = wire_read::<16>(&mut client);
                 let epoch = u64::from_le_bytes(offer[..8].try_into().unwrap());
                 assert_ne!(epoch, 0);
                 assert_eq!(u32::from_le_bytes(offer[8..12].try_into().unwrap()) as usize, shared_nv12::UHD_SLOT_BYTES);
@@ -5545,11 +5565,7 @@ mod tests {
                     client.read_exact(&mut tag).unwrap();
                     assert_eq!(tag, [0]);
                     client.read_exact(&mut raw).unwrap();
-                    drop(client);
-                    server.join().unwrap();
-                    for h in joins.lock().unwrap().drain(..) {
-                        h.join().unwrap();
-                    }
+                    server.finish(client);
                     continue;
                 }
                 let mut leases: Vec<Vec<u8>> = Vec::new();
@@ -5569,8 +5585,7 @@ mod tests {
                     }
                     client.read_exact(&mut tag).unwrap();
                     assert_eq!(tag, [5]);
-                    let mut body = [0; 28];
-                    client.read_exact(&mut body).unwrap();
+                    let body = wire_read::<28>(&mut client);
                     assert_eq!(&body[..8], &epoch.to_le_bytes());
                     let slot = read_u32_le(&body, 16);
                     let seq = u64::from_le_bytes(body[8..16].try_into().unwrap());
@@ -5586,11 +5601,7 @@ mod tests {
                     assert_eq!(client.read(&mut tag).unwrap(), 0, "stale release must close the peer");
                 } // Otherwise disconnect with all four slots leased; server.join must not hang.
             }
-            drop(client);
-            server.join().unwrap();
-            for h in joins.lock().unwrap().drain(..) {
-                h.join().unwrap();
-            }
+            server.finish(client);
         }
     }
 
@@ -5600,20 +5611,15 @@ mod tests {
     fn shared_dynamic_peer_keeps_epoch_and_leased_pixels_across_all_five_lenses() {
         use std::io::{Read, Write};
         use std::os::unix::fs::FileExt;
-        let joins = Arc::new(Mutex::new(Vec::new()));
-        let threads = joins.clone();
-        let (mut peer, server) = paired_stream_for_model(
-            Box::new(move || spawn_inproc_helper(false, Arc::default(), Arc::default(), threads.clone())),
-            Some("SM-S948B"),
-        );
+
+        let (mut peer, server) = paired_helper(Some("SM-S948B"), HelperOptions::default());
         let (w, h) = (1920u32, 1080u32);
         let n = (w * h * 3 / 2) as usize;
         let mut request = vec![MODE_BACK];
         request.extend(profiled_start(OC_ROLE_WIDE, w, h, 30));
         request.insert(request.len() - 1, shared_nv12::DYNAMIC_REQUEST);
         peer.write_all(&request).unwrap();
-        let mut header = [0; 16];
-        peer.read_exact(&mut header).unwrap();
+        let header = wire_read::<16>(&mut peer);
         assert_eq!((read_u32_le(&header, 0), read_u32_le(&header, 4)), (w, h));
         let mut feedback = [0; 6];
         peer.read_exact(&mut feedback).unwrap();
@@ -5627,8 +5633,7 @@ mod tests {
         assert_eq!(rights.fds.len(), 1);
         let arena_file = std::fs::File::from(rights.fds.pop().unwrap());
         assert_eq!(arena_file.metadata().unwrap().len(), (n * shared_nv12::SLOTS) as u64);
-        let mut offer = [0; 16];
-        peer.read_exact(&mut offer).unwrap();
+        let offer = wire_read::<16>(&mut peer);
         assert_eq!(read_u32_le(&offer, 8), n as u32);
         let mut ack = Vec::new();
         push_ext(&mut ack, shared_nv12::READY, &offer[..8]);
@@ -5638,8 +5643,7 @@ mod tests {
         // slots on the first switch, including beyond its first-frame deadline.
         peer.read_exact(&mut tag).unwrap();
         assert_eq!(tag, [shared_nv12::FRAME]);
-        let mut held = [0; 28];
-        peer.read_exact(&mut held).unwrap();
+        let held = wire_read::<28>(&mut peer);
         let held_slot = read_u32_le(&held, 16);
         let mut held_pixels = vec![0; n];
         arena_file.read_exact_at(&mut held_pixels, u64::from(held_slot) * n as u64).unwrap();
@@ -5647,8 +5651,7 @@ mod tests {
         for _ in 1..shared_nv12::SLOTS {
             peer.read_exact(&mut tag).unwrap();
             assert_eq!(tag, [shared_nv12::FRAME]);
-            let mut body = [0; 28];
-            peer.read_exact(&mut body).unwrap();
+            let body = wire_read::<28>(&mut peer);
             push_ext(&mut releases, shared_nv12::RELEASE, &body[..20]);
         }
         let mut current = OC_ROLE_WIDE;
@@ -5670,8 +5673,7 @@ mod tests {
                     continue;
                 }
                 assert_eq!(tag, [shared_nv12::FRAME], "role {role} silently reverted to inline video");
-                let mut body = [0; 28];
-                peer.read_exact(&mut body).unwrap();
+                let body = wire_read::<28>(&mut peer);
                 assert_eq!(&body[..8], &offer[..8]);
                 assert_ne!(read_u32_le(&body, 16), held_slot);
                 let mut release = Vec::new();
@@ -5688,11 +5690,7 @@ mod tests {
         let mut release = Vec::new();
         push_ext(&mut release, shared_nv12::RELEASE, &held[..20]);
         peer.write_all(&release).unwrap();
-        drop(peer);
-        server.join().unwrap();
-        for h in joins.lock().unwrap().drain(..) {
-            h.join().unwrap();
-        }
+        server.finish(peer);
     }
 
     #[test]
@@ -5703,18 +5701,11 @@ mod tests {
             (shared_nv12::REQUEST, "SM-S948B", false),
             (shared_nv12::DYNAMIC_REQUEST, "SM-S928B", false),
         ] {
-            let joins = Arc::new(Mutex::new(Vec::new()));
-            let t = joins.clone();
-            let (mut peer, server) = paired_stream_for_model(
-                Box::new(move || {
-                    spawn_helper(t.clone(), HelperOptions { allow_still: Some(|_| false), ..Default::default() })
-                }),
-                Some(model),
-            );
+            let (mut peer, server) =
+                paired_helper(Some(model), HelperOptions { allow_still: Some(|_| false), ..Default::default() });
             // A non-profiled/legacy Photo start, with no marker 4/6 tuple.
             peer.write_all(&[MODE_FRONT, marker]).unwrap();
-            let mut header = [0; 16];
-            peer.read_exact(&mut header).unwrap();
+            let header = wire_read::<16>(&mut peer);
             let n = shared_nv12::slot_bytes((read_u32_le(&header, 0), read_u32_le(&header, 4))).unwrap();
             let mut first = vec![0; HEADER_LEN + n];
             peer.read_exact(&mut first).unwrap();
@@ -5724,8 +5715,7 @@ mod tests {
             if expect {
                 assert_eq!(tag, [shared_nv12::OFFER]);
                 assert_eq!(rights.fds.len(), 1);
-                let mut offer = [0; 16];
-                peer.read_exact(&mut offer).unwrap();
+                let offer = wire_read::<16>(&mut peer);
                 assert_eq!(read_u32_le(&offer, 8), n as u32);
                 let mut commands = Vec::new();
                 push_ext(&mut commands, shared_nv12::READY, &offer[..8]);
@@ -5741,8 +5731,7 @@ mod tests {
                         saw_still = true;
                     } else {
                         assert_eq!(tag, [shared_nv12::FRAME]);
-                        let mut body = [0; 28];
-                        peer.read_exact(&mut body).unwrap();
+                        let body = wire_read::<28>(&mut peer);
                         assert_eq!(&body[..8], &offer[..8]);
                         let mut release = Vec::new();
                         push_ext(&mut release, shared_nv12::RELEASE, &body[..20]);
@@ -5758,11 +5747,7 @@ mod tests {
                 assert!(rights.fds.is_empty());
                 assert_eq!(tag, [0], "old marker 5 or other device cannot opt into dynamic V2");
             }
-            drop(peer);
-            server.join().unwrap();
-            for h in joins.lock().unwrap().drain(..) {
-                h.join().unwrap();
-            }
+            server.finish(peer);
         }
     }
 
@@ -5810,39 +5795,27 @@ mod tests {
             ("unsupported-uhd", 3840, 2160, 60, false),
         ] {
             let live = Arc::new(AtomicU64::new(0));
-            let live_f = live.clone();
+
             let spawns = Arc::new(AtomicU64::new(0));
-            let spawns_f = spawns.clone();
-            let joins = Arc::new(Mutex::new(Vec::new()));
-            let joins_f = joins.clone();
+
             let controls: ControlLog = Arc::new(Mutex::new(Vec::new()));
-            let controls_f = controls.clone();
-            let (mut client, server) = paired_stream(Box::new(move || {
-                spawn_helper(
-                    joins_f.clone(),
-                    HelperOptions {
-                        spawns: spawns_f.clone(),
-                        live: live_f.clone(),
-                        controls_log: Some(controls_f.clone()),
-                        fault: mode_fails_in_hal.then_some(TestLensFault::Refuse(OC_ROLE_ULTRAWIDE)),
-                        ..Default::default()
-                    },
-                )
-            }));
-            let mut req = vec![MODE_BACK];
-            req.extend(profiled_start(OC_ROLE_WIDE, w, h, fps));
-            client.write_all(&req).unwrap();
-            let mut hdr = [0; 16];
-            client.read_exact(&mut hdr).unwrap();
+
+            let (mut client, server) = paired_helper(
+                None,
+                HelperOptions {
+                    spawns: spawns.clone(),
+                    live: live.clone(),
+                    controls_log: Some(controls.clone()),
+                    fault: mode_fails_in_hal.then_some(TestLensFault::Refuse(OC_ROLE_ULTRAWIDE)),
+                    ..Default::default()
+                },
+            );
+            fixed_movie(&mut client, OC_ROLE_WIDE, (w, h, fps));
+            let hdr = wire_read::<16>(&mut client);
             assert_eq!(&hdr[..], &[w.to_le_bytes(), h.to_le_bytes(), w.to_le_bytes(), h.to_le_bytes()].concat());
             let mut frame = vec![0; (w as usize) * (h as usize) * 3 / 2 + 8];
-            let mut feedback = [0u8; 6];
-            client.read_exact(&mut feedback).unwrap();
-            assert_eq!(&feedback[..2], &[2, OC_ROLE_WIDE as u8]);
-            let mut tag = [0u8; 1];
-            client.read_exact(&mut tag).unwrap();
-            assert_eq!(tag, [0]);
-            client.read_exact(&mut frame).unwrap();
+            first_inline(&mut client, &mut frame);
+            let mut tag = [0];
             let mut ctrl = Vec::new();
             push_ext(&mut ctrl, OP_SELECT_ROLE, &[OC_ROLE_ULTRAWIDE as u8]);
             push_ext(&mut ctrl, OP_ZOOM, &4_000u32.to_le_bytes());
@@ -5854,8 +5827,7 @@ mod tests {
                 assert!(Instant::now() < deadline, "no retained/restored feedback on {name}");
                 client.read_exact(&mut tag).unwrap();
                 if tag == [2] {
-                    let mut rest = [0; 5];
-                    client.read_exact(&mut rest).unwrap();
+                    let rest = wire_read::<5>(&mut client);
                     assert_eq!(rest[0], OC_ROLE_WIDE as u8);
                     let fields = u32::from_le_bytes(rest[1..].try_into().unwrap());
                     assert_eq!((fields >> 12) & 15, 8 | OC_ROLE_ULTRAWIDE, "explicit refusal: {name}");
@@ -5875,11 +5847,7 @@ mod tests {
                     .any(|(role, c)| *role == OC_ROLE_WIDE && *c == CameraControl::ZoomRatio(4.0)),
                 "rejected lens-relative zoom must not crop the retained wide stream"
             );
-            drop(client);
-            server.join().unwrap();
-            for h in joins.lock().unwrap().drain(..) {
-                h.join().unwrap();
-            }
+            server.finish(client);
             assert_eq!(live.load(Ordering::Acquire), 0);
             assert_eq!(spawns.load(Ordering::Acquire), 1);
         }
@@ -5958,28 +5926,19 @@ mod tests {
     #[test]
     fn shutter_delivers_its_photo_before_a_queued_physical_lens_switch() {
         use std::io::{Read, Write};
-        let joins = Arc::new(Mutex::new(Vec::new()));
-        let joins_f = joins.clone();
-        let (mut client, server) = paired_stream(Box::new(move || {
-            spawn_inproc_helper(false, Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), joins_f.clone())
-        }));
+
+        let (mut client, server) = paired_helper(None, HelperOptions::default());
         let mut req = vec![MODE_BACK];
         push_ext(&mut req, OP_SET_SIZE, &[1280u32.to_le_bytes(), 720u32.to_le_bytes()].concat());
         req.push(CMD_FEEDBACK);
         client.write_all(&req).unwrap();
-        let mut header = [0; 16];
-        client.read_exact(&mut header).unwrap();
+        let header = wire_read::<16>(&mut client);
         let dims: Vec<u32> = header.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
         assert!(dims[2] > dims[0], "must negotiate a dedicated still");
         let mut preview = vec![0; dims[0] as usize * dims[1] as usize * 3 / 2 + 8];
         let mut still = vec![0; dims[2] as usize * dims[3] as usize * 3 / 2 + 8];
-        let mut feedback = [0; 6];
-        client.read_exact(&mut feedback).unwrap();
-        assert_eq!(&feedback[..2], &[2, OC_ROLE_WIDE as u8]);
+        first_inline(&mut client, &mut preview);
         let mut tag = [0];
-        client.read_exact(&mut tag).unwrap();
-        assert_eq!(tag, [0]);
-        client.read_exact(&mut preview).unwrap();
 
         let mut commands = vec![CMD_STILL];
         push_ext(&mut commands, OP_SELECT_ROLE, &[OC_ROLE_TELE5 as u8]);
@@ -5996,8 +5955,7 @@ mod tests {
                     saw_photo = true;
                 }
                 2 => {
-                    let mut rest = [0; 5];
-                    client.read_exact(&mut rest).unwrap();
+                    let rest = wire_read::<5>(&mut client);
                     if rest[0] == OC_ROLE_TELE5 as u8 {
                         assert!(saw_photo, "a physical Start overtook the outstanding shutter");
                         break;
@@ -6006,11 +5964,7 @@ mod tests {
                 other => panic!("unexpected camera tag {other}"),
             }
         }
-        drop(client);
-        server.join().unwrap();
-        for h in joins.lock().unwrap().drain(..) {
-            h.join().unwrap();
-        }
+        server.finish(client);
     }
 
     #[test]
@@ -6035,32 +5989,22 @@ mod tests {
     #[test]
     fn queued_selector_survives_refused_inflight_start_without_poisoning_the_next_role() {
         use std::io::{Read, Write};
-        let joins = Arc::new(Mutex::new(Vec::new()));
-        let joins_f = joins.clone();
+
         let live = Arc::new(AtomicU64::new(0));
-        let live_f = live.clone();
-        let (mut client, server) = paired_stream(Box::new(move || {
-            spawn_helper(
-                joins_f.clone(),
-                HelperOptions {
-                    live: live_f.clone(),
-                    fault: Some(TestLensFault::Refuse(OC_ROLE_ULTRAWIDE)),
-                    ..Default::default()
-                },
-            )
-        }));
-        let mut req = vec![MODE_BACK];
-        req.extend(profiled_start(OC_ROLE_WIDE, 1920, 1080, 30));
-        client.write_all(&req).unwrap();
+
+        let (mut client, server) = paired_helper(
+            None,
+            HelperOptions {
+                live: live.clone(),
+                fault: Some(TestLensFault::Refuse(OC_ROLE_ULTRAWIDE)),
+                ..Default::default()
+            },
+        );
+        fixed_movie(&mut client, OC_ROLE_WIDE, (1920, 1080, 30));
         client.read_exact(&mut [0; 16]).unwrap();
         let mut frame = vec![0; 1920 * 1080 * 3 / 2 + 8];
-        let mut feedback = [0; 6];
-        client.read_exact(&mut feedback).unwrap();
-        assert_eq!(&feedback[..2], &[2, OC_ROLE_WIDE as u8]);
+        first_inline(&mut client, &mut frame);
         let mut tag = [0];
-        client.read_exact(&mut tag).unwrap();
-        assert_eq!(tag, [0]);
-        client.read_exact(&mut frame).unwrap();
 
         // Bare selectors are not a coalescible lens+zoom burst; the first must
         // actually be refused, without applying its error to the second Start.
@@ -6074,8 +6018,7 @@ mod tests {
             assert!(Instant::now() < deadline, "queued healthy lens never supplied pixels");
             client.read_exact(&mut tag).unwrap();
             if tag == [2] {
-                let mut rest = [0; 5];
-                client.read_exact(&mut rest).unwrap();
+                let rest = wire_read::<5>(&mut client);
                 assert_ne!(rest[0], OC_ROLE_ULTRAWIDE as u8, "refused lens must never be published");
                 tele_confirmed = rest[0] == OC_ROLE_TELE5 as u8;
             } else {
@@ -6086,30 +6029,19 @@ mod tests {
                 }
             }
         }
-        drop(client);
-        server.join().unwrap();
-        for h in joins.lock().unwrap().drain(..) {
-            h.join().unwrap();
-        }
+        server.finish(client);
         assert_eq!(live.load(Ordering::Acquire), 0);
     }
 
     #[test]
     fn late_profiled_tuple_before_ack_does_not_publish_the_old_header() {
-        use std::io::{Read, Write};
-        let joins = Arc::new(Mutex::new(Vec::new()));
-        let joins_f = joins.clone();
+        use std::io::Write;
+
         let gate = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
-        let helper_gate = gate.clone();
-        let (mut client, server) = paired_stream(Box::new(move || {
-            spawn_helper(
-                joins_f.clone(),
-                HelperOptions { first_start_gate: Some(helper_gate.clone()), ..Default::default() },
-            )
-        }));
-        let mut req = vec![MODE_BACK];
-        req.extend(profiled_start(OC_ROLE_WIDE, 1280, 720, 30));
-        client.write_all(&req).unwrap();
+
+        let (mut client, server) =
+            paired_helper(None, HelperOptions { first_start_gate: Some(gate.clone()), ..Default::default() });
+        fixed_movie(&mut client, OC_ROLE_WIDE, (1280, 720, 30));
         let deadline = Instant::now() + Duration::from_secs(2);
         while !gate.0.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline, "initial Start was not received");
@@ -6120,48 +6052,38 @@ mod tests {
         // to queue the second tuple, with old camera frame events already waiting.
         std::thread::sleep(Duration::from_millis(100));
         gate.1.store(true, Ordering::Release);
-        let mut header = [0; 16];
-        client.read_exact(&mut header).unwrap();
+        let header = wire_read::<16>(&mut client);
         assert_eq!(
             &header[..],
             &[1920u32.to_le_bytes(), 1080u32.to_le_bytes(), 1920u32.to_le_bytes(), 1080u32.to_le_bytes()].concat()
         );
-        drop(client);
-        server.join().unwrap();
-        for h in joins.lock().unwrap().drain(..) {
-            h.join().unwrap();
-        }
+        server.finish(client);
     }
 
     #[test]
     fn shutter_on_acknowledged_silent_lens_survives_rollback_and_pairs_once() {
         use std::io::{Read, Write};
-        let joins = Arc::new(Mutex::new(Vec::new()));
-        let joins_f = joins.clone();
+
         let starts = Arc::new(Mutex::new(Vec::new()));
-        let starts_f = starts.clone();
-        let (mut peer, server) = paired_stream(Box::new(move || {
-            spawn_helper(
-                joins_f.clone(),
-                HelperOptions {
-                    raw_starts: Some(starts_f.clone()),
-                    fault: Some(TestLensFault::Silent(OC_ROLE_ULTRAWIDE)),
-                    ..Default::default()
-                },
-            )
-        }));
+
+        let (mut peer, server) = paired_helper(
+            None,
+            HelperOptions {
+                raw_starts: Some(starts.clone()),
+                fault: Some(TestLensFault::Silent(OC_ROLE_ULTRAWIDE)),
+                ..Default::default()
+            },
+        );
         let (w, h) = (1920, 1080);
         let mut request = vec![MODE_BACK];
         request.extend(profiled_start(OC_ROLE_WIDE, w, h, 30));
         peer.write_all(&request).unwrap();
-        let mut header = [0; 16];
-        peer.read_exact(&mut header).unwrap();
+        let header = wire_read::<16>(&mut peer);
         let mut feedback = [0; 6];
         peer.read_exact(&mut feedback).unwrap();
         assert_eq!(&feedback[..2], &[2, OC_ROLE_WIDE as u8]);
         let mut pixels = vec![0; (w * h * 3 / 2) as usize];
-        let mut first = [0; 9];
-        peer.read_exact(&mut first).unwrap();
+        let first = wire_read::<9>(&mut peer);
         assert_eq!(first[0], 0);
         peer.read_exact(&mut pixels).unwrap();
 
@@ -6183,8 +6105,7 @@ mod tests {
                 assert_eq!(feedback[1], OC_ROLE_WIDE as u8, "never publish the silent lens");
                 continue;
             }
-            let mut pts = [0; 8];
-            peer.read_exact(&mut pts).unwrap();
+            let pts = wire_read::<8>(&mut peer);
             match tag[0] {
                 0 => {
                     peer.read_exact(&mut movie_pixels).unwrap();
@@ -6204,45 +6125,30 @@ mod tests {
             }
         }
         assert_eq!(starts.lock().unwrap().len(), 3, "Wide → silent Ultra → restored Wide");
-        drop(peer);
-        server.join().unwrap();
-        for h in joins.lock().unwrap().drain(..) {
-            h.join().unwrap();
-        }
+        server.finish(peer);
     }
 
     #[test]
     fn acknowledged_rollback_without_pixels_closes_the_peer_and_reaps_helper() {
         use std::io::{Read, Write};
-        let joins = Arc::new(Mutex::new(Vec::new()));
-        let joins_f = joins.clone();
+
         let gate = Arc::new(AtomicBool::new(true));
-        let gate_f = gate.clone();
+
         let live = Arc::new(AtomicU64::new(0));
-        let live_f = live.clone();
-        let (mut client, server) = paired_stream(Box::new(move || {
-            spawn_helper(
-                joins_f.clone(),
-                HelperOptions {
-                    live: live_f.clone(),
-                    frame_gate: Some(gate_f.clone()),
-                    fault: Some(TestLensFault::Refuse(OC_ROLE_ULTRAWIDE)),
-                    ..Default::default()
-                },
-            )
-        }));
-        let mut req = vec![MODE_BACK];
-        req.extend(profiled_start(OC_ROLE_WIDE, 1920, 1080, 30));
-        client.write_all(&req).unwrap();
+
+        let (mut client, server) = paired_helper(
+            None,
+            HelperOptions {
+                live: live.clone(),
+                frame_gate: Some(gate.clone()),
+                fault: Some(TestLensFault::Refuse(OC_ROLE_ULTRAWIDE)),
+                ..Default::default()
+            },
+        );
+        fixed_movie(&mut client, OC_ROLE_WIDE, (1920, 1080, 30));
         client.read_exact(&mut [0; 16]).unwrap();
         let mut frame = vec![0; 1920 * 1080 * 3 / 2 + 8];
-        let mut feedback = [0; 6];
-        client.read_exact(&mut feedback).unwrap();
-        assert_eq!(&feedback[..2], &[2, OC_ROLE_WIDE as u8]);
-        let mut tag = [0];
-        client.read_exact(&mut tag).unwrap();
-        assert_eq!(tag, [0]);
-        client.read_exact(&mut frame).unwrap();
+        first_inline(&mut client, &mut frame);
 
         // No further frame notifications, even after the helper ACKs restoring Wide.
         gate.store(false, Ordering::Release);
@@ -6258,30 +6164,22 @@ mod tests {
                 Err(err) => panic!("restoration did not terminate the peer cleanly: {err}"),
             }
         }
-        drop(client);
-        server.join().unwrap();
-        for h in joins.lock().unwrap().drain(..) {
-            h.join().unwrap();
-        }
+        server.finish(client);
         assert_eq!(live.load(Ordering::Acquire), 0);
     }
 
     #[test]
     fn fixed_video_visits_each_physical_role_and_snapshot_keeps_the_movie_sample() {
         use std::io::{Read, Write};
-        let joins = Arc::new(Mutex::new(Vec::new()));
-        let joins_f = joins.clone();
-        let (mut client, server) = paired_stream(Box::new(move || {
-            spawn_inproc_helper(false, Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), joins_f.clone())
-        }));
+
+        let (mut client, server) = paired_helper(None, HelperOptions::default());
         let (w, h) = (1920u32, 1080u32);
         let mut start = vec![MODE_BACK];
         start.extend(profiled_start(OC_ROLE_WIDE, w, h, 30));
         // An older guest may append its previous Photo hint to the atomic movie Start.
         push_ext(&mut start, OP_SET_FPS, &24u32.to_le_bytes());
         client.write_all(&start).unwrap();
-        let mut header = [0; 16];
-        client.read_exact(&mut header).unwrap();
+        let header = wire_read::<16>(&mut client);
         assert_eq!(&header[..], &[w.to_le_bytes(), h.to_le_bytes(), w.to_le_bytes(), h.to_le_bytes()].concat());
         // A later hint packet cannot tear down the same already-streaming movie either.
         let mut stale = Vec::new();
@@ -6309,8 +6207,7 @@ mod tests {
                     continue;
                 }
                 assert_eq!(tag, [0]);
-                let mut pts = [0; 8];
-                client.read_exact(&mut pts).unwrap();
+                wire_read::<8>(&mut client);
                 client.read_exact(&mut pixels).unwrap();
                 if matched {
                     break;
@@ -6325,12 +6222,10 @@ mod tests {
             let mut tag = [0];
             client.read_exact(&mut tag).unwrap();
             if tag == [2] {
-                let mut feedback = [0; 5];
-                client.read_exact(&mut feedback).unwrap();
+                wire_read::<5>(&mut client);
                 continue;
             }
-            let mut pts = [0; 8];
-            client.read_exact(&mut pts).unwrap();
+            let pts = wire_read::<8>(&mut client);
             client.read_exact(&mut pixels).unwrap();
             match tag[0] {
                 0 => last_movie_pts = Some(pts),
@@ -6341,60 +6236,40 @@ mod tests {
                 other => panic!("bad tag {other}"),
             }
         }
-        drop(client);
-        server.join().unwrap();
-        for h in joins.lock().unwrap().drain(..) {
-            h.join().unwrap();
-        }
+        server.finish(client);
     }
 
     #[test]
     fn legacy_photo_with_fixed_ae_hint_keeps_4_3_and_its_dedicated_still() {
-        use std::io::{Read, Write};
-        let joins = Arc::new(Mutex::new(Vec::new()));
-        let joins_f = joins.clone();
-        let (mut client, server) = paired_stream(Box::new(move || {
-            spawn_inproc_helper(false, Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), joins_f.clone())
-        }));
+        use std::io::Write;
+
+        let (mut client, server) = paired_helper(None, HelperOptions::default());
         let mut req = vec![MODE_BACK];
         // A non-profiled guest may send equal Fig Min/Max FPS during Photo.
         // Its ordinary 4:3 preview isn't in the fixed-video capability bitmap.
         push_ext(&mut req, OP_SET_SIZE, &[1440u32.to_le_bytes(), 1080u32.to_le_bytes()].concat());
         push_ext(&mut req, OP_SET_FPS, &30u32.to_le_bytes());
         client.write_all(&req).unwrap();
-        let mut hdr = [0; 16];
-        client.read_exact(&mut hdr).unwrap();
+        let hdr = wire_read::<16>(&mut client);
         let dims: Vec<u32> = hdr.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
         assert_eq!(&dims[..2], &[1440, 1080]);
         assert!(
             dims[2] > dims[0] && dims[3] > dims[1],
             "real dedicated still, not a snapshot of the smaller preview: {dims:?}"
         );
-        drop(client);
-        server.join().unwrap();
-        for h in joins.lock().unwrap().drain(..) {
-            h.join().unwrap();
-        }
+        server.finish(client);
     }
 
     #[test]
     fn fixed_start_refuses_false_hal_ack_without_sending_dimensions() {
         use std::io::{Read, Write};
-        let joins = Arc::new(Mutex::new(Vec::new()));
-        let joins_f = joins.clone();
-        let (mut client, server) = paired_stream(Box::new(move || {
-            spawn_helper(joins_f.clone(), HelperOptions { state_override: Some((640, 480, 24)), ..Default::default() })
-        }));
-        let mut req = vec![MODE_BACK];
-        req.extend(profiled_start(OC_ROLE_WIDE, 1280, 720, 30));
-        client.write_all(&req).unwrap();
+
+        let (mut client, server) =
+            paired_helper(None, HelperOptions { state_override: Some((640, 480, 24)), ..Default::default() });
+        fixed_movie(&mut client, OC_ROLE_WIDE, (1280, 720, 30));
         let mut one = [0; 1];
         assert_eq!(client.read(&mut one).unwrap(), 0, "must not advertise the fallback as 720p30");
-        drop(client);
-        server.join().unwrap();
-        for h in joins.lock().unwrap().drain(..) {
-            h.join().unwrap();
-        }
+        server.finish(client);
     }
 
     #[test]
