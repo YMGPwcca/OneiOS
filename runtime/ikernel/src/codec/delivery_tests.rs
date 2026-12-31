@@ -11,18 +11,7 @@ fn camera_recording_large_idr_survives_slow_guest() {
         let (stream, _) = listener.accept().unwrap();
         let fd = stream.as_raw_fd();
         let pool = make_memfd(2 << 20);
-        let (h, p) = recv_ocdc(fd).unwrap();
-        assert_eq!(h.kind, MSG_HELLO);
-        assert_eq!(p, OCDC_VERSION.to_le_bytes());
-        let mut body = Vec::new();
-        body.extend_from_slice(&OCDC_VERSION.to_le_bytes());
-        body.extend_from_slice(&0x0fu32.to_le_bytes());
-        body.extend_from_slice(&(2u64 << 20).to_le_bytes());
-        body.extend_from_slice(b"mock-mediacodec");
-        let mut wire =
-            OcdcHeader { kind: MSG_HELLO_REPLY, flags: 3, session: 0, len: body.len() as u32 }.encode().to_vec();
-        wire.extend(body);
-        send_with_fd(fd, &wire, pool.as_raw_fd());
+        mock_hello(fd, pool.as_raw_fd(), 2 << 20, 3);
         while let Some((h, p)) = recv_ocdc(fd) {
             match h.kind {
                 MSG_ENC_OPEN => {
@@ -68,23 +57,21 @@ fn camera_recording_large_idr_survives_slow_guest() {
     let describe = dequeue_guest(queue);
     let h = parse_vt_header(&describe).unwrap();
     assert_eq!(h.msg_type, cc(b"Efds"));
-    let mut ack = VtWriter::new(h.msg_type, FLAG_GUEST_REPLY, &uuid, h.request);
-    ack.s32(cc(b",err"), 0);
-    send_guest_msg(handle, send, &ack.into_bytes(), &[]);
+    let acknowledge = |h: &VtHeader| {
+        let mut ack = VtWriter::new(h.msg_type, FLAG_GUEST_REPLY, &uuid, h.request);
+        ack.s32(cc(b",err"), 0);
+        send_guest_msg(handle, send, &ack.into_bytes(), &[]);
+    };
+    acknowledge(&h);
 
     // Wait for actual pressure, rather than guessing how long the worker needs.
     let words = queue as *const AtomicU32;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
+    wait_until("ring pressure", || {
         let head = unsafe { &*words.add(1) }.load(Ordering::Acquire);
         let tail = unsafe { &*words.add(2) }.load(Ordering::Acquire);
         let occupied = if tail >= head { tail - head } else { QUEUE_CAPACITY - head + tail };
-        if occupied > 220 * 1024 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "fixture did not reach ring pressure");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+        occupied > 220 * 1024
+    });
     let mut full = Vec::new();
     let mut parts = 0;
     loop {
@@ -98,9 +85,7 @@ fn camera_recording_large_idr_survives_slow_guest() {
         parts += 1;
         full.extend_from_slice(find_param(&chunk, cc(b",sbf")).unwrap().value);
         if h.flags == FLAG_HOST_REQUEST {
-            let mut ack = VtWriter::new(h.msg_type, FLAG_GUEST_REPLY, &uuid, h.request);
-            ack.s32(cc(b",err"), 0);
-            send_guest_msg(handle, send, &ack.into_bytes(), &[]);
+            acknowledge(&h);
             break;
         }
         assert_eq!(h.flags, FLAG_CONTINUATION);
@@ -124,6 +109,22 @@ fn camera_recording_large_idr_survives_slow_guest() {
     std::fs::remove_file(path).unwrap();
 }
 
+fn wait_until(label: &str, mut ready: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(2);
+    while !ready() {
+        assert!(Instant::now() < until, "timed out waiting for {label}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn finish_event(request: u64, deadline: Instant) -> SessionEvent {
+    SessionEvent::EncodeFinish { msg_type: cc(b"ecfr"), request, deadline }
+}
+
+fn guest_reply(error: i32) -> GuestReply {
+    GuestReply { error, uuid: [0; 16], surface_id: None }
+}
+
 struct DeliveryFixture {
     queue: Arc<Mutex<GuestQueue>>,
     session: Session,
@@ -138,6 +139,30 @@ impl DeliveryFixture {
         let queue = Arc::new(Mutex::new(GuestQueue { queue_addr: addr, notify_port: 1, ..Default::default() }));
         Self { queue, session: Session::new(cc(b"avc1"), true, Arc::new(AtomicU64::new(100))), addr, _backing: backing }
     }
+    fn start_worker(&self, io: &Arc<LinkIo>, uuid: [u8; 16], sid: u32) -> std::thread::JoinHandle<()> {
+        let arg = Box::new(EncodeWorkerArg {
+            camera_raw_tx_grace: false,
+            mirror_rate: None,
+            controls: self.session.properties.controls(),
+            uuid,
+            codec: cc(b"avc1"),
+            tiles: false,
+            width: 128,
+            height: 128,
+            coded_w: 128,
+            coded_h: 128,
+            output_sample_bytes: 1,
+            host_session: sid,
+            shared: self.session.shared.clone(),
+            queue: self.queue.clone(),
+            io: io.clone(),
+            next_req: self.session.next_host_req.clone(),
+        });
+        std::thread::spawn(move || {
+            encode_worker_entry(Box::into_raw(arg).cast());
+        })
+    }
+
     fn send(&self, data: &[u8], req: u64, budget: Duration) -> Result<(), delivery::Fault> {
         delivery::send_sample(&self.session.shared, &self.queue, &[7; 16], req, 4, &[8; 16], false, 0, data, budget)
     }
@@ -208,11 +233,7 @@ fn stop_releases_worker_even_on_sustained_pressure() {
     let f = DeliveryFixture::new();
     std::thread::scope(|s| {
         let work = s.spawn(|| f.send(&vec![9; 400_000], 102, Duration::from_secs(5)));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while f.queue.lock().unwrap().pending.is_empty() {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("pending sample", || !f.queue.lock().unwrap().pending.is_empty());
         let (lock, cv) = &*f.session.shared;
         lock.lock().unwrap().stopping = true;
         cv.notify_all();
@@ -235,7 +256,7 @@ fn oversized_sample_has_only_a_negative_completion() {
         {
             let mut g = lock.lock().unwrap();
             assert_eq!(g.awaited_request, 107);
-            g.reply = Some(GuestReply { error: 0, uuid: [0; 16], surface_id: None });
+            g.reply = Some(guest_reply(0));
         }
         cv.notify_all();
         assert_eq!(work.join().unwrap(), Err(delivery::Fault::TooLarge));
@@ -263,7 +284,7 @@ fn slow_reader_reassembles_megabyte_with_real_queue_and_late_ack_cannot_match() 
                 assert!(q.awaiting_output.contains(&(uuid, 901)));
                 drop(q);
                 let mut g = f.session.shared.0.lock().unwrap();
-                assert!(!g.accept_reply(900, GuestReply { error: -999, uuid: [0; 16], surface_id: None }));
+                assert!(!g.accept_reply(900, guest_reply(-999)));
             }
             pieces += 1;
             restored.extend_from_slice(find_param(&wire, cc(b",sbf")).unwrap().value);
@@ -271,10 +292,7 @@ fn slow_reader_reassembles_megabyte_with_real_queue_and_late_ack_cannot_match() 
                 assert_eq!(h.request, 901);
                 f.queue.lock().unwrap().ack_output(&uuid, h.request);
                 let (lock, cv) = &*f.session.shared;
-                assert!(lock
-                    .lock()
-                    .unwrap()
-                    .accept_reply(901, GuestReply { error: 0, uuid: [0; 16], surface_id: None }));
+                assert!(lock.lock().unwrap().accept_reply(901, guest_reply(0)));
                 cv.notify_all();
                 break;
             }
@@ -300,11 +318,7 @@ fn finish_deadline_interrupts_wait_and_guest_rejection_is_distinct() {
         let h = parse_vt_header(&dequeue_guest(f.addr)).unwrap();
         assert_eq!(h.request, 321);
         let now = Instant::now();
-        lock.lock().unwrap().events.push_back(SessionEvent::EncodeFinish {
-            msg_type: cc(b"ecfr"),
-            request: 8,
-            deadline: now + Duration::from_millis(25),
-        });
+        lock.lock().unwrap().events.push_back(finish_event(8, now + Duration::from_millis(25)));
         cv.notify_all();
         assert_eq!(work.join().unwrap(), Err(delivery::Fault::ReplyTimeout));
         assert!(now.elapsed() < Duration::from_millis(300));
@@ -314,7 +328,7 @@ fn finish_deadline_interrupts_wait_and_guest_rejection_is_distinct() {
         let work = s.spawn(|| f.send(b"frame", 322, Duration::from_secs(2)));
         let h = parse_vt_header(&dequeue_guest(f.addr)).unwrap();
         assert_eq!(h.request, 322);
-        assert!(lock.lock().unwrap().accept_reply(322, GuestReply { error: -12912, uuid: [0; 16], surface_id: None }));
+        assert!(lock.lock().unwrap().accept_reply(322, guest_reply(-12912)));
         cv.notify_all();
         assert_eq!(work.join().unwrap(), Err(delivery::Fault::Guest(-12912)));
     });
@@ -349,35 +363,13 @@ fn reserved_finish_survives_saturation_and_out_of_order_callbacks() {
 
 #[test]
 fn terminal_host_encoder_error_rejects_new_inputs_and_returns_accepted_ones_once() {
-    fn item(id: i64) -> EncodeFrameItem {
-        EncodeFrameItem {
-            force_key: false,
-            restore: false,
-            airplay_flags: false,
-            sync_interval: u32::MAX,
-            bitrate: 0,
-            frame_id: id,
-            host_pts_us: 0,
-            uuid: [8; 16],
-            pts: [0; 24],
-            duration: [0; 24],
-            surface_id: 7,
-            origin_x: 0,
-            origin_y: 0,
-            area_w: 128,
-            area_h: 128,
-        }
-    }
+    let item = |id| test_frame(id, 7);
     let f = DeliveryFixture::new();
     let other = DeliveryFixture::new();
     let mut g = f.session.shared.0.lock().unwrap();
     g.enc_frames.push_back(item(1));
     g.events.push_back(SessionEvent::EncodeFrame(item(2)));
-    g.events.push_back(SessionEvent::EncodeFinish {
-        msg_type: cc(b"ecfr"),
-        request: 7,
-        deadline: Instant::now() + Duration::from_secs(2),
-    });
+    g.events.push_back(finish_event(7, Instant::now() + Duration::from_secs(2)));
     g.events.push_back(SessionEvent::EncodeFrame(item(3)));
     g.events.push_back(SessionEvent::EncodedPacket { pts: 1, flags: 0, data: vec![3] });
     assert!(g.can_queue_encode());
@@ -392,6 +384,26 @@ fn terminal_host_encoder_error_rejects_new_inputs_and_returns_accepted_ones_once
     assert!(other.session.shared.0.lock().unwrap().can_queue_encode());
 }
 
+fn test_frame(frame_id: i64, surface_id: u32) -> EncodeFrameItem {
+    EncodeFrameItem {
+        force_key: false,
+        restore: false,
+        airplay_flags: false,
+        sync_interval: u32::MAX,
+        bitrate: 0,
+        frame_id,
+        host_pts_us: 0,
+        uuid: [8; 16],
+        pts: [0; 24],
+        duration: [0; 24],
+        surface_id,
+        origin_x: 0,
+        origin_y: 0,
+        area_w: 128,
+        area_h: 128,
+    }
+}
+
 fn stability_mem_fd() -> OwnedFd {
     std::fs::OpenOptions::new().read(true).write(true).open("/dev/null").unwrap().into()
 }
@@ -400,42 +412,41 @@ fn stability_mem_io() -> Arc<LinkIo> {
     Arc::new(LinkIo::new(stability_mem_fd(), stability_mem_fd()))
 }
 
+fn host_opened(io: &LinkIo, sid: u32, tag: u32, error: i32, coding: u32) {
+    let payload = [tag.to_le_bytes(), error.to_le_bytes(), coding.to_le_bytes()].concat();
+    dispatch_host_message(io, OcdcHeader { kind: MSG_ENC_OPENED, flags: 0, session: sid, len: 12 }, &payload);
+}
+
+fn tx_headers(io: &LinkIo) -> Vec<(u16, u32)> {
+    io.tx
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(packet, _)| {
+            let h = OcdcHeader::decode(packet).unwrap();
+            (h.kind, h.session)
+        })
+        .collect()
+}
+
 #[test]
 fn late_successful_opens_close_exact_orphans_and_live_open_keeps_ownership() {
     let io = stability_mem_io();
-    let opened = |sid: u32, tag: u32, err: i32| {
-        let mut payload = [0; 12];
-        payload[..4].copy_from_slice(&tag.to_le_bytes());
-        payload[4..8].copy_from_slice(&err.to_le_bytes());
-        dispatch_host_message(&io, OcdcHeader { kind: MSG_ENC_OPENED, flags: 0, session: sid, len: 12 }, &payload);
-    };
     for (tag, sid) in [(1, 71), (2, 72)] {
         assert_eq!(io.open_sync(MSG_ENC_OPEN, &[], Duration::ZERO), None);
-        opened(sid, tag, 0);
+        host_opened(&io, sid, tag, 0, 0);
     }
     // Failure allocated nothing; no close should appear. The subsequent live
     // open claims its own successful reply, without closing an older session.
-    opened(0, 2, VT_ENCODER_MALFUNCTION);
+    host_opened(&io, 0, 2, VT_ENCODER_MALFUNCTION, 0);
     std::thread::scope(|scope| {
         let rx = scope.spawn(|| io.open_sync(MSG_ENC_OPEN, &[], Duration::from_secs(2)));
-        let until = Instant::now() + Duration::from_secs(2);
-        while !io.pending_opens.lock().unwrap().contains_key(&3) {
-            assert!(Instant::now() < until);
-            std::thread::yield_now();
-        }
-        opened(73, 3, 0);
+        wait_until("live open", || io.pending_opens.lock().unwrap().contains_key(&3));
+        host_opened(&io, 73, 3, 0, 0);
         assert_eq!(rx.join().unwrap(), Some((73, 0, 0)));
     });
-    let tx = io.tx.lock().unwrap();
-    let msgs: Vec<_> = tx
-        .iter()
-        .map(|(buf, _)| {
-            let h = OcdcHeader::decode(buf).unwrap();
-            (h.kind, h.session)
-        })
-        .collect();
     assert_eq!(
-        msgs,
+        tx_headers(&io),
         [(MSG_ENC_OPEN, 1), (MSG_ENC_CLOSE, 71), (MSG_ENC_OPEN, 2), (MSG_ENC_CLOSE, 72), (MSG_ENC_OPEN, 3)]
     );
 }
@@ -455,27 +466,7 @@ fn timed_out_drain_retires_route_before_reuse_and_ignores_late_eos_and_error() {
         g.draining = true;
         g.finish_req = Some((cc(b"ecfr"), 9, Instant::now()));
     }
-    let arg = Box::new(EncodeWorkerArg {
-        camera_raw_tx_grace: false,
-        mirror_rate: None,
-        controls: f.session.properties.controls(),
-        uuid,
-        codec: cc(b"avc1"),
-        tiles: false,
-        width: 128,
-        height: 128,
-        coded_w: 128,
-        coded_h: 128,
-        output_sample_bytes: 1,
-        host_session: sid,
-        shared: shared.clone(),
-        queue: f.queue.clone(),
-        io: io.clone(),
-        next_req: f.session.next_host_req.clone(),
-    });
-    let worker = std::thread::spawn(move || {
-        encode_worker_entry(Box::into_raw(arg).cast());
-    });
+    let worker = f.start_worker(&io, uuid, sid);
     let wire = dequeue_guest(f.addr);
     assert_eq!(parse_vt_header(&wire).unwrap().request, 9);
     assert_eq!(param_s32(&wire, cc(b",err")), Some(VT_ENCODER_MALFUNCTION));
@@ -511,10 +502,7 @@ fn timed_out_drain_retires_route_before_reuse_and_ignores_late_eos_and_error() {
     assert!(g.can_queue_encode());
     drop(g);
     io.close_route(sid, &shared);
-    let tx = io.tx.lock().unwrap();
-    assert_eq!(tx.len(), 1, "retiring and tearing down must not double-close");
-    let close = OcdcHeader::decode(&tx[0].0).unwrap();
-    assert_eq!((close.kind, close.session), (MSG_ENC_CLOSE, sid));
+    assert_eq!(tx_headers(&io), [(MSG_ENC_CLOSE, sid)], "retiring and tearing down must not double-close");
 }
 
 #[test]
@@ -528,70 +516,26 @@ fn acknowledged_frame_error_still_fails_its_completion_only() {
     for req in [4, 5] {
         assert!(f.queue.lock().unwrap().reserve_finish(&uuid, req, cc(b"ecfr")));
     }
-    let controls = f.session.properties.controls();
-    let shared = f.session.shared.clone();
-    let queue = f.queue.clone();
-    let io = stability_mem_io();
     {
-        let mut g = shared.0.lock().unwrap();
+        let mut g = f.session.shared.0.lock().unwrap();
         g.events.push_back(SessionEvent::EncodeFrame(EncodeFrameItem {
             force_key: true,
-            restore: false,
-            airplay_flags: false,
-            sync_interval: u32::MAX,
-            bitrate: 0,
-            frame_id: 1,
-            host_pts_us: 0,
-            uuid: [8; 16],
             pts: test_time(1, 30, 1),
             duration: test_time(1, 30, 1),
-            surface_id: surf,
-            origin_x: 0,
-            origin_y: 0,
-            area_w: 128,
-            area_h: 128,
+            ..test_frame(1, surf)
         }));
         for request in [4, 5] {
-            g.events.push_back(SessionEvent::EncodeFinish {
-                msg_type: cc(b"ecfr"),
-                request,
-                deadline: Instant::now() + HOST_WAIT_TIMEOUT,
-            });
+            g.events.push_back(finish_event(request, Instant::now() + HOST_WAIT_TIMEOUT));
         }
     }
-    let worker = std::thread::spawn(move || {
-        let arg = Box::new(EncodeWorkerArg {
-            camera_raw_tx_grace: false,
-            mirror_rate: None,
-            controls,
-            uuid,
-            codec: cc(b"avc1"),
-            tiles: false,
-            width: 128,
-            height: 128,
-            coded_w: 128,
-            coded_h: 128,
-            output_sample_bytes: 1,
-            host_session: 77,
-            shared,
-            queue,
-            io,
-            next_req: Arc::new(AtomicU64::new(170)),
-        });
-        encode_worker_entry(Box::into_raw(arg).cast());
-    });
+    f.session.next_host_req.store(170, Ordering::Relaxed);
+    let worker = f.start_worker(&stability_mem_io(), uuid, 77);
     let frame = dequeue_guest(f.addr);
     let msg = parse_vt_header(&frame).unwrap();
     assert_eq!(msg.msg_type, cc(b"Eemt"));
     assert_eq!(param_s32(&frame, cc(b",err")), Some(VT_ENCODER_MALFUNCTION));
     f.queue.lock().unwrap().ack_output(&uuid, msg.request);
-    assert!(f
-        .session
-        .shared
-        .0
-        .lock()
-        .unwrap()
-        .accept_reply(msg.request, GuestReply { error: 0, uuid: [0; 16], surface_id: None }));
+    assert!(f.session.shared.0.lock().unwrap().accept_reply(msg.request, guest_reply(0)));
     f.session.shared.1.notify_all();
     for (req, err) in [(4, VT_ENCODER_MALFUNCTION), (5, 0)] {
         let fin = dequeue_guest(f.addr);
@@ -617,8 +561,6 @@ fn format_reopen_busy_preserves_epoch_and_succeeds_after_old_ack() {
     let io = stability_mem_io();
     // As in open_encoder_session, a live host session owns its route until retired.
     io.session_routes.lock().unwrap().insert(f.session.host_session, (true, f.session.shared.clone()));
-    let mut sessions = HashMap::new();
-    sessions.insert(uuid, f.session);
     let mut c = Client {
         next_callback: Arc::new(AtomicU64::new(200)),
         submit_reply_lost: false,
@@ -633,13 +575,16 @@ fn format_reopen_busy_preserves_epoch_and_succeeds_after_old_ack() {
         pool: Arc::new(ReadonlyPool { base: ptr::null(), size: 0, _fd: stability_mem_fd() }),
         io: io.clone(),
         io_thread: None,
-        sessions,
+        sessions: HashMap::from([(uuid, f.session)]),
         registered_uuids: 0,
     };
-    assert_eq!(c.ensure_encoder(&uuid, cc(b"x420")), VT_ENCODER_MALFUNCTION);
-    assert_eq!(c.sessions[&uuid].host_session, 77);
-    assert!(c.sessions[&uuid].encode_open_error.is_none());
-    assert!(io.tx.lock().unwrap().is_empty());
+    let assert_busy = |client: &mut Client| {
+        assert_eq!(client.ensure_encoder(&uuid, cc(b"x420")), VT_ENCODER_MALFUNCTION);
+        assert_eq!(client.sessions[&uuid].host_session, 77);
+        assert!(client.sessions[&uuid].encode_open_error.is_none());
+        assert!(io.tx.lock().unwrap().is_empty());
+    };
+    assert_busy(&mut c);
     let mut ack = VtWriter::new(cc(b"Eemt"), FLAG_GUEST_REPLY, &uuid, 123);
     ack.s32(cc(b",err"), 0);
     c.handle_message(&ack.into_bytes(), &[]);
@@ -648,52 +593,29 @@ fn format_reopen_busy_preserves_epoch_and_succeeds_after_old_ack() {
     // alone may allow that active epoch to be retired.
     let shared = c.sessions[&uuid].shared.clone();
     shared.0.lock().unwrap().encoder_working = true;
-    assert_eq!(c.ensure_encoder(&uuid, cc(b"x420")), VT_ENCODER_MALFUNCTION);
-    assert!(io.tx.lock().unwrap().is_empty());
+    assert_busy(&mut c);
     shared.0.lock().unwrap().encoder_working = false;
     // The reservation remains authoritative until the terminal status is
     // queued, even if there are no pending pixel inputs or output callbacks.
     assert!(f.queue.lock().unwrap().reserve_finish(&uuid, 124, cc(b"ecfr")));
-    assert_eq!(c.ensure_encoder(&uuid, cc(b"x420")), VT_ENCODER_MALFUNCTION);
-    assert!(io.tx.lock().unwrap().is_empty());
+    assert_busy(&mut c);
     assert!(f.queue.lock().unwrap().enqueue_status(cc(b"ecfr"), &uuid, 124, 0));
 
-    let responder = io.clone();
-    let host = std::thread::spawn(move || {
-        let deadline = Instant::now() + HOST_WAIT_TIMEOUT;
-        loop {
-            let tag = {
-                let tx = responder.tx.lock().unwrap();
-                tx.iter().find_map(|(packet, _)| {
-                    let h = OcdcHeader::decode(packet)?;
-                    (h.kind == MSG_ENC_OPEN).then_some(h.session)
-                })
-            };
-            if let Some(tag) = tag {
-                let mut payload = Vec::new();
-                payload.extend_from_slice(&tag.to_le_bytes());
-                payload.extend_from_slice(&0i32.to_le_bytes());
-                payload.extend_from_slice(&1u32.to_le_bytes());
-                dispatch_host_message(
-                    &responder,
-                    OcdcHeader { kind: MSG_ENC_OPENED, flags: 0, session: 78, len: 12 },
-                    &payload,
-                );
-                break;
-            }
-            assert!(Instant::now() < deadline, "new encoder was never opened");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+    std::thread::scope(|scope| {
+        let host = scope.spawn(|| {
+            let mut tag = None;
+            wait_until("new encoder open", || {
+                tag = tx_headers(&io).into_iter().find_map(|(kind, tag)| (kind == MSG_ENC_OPEN).then_some(tag));
+                tag.is_some()
+            });
+            host_opened(&io, 78, tag.unwrap(), 0, 1);
+        });
+        assert_eq!(c.ensure_encoder(&uuid, cc(b"x420")), 0);
+        host.join().unwrap();
     });
-    assert_eq!(c.ensure_encoder(&uuid, cc(b"x420")), 0);
-    host.join().unwrap();
     assert!(c.sessions[&uuid].ten_bit);
     assert_eq!(c.sessions[&uuid].host_session, 78);
-    let tx = io.tx.lock().unwrap();
-    let kinds: Vec<_> = tx.iter().map(|(packet, _)| OcdcHeader::decode(packet).unwrap().kind).collect();
-    assert_eq!(kinds, [MSG_ENC_CLOSE, MSG_ENC_OPEN]);
-    assert_eq!(OcdcHeader::decode(&tx[0].0).unwrap().session, 77);
-    drop(tx);
+    assert_eq!(tx_headers(&io), [(MSG_ENC_CLOSE, 77), (MSG_ENC_OPEN, 1)]);
     Client::teardown_session(&io, c.sessions.get_mut(&uuid).unwrap());
 }
 
@@ -730,14 +652,6 @@ fn raw_encoder_tx_budget_counts_partial_packet_and_preserves_stop_order() {
     assert_eq!((stats.raw_tx_resident_peak_bytes, stats.raw_tx_rejected_peak_bytes), (20, 40));
 }
 
-fn wait_raw_retry(io: &LinkIo, session: u32) {
-    let until = Instant::now() + Duration::from_secs(1);
-    while !io.tx_waiters.lock().unwrap().contains_key(&session) {
-        assert!(Instant::now() < until, "worker never registered its wait");
-        std::thread::yield_now();
-    }
-}
-
 fn pressure_fixture() -> (Arc<LinkIo>, Arc<(Mutex<SessionShared>, Condvar)>, Arc<Vec<u8>>, TxError) {
     let io = stability_mem_io();
     let shared = Session::new(cc(b"avc1"), true, Arc::new(AtomicU64::new(1))).shared;
@@ -754,10 +668,14 @@ fn pressure_retry(
     refused: TxError,
     wait: Duration,
 ) -> std::thread::JoinHandle<Result<usize, TxError>> {
-    let io = io.clone();
+    let worker_io = io.clone();
     let shared = shared.clone();
     let packet = packet.clone();
-    std::thread::spawn(move || io.retry_encode_frame(77, &shared, &packet, 32, Instant::now() + wait, refused))
+    let t = std::thread::spawn(move || {
+        worker_io.retry_encode_frame(77, &shared, &packet, 32, Instant::now() + wait, refused)
+    });
+    wait_until("raw TX retry registration", || io.tx_waiters.lock().unwrap().contains_key(&77));
+    t
 }
 
 #[test]
@@ -784,29 +702,18 @@ fn raw_camera_retry_grace_does_not_repeat_in_continuously_full_burst() {
 fn raw_camera_retry_recovers_one_original_packet_before_finish() {
     let (io, shared, packet, refused) = pressure_fixture();
     let worker = pressure_retry(&io, &shared, &packet, refused, Duration::from_secs(2));
-    wait_raw_retry(&io, 77);
     // The session's Finish becomes visible while the worker is blocked.
     // Its event cannot overtake the active frame.
     {
         let mut g = shared.0.lock().unwrap();
-        g.events.push_back(SessionEvent::EncodeFinish {
-            msg_type: cc(b"ecfr"),
-            request: 123,
-            deadline: Instant::now() + Duration::from_secs(1),
-        });
+        g.events.push_back(finish_event(123, Instant::now() + Duration::from_secs(1)));
         shared.1.notify_all();
     }
     // Only complete writes release the underlying allocation.
-    {
-        let mut tx = io.tx.lock().unwrap();
-        tx.front_mut().unwrap().1 = 19;
-    }
+    io.tx.lock().unwrap().front_mut().unwrap().1 = 19;
     io.wake_tx_waiters();
     assert_eq!(io.tx.lock().unwrap().len(), 1);
-    {
-        let mut tx = io.tx.lock().unwrap();
-        tx.pop_front();
-    }
+    io.tx.lock().unwrap().pop_front();
     io.wake_tx_waiters();
     let sent = worker.join().unwrap();
     assert_eq!(sent, Ok(20));
@@ -830,7 +737,6 @@ fn raw_camera_retry_recovers_one_original_packet_before_finish() {
 fn raw_camera_retry_times_out_if_only_partial_write_progress() {
     let (io, shared, packet, refused) = pressure_fixture();
     let worker = pressure_retry(&io, &shared, &packet, refused, Duration::from_millis(200));
-    wait_raw_retry(&io, 77);
     io.tx.lock().unwrap().front_mut().unwrap().1 = 19;
     // Even spurious wakes must not extend the absolute deadline.
     io.wake_tx_waiters();
@@ -850,7 +756,6 @@ fn raw_camera_retry_cancels_on_stop_fault_and_dead_link() {
     for cancellation in 0..3 {
         let (io, shared, packet, refused) = pressure_fixture();
         let worker = pressure_retry(&io, &shared, &packet, refused, Duration::from_secs(2));
-        wait_raw_retry(&io, 77);
         if cancellation == 2 {
             io.wake_all_waiters();
         } else {
@@ -874,11 +779,7 @@ fn raw_camera_retry_never_admits_past_existing_finish_deadline() {
     let (io, shared, packet, refused) = pressure_fixture();
     // Already expired Finish must reject the pending frame even if the
     // writer freed space before the retry's first check.
-    shared.0.lock().unwrap().events.push_back(SessionEvent::EncodeFinish {
-        msg_type: cc(b"ecfr"),
-        request: 456,
-        deadline: Instant::now(),
-    });
+    shared.0.lock().unwrap().events.push_back(finish_event(456, Instant::now()));
     io.tx.lock().unwrap().pop_front();
     let sent = io.retry_encode_frame(77, &shared, &packet, 32, Instant::now() + Duration::from_secs(2), refused);
     assert_eq!(sent, Err(TxError::Budget { resident_bytes: 20, attempted_bytes: 40 }));

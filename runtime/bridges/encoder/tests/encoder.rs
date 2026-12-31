@@ -529,15 +529,13 @@ fn native_uhd30_60_raw_offer_exact_bytes_and_rapid_reopen() {
         for i in 0..2 {
             if clip != 1 {
                 assert!(enc.begin_direct_input(frame.len(), &frame[..23]));
-                let mut at = 23;
-                while at < frame.len() {
-                    at += enc
-                        .read_direct_input(&mut |to| {
-                            let n = to.len().min(57_013);
-                            to[..n].copy_from_slice(&frame[at..at + n]);
-                            Ok(n)
-                        })
-                        .unwrap();
+                let mut remainder = &frame[23..];
+                while !remainder.is_empty() {
+                    enc.read_direct_input(&mut |to| {
+                        let n = to.len().min(57_013);
+                        std::io::Read::read(&mut remainder, &mut to[..n])
+                    })
+                    .unwrap();
                 }
                 enc.finish_direct_input(pts + i * step, i == 0).expect("exact direct packed input");
             } else {
@@ -545,30 +543,23 @@ fn native_uhd30_60_raw_offer_exact_bytes_and_rapid_reopen() {
             }
         }
         enc.drain().expect("ordered drain");
-        let began = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut got = Vec::new();
         let mut out = vec![0; 8 << 20];
-        let mut ended = false;
-        // This outer test wait also includes the CPU-only debug stand-in
-        // encoding two full UHD frames before it handles DRAIN.
-        while !ended && began.elapsed() < Duration::from_secs(30) {
+        loop {
             let p = enc.poll(&mut out).expect("coded response");
             if p.bytes > 0 {
                 got.push(p.pts_us);
             }
             if p.eos {
-                ended = true;
+                break;
             }
-            if p.bytes == 0 && !p.eos {
+            assert!(Instant::now() < deadline, "clip {clip} at {fps} fps, coded PTS so far: {got:?}");
+            if p.bytes == 0 {
                 std::thread::sleep(Duration::from_millis(3));
             }
         }
-        assert!(ended, "clip {clip} at {fps} fps, coded PTS so far: {got:?}");
-        assert_eq!(got, vec![pts, pts + step]);
-        eprintln!("UHD{fps} clip {clip}: actual EOS and ordered PTS {got:?}, outer wait {:?}", began.elapsed());
-        // The next session opens immediately, and must get a fresh arena rather
-        // than enter legacy mode while the previous CLOSE acknowledgement drains.
-        drop(enc);
+        assert_eq!(got, [pts, pts + step]);
     }
     // Do not wait between clips: the next open must handle a prior raw
     // CLOSE in flight. After the last close wait for all exact release receipts.
@@ -583,9 +574,6 @@ fn native_uhd30_60_raw_offer_exact_bytes_and_rapid_reopen() {
     }
     for r in &receipts {
         assert!(log.has(r), "missing {r}: {log:?}");
-    }
-    for line in log.texts().iter().filter(|line| receipts.iter().any(|r| line.contains(r))) {
-        eprintln!("{line}");
     }
     backend.stop();
 }

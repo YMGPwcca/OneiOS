@@ -340,19 +340,22 @@ mod tests {
         let mut frame = vec![0x37; FRAME_BYTES];
         frame[18..22].copy_from_slice(b"OCDC");
         frame[FRAME_BYTES - 1] = 0xab;
-        for n in [0, 1, FRAME_BYTES - 1] {
-            assert!(w.reserve(11, FRAME_BYTES, &[]));
-            let mut at = 0;
-            while at < n {
-                let got = w
+        let read_chunks = |writer: &mut Writer, mut bytes: &[u8], limit: usize| {
+            use std::io::Read;
+            while !bytes.is_empty() {
+                let n = writer
                     .read_reserved(11, &mut |to| {
-                        let len = to.len().min(n - at);
-                        to[..len].copy_from_slice(&frame[at..at + len]);
-                        Ok(len)
+                        assert!(to.len() <= DIRECT_RAW_CHUNK);
+                        let n = to.len().min(limit);
+                        bytes.read(&mut to[..n])
                     })
                     .unwrap();
-                at += got;
+                assert!(n > 0);
             }
+        };
+        for n in [0, 1, FRAME_BYTES - 1] {
+            assert!(w.reserve(11, FRAME_BYTES, &[]));
+            read_chunks(&mut w, &frame[..n], DIRECT_RAW_CHUNK);
             assert!(!w.has_free() && !w.all_released());
             assert_eq!(w.finish_reserved(11), Err(libc::EINVAL));
             assert_eq!(w.stage(11, &frame), Err(libc::EBUSY));
@@ -367,26 +370,14 @@ mod tests {
         assert!(!w.reserve(11, FRAME_BYTES - 1, &[]));
         assert!(!w.reserve(11, FRAME_BYTES, &frame[..DIRECT_RAW_CHUNK + 1]));
         assert!(w.reserve(11, FRAME_BYTES, &frame[..7]));
-        assert_eq!(
-            w.read_reserved(11, &mut |_| Err(io::Error::from_raw_os_error(libc::EAGAIN))).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        assert_eq!(
-            w.read_reserved(11, &mut |_| Err(io::Error::from_raw_os_error(libc::EINTR))).unwrap_err().kind(),
-            io::ErrorKind::Interrupted
-        );
-        assert_eq!(w.read_reserved(11, &mut |to| Ok(to.len() + 1)).unwrap_err().kind(), io::ErrorKind::InvalidData);
-        let mut at = 7;
-        while at < frame.len() {
-            at += w
-                .read_reserved(11, &mut |to| {
-                    assert!(to.len() <= DIRECT_RAW_CHUNK);
-                    let n = to.len().min(31_007);
-                    to[..n].copy_from_slice(&frame[at..at + n]);
-                    Ok(n)
-                })
-                .unwrap();
+        for (errno, kind) in [(libc::EAGAIN, io::ErrorKind::WouldBlock), (libc::EINTR, io::ErrorKind::Interrupted)] {
+            assert_eq!(
+                w.read_reserved(11, &mut |_| Err(io::Error::from_raw_os_error(errno))).unwrap_err().kind(),
+                kind
+            );
         }
+        assert_eq!(w.read_reserved(11, &mut |to| Ok(to.len() + 1)).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        read_chunks(&mut w, &frame[7..], 31_007);
         let token = w.finish_reserved(11).unwrap();
         assert_eq!(token.sequence, 1);
         assert_eq!(r.frame(token).unwrap(), frame);

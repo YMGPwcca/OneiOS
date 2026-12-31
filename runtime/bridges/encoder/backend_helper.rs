@@ -1145,35 +1145,60 @@ impl Drop for HelperSession {
 mod failure_tests {
     use super::*;
 
+    fn shared() -> Arc<Shared> {
+        HelperBackend::new("unused-in-this-fixture").shared.clone()
+    }
+
+    fn connected_peer() -> (Arc<Shared>, UnixStream) {
+        let shared = shared();
+        let (host, peer) = UnixStream::pair().unwrap();
+        *lock(&shared.writer) = Some(host);
+        shared.lock().started = true;
+        (shared, peer)
+    }
+
+    fn native_slot(id: u32) -> Slot {
+        Slot { used: true, id, open_ok: true, terminal_errors: true, ..Default::default() }
+    }
+
+    fn raw(owner: u32, closing: bool) -> RawInput {
+        RawInput { owner, fps: 60, ready: true, closing, arena: raw_arena::Writer::create().unwrap() }
+    }
+
+    fn accept_offer(peer: UnixStream, shared: &Shared, id: u32) {
+        let mut offer = EncMsg::default();
+        let got = xh_core::fd::recv_with_fds(peer.as_fd(), offer.as_bytes_mut(), 2, libc::MSG_WAITALL).unwrap();
+        assert_eq!(offer, EncMsg::new(ENC_MSG_RAW_OFFER, id));
+        assert_eq!((got.length, got.fds.len(), got.truncated), (offer.as_bytes().len(), 1, false));
+        let _reader = raw_arena::Reader::attach(got.fds.into_iter().next().unwrap()).unwrap();
+        assert!(Shared::raw_reply(&mut shared.lock(), EncMsg { a: 1, ..EncMsg::new(ENC_MSG_RAW_READY, id) }));
+        shared.cond.notify_all();
+    }
+
+    fn wait_eos(shared: &Shared, id: u32) {
+        let (mut st, _) = shared
+            .cond
+            .wait_timeout_while(shared.lock(), Duration::from_secs(1), |st| !st.slot_of(id).unwrap().got_eos)
+            .unwrap();
+        assert!(st.slot_of(id).unwrap().got_eos);
+    }
+
     fn coded(pts: i64) -> Coded {
         Coded { bytes: vec![1, 2, 3], pts, key: false, eos: false }
     }
 
     #[test]
     fn raw_partial_fault_and_drop_retire_without_a_descriptor() {
-        let backend = HelperBackend::new("unused-in-this-fixture");
-        let shared = backend.shared.clone();
-        let (host, mut peer) = UnixStream::pair().unwrap();
-        *lock(&shared.writer) = Some(host);
+        let (shared, mut peer) = connected_peer();
         {
             let mut st = shared.lock();
-            st.started = true;
-            st.slots[0] = Slot { used: true, id: 7, open_ok: true, terminal_errors: true, ..Default::default() };
-            st.raw = Some(RawInput {
-                owner: 7,
-                fps: 60,
-                ready: true,
-                closing: false,
-                arena: raw_arena::Writer::create().unwrap(),
-            });
+            st.slots[0] = native_slot(7);
+            st.raw = Some(raw(7, false));
         }
         let mut session = HelperSession::new(&shared, 7, Coding::Eight, true);
         session.raw_input = true;
         assert!(session.begin_direct_input(raw_arena::FRAME_BYTES, &[1, 2]));
-        {
-            let mut st = shared.lock();
-            st.slot_of(7).unwrap().fault = Some(libc::EAGAIN);
-        }
+        shared.lock().slot_of(7).unwrap().fault = Some(libc::EAGAIN);
         assert_eq!(
             session.read_direct_input(&mut |_| panic!("terminal fault must not read guest socket")).unwrap_err().kind(),
             std::io::ErrorKind::BrokenPipe
@@ -1197,14 +1222,10 @@ mod failure_tests {
 
     #[test]
     fn uhd30_requires_affirmative_open_reply_even_with_legacy_raw1_hello() {
-        let backend = HelperBackend::new("unused-in-this-fixture");
-        let shared = backend.shared.clone();
-        let (host, mut peer) = UnixStream::pair().unwrap();
-        *lock(&shared.writer) = Some(host);
+        let (shared, mut peer) = connected_peer();
         let reply = EncMsg { a: 1, ..EncMsg::new(ENC_MSG_OPEN_REPLY, 8) };
         {
             let mut st = shared.lock();
-            st.started = true;
             st.raw_capable = true; // RAW1 HELLO from the old UHD60-only helper.
             st.slots[0] = Slot { used: true, id: 8, terminal_errors: true, ..Default::default() };
             st.slots[0].note_open_reply(reply);
@@ -1255,15 +1276,7 @@ mod failure_tests {
         assert_eq!(shared.offer_raw(9, 30), Ok(false));
         shared.lock().raw_capable = true;
         let worker = shared.clone();
-        let t = std::thread::spawn(move || {
-            let mut header = EncMsg::default();
-            let got = xh_core::fd::recv_with_fds(peer.as_fd(), header.as_bytes_mut(), 1, libc::MSG_WAITALL).unwrap();
-            assert_eq!((header, got.length, got.fds.len()), (EncMsg::new(ENC_MSG_RAW_OFFER, 9), 32, 1));
-            let _reader = raw_arena::Reader::attach(got.fds.into_iter().next().unwrap()).unwrap();
-            let mut st = worker.lock();
-            assert!(Shared::raw_reply(&mut st, EncMsg { a: 1, ..EncMsg::new(ENC_MSG_RAW_READY, 9) }));
-            worker.cond.notify_all();
-        });
+        let t = std::thread::spawn(move || accept_offer(peer, &worker, 9));
         assert_eq!(shared.offer_raw(9, 30), Ok(true));
         t.join().unwrap();
         assert_eq!(shared.lock().raw.as_ref().unwrap().fps, 30);
@@ -1271,13 +1284,9 @@ mod failure_tests {
 
     #[test]
     fn raw_close_then_new_offer_waits_for_exact_retirement_and_old_peer_declines() {
-        let backend = HelperBackend::new("unused-in-this-fixture");
-        let shared = backend.shared.clone();
-        let (host, peer) = UnixStream::pair().unwrap();
-        *lock(&shared.writer) = Some(host);
+        let (shared, peer) = connected_peer();
         {
             let mut st = shared.lock();
-            st.started = true;
             st.slots[0] = Slot { used: true, id: 8, open_ok: true, ..Default::default() };
             assert!(!st.raw_capable);
         }
@@ -1285,13 +1294,7 @@ mod failure_tests {
         {
             let mut st = shared.lock();
             st.raw_capable = true;
-            st.raw = Some(RawInput {
-                owner: 7,
-                fps: 60,
-                ready: true,
-                closing: true,
-                arena: raw_arena::Writer::create().unwrap(),
-            });
+            st.raw = Some(raw(7, true));
         }
         let worker = shared.clone();
         let t = std::thread::spawn(move || {
@@ -1301,16 +1304,7 @@ mod failure_tests {
                 assert!(Shared::raw_reply(&mut st, EncMsg::new(ENC_MSG_RAW_CLOSED, 7)));
                 worker.cond.notify_all();
             }
-            let mut header = EncMsg::default();
-            let got = xh_core::fd::recv_with_fds(peer.as_fd(), header.as_bytes_mut(), 2, libc::MSG_WAITALL).unwrap();
-            assert_eq!(header, EncMsg::new(ENC_MSG_RAW_OFFER, 8));
-            assert_eq!(got.fds.len(), 1);
-            assert_eq!(got.length, header.as_bytes().len());
-            assert!(!got.truncated);
-            let _reader = raw_arena::Reader::attach(got.fds.into_iter().next().unwrap()).unwrap();
-            let mut st = worker.lock();
-            assert!(Shared::raw_reply(&mut st, EncMsg { a: 1, ..EncMsg::new(ENC_MSG_RAW_READY, 8) }));
-            worker.cond.notify_all();
+            accept_offer(peer, &worker, 8);
         });
         assert_eq!(shared.offer_raw(8, 60), Ok(true));
         t.join().unwrap();
@@ -1321,14 +1315,13 @@ mod failure_tests {
 
     #[test]
     fn raw_wait_released_on_helper_death_and_wrong_release_never_reclaims() {
-        let backend = HelperBackend::new("unused-in-this-fixture");
-        let shared = backend.shared.clone();
+        let shared = shared();
         let data = vec![0xa5; raw_arena::FRAME_BYTES];
         {
             let mut st = shared.lock();
             st.started = true;
             st.raw_capable = true;
-            st.slots[0] = Slot { used: true, id: 9, open_ok: true, terminal_errors: true, ..Default::default() };
+            st.slots[0] = native_slot(9);
             let mut arena = raw_arena::Writer::create().unwrap();
             let tokens: Vec<_> = (0..raw_arena::SLOTS).map(|_| arena.stage(9, &data).unwrap()).collect();
             st.raw = Some(RawInput { owner: 9, fps: 60, ready: true, closing: false, arena });
@@ -1352,14 +1345,14 @@ mod failure_tests {
 
     #[test]
     fn overflow_is_one_terminal_fault_and_never_continues_partial_picture_stream() {
-        let backend = HelperBackend::new("unused-in-this-fixture");
-        let mut session = HelperSession::new(&backend.shared, 9, Coding::Eight, true);
-        let mut other = HelperSession::new(&backend.shared, 10, Coding::Eight, true);
+        let shared = shared();
+        let mut session = HelperSession::new(&shared, 9, Coding::Eight, true);
+        let mut other = HelperSession::new(&shared, 10, Coding::Eight, true);
         let mut buf = [0u8; 16];
         {
-            let mut st = backend.shared.lock();
-            st.slots[0] = Slot { used: true, id: 9, open_ok: true, terminal_errors: true, ..Slot::default() };
-            st.slots[1] = Slot { used: true, id: 10, open_ok: true, terminal_errors: true, ..Slot::default() };
+            let mut st = shared.lock();
+            st.slots[0] = native_slot(9);
+            st.slots[1] = native_slot(10);
             let s = st.slot_of(9).unwrap();
             for i in 0..HELPER_CODED_RING {
                 assert!(s.push_coded(coded(i as i64)).is_ok());
@@ -1391,16 +1384,10 @@ mod failure_tests {
     }
     #[test]
     fn native_helper_drain_reports_one_terminal_for_old_and_new_peers() {
-        let backend = HelperBackend::new("unused-in-this-fixture");
-        let shared = backend.shared.clone();
-        let (host, mut peer) = UnixStream::pair().unwrap();
+        let (shared, mut peer) = connected_peer();
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        *lock(&shared.writer) = Some(host.try_clone().unwrap());
-        {
-            let mut st = shared.lock();
-            st.started = true;
-            st.slots[0] = Slot { used: true, id: 7, open_ok: true, terminal_errors: true, ..Default::default() };
-        }
+        let host = lock(&shared.writer).as_ref().unwrap().try_clone().unwrap();
+        shared.lock().slots[0] = native_slot(7);
         let rx = shared.clone();
         let t = std::thread::spawn(move || rx.receive(host));
         let session_for = |id| HelperSession::new(&shared, id, Coding::Eight, true);
@@ -1411,12 +1398,7 @@ mod failure_tests {
             assert_eq!(EncMsg::receive(&mut peer).unwrap(), EncMsg::new(ENC_MSG_DRAIN, id));
             EncMsg { pts, a: flags, ..EncMsg::new(ENC_MSG_CODED, id) }.send(&mut peer, &[0, 0, 1, 0x65]).unwrap();
             EncMsg::new(ENC_MSG_EOS, id).send(&mut peer, &[]).unwrap();
-            let (mut st, _) = shared
-                .cond
-                .wait_timeout_while(shared.lock(), Duration::from_secs(1), |st| !st.slot_of(id).unwrap().got_eos)
-                .unwrap();
-            assert!(st.slot_of(id).unwrap().got_eos);
-            drop(st);
+            wait_eos(&shared, id);
             let mut sample = [0; 8];
             assert_eq!(session.poll(&mut sample), Ok(Polled { bytes: 4, key: true, pts_us: pts, eos: false }));
             assert_eq!(&sample[..4], &[0, 0, 1, 0x65]);
@@ -1427,21 +1409,13 @@ mod failure_tests {
         check_drain(&mut session, 456, 1);
         drop(session);
         assert_eq!(EncMsg::receive(&mut peer).unwrap(), EncMsg::new(ENC_MSG_CLOSE, 7));
-        {
-            let mut st = shared.lock();
-            st.slots[0] = Slot { used: true, id: 8, open_ok: true, terminal_errors: true, ..Default::default() };
-        }
+        shared.lock().slots[0] = native_slot(8);
         let mut next = session_for(8);
         EncMsg::new(ENC_MSG_EOS, 7).send(&mut peer, &[]).unwrap();
         next.drain().unwrap();
         assert_eq!(EncMsg::receive(&mut peer).unwrap(), EncMsg::new(ENC_MSG_DRAIN, 8));
         EncMsg::new(ENC_MSG_EOS, 8).send(&mut peer, &[]).unwrap();
-        let (mut st, _) = shared
-            .cond
-            .wait_timeout_while(shared.lock(), Duration::from_secs(1), |st| !st.slot_of(8).unwrap().got_eos)
-            .unwrap();
-        assert!(st.slot_of(8).unwrap().got_eos);
-        drop(st);
+        wait_eos(&shared, 8);
         assert_eq!(next.poll(&mut [0; 8]), Ok(Polled { eos: true, ..Polled::default() }));
         assert_eq!(next.poll(&mut [0; 8]), Ok(Polled::default()));
         drop(next);
@@ -1452,11 +1426,11 @@ mod failure_tests {
 
     #[test]
     fn terminal_helper_error_reaches_waiter_once_and_cannot_clear_on_late_eos() {
-        let backend = HelperBackend::new("unused-in-this-fixture");
-        let mut session = HelperSession::new(&backend.shared, 5, Coding::Eight, true);
+        let shared = shared();
+        let mut session = HelperSession::new(&shared, 5, Coding::Eight, true);
         {
-            let mut st = backend.shared.lock();
-            st.slots[0] = Slot { used: true, id: 5, open_ok: true, terminal_errors: true, ..Slot::default() };
+            let mut st = shared.lock();
+            st.slots[0] = native_slot(5);
             let s = st.slot_of(5).unwrap();
             assert!(s.push_coded(coded(3)).is_ok());
             assert!(s.fail(libc::EAGAIN));
@@ -1467,7 +1441,7 @@ mod failure_tests {
         }
         assert_eq!(session.poll(&mut [0; 8]), Err(libc::EAGAIN));
         assert_eq!(session.poll(&mut [0; 8]), Ok(Polled::default()));
-        backend.shared.lock().slots[0] = Slot::default();
+        shared.lock().slots[0] = Slot::default();
         assert_eq!(session.poll(&mut [0; 8]), Ok(Polled::default()));
     }
 }

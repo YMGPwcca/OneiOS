@@ -957,139 +957,93 @@ mod failure_tests {
         let offer = EncMsg::new(ENC_MSG_RAW_OFFER, 4);
         let arena = raw_arena::Writer::create().unwrap();
         let (prefix, suffix) = offer.as_bytes().split_at(5);
-        assert_eq!(
-            xh_core::fd::send_with_fds(
-                host.as_fd(),
-                &[std::io::IoSlice::new(prefix)],
-                &[arena.fd()],
-                libc::MSG_NOSIGNAL
-            )
-            .unwrap(),
-            5
-        );
+        let send_fds = |host: &UnixStream, bytes: &[u8], fds: &[std::os::fd::BorrowedFd<'_>]| {
+            let sent =
+                xh_core::fd::send_with_fds(host.as_fd(), &[std::io::IoSlice::new(bytes)], fds, libc::MSG_NOSIGNAL)
+                    .unwrap();
+            assert_eq!(sent, bytes.len());
+        };
+        send_fds(&host, prefix, &[arena.fd()]);
         host.write_all(suffix).unwrap();
         let (msg, fd) = receive_header(&reader).unwrap();
         assert_eq!(msg, offer);
         assert!(raw_arena::Reader::attach(fd.unwrap()).is_ok());
-        xh_core::fd::send_with_fds(
-            host.as_fd(),
-            &[std::io::IoSlice::new(offer.as_bytes())],
-            &[arena.fd(), arena.fd()],
-            libc::MSG_NOSIGNAL,
-        )
-        .unwrap();
+        send_fds(&host, offer.as_bytes(), &[arena.fd(), arena.fd()]);
         assert_eq!(receive_header(&reader).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
     }
 
+    #[derive(Default)]
     struct Script {
         results: VecDeque<Result<(), i32>>,
-        calls: Vec<(i64, bool)>,
+        output: VecDeque<Polled>,
+        feeds: Vec<(i64, bool)>,
+        drains: usize,
+        submitted: usize,
     }
+
     impl Session for Script {
         fn feed(&mut self, _: &[u8], pts: i64, force: bool) -> Result<(), i32> {
-            self.calls.push((pts, force));
+            self.feeds.push((pts, force));
             self.results.pop_front().unwrap()
         }
         fn drain(&mut self) -> Result<(), i32> {
-            Ok(())
+            self.drains += 1;
+            let result = self.results.pop_front().unwrap();
+            self.submitted += usize::from(result.is_ok());
+            result
         }
-        fn poll(&mut self, _: &mut [u8]) -> Result<Polled, i32> {
-            Ok(Polled::default())
+        fn poll(&mut self, out: &mut [u8]) -> Result<Polled, i32> {
+            let p = self.output.pop_front().unwrap_or_default();
+            if p.bytes != 0 {
+                out[..p.bytes].copy_from_slice(&[0, 0, 1, 0x65]);
+            }
+            Ok(p)
         }
     }
 
     #[test]
     fn retry_only_unconsumed_input_and_preserve_pts_when_encoder_busy() {
-        let mut s = Script { results: [Err(libc::EAGAIN), Ok(())].into(), calls: Vec::new() };
-        let mut polls = 0;
-        let counts = feed_and_poll(&mut s, &[7], 16666, true, |_| {
-            polls += 1;
-            Ok(1)
-        });
-        assert_eq!(counts, Ok(2));
-        assert_eq!(s.calls, [(16666, true), (16666, true)]);
-        assert_eq!(polls, 2);
-
-        let mut s = Script { results: [Err(libc::EAGAIN), Err(libc::EAGAIN)].into(), calls: Vec::new() };
-        assert_eq!(feed_and_poll(&mut s, &[7], 33333, false, |_| Ok(0)), Err(libc::EAGAIN));
-        assert_eq!(s.calls.len(), 2);
-
-        let mut s = Script { results: [Err(libc::EIO)].into(), calls: Vec::new() };
-        assert_eq!(
-            feed_and_poll(&mut s, &[7], 49999, false, |_| panic!("uncertain feed must not retry/poll")),
-            Err(libc::EIO)
-        );
-        assert_eq!(s.calls.len(), 1);
-    }
-
-    struct DrainScript {
-        results: VecDeque<Result<(), i32>>,
-        attempts: usize,
-        eos_submitted: usize,
-    }
-
-    impl Session for DrainScript {
-        fn feed(&mut self, _: &[u8], _: i64, _: bool) -> Result<(), i32> {
-            unreachable!()
-        }
-        fn drain(&mut self) -> Result<(), i32> {
-            self.attempts += 1;
-            let result = self.results.pop_front().unwrap();
-            self.eos_submitted += usize::from(result.is_ok());
-            result
-        }
-        fn poll(&mut self, _: &mut [u8]) -> Result<Polled, i32> {
-            Ok(Polled::default())
+        let busy = Err(libc::EAGAIN);
+        for (results, pts, force, pump, expected, polls) in [
+            (vec![busy, Ok(())], 16666, true, Ok(1), Ok(2), 2),
+            (vec![busy, busy], 33333, false, Ok(0), Err(libc::EAGAIN), 1),
+            (vec![Err(libc::EIO)], 49999, false, Ok(0), Err(libc::EIO), 0),
+            (vec![Ok(())], 0, true, Err(libc::ENOSPC), Err(libc::ENOSPC), 1),
+        ] {
+            let attempts = results.len();
+            let mut s = Script { results: results.into(), ..Default::default() };
+            let mut pumped = 0;
+            assert_eq!(
+                feed_and_poll(&mut s, &[7], pts, force, |_| {
+                    pumped += 1;
+                    pump
+                }),
+                expected
+            );
+            assert_eq!(s.feeds, vec![(pts, force); attempts]);
+            assert_eq!(pumped, polls);
         }
     }
 
     #[test]
     fn drain_retries_only_pre_submit_busy_and_never_duplicates_eos() {
-        let mut enc = DrainScript {
-            results: [Err(libc::EAGAIN), Err(libc::EAGAIN), Ok(())].into(),
-            attempts: 0,
-            eos_submitted: 0,
-        };
-        let mut pumped = 0;
-        assert_eq!(
-            submit_drain(&mut enc, Instant::now() + Duration::from_secs(1), |_| {
-                pumped += 1;
-                Ok(1)
-            }),
-            Ok(())
-        );
-        assert_eq!((enc.attempts, enc.eos_submitted, pumped), (3, 1, 2));
-
-        let mut enc =
-            DrainScript { results: VecDeque::from(vec![Err(libc::EAGAIN); 8]), attempts: 0, eos_submitted: 0 };
-        assert_eq!(submit_drain(&mut enc, Instant::now() + Duration::from_secs(1), |_| Ok(0)), Err(libc::EAGAIN));
-        assert_eq!((enc.attempts, enc.eos_submitted), (8, 0));
-
-        let mut enc = DrainScript { results: [Err(libc::EIO)].into(), attempts: 0, eos_submitted: 0 };
-        assert_eq!(
-            submit_drain(&mut enc, Instant::now() + Duration::from_secs(1), |_| panic!("uncertain EOS must not retry")),
-            Err(libc::EIO)
-        );
-        assert_eq!(enc.attempts, 1);
-        assert_eq!(submit_drain(&mut enc, Instant::now(), |_| unreachable!()), Err(libc::ETIMEDOUT));
-        assert_eq!(enc.attempts, 1);
-    }
-
-    struct FinalPoll(VecDeque<Polled>);
-
-    impl Session for FinalPoll {
-        fn feed(&mut self, _: &[u8], _: i64, _: bool) -> Result<(), i32> {
-            unreachable!()
-        }
-        fn drain(&mut self) -> Result<(), i32> {
-            Ok(())
-        }
-        fn poll(&mut self, out: &mut [u8]) -> Result<Polled, i32> {
-            let p = self.0.pop_front().unwrap_or_default();
-            if p.bytes != 0 {
-                out[..p.bytes].copy_from_slice(&[0, 0, 1, 0x65]);
-            }
-            Ok(p)
+        let busy = Err(libc::EAGAIN);
+        for (results, budget, expected, attempts, eos, polls) in [
+            (vec![busy, busy, Ok(())], Duration::from_secs(1), Ok(()), 3, 1, 2),
+            (vec![busy; 8], Duration::from_secs(1), busy, 8, 0, 7),
+            (vec![Err(libc::EIO)], Duration::from_secs(1), Err(libc::EIO), 1, 0, 0),
+            (vec![], Duration::ZERO, Err(libc::ETIMEDOUT), 0, 0, 0),
+        ] {
+            let mut s = Script { results: results.into(), ..Default::default() };
+            let mut pumped = 0;
+            assert_eq!(
+                submit_drain(&mut s, Instant::now() + budget, |_| {
+                    pumped += 1;
+                    Ok(1)
+                }),
+                expected
+            );
+            assert_eq!((s.drains, s.submitted, pumped), (attempts, eos, polls));
         }
     }
 
@@ -1102,7 +1056,10 @@ mod failure_tests {
         host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut coded = [0u8; 16];
         for pts in [123, 456] {
-            let mut enc = FinalPoll([Polled { bytes: 4, key: true, pts_us: pts, eos: true }].into());
+            let mut enc = Script {
+                output: [Polled { bytes: 4, key: true, pts_us: pts, eos: true }].into(),
+                ..Default::default()
+            };
             after_drain(&link, 7, &mut enc, &mut coded, Instant::now() + Duration::from_secs(1)).unwrap();
             let packet = EncMsg::receive(&mut host).unwrap();
             assert_eq!((packet.type_, packet.session, packet.pts, packet.a, packet.len), (ENC_MSG_CODED, 7, pts, 1, 4));
@@ -1112,17 +1069,7 @@ mod failure_tests {
             assert_eq!(EncMsg::receive(&mut host).unwrap(), EncMsg::new(ENC_MSG_EOS, 7));
             assert!(!message_within(host.as_raw_fd(), 0));
         }
-        assert_eq!(
-            after_drain(&link, 7, &mut FinalPoll(VecDeque::new()), &mut coded, Instant::now()),
-            Err(libc::ETIMEDOUT)
-        );
+        assert_eq!(after_drain(&link, 7, &mut Script::default(), &mut coded, Instant::now()), Err(libc::ETIMEDOUT));
         assert!(!message_within(host.as_raw_fd(), 0));
-    }
-
-    #[test]
-    fn encoder_poll_error_is_not_end_of_output_or_a_successful_feed() {
-        let mut s = Script { results: [Ok(())].into(), calls: Vec::new() };
-        assert_eq!(feed_and_poll(&mut s, &[7], 0, true, |_| Err(libc::ENOSPC)), Err(libc::ENOSPC));
-        assert_eq!(s.calls.len(), 1);
     }
 }

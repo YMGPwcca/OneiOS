@@ -109,39 +109,26 @@ mod tests {
     }
 
     #[test]
-    fn physical_probe_accepts_only_one_from_this_supervisor() {
+    fn physical_probe_accepts_only_a_prompt_one_from_this_supervisor() {
         let owner = std::process::id() as i32;
-        let path = std::env::temp_dir().join(format!("oneios-probe-positive-{owner}.sock"));
+        let path = std::env::temp_dir().join(format!("oneios-guest-probe-{owner}.sock"));
         let socket = UnixListener::bind(&path).unwrap();
-        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        let (started, ready) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
-            start_tx.send(()).unwrap();
-            for value in [2u8, 0, 1] {
+            started.send(()).unwrap();
+            for value in [2, 0, 1] {
                 let (mut peer, _) = socket.accept().unwrap();
                 let _ = peer.write_all(&[value]);
             }
-        });
-        start_rx.recv().unwrap();
-        assert!(!query(owner, &path));
-        assert!(!query(owner, &path));
-        assert!(query(owner, &path));
-        server.join().unwrap();
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn physical_probe_rejects_wrong_peer_and_a_stalled_response() {
-        let process = std::process::id() as i32;
-        let path = std::env::temp_dir().join(format!("oneios-guest-ci-{process}.sock"));
-        let socket = UnixListener::bind(&path).unwrap();
-        let server = std::thread::spawn(move || {
             let _ = socket.accept().unwrap(); // wrong peer: no read
             let (mut late, _) = socket.accept().unwrap();
             std::thread::sleep(Duration::from_millis(35));
             let _ = late.write_all(&[1]);
         });
-        assert!(!query(process + 1, &path));
-        assert!(!query(process, &path));
+        ready.recv().unwrap(); // the positive probe has a 12 ms deadline
+        for (peer, idle) in [(owner, false), (owner, false), (owner, true), (owner + 1, false), (owner, false)] {
+            assert_eq!(query(peer, &path), idle);
+        }
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
     }

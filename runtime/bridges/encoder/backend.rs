@@ -380,60 +380,34 @@ pub fn p010_to_nv12(p010: &[u8], nv12: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn copy_policy_covers_four_native_movie_tuples_without_extending_raw1_or_display() {
-        use super::*;
-        for fps in [30, 60] {
-            let c = EncoderConfig { fps, ..Default::default() };
-            for (w, h) in [(1920, 1080), (3840, 2160)] {
-                assert!(movie_copy_eligible(MEDIA_PIXFMT_NV12, w, h, &c));
-                assert!(!movie_copy_eligible(MEDIA_PIXFMT_P010, w, h, &c));
-                for gop in [1, AIRPLAY_DISPLAY_AVC_GOP, AIRPLAY_SCREEN_GOP] {
-                    assert!(!movie_copy_eligible(
-                        MEDIA_PIXFMT_NV12,
-                        w,
-                        h,
-                        &EncoderConfig { gop_frames: Some(gop), ..c }
-                    ));
+    fn movie_copy_and_raw_transport_have_distinct_native_mode_gates() {
+        for fps in [0, 24, 25, 30, 50, 60, 120] {
+            for (input, w, h, copy, raw) in [
+                (MEDIA_PIXFMT_NV12, 1920, 1080, true, false),
+                (MEDIA_PIXFMT_NV12, 3840, 2160, true, true),
+                (MEDIA_PIXFMT_NV12, 1280, 720, false, false),
+                (MEDIA_PIXFMT_P010, 1920, 1080, false, false),
+                (MEDIA_PIXFMT_P010, 3840, 2160, false, false),
+            ] {
+                for (gop, allow_copy, allow_raw) in [
+                    (None, true, true),
+                    (Some(30), true, true),
+                    (Some(1), false, true),
+                    (Some(AIRPLAY_SCREEN_GOP), false, false),
+                    (Some(AIRPLAY_DISPLAY_AVC_GOP), false, false),
+                ] {
+                    let c = EncoderConfig { fps, gop_frames: gop, ..Default::default() };
+                    let movie_rate = matches!(fps, 30 | 60);
+                    assert_eq!(movie_copy_eligible(input, w, h, &c), copy && allow_copy && movie_rate);
+                    assert_eq!(uhd_nv12_transport(input, w, h, &c), raw && allow_raw && movie_rate);
                 }
             }
-            assert!(!movie_copy_eligible(MEDIA_PIXFMT_NV12, 1280, 720, &c));
-            assert!(!uhd_nv12_transport(MEDIA_PIXFMT_NV12, 1920, 1080, &c));
-        }
-        for fps in [24, 25, 120] {
-            let c = EncoderConfig { fps, ..Default::default() };
-            assert!(!movie_copy_eligible(MEDIA_PIXFMT_NV12, 1920, 1080, &c));
         }
     }
 
     #[test]
-    fn uhd_transport_gate_and_exact_aggregate() {
-        use super::*;
+    fn stage_timing_reports_count_mean_and_max() {
         use std::time::Duration;
-        let mut config = EncoderConfig { fps: 60, ..Default::default() };
-        assert!(uhd_nv12_transport(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
-        assert!(!uhd_nv12_transport(MEDIA_PIXFMT_NV12, 1920, 1080, &config));
-        assert!(!uhd_nv12_transport(MEDIA_PIXFMT_P010, 3840, 2160, &config));
-        config.gop_frames = Some(AIRPLAY_SCREEN_GOP);
-        assert!(!uhd_nv12_transport(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
-        config.gop_frames = Some(AIRPLAY_DISPLAY_AVC_GOP);
-        assert!(!uhd_nv12_transport(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
-        config.gop_frames = Some(30);
-        config.fps = 30;
-        assert!(uhd_nv12_transport(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
-        assert!(!uhd_nv12_transport(MEDIA_PIXFMT_NV12, 1920, 1080, &config));
-        assert!(!uhd_nv12_transport(MEDIA_PIXFMT_P010, 3840, 2160, &config));
-        for fps in [0, 24, 25, 50, 120] {
-            config.fps = fps;
-            assert!(!uhd_nv12_transport(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
-        }
-        for fps in [30, 60] {
-            for gop in [AIRPLAY_SCREEN_GOP, AIRPLAY_DISPLAY_AVC_GOP] {
-                config.fps = fps;
-                config.gop_frames = Some(gop);
-                assert!(!uhd_nv12_transport(MEDIA_PIXFMT_NV12, 3840, 2160, &config));
-            }
-        }
-
         let mut timing = StageTiming::default();
         assert_eq!(timing.summary(), [0; 3]);
         timing.note(Duration::from_micros(500));
