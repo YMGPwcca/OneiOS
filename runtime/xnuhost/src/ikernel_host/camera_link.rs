@@ -6122,7 +6122,7 @@ mod tests {
 
     #[test]
     fn acknowledged_rollback_without_pixels_closes_the_peer_and_reaps_helper() {
-        use std::io::{Read, Write};
+        use std::io::Read;
 
         let gate = Arc::new(AtomicBool::new(true));
 
