@@ -11,7 +11,7 @@ mod logical_integration {
     };
     use std::{
         io::{Read, Write},
-        os::unix::net::UnixStream,
+        os::unix::{fs::FileExt, net::UnixStream},
         path::{Path, PathBuf},
         process::Command,
     };
@@ -115,6 +115,20 @@ mod logical_integration {
         V2(u16),
         Private(u16),
         LegacyCompanion(u16, bool), // old helper, including optionally old guest marker8
+    }
+
+    struct LiveArena {
+        file: std::fs::File,
+        epoch: [u8; 8],
+        slot_bytes: u64,
+    }
+
+    impl LiveArena {
+        fn pixel(&self, body: &[u8], offset: u64) -> u8 {
+            let mut p = [0];
+            self.file.read_exact_at(&mut p, u64::from(read_u32_le(body, 16)) * self.slot_bytes + offset).unwrap();
+            p[0]
+        }
     }
 
     struct Session {
@@ -363,9 +377,7 @@ mod logical_integration {
             (file, offer[..8].try_into().unwrap())
         }
         fn control(&mut self, op: u8, payload: &[u8]) {
-            let mut wire = Vec::new();
-            push_ext(&mut wire, op, payload);
-            self.peer.write_all(&wire).unwrap();
+            wire_send(&mut self.peer, op, payload);
         }
         fn descriptor(&mut self, epoch: &[u8; 8]) -> [u8; 28] {
             let mut tag = self.read::<1>();
@@ -397,6 +409,26 @@ mod logical_integration {
                 assert_eq!(self.read::<3>(), [7, msg::LOGICAL_VIDEO_REAR_ROLES, member as u8]);
             }
             self.preview(Some(member as u8));
+        }
+
+        fn fill_private_arena(&mut self, verify_last: bool) -> (LiveArena, Vec<[u8; 28]>) {
+            self.state(0);
+            self.frame(OC_ROLE_WIDE);
+            let (file, epoch) = self.private_offer(OC_ROLE_WIDE);
+            self.control(shared_nv12::READY, &epoch);
+            let arena = LiveArena { file, epoch, slot_bytes: u64::from(self.w * self.h * 3 / 2) };
+            let held = (0..shared_nv12::SLOTS)
+                .map(|_| {
+                    self.frame(OC_ROLE_WIDE);
+                    let body = self.descriptor(&epoch);
+                    assert_eq!(arena.pixel(&body, 0), self.seq as u8);
+                    if verify_last {
+                        assert_eq!(arena.pixel(&body, arena.slot_bytes - 1), self.seq as u8);
+                    }
+                    body
+                })
+                .collect();
+            (arena, held)
         }
 
         fn close(self) {
@@ -597,7 +629,6 @@ mod logical_integration {
 
     #[test]
     fn old_companion_helper_and_guest_fall_back_to_exact_primary_v2() {
-        use std::os::unix::fs::FileExt;
         let guest = Guest::compile();
         let mode = msg::logical_video_mode_bit(W, H, 60).unwrap();
         for old_guest in [false, true] {
@@ -607,34 +638,16 @@ mod logical_integration {
             let start = s.command(Kind::Start);
             assert_ne!(start.seq & msg::START_FLAG_PRIVATE_VIDEO, 0);
             assert_eq!(start.seq & 32, 0, "retired helper flag cannot be sent");
-            s.state(0);
-            s.frame(OC_ROLE_WIDE); // first proven image only commits header
-            let (file, epoch) = s.private_offer(OC_ROLE_WIDE);
-            let slot_bytes = proto::PRIVATE_UHD_BYTES;
-            assert_eq!(slot_bytes, (W * H * 3 / 2) as usize);
-            s.control(shared_nv12::READY, &epoch);
-            let mut held = Vec::new();
-            for _ in 0..shared_nv12::SLOTS {
-                s.frame(OC_ROLE_WIDE);
-                let body = s.descriptor(&epoch);
-                let slot = read_u32_le(&body, 16) as usize;
-                let offset = (slot * slot_bytes) as u64;
-                let mut pixel = [0];
-                file.read_exact_at(&mut pixel, offset).unwrap();
-                assert_eq!(pixel, [s.seq as u8]);
-                file.read_exact_at(&mut pixel, offset + proto::PRIVATE_UHD_BYTES as u64 - 1).unwrap();
-                assert_eq!(pixel, [s.seq as u8]);
-                held.push((body, offset, s.seq as u8));
-            }
+            let (arena, held) = s.fill_private_arena(true);
+            assert_eq!(arena.slot_bytes, proto::PRIVATE_UHD_BYTES as u64);
+            let last = s.seq;
             // The exact primary stays pinned across additional production.
             s.frame(OC_ROLE_WIDE);
             assert_eq!(poll_one(s.peer.as_fd(), libc::POLLIN, 100, false).unwrap(), 0);
-            for (_, off, seq) in &held {
-                let mut pix = [0];
-                file.read_exact_at(&mut pix, *off).unwrap();
-                assert_eq!(pix, [*seq]);
+            for (i, body) in held.iter().enumerate() {
+                assert_eq!(arena.pixel(body, 0), (last + 1 - held.len() as u64 + i as u64) as u8);
             }
-            for (body, _, _) in held {
+            for body in held {
                 s.control(shared_nv12::RELEASE, &body[..20]);
             }
             // A retained frame may now be sent; stop retires any outstanding
@@ -651,24 +664,7 @@ mod logical_integration {
         let mut s = Session::mode(&guest, cap, true, (w, h, fps), WIDE, false);
         s.peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         assert_ne!(s.command(Kind::Start).seq & msg::START_FLAG_PRIVATE_VIDEO, 0);
-        s.state(0);
-        s.frame(OC_ROLE_WIDE);
-        let (file, epoch) = s.private_offer(OC_ROLE_WIDE);
-        let slot_bytes = w * h * 3 / 2;
-        s.control(shared_nv12::READY, &epoch);
-        use std::os::unix::fs::FileExt;
-        let pixel = |body: &[u8]| {
-            let mut byte = [0];
-            file.read_exact_at(&mut byte, u64::from(read_u32_le(body, 16)) * u64::from(slot_bytes)).unwrap();
-            byte[0]
-        };
-        let mut held = Vec::new();
-        for _ in 0..shared_nv12::SLOTS {
-            s.frame(OC_ROLE_WIDE);
-            let body = s.descriptor(&epoch);
-            assert_eq!(pixel(&body), s.seq as u8);
-            held.push(body);
-        }
+        let (arena, held) = s.fill_private_arena(false);
         // Production ring retention is independent of the V2 slots. Fixture uses two ring
         // places; publish exactly two retained frames and send no further camera events.
         s.frame(OC_ROLE_WIDE);
@@ -682,9 +678,9 @@ mod logical_integration {
         // must arrive in order without a new helper Frame event or fabricated duplicate.
         s.control(shared_nv12::RELEASE, &held[0][..20]);
         s.control(shared_nv12::RELEASE, &held[1][..20]);
-        let a = s.descriptor(&epoch);
-        let b = s.descriptor(&epoch);
-        assert_eq!((pixel(&a), pixel(&b)), (oldest, newest));
+        let a = s.descriptor(&arena.epoch);
+        let b = s.descriptor(&arena.epoch);
+        assert_eq!((arena.pixel(&a, 0), arena.pixel(&b, 0)), (oldest, newest));
         // Stop must remain responsive with every arena lease held (no hidden busy loop).
         s.close();
     }

@@ -5454,6 +5454,12 @@ mod tests {
         bytes
     }
 
+    fn wire_send(peer: &mut impl std::io::Write, opcode: u8, payload: &[u8]) {
+        let mut wire = Vec::new();
+        push_ext(&mut wire, opcode, payload);
+        peer.write_all(&wire).unwrap();
+    }
+
     fn fixed_movie(peer: &mut impl std::io::Write, role: u32, (w, h, fps): (u32, u32, u32)) {
         peer.write_all(&[vec![MODE_BACK], profiled_start(role, w, h, fps)].concat()).unwrap();
     }
@@ -5557,9 +5563,7 @@ mod tests {
                 client.set_nonblocking(true).unwrap();
                 assert!(matches!(client.read(&mut tag), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
                 client.set_nonblocking(false).unwrap();
-                let mut ack = Vec::new();
-                push_ext(&mut ack, 0x26, &(if decline { 0u64 } else { epoch }).to_le_bytes());
-                client.write_all(&ack).unwrap();
+                wire_send(&mut client, 0x26, &(if decline { 0u64 } else { epoch }).to_le_bytes());
                 if decline {
                     // A valid offer declined due to mapping/resource failure resumes genuine v1 frames.
                     client.read_exact(&mut tag).unwrap();
@@ -5595,9 +5599,7 @@ mod tests {
                     leases.push(body[..20].to_vec());
                 }
                 if !disconnect {
-                    let mut release = Vec::new();
-                    push_ext(&mut release, 0x27, &leases[0]);
-                    client.write_all(&release).unwrap();
+                    wire_send(&mut client, 0x27, &leases[0]);
                     assert_eq!(client.read(&mut tag).unwrap(), 0, "stale release must close the peer");
                 } // Otherwise disconnect with all four slots leased; server.join must not hang.
             }
@@ -5635,9 +5637,7 @@ mod tests {
         assert_eq!(arena_file.metadata().unwrap().len(), (n * shared_nv12::SLOTS) as u64);
         let offer = wire_read::<16>(&mut peer);
         assert_eq!(read_u32_le(&offer, 8), n as u32);
-        let mut ack = Vec::new();
-        push_ext(&mut ack, shared_nv12::READY, &offer[..8]);
-        peer.write_all(&ack).unwrap();
+        wire_send(&mut peer, shared_nv12::READY, &offer[..8]);
 
         // Keep one old Wide lease across every handoff. Hold *all* the other
         // slots on the first switch, including beyond its first-frame deadline.
@@ -5656,9 +5656,7 @@ mod tests {
         }
         let mut current = OC_ROLE_WIDE;
         for role in [OC_ROLE_ULTRAWIDE, OC_ROLE_TELE3, OC_ROLE_TELE5, OC_ROLE_FRONT, OC_ROLE_WIDE] {
-            let mut select = Vec::new();
-            push_ext(&mut select, OP_SELECT_ROLE, &[role as u8]);
-            peer.write_all(&select).unwrap();
+            wire_send(&mut peer, OP_SELECT_ROLE, &[role as u8]);
             if role == OC_ROLE_ULTRAWIDE {
                 std::thread::sleep(FIRST_FRAME_WAIT + Duration::from_millis(350));
                 peer.write_all(&releases).unwrap();
@@ -5676,9 +5674,7 @@ mod tests {
                 let body = wire_read::<28>(&mut peer);
                 assert_eq!(&body[..8], &offer[..8]);
                 assert_ne!(read_u32_le(&body, 16), held_slot);
-                let mut release = Vec::new();
-                push_ext(&mut release, shared_nv12::RELEASE, &body[..20]);
-                peer.write_all(&release).unwrap();
+                wire_send(&mut peer, shared_nv12::RELEASE, &body[..20]);
                 if current == role {
                     break;
                 }
@@ -5687,9 +5683,7 @@ mod tests {
         let mut after = vec![0; n];
         arena_file.read_exact_at(&mut after, u64::from(held_slot) * n as u64).unwrap();
         assert!(after == held_pixels, "old lens lease was corrupted");
-        let mut release = Vec::new();
-        push_ext(&mut release, shared_nv12::RELEASE, &held[..20]);
-        peer.write_all(&release).unwrap();
+        wire_send(&mut peer, shared_nv12::RELEASE, &held[..20]);
         server.finish(peer);
     }
 
@@ -5733,9 +5727,7 @@ mod tests {
                         assert_eq!(tag, [shared_nv12::FRAME]);
                         let body = wire_read::<28>(&mut peer);
                         assert_eq!(&body[..8], &offer[..8]);
-                        let mut release = Vec::new();
-                        push_ext(&mut release, shared_nv12::RELEASE, &body[..20]);
-                        peer.write_all(&release).unwrap();
+                        wire_send(&mut peer, shared_nv12::RELEASE, &body[..20]);
                         if saw_still {
                             break;
                         }
@@ -6078,7 +6070,7 @@ mod tests {
         let mut request = vec![MODE_BACK];
         request.extend(profiled_start(OC_ROLE_WIDE, w, h, 30));
         peer.write_all(&request).unwrap();
-        let header = wire_read::<16>(&mut peer);
+        wire_read::<16>(&mut peer);
         let mut feedback = [0; 6];
         peer.read_exact(&mut feedback).unwrap();
         assert_eq!(&feedback[..2], &[2, OC_ROLE_WIDE as u8]);
@@ -6152,9 +6144,7 @@ mod tests {
 
         // No further frame notifications, even after the helper ACKs restoring Wide.
         gate.store(false, Ordering::Release);
-        let mut switch = Vec::new();
-        push_ext(&mut switch, OP_SELECT_ROLE, &[OC_ROLE_ULTRAWIDE as u8]);
-        client.write_all(&switch).unwrap();
+        wire_send(&mut client, OP_SELECT_ROLE, &[OC_ROLE_ULTRAWIDE as u8]);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             assert!(Instant::now() < deadline, "acknowledged but silent restoration wedged the peer");
@@ -6182,17 +6172,13 @@ mod tests {
         let header = wire_read::<16>(&mut client);
         assert_eq!(&header[..], &[w.to_le_bytes(), h.to_le_bytes(), w.to_le_bytes(), h.to_le_bytes()].concat());
         // A later hint packet cannot tear down the same already-streaming movie either.
-        let mut stale = Vec::new();
-        push_ext(&mut stale, OP_SET_FPS, &24u32.to_le_bytes());
-        client.write_all(&stale).unwrap();
+        wire_send(&mut client, OP_SET_FPS, &24u32.to_le_bytes());
         let mut pixels = vec![0; w as usize * h as usize * 3 / 2];
         for (step, role) in
             [OC_ROLE_WIDE, OC_ROLE_ULTRAWIDE, OC_ROLE_TELE3, OC_ROLE_TELE5, OC_ROLE_FRONT].into_iter().enumerate()
         {
             if step != 0 {
-                let mut switch = Vec::new();
-                push_ext(&mut switch, OP_SELECT_ROLE, &[role as u8]);
-                client.write_all(&switch).unwrap();
+                wire_send(&mut client, OP_SELECT_ROLE, &[role as u8]);
             }
             let deadline = Instant::now() + Duration::from_secs(6);
             let mut matched = false;
@@ -6262,7 +6248,7 @@ mod tests {
 
     #[test]
     fn fixed_start_refuses_false_hal_ack_without_sending_dimensions() {
-        use std::io::{Read, Write};
+        use std::io::Read;
 
         let (mut client, server) =
             paired_helper(None, HelperOptions { state_override: Some((640, 480, 24)), ..Default::default() });
@@ -6303,13 +6289,18 @@ mod tests {
         assert!(decode_extended_command(OP_SET_FPS, &25u32.to_le_bytes()).is_none());
     }
 
+    fn group_start_prefix(marker: u8, milli: u32) -> Vec<u8> {
+        let mut wire = vec![CMD_NATIVE_LENS_ZOOM, marker];
+        for k in (0..GROUP_ZOOM_DIGITS).rev() {
+            wire.push(GROUP_DIGIT_BASE + ((milli >> (k * 2)) & 3) as u8);
+        }
+        wire
+    }
+
     #[test]
     fn logical_initial_zoom_is_atomic_bounded_and_fragmentable() {
         for n in [600u32, 1000, 1375, 2488, 3000, 5000] {
-            let mut wire = vec![CMD_NATIVE_LENS_ZOOM, CMD_LOGICAL_GROUP_AT];
-            for k in (0..GROUP_ZOOM_DIGITS).rev() {
-                wire.push(GROUP_DIGIT_BASE + ((n >> (k * 2)) & 3) as u8);
-            }
+            let mut wire = group_start_prefix(CMD_LOGICAL_GROUP_AT, n);
             wire.push(CMD_OPTIONS_READY);
             let mut p = ControlStreamParser::default();
             let mut out = Vec::new();
@@ -6354,10 +6345,7 @@ mod tests {
     #[test]
     fn private_guest_start_is_explicit_and_requires_complete_atomic_framing() {
         let n = 3000u32;
-        let mut wire = vec![CMD_NATIVE_LENS_ZOOM, CMD_PRIVATE_GROUP_AT];
-        for k in (0..GROUP_ZOOM_DIGITS).rev() {
-            wire.push(GROUP_DIGIT_BASE + ((n >> (k * 2)) & 3) as u8);
-        }
+        let mut wire = group_start_prefix(CMD_PRIVATE_GROUP_AT, n);
         push_ext(&mut wire, OP_SET_SIZE, &[3840u32.to_le_bytes(), 2160u32.to_le_bytes()].concat());
         push_ext(&mut wire, OP_SET_FPS, &60u32.to_le_bytes());
         let mut incomplete = wire.clone();
@@ -6395,11 +6383,7 @@ mod tests {
     #[test]
     fn retired_companion_marker_is_valid_only_in_legacy_exact_atomic_private_uhd60_start() {
         let make = |w: u32, h: u32, fps: u32, private: bool, dynamic: bool, duplicate: bool| {
-            let mut wire =
-                vec![CMD_NATIVE_LENS_ZOOM, if private { CMD_PRIVATE_GROUP_AT } else { CMD_LOGICAL_GROUP_AT }];
-            for k in (0..GROUP_ZOOM_DIGITS).rev() {
-                wire.push(GROUP_DIGIT_BASE + ((1000u32 >> (k * 2)) & 3) as u8);
-            }
+            let mut wire = group_start_prefix(if private { CMD_PRIVATE_GROUP_AT } else { CMD_LOGICAL_GROUP_AT }, 1000);
             push_ext(&mut wire, OP_SET_SIZE, &[w.to_le_bytes(), h.to_le_bytes()].concat());
             push_ext(&mut wire, OP_SET_FPS, &fps.to_le_bytes());
             wire.push(CMD_FEEDBACK);
