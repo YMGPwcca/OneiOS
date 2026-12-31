@@ -1,69 +1,48 @@
 # Camera compatibility and capture verification
 
-The V54 profile, guest provider and host bridge negotiate the exact size, rate,
-transport and eligible lens group. They must not manufacture capabilities from
-model names, Camera.app controls, a nominal FPS field, or camera IDs assumed to
-be the same on different firmware. The runtime supports generic camera profiles;
-S26 Ultra-specific policy is scoped to the calibrated model and matching guest.
+The V54 profile, provider and host must agree on exact size, rate, transport
+and eligible lens group. No model-name inference, guessed camera IDs or
+nominal FPS fields establish hardware capability. See the
+[capture bridge](../../runtime/bridges/camera/README.md) for negotiation,
+logical rear-group discovery, PRIVATE probing and V2 transport.
 
-## Photo, zoom and CameraUI
+## Photo and CameraUI
 
-- Rear optical stops: 0.6× ultrawide, 1× wide, 3× tele and 5× supertele when
-  the corresponding physical routes are known. Front is a separate camera;
-  2× is a wide crop, not an additional physical sensor. Keep calibrated optical
-  ratios independent of UI labels and attribute logical frames to the reported
-  active physical member, never a guessed one.
-- Ordinary Photo uses the processed YUV path by default on S26 Ultra. Keep
-  the full-size still and optional sensor RAW path distinct from dedicated
-  Video snapshots, which use the actual movie frame and PTS. A Bayer RAW16
-  buffer cannot be relabeled as NV12 or advertised as Apple ProRAW. Sensor
-  megapixel ratings do not establish output dimensions; the current dedicated
-  still lane is bounded by 4096×3072. Laser AF is part of vendor focus, not an
-  additional imaging role.
-- CameraUI uses checked selectors, layouts and generated route evidence across
-  iOS 27.x rather than fixed offsets or a single build ID. Preserve native
-  settings/choice semantics, including PAL preferences; capability corrections
-  may refuse an unsupported tuple but must not invent a capture rate. Keep the
-  old guest's compatibility checks and rebuild matching profile and ISP when
-  their contract changes. ABI checks are not handset proof on every 27.x build.
+- Calibrated rear optics are 0.6×, 1×, 3× and 5×; Front is separate. A 2×
+  crop is not a separate sensor, and laser AF belongs to vendor focus.
+  Attribute logical frames to the reported physical member.
+- S26 Ultra Photo defaults to processed YUV with dedicated still/RAW routing.
+  Video snapshots use the movie frame and its PTS. The still lane is bounded
+  by 4096×3072; Bayer RAW16 is neither NV12 nor Apple ProRAW.
+- The CameraUI adapter checks selectors, layouts and generated route evidence
+  across 27.x. Preserve stock settings and PAL preferences; rebuild matching
+  profile and ISP for contract changes. ABI checks do not certify all builds.
 
-## Movie transport
+## Recording
 
-- Legacy `SET_FPS`/fixed AE is not a recording-mode guarantee. Atomic named
-  Video requests negotiate exact per-route FVM1 modes, and the selected tuple
-  owns its rate until a fresh Start. Photo/legacy requests retain their still
-  path. Unsupported mode/lens requests must fail without relabeling footage or
-  silently switching to a different physical lens.
-- S26 Ultra `ikernel-camera-private-video=1` enables only individually qualified
-  PRIVATE logical rear-group tuples; target Video modes are HD30/60 and UHD30/60.
-  All four require matching size/rate inventory, calibrated group and atomic
-  PRIVATE acknowledgement. V2 carries the primary NV12 frame; the guest
-  derives preview for the current layout. The retired opt-in companion probe
-  is not needed for this path. Legacy peers retain primary V2 compatibility.
-- The host encoder uses the guest's actual PTS and configured resolution/rate.
-  The existing exact native UHD30/60 RAW1 helper path avoids excess input copies;
-  preserve lease ownership and a single terminal result. Neither source metadata
-  nor encoder delivery alone establishes the saved MOV's distinct frame rate.
-- Ordinary 24/120 capability must be justified separately. A constrained high
-  speed session is not the normal video route; no fabricated frame insertion,
-  rate alias or UI label can establish 120 FPS. PAL options and preferences
-  remain distinct from hardware capability and measured output.
+- Atomic FVM1 Video starts own the exact requested tuple until a fresh Start.
+  Fixed AE alone does not prove recorded FPS. Refuse unsupported size, rate or
+  lens rather than relabeling footage or silently changing the optic.
+- PRIVATE targets HD30/60 and UHD30/60 with individually qualified tuples,
+  atomic acknowledgement and primary NV12 V2. The guest derives preview;
+  older companion requests remain compatible with primary V2.
+- Native UHD30/60 RAW1 avoids excess encoder input copies while preserving
+  actual PTS, leases and one terminal result. Validate distinct saved MOV
+  frames, not only source or encoder delivery.
+- Normal 24 and constrained high-speed 120 require separate evidence. No
+  inserted frames, rate aliases or native PAL labels establish their cadence.
 
-## Evidence and acceptance
+## Acceptance
 
-On SM-S948B with iOS 27.3 (24C69), the last pre-cleanup runs recorded H.264:
-HD30 29.92 FPS, HD60 57.17 FPS (head 4a991a23); UHD30 29.00 FPS with 316
-frames and clean encoder completion (f1074532); UHD60 40.67–42.66 FPS on the
-same head. UHD60 is still under investigation. These are single-device samples,
-not certification for all lens/mode combinations or iOS versions.
+Historical SM-S948B, iOS 27.3 (24C69), H.264: HD30 29.92 FPS, HD60 57.17 FPS
+(4a991a23); UHD30 29.00 FPS/316 frames with clean finish and UHD60 40.67–42.66
+FPS (f1074532). These are not all-lens or all-firmware qualification.
 
-For each advertised tuple and lens, verify actual first frame and preview,
-physical member, dimensions/rotation, zoom and stop/restart, snapshots, saved
-MOV decoded frame count / elapsed PTS and interval outliers, repeated images
-and audio continuity. Check `raw_tx_budget`, encoder finish errors and still
-color range (chart/ramp); do not count camera/encoder queues as lost frames by
-addition. Retain existing profiles on transient camera discovery failures.
+For each advertised tuple/lens verify first preview frame, actual physical
+member, dimensions/rotation, zoom, Stop→Record and snapshots. Check decoded
+MOV frame count / elapsed PTS, interval outliers, repetitions, audio continuity,
+`raw_tx_budget`, finish errors and still color range using a chart/ramp. Do not
+add queue counts to infer lost frames. Retain profiles on transient discovery failures.
 
-Code owners: `oneios-fwprep` profile/inventory, `userland/camera-zoom` UI adapter,
-`userland/ikernel-camera` provider and guest generator, `camera_link` host routing,
-`runtime/bridges/camera` capture and `runtime/bridges/encoder` recording.
+Owners: fwprep (profile/inventory), camera-zoom (UI), ikernel-camera (provider),
+camera_link (host), bridges/camera (capture), bridges/encoder (recording).
