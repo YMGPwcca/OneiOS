@@ -1003,7 +1003,7 @@ mod logical_integration {
                     assert!(commands.is_empty(), "no prefix may issue a camera start");
                 }
                 parser.feed(&[CMD_OPTIONS_READY], &mut commands).unwrap();
-                assert!(parser.shared_dynamic);
+                assert!(parser.native_shared_dynamic);
                 assert_eq!(
                     commands,
                     [GuestCommand::NativeStart(NativeStart {

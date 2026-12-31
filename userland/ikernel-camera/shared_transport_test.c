@@ -64,22 +64,15 @@ static void check_startup(void) {
     for (size_t i = 0; i < sizeof(modes)/sizeof(modes[0]); ++i) {
       const int wire[] = {modes[i].w, modes[i].h, modes[i].fps};
       const bool native = oneios_use_profiled_start(true, modes[i].native, false);
-      const bool oldWide = native && role == ONEIOS_ROLE_WIDE &&
-                           wire[0] == 3840 && wire[1] == 2160 && wire[2] == 60;
       uint8_t original[32] = {0}, opts[32];
       size_t n = oneios_initial_options(original, native, role, wire);
       memcpy(opts, original, sizeof(opts));
-      assert(oneios_request_shared(opts, n, n, native, oldWide) == n);
+      assert(oneios_request_shared(opts, n, n, native) == n);
       assert(!memcmp(opts, original, sizeof(opts))); // No partial opt-in with no space.
-      if (oldWide) {
-        assert(oneios_request_shared(opts, n, n + 1, native, true) == n);
-        assert(!memcmp(opts, original, sizeof(opts)));
-      }
-      size_t used = oneios_request_shared(opts, n, sizeof(opts), native, oldWide);
-      assert(used == n + (oldWide ? 2 : 1));
+      size_t used = oneios_request_shared(opts, n, sizeof(opts), native);
+      assert(used == n + 1);
       size_t at = native ? n - 1 : n;
       assert(!memcmp(opts, original, at)); // Role/tuple/legacy controls unchanged.
-      if (oldWide) assert(opts[at++] == 5);
       assert(opts[at++] == 7);
       if (native) { assert(original[n - 1] == 6); assert(opts[at++] == 6); }
       assert(at == used);
@@ -101,9 +94,8 @@ static void check_startup(void) {
     assert(oneios_required_image_allowed(4,mapped,pending,false));
   }
   uint8_t invalid[5] = {4, 2};
-  assert(oneios_request_shared(invalid, 0, sizeof(invalid), true, false) == 0);
-  assert(oneios_request_shared(invalid, 2, sizeof(invalid), true, false) == 2 && invalid[1] == 2);
-  assert(oneios_request_shared(invalid, 2, sizeof(invalid), false, true) == 2 && invalid[1] == 2);
+  assert(oneios_request_shared(invalid, 0, sizeof(invalid), true) == 0);
+  assert(oneios_request_shared(invalid, 2, sizeof(invalid), true) == 2 && invalid[1] == 2);
 }
 
 static void check_mapping(uint32_t w, uint32_t h) {
@@ -170,9 +162,6 @@ static void check_mapping(uint32_t w, uint32_t h) {
   assert(!oneios_shared_frame(&arena, frame, 0, &timestamp)); // no still opt-in or invalid header
   assert(!oneios_shared_frame(&arena, frame, slotBytes + 6, &timestamp)); // old preview-only offer
   assert(!arena.lastSeq);
-  assert(oneios_shared_offer_stride(offer, 6, slotBytes) == slotBytes); // new peer can carry larger Photo
-  assert(oneios_shared_offer_stride(offer, slotBytes, slotBytes + 6) == slotBytes); // old preview-only peer
-  assert(oneios_shared_offer_stride(offer, 6, 0) == 6); // no new opt-in: map will reject a larger offer
   uint8_t *data = oneios_shared_frame(&arena, frame, slotBytes, &timestamp);
   assert(data && timestamp == 123456789 && data[0] == 77 && data[slotBytes - 1] == 99);
   assert(!oneios_shared_frame(&arena, frame, slotBytes, &timestamp)); // duplicate lease denied

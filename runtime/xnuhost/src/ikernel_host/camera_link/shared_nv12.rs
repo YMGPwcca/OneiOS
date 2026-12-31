@@ -8,6 +8,7 @@ use std::sync::atomic::{fence, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use xh_core::fd::FixedArenaMap;
 
+#[cfg(test)]
 pub(super) const REQUEST: u8 = 5; // original Wide UHD60-only opt-in
 pub(super) const DYNAMIC_REQUEST: u8 = 7; // independent, legacy-ignored startup option
 pub(super) const RETIRED_COMPANION_REQUEST: u8 = 8; // compatibility: old atomic PRIVATE UHD60 START, primary V2 only
@@ -54,7 +55,6 @@ pub(super) struct Arena {
     next_sequence: u64,
     offered_at: Instant,
     ready: bool,
-    retired: bool,
     leases: [Option<Lease>; SLOTS],
     pub sent: u64,
     pub peak_inflight: usize,
@@ -80,7 +80,6 @@ impl Arena {
             next_sequence: 1,
             offered_at: Instant::now(),
             ready: false,
-            retired: false,
             leases: [None; SLOTS],
             sent: 0,
             peak_inflight: 0,
@@ -115,17 +114,11 @@ impl Arena {
         Ok(())
     }
 
-    pub fn awaiting_ready(&self) -> bool {
-        !self.ready
-    }
     pub fn needs_peer_control(&self) -> bool {
         !self.ready || self.leases.iter().any(Option::is_some)
     }
     pub fn active(&self) -> bool {
-        self.ready && !self.retired
-    }
-    pub fn retire(&mut self) {
-        self.retired = true;
+        self.ready
     }
 
     /// Neither a timeout nor a lens change reclaims outstanding slots; timeout terminates the stream.
@@ -240,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn no_overwrite_until_exact_release_and_never_after_retire() {
+    fn no_overwrite_until_exact_release() {
         let mut a = Arena::create(UHD_SLOT_BYTES).unwrap();
         assert!(a.free().is_none());
         assert!(a.confirm(a.epoch + 1).is_err());
@@ -271,9 +264,6 @@ mod tests {
         a.next_sequence = u64::MAX;
         assert!(a.publish(1, 101, false, &mut Vec::new()).is_err());
         assert_eq!(a.free(), Some(1), "failed wrap must not take a lease");
-        a.retire();
-        a.release(new).unwrap();
-        assert!(a.free().is_none());
     }
 
     #[test]

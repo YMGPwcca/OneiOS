@@ -13,7 +13,6 @@
 #include <unistd.h>
 
 enum {
-  OneIOSSharedUHDOptIn = 5, // original fixed Wide UHD60 implementation
   OneIOSSharedOptIn = 7,    // exact preview header size, not a capability claim
   OneIOSSharedPhotoOptIn = 12, // after marker 7, outside logical zoom digits
   OneIOSSharedRequiredOptIn = 15, // S26U: all processed NV12 must use the negotiated arena
@@ -49,18 +48,13 @@ static uint64_t oneios_shared_u64(const uint8_t *p) {
 }
 
 static size_t oneios_request_shared(uint8_t *opts, size_t n, size_t capacity,
-                                    bool nativeStart, bool legacyUHD) {
-  // Byte 7 is a capability, not a mode change. Native requests must still
-  // commit atomically with byte 6 last; do not invent a commit for legacy
-  // requests (a SelectRole payload may itself end in a small integer).
-  size_t extra = legacyUHD ? 2 : 1;
-  if (!n || n > capacity || extra > capacity - n ||
-      (nativeStart && opts[n - 1] != 6) || (legacyUHD && !nativeStart)) return n;
-  size_t end = nativeStart ? n - 1 : n;
-  if (legacyUHD) opts[end++] = OneIOSSharedUHDOptIn;
-  opts[end++] = OneIOSSharedOptIn;
-  if (nativeStart) opts[end++] = 6;
-  return end;
+                                    bool nativeStart) {
+  // Native requests commit atomically with byte 6 last; do not invent a
+  // commit for legacy requests (a SelectRole payload can end in a small integer).
+  if (!n || n >= capacity || (nativeStart && opts[n - 1] != 6)) return n;
+  if (nativeStart) opts[n - 1] = OneIOSSharedOptIn;
+  opts[n++] = nativeStart ? 6 : OneIOSSharedOptIn;
+  return n;
 }
 
 // Called only after a complete atomic marker7 startup; maintain READY last.
@@ -87,12 +81,6 @@ static size_t oneios_shared_slot_bytes(uint32_t w, uint32_t h) {
       w > OneIOSSharedLongEdge || h > OneIOSSharedLongEdge ||
       (w > OneIOSSharedShortEdge && h > OneIOSSharedShortEdge)) return 0;
   return (size_t)w * h * 3 / 2;
-}
-
-// Legacy peers offer exactly the preview stride, even when a new guest opts into
-// stills. Otherwise only the exact larger, locally validated Photo stride is legal.
-static size_t oneios_shared_offer_stride(const uint8_t *offer, size_t preview, size_t still) {
-  return preview && still > preview && oneios_shared_u32(offer + 8) == still ? still : preview;
 }
 
 // Receive tag bytes via recvmsg, never read(), because the offer's sole file

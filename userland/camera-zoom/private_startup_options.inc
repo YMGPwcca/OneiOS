@@ -11,7 +11,7 @@ static inline size_t oneios_private_startup_options(uint8_t *out, size_t capacit
   size_t initial = oneios_initial_options_with_raw(out, true, role, wire, false);
   size_t logical = oneios_private_logical_offer(out, initial, capacity, true, milli);
   if (logical == initial) return 0;
-  size_t shared = oneios_request_shared(out, logical, capacity, true, false);
+  size_t shared = oneios_request_shared(out, logical, capacity, true);
   if (shared == logical) return 0;
   return shared;
 }

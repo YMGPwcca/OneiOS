@@ -30,7 +30,7 @@ int main(int argc, char **argv) {
       // survives adding PRIVATE11 and dynamic shared7.
       n=oneios_initial_options(out,true,role,mode);
       n=oneios_private_logical_offer(out,n,sizeof(out),true,milli);
-      n=oneios_request_shared(out,n,sizeof(out),true,false);
+      n=oneios_request_shared(out,n,sizeof(out),true);
     } else n=oneios_private_startup_options(out,sizeof(out),true,role,mode,milli);
     if (!n) return 2;
     return fputc(5,stdout)==EOF || fwrite(out,1,n,stdout)!=n;

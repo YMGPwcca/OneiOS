@@ -166,7 +166,6 @@ pub struct ControlStreamParser {
     native_shared_dynamic: bool,
     native_retired_companion: bool,
     group_zoom_digits: Option<(u8, u32)>,
-    shared_dynamic: bool,
     /// A trailing standalone FPS packet can be a stale Photo AE hint. The exact
     /// tuple owns the rate until another atomic Start on this socket.
     fixed_movie: bool,
@@ -355,10 +354,7 @@ impl ControlStreamParser {
                             }
                             start.applied_zoom = true;
                         }
-                    } else if b == shared_nv12::REQUEST {
-                        // Retired marker5 stays parse-compatible, but cannot satisfy strict V2.
                     } else if b == shared_nv12::DYNAMIC_REQUEST {
-                        self.shared_dynamic = true;
                         self.native_shared_dynamic |= self.native_start.is_some();
                     } else if b == shared_nv12::STRICT_REQUEST {
                         let start = self.native_start.as_mut().ok_or(())?;
@@ -668,8 +664,6 @@ struct StreamTx {
     last_progress: Instant,
     shared: Option<shared_nv12::Arena>,
     shared_candidate: Option<usize>,
-    shared_dynamic: bool,
-    shared_photo: bool,
     shared_required: bool,
     shared_direct: bool,
     last_shared_route: Option<(u32, u32, u32, u32, bool)>,
@@ -698,8 +692,6 @@ impl StreamTx {
             last_progress: Instant::now(),
             shared: None,
             shared_candidate: None,
-            shared_dynamic: false,
-            shared_photo: false,
             shared_required: false,
             shared_direct: false,
             last_shared_route: None,
@@ -735,10 +727,8 @@ impl StreamTx {
         self.is_busy() && self.last_progress.elapsed() >= Duration::from_millis(stall_timeout_ms.max(1) as u64)
     }
 
-    fn shared_preview_blocked(&self, needs_lease: bool) -> bool {
-        self.shared
-            .as_ref()
-            .is_some_and(|arena| arena.awaiting_ready() || (needs_lease && arena.active() && arena.free().is_none()))
+    fn shared_blocked(&self) -> bool {
+        self.shared.as_ref().is_some_and(|arena| arena.free().is_none())
     }
 
     fn read_preview(&mut self, camera: &Camera, role: u32, frame: &mut OcFrame) -> Result<u32, ReadError> {
@@ -781,23 +771,14 @@ impl StreamTx {
 
     // Offer exactly once, after the first real frame fixes the wire geometry.
     fn offer_shared(&mut self, fd: RawFd, slot_bytes: usize) -> Result<(), ()> {
-        match shared_nv12::Arena::create(slot_bytes) {
-            Ok(arena) => {
-                arena.append_offer(&mut self.prefix);
-                self.shared = Some(arena);
-                self.offer_tag_pending = true;
-                self.last_progress = Instant::now();
-                self.flush(fd)
-            }
-            Err(e) => {
-                if self.shared_required {
-                    loge!("ikernel: camera: required shared NV12 allocation failed ({})", e);
-                    return Err(());
-                }
-                logi!("ikernel: camera: shared NV12 unavailable; keeping v1 ({})", e);
-                Ok(())
-            }
-        }
+        let arena = shared_nv12::Arena::create(slot_bytes).map_err(|e| {
+            loge!("ikernel: camera: required shared NV12 allocation failed ({})", e);
+        })?;
+        arena.append_offer(&mut self.prefix);
+        self.shared = Some(arena);
+        self.offer_tag_pending = true;
+        self.last_progress = Instant::now();
+        self.flush(fd)
     }
 
     fn confirm_shared(&mut self, epoch: u64) -> Result<(), ()> {
@@ -805,18 +786,8 @@ impl StreamTx {
             return Err(());
         }
         if epoch == 0 {
-            if self.shared_required {
-                loge!("ikernel: camera: guest declined required shared NV12");
-                return Err(());
-            }
-            // A structurally valid offer may fail to map in the guest due to OS resource availability.
-            // Only accept a decline before any shared frame can have been published. Never offer again.
-            if !self.shared.as_ref().is_some_and(|arena| arena.awaiting_ready()) {
-                return Err(());
-            }
-            self.shared = None;
-            logi!("ikernel: camera: guest declined shared NV12; keeping v1");
-            return Ok(());
+            loge!("ikernel: camera: guest declined required shared NV12");
+            return Err(());
         }
         self.shared.as_mut().ok_or(())?.confirm(epoch)?;
         logi!("ikernel: camera: shared NV12 V2 ready");
@@ -824,17 +795,9 @@ impl StreamTx {
     }
 
     fn shared_route_changed(&mut self) {
+        // Wire geometry and leases survive a lens change.
         self.shared_direct = false;
         self.last_shared_route = None;
-        // Dynamic arenas store *wire* pixels, not lens-specific images. Header
-        // geometry is immutable on a socket. A new role cannot overwrite a
-        // live lease; once validated it can use a different free slot.
-        if !self.shared_dynamic {
-            self.shared_candidate = None;
-            if let Some(arena) = &mut self.shared {
-                arena.retire();
-            }
-        }
     }
 
     fn send_feedback(&mut self, frame: &OcFrame, zoom: u32) {
@@ -955,11 +918,13 @@ impl StreamTx {
         if self.logical_photo {
             self.check_logical_photo(frame, target, still)?;
         }
-        let shared = frame.format == onecamera::proto::OC_FMT_NV12
-            && (!still || self.shared_required || (self.shared_photo && frame.still_tag() != 0));
-        let Some(arena) = self.shared.as_mut().filter(|arena| shared && arena.active()) else {
+        if !self.shared_required || frame.format == OC_FMT_RAW16 {
             return self.send_frame(fd, frame, tag, ts_ns, target, zoom);
-        };
+        }
+        if frame.format != onecamera::proto::OC_FMT_NV12 {
+            return Err(());
+        }
+        let arena = self.shared.as_mut().ok_or(())?;
         let slot = arena.free().ok_or(())?;
         let len = shared_nv12::slot_bytes(target).ok_or(())?;
         let dst = arena.writable(slot).and_then(|buf| buf.get_mut(..len)).ok_or(())?;
@@ -970,19 +935,17 @@ impl StreamTx {
         }
         if direct {
             dst.copy_from_slice(src);
-        } else if frame.format != onecamera::proto::OC_FMT_NV12
-            || !nv12_pixels_resized(
-                tag,
-                frame.width,
-                frame.height,
-                frame.stride,
-                sensor_to_guest_rotation(frame.orientation),
-                target.0,
-                target.1,
-                src,
-                dst,
-            )
-        {
+        } else if !nv12_pixels_resized(
+            tag,
+            frame.width,
+            frame.height,
+            frame.stride,
+            sensor_to_guest_rotation(frame.orientation),
+            target.0,
+            target.1,
+            src,
+            dst,
+        ) {
             return Err(());
         }
         self.send_shared(fd, frame, slot, ts_ns, still, zoom)
@@ -2078,7 +2041,6 @@ impl Incoming {
                             let size = opt.size.unwrap_or((w, h));
                             (!opt.private && can_start_video(session, wanted, actual, size, opt.fps))
                                 || (opt.logical
-                                    && (!opt.private || replacement.shared_dynamic)
                                     && opt.feedback
                                     && eligible_logical_video(
                                         session,
@@ -2758,10 +2720,6 @@ fn stream_peer(
     } else {
         0
     };
-    if request_private && !parser.shared_dynamic {
-        loge!("ikernel: camera: PRIVATE requires guest shared NV12 dynamic request");
-        return;
-    }
     if request_private && pending_group == 0 {
         loge!(
             "ikernel: camera: rejected PRIVATE route role {} exact {}x{}@{:?} (LPV1/role/profile eligibility)",
@@ -3003,7 +2961,7 @@ fn stream_peer(
             && waiting_for_frame
             // A strict full arena cannot inspect the pending route yet. Its
             // existing lease/write-stall timeout is the bound until release.
-            && !(tx.shared_required && (tx.is_busy() || tx.shared_preview_blocked(true)))
+            && !(tx.shared_required && (tx.is_busy() || tx.shared_blocked()))
             && frame_remaining == Some(Duration::ZERO)
             && (invalid_first_frame || !notify.frame_ready.load(Ordering::Acquire))
             && candidate_frame.is_none();
@@ -3116,11 +3074,7 @@ fn stream_peer(
         } else if !stream_start.started {
             stream_start.deadline.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32
         } else {
-            first_frame_poll_ms(
-                frame_remaining,
-                tx.is_busy()
-                    || tx.shared_preview_blocked(tx.shared_required || tx.shared_photo || fallback_still_pending == 0),
-            )
+            first_frame_poll_ms(frame_remaining, tx.is_busy() || tx.shared_blocked())
         };
         if tx.is_busy() {
             if tx.timed_out(timeouts.write_stall_ms) {
@@ -3219,7 +3173,7 @@ fn stream_peer(
                 }
                 // Release shared slots before applying control barriers (including an in-flight Start).
                 for cmd in read_cmds.drain(..) {
-                    let was_blocked = tx.shared_required && tx.shared_preview_blocked(true);
+                    let was_blocked = tx.shared_required && tx.shared_blocked();
                     let ack = match cmd {
                         GuestCommand::SharedReady(epoch) => Some(tx.confirm_shared(epoch)),
                         GuestCommand::SharedRelease(epoch, sequence, slot) => Some(
@@ -3241,7 +3195,7 @@ fn stream_peer(
                                 && header_sent
                                 && stream_start.started
                                 && header_deadline.is_some()
-                                && !tx.shared_preview_blocked(true)
+                                && !tx.shared_blocked()
                             {
                                 // Only a full→free transition grants a fresh
                                 // bounded proof window. The ring can return
@@ -3871,13 +3825,9 @@ fn stream_peer(
                 break;
             }
         }
-        // No new image descriptors until peer maps and confirms the arena.
-        if tx.is_busy() || tx.shared.as_ref().is_some_and(|arena| arena.awaiting_ready()) {
-            continue;
-        }
-        if video_snapshot.is_some() && tx.shared_preview_blocked(tx.shared_required) {
-            // The first preview owns a lease; wait for another exact release
-            // without replacing the saved snapshot pixels in tx.raw.
+        // Await confirmed V2/free lease before any image, including a saved
+        // snapshot whose source must remain untouched in tx.raw.
+        if tx.is_busy() || tx.shared_blocked() {
             continue;
         }
         if let Some((still, zoom)) = video_snapshot.take() {
@@ -3895,7 +3845,7 @@ fn stream_peer(
         if stream_start.started
             && header_sent
             && priming_frame.is_none()
-            && !tx.shared_preview_blocked(tx.shared_photo)
+            && !tx.shared_blocked()
             && notify.still_ready.swap(false, Ordering::AcqRel)
         {
             let tag = stream_start.still_tags.front().copied().unwrap_or(0);
@@ -3925,9 +3875,7 @@ fn stream_peer(
         let deadline_expired = first_frame_remaining(header_deadline, Instant::now()) == Some(Duration::ZERO);
         // A slot remains pinned until its exact descriptor has been consumed.
         // Do not dequeue and lose a preview just because the peer is busy.
-        if header_sent
-            && tx.shared_preview_blocked(tx.shared_required || tx.shared_photo || fallback_still_pending == 0)
-        {
+        if header_sent && tx.shared_blocked() {
             // Strict NV12 snapshots and previews both wait for leases; do
             // not overwrite or fall back to inline when all slots are held.
             continue;
@@ -4225,7 +4173,6 @@ fn stream_peer(
             header_sent = true;
             header_deadline = None;
             candidate_frame = None;
-            tx.shared_dynamic = is_s26 && parser.shared_dynamic;
             if tx.shared_required {
                 let (Some(preview), Some(still)) =
                     (shared_nv12::slot_bytes(header_prev_dims), shared_nv12::slot_bytes(header_still_dims))
@@ -4233,7 +4180,6 @@ fn stream_peer(
                     loge!("ikernel: camera: strict shared NV12 geometry unsupported");
                     break;
                 };
-                tx.shared_photo = true;
                 tx.shared_candidate = Some(preview.max(still));
                 tx.shared_direct = direct_shared_layout(&frame, header_prev_dims);
             }
@@ -4258,10 +4204,9 @@ fn stream_peer(
                 still_out_w,
                 still_out_h
             );
-            if tx.shared_dynamic && tx.shared_candidate.is_some() {
-                // Like PRIVATE, send the dimensions/ACK separately before the
-                // SCM_RIGHTS offer. Unlike PRIVATE, allocation/READY0 may
-                // decline V2 and deliver this same frame inline.
+            if tx.shared_required && tx.shared_candidate.is_some() {
+                // Like PRIVATE, send the dimensions/ACK separately before
+                // SCM_RIGHTS; retain this preview until confirmed V2.
                 priming_frame = Some((frame, zoom));
                 if tx.flush(peer.as_raw_fd()).is_err() {
                     break;
@@ -6647,18 +6592,27 @@ mod tests {
     }
 
     #[test]
-    fn private_preview_requires_confirmed_v2_and_refuses_v1_decline() {
+    fn strict_nv12_requires_confirmed_v2_and_refuses_v1_decline() {
         let mut tx = StreamTx::new();
         tx.shared_required = true;
-        let frame = OcFrame::default();
-        assert!(tx.send_image(-1, &frame, 0, 1, (1920, 1080), 0).is_err());
-        assert!(tx.send_frame(-1, &frame, 0, 1, (1920, 1080), 0).is_err());
+        let frame = OcFrame {
+            width: 2,
+            height: 2,
+            stride: 2,
+            bytes: 6,
+            format: onecamera::proto::OC_FMT_NV12,
+            ..Default::default()
+        };
+        assert!(tx.offer_shared(-1, 5).is_err());
+        assert!(tx.shared.is_none());
+        for tag in [0, 1] {
+            assert!(tx.send_image(-1, &frame, tag, 1, (2, 2), 0).is_err());
+            assert!(tx.send_frame(-1, &frame, tag, 1, (2, 2), 0).is_err());
+        }
         tx.shared = Some(shared_nv12::Arena::create(shared_nv12::slot_bytes((320, 240)).unwrap()).unwrap());
         assert!(tx.confirm_shared(0).is_err());
-        assert!(tx.shared.as_ref().unwrap().awaiting_ready());
-        tx.shared_required = false;
-        assert!(tx.confirm_shared(0).is_ok());
-        assert!(tx.shared.is_none());
+        assert!(!tx.shared.as_ref().unwrap().active());
+        assert!(tx.shared_blocked());
     }
 
     #[test]
