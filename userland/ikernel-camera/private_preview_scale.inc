@@ -361,9 +361,8 @@ struct OneIOSHalfPair {
 static void oneios_half_worker(void *context,size_t i) {
   const struct OneIOSHalfPair *p=context;
   const struct OneIOSPrivateBlit *b=&p->io;
-  unsigned lane=i>=4u,parts=lane?2u:4u;
-  size_t rows=b->height/(1u+lane),strip=lane?i-4u:i;
-  size_t begin=rows*strip/parts,end=rows*(strip+1u)/parts;
+  size_t begin,end;
+  unsigned lane=oneios_private_strip(b->height,i,&begin,&end);
   uint8_t *dst=b->dst[lane]+begin*b->ds[lane];
   oneios_half_rows(b->src[lane]+2u*begin*b->ss[lane],b->ss[lane],dst,b->ds[lane],
                    (unsigned)b->width,(unsigned)(end-begin),lane+1u,p->vector);
@@ -396,10 +395,9 @@ struct OneIOSAreaPair {
 
 static void oneios_area_pair_worker(void *context,size_t index) {
   const struct OneIOSAreaPair *pair=context;
-  unsigned lane=index>=4u,n=lane?2u:4u;
-  unsigned i=(unsigned)(lane?index-4u:index);
+  size_t begin,end;
+  unsigned lane=oneios_private_strip(pair->plane[0].dstH,index,&begin,&end);
   const struct OneIOSAreaPlane *p=&pair->plane[lane];
-  unsigned begin=p->dstH*i/n,end=p->dstH*(i+1)/n;
   oneios_area_rows(p,begin,end,pair->vector);
   if (pair->limited) {
     uint8_t *dst=p->dst+begin*p->dstStride;

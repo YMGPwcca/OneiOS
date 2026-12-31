@@ -318,12 +318,7 @@ fn guest_is_ios27(root: &Path, expected_build: &str) -> Result<bool> {
 enum StagedCameraUi {
     Absent,
     Legacy,
-    V27,
-    V27MoviePicker,
-    V27EvidencePicker,
-    V27MovieModes,
-    V27NormalMovieRates,
-    V27StockMoviePicker,
+    V27(u8),
 }
 
 fn staged_camera_ui(runtime: &Path, sums: &str) -> Result<StagedCameraUi> {
@@ -343,23 +338,18 @@ fn staged_camera_ui(runtime: &Path, sums: &str) -> Result<StagedCameraUi> {
         return Ok(StagedCameraUi::Legacy);
     }
     if binary_has_marker(fs::File::open(&path)?, STOCK_MOVIE_PICKER_MARKER)? {
-        return Ok(StagedCameraUi::V27StockMoviePicker);
+        return Ok(StagedCameraUi::V27(6));
     }
     // Older revisions were cumulative. A partial marker chain must not
     // upgrade an old binary merely because the preparation tool is newer.
-    let mut revision = StagedCameraUi::V27;
-    for (marker, next) in [
-        (MOVIE_PICKER_MARKER, StagedCameraUi::V27MoviePicker),
-        (UHD60_VETO_MARKER, StagedCameraUi::V27EvidencePicker),
-        (MOVIE_MODES_MARKER, StagedCameraUi::V27MovieModes),
-        (NORMAL_MOVIE_30_60_MARKER, StagedCameraUi::V27NormalMovieRates),
-    ] {
+    let mut revision = 1;
+    for marker in [MOVIE_PICKER_MARKER, UHD60_VETO_MARKER, MOVIE_MODES_MARKER, NORMAL_MOVIE_30_60_MARKER] {
         if !binary_has_marker(fs::File::open(&path)?, marker)? {
             break;
         }
-        revision = next;
+        revision += 1;
     }
-    Ok(revision)
+    Ok(StagedCameraUi::V27(revision))
 }
 
 // Updating an Android helper, runtime.json or a boot add-on does not change
@@ -441,12 +431,7 @@ impl Payload {
             && match staged {
                 StagedCameraUi::Absent => false,
                 StagedCameraUi::Legacy => os_build == "24B156",
-                StagedCameraUi::V27
-                | StagedCameraUi::V27MoviePicker
-                | StagedCameraUi::V27EvidencePicker
-                | StagedCameraUi::V27MovieModes
-                | StagedCameraUi::V27NormalMovieRates
-                | StagedCameraUi::V27StockMoviePicker => true,
+                StagedCameraUi::V27(_) => true,
             };
         // A tool-only refresh may otherwise publish standby rows against an old
         // ISP. Verify both the staged matching provider and, on profile-only
@@ -501,17 +486,12 @@ impl Payload {
             stamp.push_str(os_build);
             // Includes the tool's selection policy, not just the package digest: a
             // previous tool could certify the same manifest after removing the dylib.
-            stamp.push_str(match (qualified, staged, camera_zoom) {
-                (true, StagedCameraUi::V27StockMoviePicker, true) => ":camera-ui=v27.6",
-                (true, StagedCameraUi::V27NormalMovieRates, true) => ":camera-ui=v27.5",
-                (true, StagedCameraUi::V27MovieModes, true) => ":camera-ui=v27.4",
-                (true, StagedCameraUi::V27EvidencePicker, true) => ":camera-ui=v27.3",
-                (true, StagedCameraUi::V27MoviePicker, true) => ":camera-ui=v27.2",
-                (true, StagedCameraUi::V27, true) => ":camera-ui=v27.1",
-                (true, StagedCameraUi::Legacy, true) => ":camera-ui=legacy",
-                (true, _, false) => ":camera-ui=unavailable",
-                _ => ":camera-ui=off",
-            });
+            match (qualified, staged, camera_zoom) {
+                (true, StagedCameraUi::V27(revision), true) => stamp.push_str(&format!(":camera-ui=v27.{revision}")),
+                (true, StagedCameraUi::Legacy, true) => stamp.push_str(":camera-ui=legacy"),
+                (true, _, false) => stamp.push_str(":camera-ui=unavailable"),
+                _ => stamp.push_str(":camera-ui=off"),
+            }
         }
         stamp = native_cellular_stamp(stamp, native_cellular);
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
@@ -812,20 +792,7 @@ impl Payload {
         if matches!(self.installed_guest(root)?, InstalledGuest::CameraPending | InstalledGuest::CameraProfileStale) {
             // The exact release and its required files were validated above. Refresh only the camera
             // transaction, once, without restaging binaries, touching launchd, or resetting preferences.
-            self.stage_camera_result(
-                root,
-                &tmp,
-                &mut updates,
-                true,
-                prepare_camera(
-                    stage,
-                    root,
-                    &tmp,
-                    config,
-                    self.camera_standby,
-                    self.stamp.contains(CAMERA_PRIVATE_VIDEO_STAMP),
-                ),
-            )?;
+            self.stage_camera_result(root, &tmp, &mut updates, true, prepare_camera(stage, root, &tmp, config, self))?;
             return publish(cleanup, root, &updates, &[]);
         }
         for (source, rel, mode) in &self.files {
@@ -928,14 +895,7 @@ impl Payload {
             &tmp,
             &mut camera_updates,
             false,
-            prepare_camera(
-                stage,
-                root,
-                &tmp,
-                config,
-                self.camera_standby,
-                self.stamp.contains(CAMERA_PRIVATE_VIDEO_STAMP),
-            ),
+            prepare_camera(stage, root, &tmp, config, self),
         )?;
         updates.extend(companion_registration(root, &tmp, root, &tmp)?);
         // The release marker remains the last published file.
@@ -1252,14 +1212,8 @@ fn stage_discovered_camera(discovery: Option<u8>, stage: impl FnOnce(u8) -> Resu
     Ok(if discovery.is_some() { PreparedCamera::Complete } else { PreparedCamera::RetryPrivate })
 }
 
-fn prepare_camera(
-    stage: &Path,
-    root: &Path,
-    tmp: &Path,
-    config: &str,
-    camera_standby: bool,
-    private_video_capable: bool,
-) -> Result<PreparedCamera> {
+fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str, payload: &Payload) -> Result<PreparedCamera> {
+    let private_video_capable = payload.stamp.contains(CAMERA_PRIVATE_VIDEO_STAMP);
     let product = android_model()?;
     let model = product.as_str();
     let camctl = stage.join("runtime/bin/camctl");
@@ -1326,7 +1280,7 @@ fn prepare_camera(
         );
     }
     stage_discovered_camera(private_video, |mask| {
-        stage_camera_profile_with_private(root, tmp, model, &records, microphone, camera_standby, mask)
+        stage_camera_profile_with_private(root, tmp, model, &records, microphone, payload.camera_standby, mask)
     })
 }
 

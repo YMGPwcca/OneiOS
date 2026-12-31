@@ -97,6 +97,14 @@ pub struct CameraLens {
 }
 
 impl CameraLens {
+    // A shared Fig telephoto port still exposes each independent Android optic.
+    fn physical_routes(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(match &self.telephoto {
+            TelephotoRoute::Shared { five } => Some(five.as_ref()),
+            _ => None,
+        })
+    }
+
     pub(crate) fn optics(&self) -> PlistValue {
         let mut props = Dictionary::new();
         for (key, value) in
@@ -549,14 +557,9 @@ fn virtual_camera_video_modes(
 ) -> (bool, Vec<VideoConfiguration>) {
     let mut observed = false;
     let mut mode_sets = Vec::with_capacity(required.len() + 1);
-    for name in required {
-        let lens = &lenses[*name];
+    for lens in required.iter().flat_map(|name| lenses[*name].physical_routes()) {
         observed |= has_video_inventory(lens, s26_ultra);
         mode_sets.push(supported_video_modes(lens, s26_ultra));
-        if let TelephotoRoute::Shared { five } = &lens.telephoto {
-            observed |= has_video_inventory(five, s26_ultra);
-            mode_sets.push(supported_video_modes(five, s26_ultra));
-        }
     }
     let mut common = intersect_video_modes(&mode_sets);
     if s26_ultra && standby_video {
@@ -750,12 +753,7 @@ impl ControlSupport {
 fn control_support<'a>(ports: impl IntoIterator<Item = &'a CameraLens>, s26: bool) -> ControlSupport {
     ports
         .into_iter()
-        .flat_map(|p| {
-            std::iter::once(p).chain(match &p.telephoto {
-                TelephotoRoute::Shared { five } => Some(five.as_ref()),
-                _ => None,
-            })
-        })
+        .flat_map(CameraLens::physical_routes)
         .map(|l| {
             let legacy = l.native_still.is_none() && !s26;
             let auto = l.has_auto_focus.unwrap_or(legacy);
@@ -1312,6 +1310,10 @@ pub fn configure_camera_profile_with_standby_video(
 
 /// Only the preparer's positive static PRIVATE capability receipt can enable this
 /// experiment. This is an unbound rear group, never evidence of a physical YUV tuple.
+fn session_presets(device: &Dictionary) -> Option<Dictionary> {
+    device.get("MultiStream")?.as_dictionary()?.get("AVCaptureSessionPresets")?.as_dictionary().cloned()
+}
+
 pub fn configure_camera_profile_with_private_video(
     source: &[u8],
     lenses: &HashMap<String, CameraLens>,
@@ -1575,18 +1577,21 @@ pub fn configure_camera_profile_with_private_video(
             if p == "Common" {
                 continue;
             }
+            if p.contains("Photo") {
+                *val = if has_video_inventory {
+                    dict([("DeviceFormat", s(&format))])
+                } else {
+                    dict([("DeviceFormat", s(&format)), ("MinFrameRate", int(15)), ("MaxFrameRate", int(30))])
+                };
+                continue;
+            }
+            // Preserve the physical sensor/Photo transport for VGA data output.
+            if p.ends_with("640x480") && lens.width >= 640 && lens.height >= 480 {
+                formats.insert("640x480".into(), make_format_dict(640, 480, &photo_stream_name, 30));
+                *val = dict([("DeviceFormat", s("640x480")), ("MinFrameRate", int(15)), ("MaxFrameRate", int(30))]);
+                continue;
+            }
             if has_video_inventory {
-                if p.contains("Photo") {
-                    *val = dict([("DeviceFormat", s(&format))]);
-                    continue;
-                }
-                if p.ends_with("640x480") && lens.width >= 640 && lens.height >= 480 {
-                    // A VGA data output needs a 4:3 device format even when the
-                    // same physical stream also supplies 720p/1080p video (iDroid #2658, #2842).
-                    formats.insert("640x480".into(), make_format_dict(640, 480, &photo_stream_name, 30));
-                    *val = dict([("DeviceFormat", s("640x480")), ("MinFrameRate", int(15)), ("MaxFrameRate", int(30))]);
-                    continue;
-                }
                 if let Some((w, h, fps)) = preset_format(p, &available_video) {
                     *val = dict([
                         ("DeviceFormat", s(&video_format_name(w, h, fps))),
@@ -1596,14 +1601,7 @@ pub fn configure_camera_profile_with_private_video(
                 }
                 continue;
             }
-            let f: String = if p.contains("Photo") {
-                format.clone()
-            } else if p.ends_with("640x480") && lens.width >= 640 && lens.height >= 480 {
-                // Keep the physical stream across resolution changes, but give explicit
-                // VGA / 1080p / 4K presets their own output geometry (iDroid #2842, #3462).
-                formats.insert("640x480".into(), make_format_dict(640, 480, &photo_stream_name, 30));
-                "640x480".to_string()
-            } else if p.ends_with("3840x2160") && lens.width >= 3840 && lens.height >= 2160 {
+            let f = if p.ends_with("3840x2160") && lens.width >= 3840 && lens.height >= 2160 {
                 formats.insert("3840x2160".into(), make_format_dict(3840, 2160, &photo_stream_name, 30));
                 "3840x2160".to_string()
             } else if p.contains("1280x720")
@@ -1734,12 +1732,7 @@ pub fn configure_camera_profile_with_private_video(
             device.insert("synchronizedStreamsBaseZoomFactorOverrides".into(), client_zooms);
             disable_ane_isp_keys(&mut device);
             disable_device_framing_capabilities(&mut device);
-            let existing_presets = device
-                .get("MultiStream")
-                .and_then(PlistValue::as_dictionary)
-                .and_then(|m| m.get("AVCaptureSessionPresets"))
-                .and_then(PlistValue::as_dictionary)
-                .cloned();
+            let existing_presets = session_presets(&device);
             device.insert(
                 "MultiStream".into(),
                 build_multistream(
@@ -1817,12 +1810,7 @@ pub fn configure_camera_profile_with_private_video(
         } else {
             device.remove("iDroidSeparateVideoTransport");
         }
-        let existing_presets = device
-            .get("MultiStream")
-            .and_then(PlistValue::as_dictionary)
-            .and_then(|m| m.get("AVCaptureSessionPresets"))
-            .and_then(PlistValue::as_dictionary)
-            .cloned();
+        let existing_presets = session_presets(&device);
         device.insert("stillImageNoiseReductionAndFusionScheme".into(), int(0));
         disable_ane_isp_keys(&mut device);
         disable_device_framing_capabilities(&mut device);

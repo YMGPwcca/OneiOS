@@ -25,11 +25,16 @@ struct OneIOSPrivateBlit {
 
 // Four disjoint luma strips and two chroma strips; dispatch_apply_f joins
 // before the CVPixelBuffer unlock or shared-slot release.
+static unsigned oneios_private_strip(size_t height,size_t i,size_t *begin,size_t *end) {
+  unsigned lane=i>=4u,parts=lane?2u:4u;
+  size_t rows=height/(1u+lane),strip=lane?i-4u:i;
+  *begin=rows*strip/parts; *end=rows*(strip+1u)/parts;
+  return lane;
+}
 static void oneios_private_blit_strip(void *context,size_t i) {
   const struct OneIOSPrivateBlit *b=context;
-  unsigned lane=i>=4u,parts=lane?2u:4u;
-  size_t rows=b->height/(1u+lane), strip=lane?i-4u:i;
-  size_t begin=rows*strip/parts,end=rows*(strip+1u)/parts;
+  size_t begin,end;
+  unsigned lane=oneios_private_strip(b->height,i,&begin,&end);
   oneios_private_rows(b->dst[lane]+begin*b->ds[lane],b->ds[lane],b->src[lane]+begin*b->ss[lane],b->ss[lane],
                        b->width,end-begin,lane!=0,b->limited);
 }

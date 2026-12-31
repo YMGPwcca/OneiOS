@@ -155,25 +155,36 @@ fn parse_record(line: &str) -> Result<Record<'_>> {
     Ok(Record { fields, role, id, parent, logical, lens })
 }
 
-fn parse_video_modes(raw: &str) -> Result<Vec<VideoMode>> {
+fn mode_rows(raw: &str, field: &str) -> Result<Vec<JsonValue>> {
     if raw == "-" {
         return Ok(Vec::new());
     }
-    let value = serde_json::from_str::<JsonValue>(raw).map_err(|_| errorf!("invalid videoModes JSON"))?;
-    let modes = value.as_array().ok_or_else(|| errorf!("videoModes must be an array"))?;
+    match serde_json::from_str(raw).map_err(|_| errorf!("invalid {field} JSON"))? {
+        JsonValue::Array(rows) => Ok(rows),
+        _ => Err(errorf!("{field} must be an array")),
+    }
+}
+
+fn signed_field(row: &serde_json::Map<String, JsonValue>, key: &str, name: &str) -> Result<i64> {
+    row.get(key).and_then(JsonValue::as_i64).ok_or_else(|| errorf!("invalid {name}"))
+}
+
+fn unsigned_field(row: &serde_json::Map<String, JsonValue>, key: &str, name: &str) -> Result<u32> {
+    row.get(key)
+        .and_then(JsonValue::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| errorf!("invalid {name}"))
+}
+
+fn parse_video_modes(raw: &str) -> Result<Vec<VideoMode>> {
+    let modes = mode_rows(raw, "videoModes")?;
     let mut parsed = Vec::with_capacity(modes.len());
     let mut seen = std::collections::HashSet::new();
     for value in modes {
         let object = value.as_object().ok_or_else(|| errorf!("invalid video mode"))?;
         let mode = VideoMode {
-            width: object
-                .get("width")
-                .and_then(JsonValue::as_i64)
-                .ok_or_else(|| errorf!("invalid video mode width"))?,
-            height: object
-                .get("height")
-                .and_then(JsonValue::as_i64)
-                .ok_or_else(|| errorf!("invalid video mode height"))?,
+            width: signed_field(object, "width", "video mode width")?,
+            height: signed_field(object, "height", "video mode height")?,
             min_frame_duration_ns: object
                 .get("minFrameDurationNs")
                 .and_then(JsonValue::as_u64)
@@ -195,23 +206,13 @@ fn parse_video_modes(raw: &str) -> Result<Vec<VideoMode>> {
 /// requested dimensions must match exactly. Timestamps are monotonic sensor times,
 /// not wall-clock estimates. Probe records belong to their enclosing role record.
 fn parse_measured_video_modes(raw: &str) -> Result<Vec<MeasuredVideoMode>> {
-    if raw == "-" {
-        return Ok(Vec::new());
-    }
-    let value = serde_json::from_str::<JsonValue>(raw).map_err(|_| errorf!("invalid measuredVideoModes JSON"))?;
-    let modes = value.as_array().ok_or_else(|| errorf!("measuredVideoModes must be an array"))?;
+    let modes = mode_rows(raw, "measuredVideoModes")?;
     let mut parsed = Vec::with_capacity(modes.len());
     let mut seen = std::collections::HashSet::new();
     for value in modes {
         let object = value.as_object().ok_or_else(|| errorf!("invalid measured video mode"))?;
-        let requested_width = object
-            .get("requestedWidth")
-            .and_then(JsonValue::as_i64)
-            .ok_or_else(|| errorf!("invalid requested video width"))?;
-        let requested_height = object
-            .get("requestedHeight")
-            .and_then(JsonValue::as_i64)
-            .ok_or_else(|| errorf!("invalid requested video height"))?;
+        let requested_width = signed_field(object, "requestedWidth", "requested video width")?;
+        let requested_height = signed_field(object, "requestedHeight", "requested video height")?;
         let timestamps = object
             .get("frameTimestampsNs")
             .and_then(JsonValue::as_array)
@@ -224,19 +225,9 @@ fn parse_measured_video_modes(raw: &str) -> Result<Vec<MeasuredVideoMode>> {
             frame_timestamps_ns.push(timestamp.as_u64().ok_or_else(|| errorf!("invalid frame timestamp"))?);
         }
         let mode = MeasuredVideoMode {
-            width: object
-                .get("width")
-                .and_then(JsonValue::as_i64)
-                .ok_or_else(|| errorf!("invalid measured video width"))?,
-            height: object
-                .get("height")
-                .and_then(JsonValue::as_i64)
-                .ok_or_else(|| errorf!("invalid measured video height"))?,
-            fps: object
-                .get("fps")
-                .and_then(JsonValue::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| errorf!("invalid measured video FPS"))?,
+            width: signed_field(object, "width", "measured video width")?,
+            height: signed_field(object, "height", "measured video height")?,
+            fps: unsigned_field(object, "fps", "measured video FPS")?,
             fixed_request: match object.get("fixedRequest") {
                 None => false, // Existing auto probes remain readable; not fixed-session evidence.
                 Some(v) => v.as_bool().ok_or_else(|| errorf!("invalid measured fixed-request flag"))?,
@@ -247,11 +238,7 @@ fn parse_measured_video_modes(raw: &str) -> Result<Vec<MeasuredVideoMode>> {
                 _ => return Err(errorf!("unknown measured video cadence policy")),
             },
             frame_timestamps_ns,
-            missed_frames: object
-                .get("missedFrames")
-                .and_then(JsonValue::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| errorf!("invalid missed frame count"))?,
+            missed_frames: unsigned_field(object, "missedFrames", "missed frame count")?,
         };
         if !(2..=16384).contains(&mode.width)
             || !(2..=16384).contains(&mode.height)
@@ -270,26 +257,14 @@ fn parse_measured_video_modes(raw: &str) -> Result<Vec<MeasuredVideoMode>> {
 }
 
 fn parse_fps_ranges(raw: &str) -> Result<Vec<FpsRange>> {
-    if raw == "-" {
-        return Ok(Vec::new());
-    }
-    let value = serde_json::from_str::<JsonValue>(raw).map_err(|_| errorf!("invalid fpsRanges JSON"))?;
-    let ranges = value.as_array().ok_or_else(|| errorf!("fpsRanges must be an array"))?;
+    let ranges = mode_rows(raw, "fpsRanges")?;
     let mut parsed = Vec::with_capacity(ranges.len());
     let mut seen = std::collections::HashSet::new();
     for value in ranges {
         let object = value.as_object().ok_or_else(|| errorf!("invalid FPS range"))?;
         let range = FpsRange {
-            min: object
-                .get("min")
-                .and_then(JsonValue::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| errorf!("invalid minimum FPS"))?,
-            max: object
-                .get("max")
-                .and_then(JsonValue::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| errorf!("invalid maximum FPS"))?,
+            min: unsigned_field(object, "min", "minimum FPS")?,
+            max: unsigned_field(object, "max", "maximum FPS")?,
         };
         if range.min == 0 || range.min > range.max || range.max > 1000 || !seen.insert((range.min, range.max)) {
             return Err(errorf!("invalid or duplicate FPS range"));

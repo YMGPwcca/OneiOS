@@ -450,9 +450,11 @@ static bool oneios_record_pool_contract(const struct StreamState *state) {
 // Observe only currently accepted typed Fig writes as evidence, without
 // extending the existing HD60-capable object's advertised property ABI.
 // Unsupported typed attempts are logged, but remain unsupported.
+static bool oneios_recording_transport_locked(const struct StreamState *state) {
+  return state->control && state->pumping && !state->opening && !state->standbyPort && !state->formatRestartPending;
+}
 static bool oneios_recording_live_locked(const struct StreamState *state) {
-  if (!state->control || !state->pumping || state->opening || state->standbyPort || state->formatRestartPending)
-    return false;
+  if (!oneios_recording_transport_locked(state)) return false;
   pthread_mutex_lock(&g_oneios_active_lock);
   bool live = g_oneios_active_stream == state;
   pthread_mutex_unlock(&g_oneios_active_lock);
@@ -461,9 +463,7 @@ static bool oneios_recording_live_locked(const struct StreamState *state) {
 static bool oneios_record_pool_eligible_locked(const struct StreamState *state) {
   // Start with the exact handset path that has measured pressure: rear wide,
   // a live fixed-rate 1920x1080 movie transport, and confirmed physical feedback.
-  return oneios_record_pool_contract(state) &&
-         state->control && state->pumping && !state->opening && !state->standbyPort &&
-         !state->formatRestartPending && !state->front &&
+  return oneios_record_pool_contract(state) && oneios_recording_transport_locked(state) &&
          state->role == ONEIOS_ROLE_WIDE && state->feedbackRole == ONEIOS_ROLE_WIDE &&
          oneios_profiled_movie_locked(state) &&
          state->videoWidth == 1920 && state->videoHeight == 1080 && state->videoFPS == 60 &&
@@ -472,9 +472,7 @@ static bool oneios_record_pool_eligible_locked(const struct StreamState *state) 
 static size_t oneios_record_pool_sample_bytes(CVPixelBufferRef pixel) {
   if (!pixel || CVPixelBufferGetWidth(pixel) != 1920 || CVPixelBufferGetHeight(pixel) != 1080 ||
       CVPixelBufferGetPlaneCount(pixel) != 2) return 0;
-  OSType type = CVPixelBufferGetPixelFormatType(pixel);
-  if (type != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
-      type != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) return 0;
+  if (!oneios_processed_nv12_format(CVPixelBufferGetPixelFormatType(pixel))) return 0;
   IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixel);
   if (!surface) return 0; // Cannot bound an unknown backing allocation.
   size_t bytes = IOSurfaceGetAllocSize(surface);
@@ -486,8 +484,7 @@ static size_t oneios_record_pool_sample_bytes(CVPixelBufferRef pixel) {
 static bool oneios_private_primary_recording_locked(const struct StreamState *state,
     uint64_t session,uint64_t revision,uint64_t sequence) {
   return state->session==session && state->outputRevision==revision &&
-      state->control && state->pumping && !state->opening && !state->standbyPort &&
-      !state->formatRestartPending && !state->front && state->physicalRole==ONEIOS_ROLE_WIDE &&
+      oneios_recording_transport_locked(state) && !state->front && state->physicalRole==ONEIOS_ROLE_WIDE &&
       state->privateLogicalRequested && state->privateArenaReady &&
       state->logicalRoles==OneIOSLogicalRearRoles && state->wireWidth==3840 &&
       state->wireHeight==2160 && state->wireFPS==60 &&

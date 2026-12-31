@@ -178,27 +178,26 @@ static inline size_t oneios_logical_offer(uint8_t *opts, size_t n, size_t cap, b
 // Keep every byte below 0x10 and outside previous controls. An older reader
 // must ignore a non-neutral offer entirely, never ACK its default 1x instead.
 // The explicit seven base-4 digits encode milli zoom, including between stops.
-static inline size_t oneios_logical_offer_zoom(uint8_t *opts, size_t n, size_t cap,
-                                              bool eligible, uint32_t milli) {
-  if (milli == 1000) return oneios_logical_offer(opts, n, cap, eligible);
+static inline size_t oneios_logical_zoom_suffix(uint8_t *opts,size_t n,size_t cap,
+                                                bool eligible,uint32_t milli,uint8_t request) {
   if (!eligible || milli < 600 || milli > 5000 || n < 2 || n > cap ||
       cap-n < 8 || opts[0] != 4 || opts[n-1] != 6) return n;
-  opts[n-1] = 10;
+  opts[n-1] = request;
   for (int shift = 12; shift >= 0; shift -= 2) opts[n++] = (uint8_t)(12u+((milli >> shift) & 3u));
   opts[n++] = 6;
   return n;
 }
 
-// Required PRIVATE group uses an independent option and ACK. A legacy
-// logical ACK or physical frame must never satisfy this request.
+static inline size_t oneios_logical_offer_zoom(uint8_t *opts,size_t n,size_t cap,
+                                              bool eligible,uint32_t milli) {
+  return milli == 1000 ? oneios_logical_offer(opts,n,cap,eligible)
+                       : oneios_logical_zoom_suffix(opts,n,cap,eligible,milli,10);
+}
+
+// Required PRIVATE group uses an independent option and ACK, even at 1x.
 static inline size_t oneios_private_logical_offer(uint8_t *opts,size_t n,size_t cap,
                                                   bool eligible,uint32_t milli) {
-  if (!eligible || milli < 600 || milli > 5000 || n < 2 || n > cap ||
-      cap-n < 8 || opts[0] != 4 || opts[n-1] != 6) return n;
-  opts[n-1] = OneIOSPrivateLogicalRequest;
-  for (int shift=12;shift>=0;shift-=2) opts[n++] = (uint8_t)(12u+((milli >> shift)&3u));
-  opts[n++]=6;
-  return n;
+  return oneios_logical_zoom_suffix(opts,n,cap,eligible,milli,OneIOSPrivateLogicalRequest);
 }
 static inline bool oneios_logical_ack_matches(uint8_t tag,bool privateRequested) {
   return tag == (privateRequested ? OneIOSPrivateLogicalReady : OneIOSLogicalReady);
