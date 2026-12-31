@@ -2822,7 +2822,6 @@ fn stream_peer(
     tx.shared_required = request_private;
     let mut private_transport = PrivateTransportStats::default();
     tx.feedback = feedback;
-    tx.applied_zoom = applied_zoom;
     tx.raw_still = raw_still;
     let mut logical_target = None; // latest marker14 target, advanced only by real preview frames
     let mut last_preview_ts_ns = 0u64;
@@ -4080,6 +4079,9 @@ fn stream_peer(
                 // Ordered after dimensions, before metadata and pixels of the proven
                 // frame. The ACK is scoped to this fd and its immutable video tuple.
                 tx.logical_roles = pending_group;
+                // A Marker14 guest talking to an older helper keeps the original
+                // controls/feedback protocol. Never announce evidence it cannot provide.
+                tx.applied_zoom = applied_zoom && session.camera.has_applied_zoom_support();
                 active_controls.apply(CameraControl::ZoomRatio(start_milli as f32 / 1000.0));
                 tx.prefix.extend_from_slice(&[
                     if tx.logical_photo {
@@ -4094,13 +4096,14 @@ fn stream_peer(
                 ]);
                 pending_group = 0;
                 logi!(
-                    "ikernel: camera: logical group committed private={} {}x{}@{} first actual role {:?}{}",
+                    "ikernel: camera: logical group committed private={} {}x{}@{} first actual role {:?}{} applied_zoom={}",
                     request_private,
                     frame.width,
                     frame.height,
                     frame.fps,
                     frame.logical_active_role(),
-                    if tx.logical_photo { " photo=1" } else { "" }
+                    if tx.logical_photo { " photo=1" } else { "" },
+                    tx.applied_zoom
                 );
             }
             header_sent = true;

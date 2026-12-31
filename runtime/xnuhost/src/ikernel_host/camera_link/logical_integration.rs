@@ -114,6 +114,7 @@ mod logical_integration {
         None,
         V1,
         V2(u16),
+        LegacyZoomV2(u16),
         Private(u16),
         Photo,
         LegacyCompanion(u16, bool), // old helper, including optionally old guest marker8
@@ -193,6 +194,12 @@ mod logical_integration {
             } else {
                 RingWriter::create(2, w * h * 3 / 2).unwrap()
             };
+            let legacy_zoom = matches!(capability, Capability::LegacyZoomV2(_));
+            if legacy_zoom {
+                // Simulate an old ring with no LZV1 marker even if reserved slot bytes contain data.
+                let file = std::fs::File::from(ring.fd().try_clone_to_owned().unwrap());
+                file.write_all_at(&[0;4],48).unwrap();
+            }
             let send = |m: Msg, payload: &[u8], fd| msg::send(helper.as_fd(), &m, payload, fd).unwrap();
             send(Msg { a: CAM_RING_VERSION, ..Msg::new(Kind::Hello) }, &[], Some(ring.fd()));
             let mask = msg::LOGICAL_VIDEO_REAR_ROLES;
@@ -200,7 +207,9 @@ mod logical_integration {
                 Capability::None => {}
                 Capability::Photo => send(msg::logical_photo_capability(PHOTO), &[], None),
                 Capability::V1 => send(msg::logical_video_capability(u32::from(mask)).unwrap(), &[], None),
-                Capability::V2(bitset) => send(msg::logical_video_capability_v2(bitset).unwrap(), &[], None),
+                Capability::V2(bitset) | Capability::LegacyZoomV2(bitset) => {
+                    send(msg::logical_video_capability_v2(bitset).unwrap(), &[], None)
+                }
                 Capability::Private(bitset) | Capability::LegacyCompanion(bitset, _) => {
                     send(msg::private_video_capability(bitset).unwrap(), &[], None);
                 }
@@ -286,7 +295,7 @@ mod logical_integration {
                 wire.extend_from_slice(&2_500u32.to_le_bytes());
             }
             peer.write_all(&wire).unwrap();
-            Self { peer, helper, server, ring, seq: 0, fps, w, h, route, capability, applied_zoom }
+            Self { peer, helper, server, ring, seq: 0, fps, w, h, route, capability, applied_zoom: applied_zoom && !legacy_zoom }
         }
         fn command(&self, kind: Kind) -> Msg {
             assert_ne!(poll_one(self.helper.as_fd(), libc::POLLIN, 4_000, false).unwrap() & libc::POLLIN, 0);
@@ -307,7 +316,7 @@ mod logical_integration {
             );
             assert_eq!(
                 m.status,
-                if private || (logical && matches!(self.capability, Capability::V2(_))) { self.route.milli } else { 0 },
+                if private || (logical && matches!(self.capability, Capability::V2(_) | Capability::LegacyZoomV2(_))) { self.route.milli } else { 0 },
                 "initial framing must reach the same first logical Start"
             );
             assert_eq!(
@@ -644,6 +653,25 @@ mod logical_integration {
     }
 
     #[test]
+    fn applied_zoom_opt_in_keeps_legacy_helper_wire_compatible() {
+        let guest = Guest::compile();
+        let mode=(1280,720,30);
+        let cap=Capability::LegacyZoomV2(msg::logical_video_mode_bit(mode.0,mode.1,mode.2).unwrap());
+        let mut s=Session::mode_with_zoom(&guest,cap,true,mode,WIDE,false,true);
+        s.start(true);
+        s.state(0);
+        s.frame_with_zoom(OC_ROLE_WIDE,1000);
+        s.header();
+        assert_eq!(s.read::<3>(),[TAG_LOGICAL_GROUP,LOGICAL_REAR_ROLES,OC_ROLE_WIDE as u8]);
+        s.preview(Some(OC_ROLE_WIDE as u8)); // no tag13 even if the slot sideband contains a plausible ratio
+        s.control(OP_GROUP_ZOOM,&600u32.to_le_bytes());
+        assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(0.6)));
+        s.frame_with_zoom(OC_ROLE_ULTRAWIDE,600);
+        s.preview(Some(OC_ROLE_ULTRAWIDE as u8));
+        s.close();
+    }
+
+    #[test]
     fn private_zoom_metadata_and_pacing_use_the_direct_v2_lane() {
         let guest = Guest::compile();
         let mode = (1920,1080,60);
@@ -711,7 +739,7 @@ mod logical_integration {
         s.frame(0);
         // Unknown physical metadata must not commit tag 7 (or any image).
         assert_eq!(poll_one(s.peer.as_fd(), libc::POLLIN, 100, false).unwrap(), 0);
-        s.frame(OC_ROLE_WIDE);
+        s.frame_with_zoom(OC_ROLE_WIDE, 1000);
         s.header();
         let ack = s.read::<3>();
         assert_eq!(ack, [7, msg::LOGICAL_VIDEO_REAR_ROLES, OC_ROLE_WIDE as u8]);
