@@ -1873,15 +1873,15 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         pendingApplied = (int)milli;
         continue;
       }
-      bool pending = false;
+      bool shutterPending = false;
       if (tag == OneIOSPhotoStillRole || tag == OneIOSSharedStill || (sharedRequired && tag == 3)) {
         pthread_mutex_lock(&state->lock);
-        pending = state->session == session && state->control && state->shuttersPending;
+        shutterPending = state->session == session && state->control && state->shuttersPending;
         pthread_mutex_unlock(&state->lock);
         if ((tag == OneIOSPhotoStillRole || tag == OneIOSSharedStill) &&
-            (!(photoRequested || sharedRequired) || !pending)) break;
+            (!(photoRequested || sharedRequired) || !shutterPending)) break;
       }
-      if (sharedRequired && !oneios_required_image_allowed(tag, arena.epoch != 0, pending,
+      if (sharedRequired && !oneios_required_image_allowed(tag, arena.epoch != 0, shutterPending,
             rawAllowed && !logicalAck)) {
         os_log(OS_LOG_DEFAULT, "oneios-camera-shared: required arena payload refused tag=%{public}u", tag); break;
       }
@@ -6942,7 +6942,7 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert!(patched_provider.contains("oneios_shared_frame(&arena, descriptor"));
         assert!(patched_provider.contains("oneios_require_shared(opts, n, sizeof(opts), strict, state->sharedOfferRequested)"));
         assert!(patched_provider.contains("sharedRequired && mapped != OneIOSSharedMapped"));
-        assert!(patched_provider.contains("oneios_required_image_allowed(tag, arena.epoch != 0, pending,"));
+        assert!(patched_provider.contains("oneios_required_image_allowed(tag, arena.epoch != 0, shutterPending,"));
         assert!(patched_provider.contains("bool rawAllowed = !state->wireMovieOnly && !privateRequested;"));
         assert!(patched_provider.contains("if (active && (photoRequested || sharedRequired) && tag)"));
         assert!(!patched_provider.contains("oneios_shared_map_companion"));
