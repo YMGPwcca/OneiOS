@@ -167,6 +167,7 @@ static uint8_t oneios_choose_zoom_role(const struct OneIOSZoomInventory *routes,
 enum { OneIOSLogicalRequest = 9, OneIOSLogicalReady = 7,
        OneIOSPrivateLogicalRequest = 11, OneIOSPrivateLogicalReady = 8,
        OneIOSPhotoLogicalRequest = 13, OneIOSPhotoLogicalReady = 11, OneIOSPhotoStillRole = 12,
+       OneIOSAppliedZoomRequest = 14, OneIOSAppliedZoomFrame = 13,
        OneIOSLogicalRearRoles = (1u << ONEIOS_ROLE_WIDE) | (1u << ONEIOS_ROLE_ULTRAWIDE) |
                                 (1u << ONEIOS_ROLE_TELE3) | (1u << ONEIOS_ROLE_TELE5) };
 static inline size_t oneios_logical_offer(uint8_t *opts, size_t n, size_t cap, bool eligible) {
@@ -200,6 +201,30 @@ static inline size_t oneios_private_logical_offer(uint8_t *opts,size_t n,size_t 
                                                   bool eligible,uint32_t milli) {
   return oneios_logical_zoom_suffix(opts,n,cap,eligible,milli,OneIOSPrivateLogicalRequest);
 }
+// Optional outside the complete logical zoom digit suffix, immediately before READY.
+// Older hosts ignore marker 14 and retain their existing logical image records.
+static inline size_t oneios_offer_applied_zoom(uint8_t *opts, size_t n, size_t cap, bool logical) {
+  if (logical && n > 1 && n < cap && opts[0] == 4 && opts[n-1] == 6) {
+    opts[n-1] = OneIOSAppliedZoomRequest; opts[n++] = 6;
+  }
+  return n;
+}
+
+enum { OneIOSZoomWireUnknown, OneIOSZoomWireLegacy, OneIOSZoomWireApplied };
+static inline bool oneios_valid_applied_zoom(uint32_t milli) {
+  return !milli || (milli >= 600 && milli <= 5000);
+}
+// A new record is a one-image credit, never a live control or a stale hint.
+// A Photo shutter may insert only its exact role record before its image.
+static inline bool oneios_applied_zoom_record_allowed(uint8_t tag, bool offered, bool logical,
+                                                      unsigned wire, int pending) {
+  bool image = tag == 0 || tag == 1 || tag == 5 || tag == 6;
+  if (tag == OneIOSAppliedZoomFrame)
+    return offered && logical && wire != OneIOSZoomWireLegacy && pending < 0;
+  if (pending >= 0) return image || tag == OneIOSPhotoStillRole;
+  return wire != OneIOSZoomWireApplied || (!image && tag != OneIOSPhotoStillRole && tag != 3);
+}
+
 static inline bool oneios_logical_ack_matches(uint8_t tag, bool privateRequested, bool photoRequested) {
   return !(privateRequested && photoRequested) &&
       tag == (privateRequested ? OneIOSPrivateLogicalReady : photoRequested ? OneIOSPhotoLogicalReady : OneIOSLogicalReady);

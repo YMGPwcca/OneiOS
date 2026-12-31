@@ -120,7 +120,8 @@ static id oneios_select_master(id self, SEL cmd, id current, id stats, float zoo
     struct StreamState *st = oneios_lock_active_stream(&fd);
     if (st) {
       BOOL multiplex = st->physicalRole == ONEIOS_ROLE_WIDE && st->groupWideBase > 0;
-      if (multiplex && st->clientZoom != zoom) {
+      // Once the native setter owns the logical target, selector calls may replay an older graph zoom.
+      if (multiplex && oneios_selector_accepts_zoom(st, zoom)) {
         if (oneios_apply_rear_zoom_and_lens_locked(st, fd, zoom, st->groupWideBase)) st->clientZoom = zoom;
       }
       oneios_unlock_active_stream(st);
