@@ -11,9 +11,12 @@ logical rear-group discovery, PRIVATE probing and V2 transport.
 - Calibrated rear optics are 0.6×, 1×, 3× and 5×; Front is separate. A 2×
   crop is not a separate sensor, and laser AF belongs to vendor focus.
   Attribute logical frames to the reported physical member.
-- S26 Ultra Photo defaults to processed YUV with dedicated still/RAW routing.
-  Video snapshots use the movie frame and its PTS. The still lane is bounded
-  by 4096×3072; Bayer RAW16 is neither NV12 nor Apple ProRAW.
+- S26 Ultra Photo defaults to processed YUV. A negotiated logical rear Photo
+  session keeps preview and dedicated still output in one provider session,
+  while the HAL selects the physical member and reports each captured lens.
+  Separate V2 still descriptors share the bounded preview arena when negotiated;
+  legacy physical Photo and RAW16 remain available. Video snapshots retain their
+  movie frame and PTS. The 4096×3072 still bound is unchanged; no 24MP claim.
 - The CameraUI adapter checks selectors, layouts and generated route evidence
   across 27.x. Preserve stock settings and PAL preferences; rebuild matching
   profile and ISP for contract changes. ABI checks do not certify all builds.
@@ -33,6 +36,15 @@ logical rear-group discovery, PRIVATE probing and V2 transport.
   inserted frames, rate aliases or native PAL labels establish their cadence.
 
 ## Acceptance
+
+Stock S26 Ultra Photo trace (12MP, 2026-12-31): one logical camera session
+configured once with 1920×1440 PRIVATE preview and 4000×3000 YUV/JPEG,
+then saved four photos at 1×/0.6×/3×/5×, with respective capture members
+56/58/52/54. Four RAW12 outputs were configured; this is neither a RAW16
+nor a 24MP processed-still result. These Camera2 identifiers are evidence,
+not direct-provider IDs. OneiOS logical Photo still requires a handset test
+of the combined stream configuration, actual shutter member and uninterrupted
+preview on zoom and capture.
 
 Historical SM-S948B, iOS 27.3 (24C69), H.264: HD30 29.92 FPS, HD60 57.17 FPS
 (4a991a23); UHD30 29.00 FPS/316 frames with clean finish and UHD60 40.67–42.66
