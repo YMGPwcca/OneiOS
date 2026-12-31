@@ -30,15 +30,6 @@ experiment needs handset checks of the available Video modes at 0.6×, 1×,
 3× and 5× and back, including opening from a previously selected rear lens,
 checking frame-bound physical identity, uninterrupted session generation and actual video PTS. A successful configuration or a
 UI zoom label alone does not prove a lens switch or delivered frame cadence.
-The opt-in `camctl --backend hal probe-logical-matrix` checks the six
-disputed candidates: UHD60 on each rear lens and HD120 on Wide/Ultra-wide.
-It uses an exact HAL settings query when normal duration does not guarantee the
-rate, then requires real contiguous returned buffers, sensor timestamps and
-frame-bound active lens identity. It does not publish unverified modes or
-claim video encoder cadence. The optional `--all-modes` makes a much longer
-diagnostic sweep; do not run it unattended on a heating device.
-`camctl query-photo-logical` checks the separate exact preview/still output
-pairs without opening a camera. See the Photo diagnostics below.
 
 **Experimental S26 Ultra PRIVATE video, normal 30/60 only.** The opt-in
 `camctl --backend hal --camera wide --size 3840x2160 --fps 60 probe-private-video`
@@ -397,23 +388,6 @@ If a primary back end refuses an open, the helper checks the other back end's ow
 role and facing. When available, that route supplies its physical ID, logical parent,
 orientation, preview, frame rate and still size, including after a later switch.
 A missing telephoto cannot silently turn into a wide capture labeled telephoto.
-
-### S26 Ultra: one read-only logical Photo configuration report
-
-Run `camctl query-photo-logical` for all four rear roles together. It asks the AIDL v3+
-device about the exact unbound pair: CPU-readable preview **and** a separate native-size
-still, independently for processed YUV and RAW16. It uses the existing role's helper
-dimensions, not the size written into the guest JPEG. With the ordinary 1920×1080 Photo
-request, the processed preview target is 1440×1080; RAW follows its existing preview path.
-There is no camera open, capture, reconfiguration or automatic inventory promotion.
-
-`query=accepted` is a positive HAL configuration answer at the reported dataspace, **not**
-a delivered still, selected physical lens, usable RAW calibration or verified AF/AE.
-`fps_in_query=0` means geometry only: this device did not advertise the session FPS key.
-Missing static tuples are marked not run, unsupported pairs and query errors are distinct.
-To replace the physical Photo route still requires a real dual-output capture, exact
-negotiated native buffers and frame-correlated primary-lens evidence during zoom.
-No extra static dumpsys can establish those. Front remains independent.
 
 ## On the phone: camctl (root, One UI running)
 

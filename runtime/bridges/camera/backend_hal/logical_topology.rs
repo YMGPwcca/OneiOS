@@ -36,13 +36,6 @@ fn physical_ids(metadata: &[u8]) -> Option<Vec<String>> {
     Some(ids)
 }
 
-#[derive(Clone, Copy)]
-struct Lens {
-    role: Role,
-    focal_mm: f32,
-    equiv35: f32,
-}
-
 fn calibrated(c: &CamInfo) -> bool {
     c.facing == OC_FACING_BACK
         && [c.focal_mm, c.equiv35, c.physical_w, c.physical_h].into_iter().all(|v| v.is_finite() && v > 0.)
@@ -55,7 +48,7 @@ fn same_optics(c: &CamInfo, d: &CamInfo) -> bool {
 struct Parent {
     camera: CamInfo,
     // Keep unresolved entries: an incomplete or ambiguous group must not become a valid quad.
-    members: Vec<(String, Option<Lens>)>,
+    members: Vec<(String, Option<Role>)>,
 }
 
 #[derive(Default)]
@@ -125,7 +118,7 @@ impl LogicalGroups {
         if !(nominal * 0.8..=nominal * 1.2).contains(&ratio) {
             return;
         }
-        *slot = Some(Lens { role, focal_mm: member.focal_mm, equiv35: member.equiv35 });
+        *slot = Some(role);
     }
 
     /// Exact group mode and member IDs. Prefer the requested logical parent, otherwise only its own
@@ -157,22 +150,17 @@ impl LogicalGroups {
                 requested.parent.is_empty() && requested.id == c.id
             } else {
                 (requested.parent.is_empty() || requested.parent == c.id)
-                    && p.members
-                        .iter()
-                        .any(|(id, lens)| id == &requested.id && lens.is_some_and(|l| l.role == Role::Wide))
+                    && p.members.iter().any(|(id, lens)| id == &requested.id && *lens == Some(Role::Wide))
             };
             if !anchor || !same_optics(requested, c) || !accepts(c) {
                 continue;
             }
-            if ROLES
-                .iter()
-                .any(|role| p.members.iter().filter(|(_, lens)| lens.is_some_and(|l| &l.role == role)).count() != 1)
-            {
+            if ROLES.iter().any(|role| p.members.iter().filter(|(_, lens)| lens.as_ref() == Some(role)).count() != 1) {
                 continue;
             }
             let mut camera = c.clone();
             camera.role = Role::Wide;
-            return Some((camera, p.members.iter().filter_map(|(id, l)| l.map(|l| (id.clone(), l.role))).collect()));
+            return Some((camera, p.members.iter().filter_map(|(id, l)| l.map(|role| (id.clone(), role))).collect()));
         }
         None
     }
@@ -219,26 +207,13 @@ impl LogicalGroups {
             || c.natural_role() != Role::Wide
             || !accepts(c)
             || p.members.len() != ROLES.len()
-            || ROLES
-                .iter()
-                .any(|role| p.members.iter().filter(|(_, lens)| lens.is_some_and(|l| &l.role == role)).count() != 1)
+            || ROLES.iter().any(|role| p.members.iter().filter(|(_, lens)| lens.as_ref() == Some(role)).count() != 1)
         {
             return None;
         }
         let mut camera = c.clone();
         camera.role = Role::Wide;
-        Some((camera, p.members.iter().filter_map(|(id, l)| l.map(|l| (id.clone(), l.role))).collect()))
-    }
-
-    pub(super) fn member_optics(&self, parent: &str, member: &str) -> Option<(f32, f32)> {
-        self.0
-            .iter()
-            .find(|p| p.camera.id == parent)?
-            .members
-            .iter()
-            .find(|(m, _)| m == member)?
-            .1
-            .map(|l| (l.focal_mm, l.equiv35))
+        Some((camera, p.members.iter().filter_map(|(id, l)| l.map(|role| (id.clone(), role))).collect()))
     }
 }
 
@@ -323,8 +298,6 @@ mod tests {
         assert_eq!(m.len(), 4);
         assert!(m.contains(&("52".to_owned(), Role::Tele3)));
         assert!(!m.iter().any(|(id, _)| id == "t"));
-        assert_eq!(g.member_optics("second", "52").unwrap().0, 7.);
-        assert!(g.member_optics("public", "52").is_none());
         assert_eq!(g.candidate(&public, 1920, 1080, 60).unwrap().0.id, "public");
         assert_eq!(g.candidate(&target(&public, "wide", "public"), 3840, 2160, 24).unwrap().0.id, "public");
         assert!(g.candidate(&target(&public, "wide", "wrong-parent"), 3840, 2160, 24).is_none());
@@ -340,8 +313,6 @@ mod tests {
         let mut g = LogicalGroups::default();
         let public = group(&mut g, "public", &["w", "u", "shared", "l"], false);
         let vendor = group(&mut g, "second", &["x", "y", "z", "shared"], false);
-        assert_eq!(g.member_optics("public", "shared").unwrap().0, 7.);
-        assert_eq!(g.member_optics("second", "shared").unwrap().0, 18.6);
         assert!(g.candidate(&public, 3840, 2160, 30).unwrap().1.contains(&("shared".to_owned(), Role::Tele3)));
         assert!(g.candidate(&vendor, 3840, 2160, 30).unwrap().1.contains(&("shared".to_owned(), Role::Tele5)));
     }

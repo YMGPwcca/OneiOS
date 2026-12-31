@@ -812,7 +812,7 @@ fn wait_legacy_fence(p: &mut impl Parcel) {
 /// sync-file FD and no ints. Nothing may sample/reuse a PRIVATE buffer after a
 /// malformed, unsignalled, or error fence. Its FD (owned via the binder parcel)
 /// is closed on every path; EINTR cannot extend the original deadline.
-fn wait_fence(p: &mut impl Parcel, buffer_end: i32, timing: Option<&private_telemetry::FenceTiming>) -> bool {
+fn wait_fence(p: &mut impl Parcel, buffer_end: i32) -> bool {
     use std::os::fd::{AsFd, FromRawFd, OwnedFd};
     let Some(end) = strict_begin(p, buffer_end) else { return false };
     if p.position() >= end {
@@ -831,14 +831,7 @@ fn wait_fence(p: &mut impl Parcel, buffer_end: i32, timing: Option<&private_tele
         return false;
     }
     let Some(fd) = fd else { return true };
-    if let Some(timing) = timing {
-        let started = std::time::Instant::now();
-        let ready = private_fence::wait(fd.as_fd());
-        timing.record(started.elapsed(), ready);
-        ready
-    } else {
-        private_fence::wait(fd.as_fd())
-    }
+    private_fence::wait(fd.as_fd())
 }
 
 /// A buffer the HAL gave back: its id (1.. are ours), the frame, whether it holds a picture of a result.
@@ -863,15 +856,6 @@ fn take_stream_buffer<const STRICT: bool>(
     with_picture: bool,
     done: &mut impl FnMut(Returned),
 ) -> bool {
-    take_stream_buffer_measured::<STRICT>(p, frame, with_picture, None, done)
-}
-fn take_stream_buffer_measured<const STRICT: bool>(
-    p: &mut impl Parcel,
-    frame: u32,
-    with_picture: bool,
-    timing: Option<&private_telemetry::FenceTiming>,
-    done: &mut impl FnMut(Returned),
-) -> bool {
     let Some(end) = (if STRICT { strict_begin(p, i32::MAX) } else { get_begin(p) }) else { return false };
     let mut id = 0;
     let mut stream = -1;
@@ -891,7 +875,7 @@ fn take_stream_buffer_measured<const STRICT: bool>(
     })()
     .is_some();
     let fence_ready = if STRICT {
-        ok && p.position() < end && wait_fence(p, end, timing)
+        ok && p.position() < end && wait_fence(p, end)
     } else {
         if ok && p.position() < end {
             wait_legacy_fence(p);
@@ -1046,21 +1030,13 @@ pub fn read_results_with_physical_strict(
     on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
     done: &mut impl FnMut(Returned),
 ) -> bool {
-    read_results_with_physical_measured(
-        p,
-        want_meta,
-        &mut |f, id, _, size, bytes| on_meta(f, id, size, bytes),
-        done,
-        None,
-        false,
-    )
+    read_split_results(p, want_meta, &mut |f, id, _, size, bytes| on_meta(f, id, size, bytes), done, false)
 }
-fn read_results_with_physical_measured(
+fn read_split_results(
     p: &mut impl Parcel,
     want_meta: bool,
     on_meta: &mut impl FnMut(u32, Option<&str>, Option<u32>, i64, &[u8]),
     done: &mut impl FnMut(Returned),
-    telemetry: Option<&private_telemetry::CallbackTelemetry>,
     extended_drain: bool,
 ) -> bool {
     struct Metadata {
@@ -1070,7 +1046,6 @@ fn read_results_with_physical_measured(
         size: i64,
         bytes: Vec<u8>,
     }
-    let parse = telemetry.map(|t| t.result_parse.guard());
     let parsed = (|| {
         let count = p.read_i32()?;
         if !(0..=128).contains(&count) {
@@ -1155,15 +1130,7 @@ fn read_results_with_physical_measured(
                         return None;
                     }
                 }
-                if !p.set_position(start)
-                    || !take_stream_buffer_measured::<true>(
-                        p,
-                        frame,
-                        true,
-                        telemetry.map(|t| &t.result_fence),
-                        &mut |r| returned.push(r),
-                    )
-                {
+                if !p.set_position(start) || !take_stream_buffer::<true>(p, frame, true, &mut |r| returned.push(r)) {
                     return None;
                 }
             }
@@ -1219,23 +1186,16 @@ fn read_results_with_physical_measured(
         }
         Some((metadata, returned))
     })();
-    drop(parse);
     let Some((metadata, returned)) = parsed else {
         return false;
     };
     // FMQ records are drained in their original order, before corresponding
     // buffer publication. No field from a broken callback can be published.
-    if !metadata.is_empty() {
-        let _timing = telemetry.map(|t| t.result_meta.guard());
-        for m in metadata {
-            on_meta(m.frame, m.physical.as_deref(), m.partial, m.size, &m.bytes);
-        }
+    for m in metadata {
+        on_meta(m.frame, m.physical.as_deref(), m.partial, m.size, &m.bytes);
     }
-    if !returned.is_empty() {
-        let _timing = telemetry.map(|t| t.result_dispatch.guard());
-        for r in returned {
-            done(r);
-        }
+    for r in returned {
+        done(r);
     }
     true
 }
@@ -1328,14 +1288,6 @@ pub fn read_returned(p: &mut impl Parcel, done: &mut impl FnMut(Returned)) {
 
 /// PRIVATE returnStreamBuffers: even an unused buffer must not be reused before release.
 pub fn read_returned_strict(p: &mut impl Parcel, done: &mut impl FnMut(Returned)) -> bool {
-    read_returned_measured(p, done, None)
-}
-fn read_returned_measured(
-    p: &mut impl Parcel,
-    done: &mut impl FnMut(Returned),
-    telemetry: Option<&private_telemetry::CallbackTelemetry>,
-) -> bool {
-    let parse = telemetry.map(|t| t.unused_parse.guard());
     let Some(count) = p.read_i32() else {
         return false;
     };
@@ -1344,18 +1296,12 @@ fn read_returned_measured(
     }
     let mut pending = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        if !take_stream_buffer_measured::<true>(p, 0, false, telemetry.map(|t| &t.unused_fence), &mut |r| {
-            pending.push(r)
-        }) {
+        if !take_stream_buffer::<true>(p, 0, false, &mut |r| pending.push(r)) {
             return false;
         }
     }
-    drop(parse);
-    if !pending.is_empty() {
-        let _timing = telemetry.map(|t| t.unused_dispatch.guard());
-        for r in pending {
-            done(r);
-        }
+    for r in pending {
+        done(r);
     }
     true
 }
@@ -1603,7 +1549,7 @@ pub fn read_hal_streams(p: &mut impl Parcel) -> Option<Vec<(i32, HalStream)>> {
 
 fn read_hal_streams_for(p: &mut impl Parcel, expected_member: Option<&str>) -> Option<Vec<(i32, HalStream)>> {
     let count = p.read_i32()?;
-    // The negotiated logical group and its probe configure one preview output (id 0).
+    // The negotiated logical group configures one preview output (id 0).
     // Do not accept hidden, duplicate or differently bound streams as evidence for that tuple.
     let logical_preview = expected_member == Some("");
     if !(1..=4).contains(&count) || (logical_preview && count != 1) {
@@ -1825,6 +1771,7 @@ mod private_fence;
 #[cfg(all(test, not(target_os = "android")))]
 #[path = "backend_hal/private_gpu_layout.rs"]
 mod private_gpu_layout;
+#[cfg(any(target_os = "android", test))]
 mod private_telemetry;
 pub mod private_video;
 pub mod quality;
@@ -2850,8 +2797,6 @@ pub(crate) mod hidl_sensor;
 pub use ffi::{restore_cameraserver, sensor_stand_in_main, HalBackend};
 
 #[cfg(any(target_os = "android", test))]
-mod logical_photo;
-#[cfg(any(target_os = "android", test))]
 mod logical_topology;
 
 #[cfg(any(target_os = "android", test))]
@@ -3436,12 +3381,11 @@ pub(crate) mod tests {
             let mut p = fixture(frames, real, malformed);
             let mut metadata = 0;
             let mut returned = Vec::new();
-            let ok = read_results_with_physical_measured(
+            let ok = read_split_results(
                 p.rewind(),
                 true,
                 &mut |_, _, _, _, _| metadata += 1,
                 &mut |r| returned.push(r),
-                None,
                 drain,
             );
             assert_eq!(ok, accepted, "frames={frames} real={real} malformed={malformed} drain={drain}");
@@ -3452,13 +3396,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn measured_result_preserves_fmq_order_and_counts_only_nonempty_fences() {
-        use private_telemetry::CallbackTelemetry;
+    fn strict_result_preserves_fmq_order_and_rejects_a_readable_non_fence_fd() {
         use std::io::Write;
         use std::os::fd::IntoRawFd;
         // A real readable pipe cannot establish successful sync_file ownership.
         // Both the explicit-empty result and the nonempty invalid fence must be
-        // dispatched as before; telemetry never overrides their validity.
+        // dispatched with their actual validity.
         let (reader, mut writer) = std::io::pipe().unwrap();
         writer.write_all(&[1]).unwrap();
         let handle = NativeHandle { fds: vec![reader.into_raw_fd()], ints: vec![] };
@@ -3479,9 +3422,8 @@ pub(crate) mod tests {
         put_handle(&mut p, Some(&handle));
         put_end(&mut p, output);
         put_end(&mut p, result);
-        let metrics = CallbackTelemetry::default();
         let events = std::cell::RefCell::new(Vec::new());
-        assert!(read_results_with_physical_measured(
+        assert!(read_split_results(
             p.rewind(),
             true,
             &mut |f, id, partial, size, bytes| {
@@ -3489,16 +3431,9 @@ pub(crate) mod tests {
                 events.borrow_mut().push((0, true));
             },
             &mut |b| events.borrow_mut().push((b.id, b.picture && b.fence_ready)),
-            Some(&metrics),
             false,
         ));
         assert_eq!(events.into_inner(), [(0, true), (1, true), (2, false)]);
-        assert_eq!(metrics.result_parse.summary()[0], 1);
-        assert_eq!(metrics.result_meta.summary()[0], 1);
-        assert_eq!(metrics.result_dispatch.summary()[0], 1);
-        assert_eq!(metrics.result_fence.wait.summary()[0], 1);
-        assert_eq!(metrics.result_fence.failures(), 1);
-        assert_eq!(metrics.unused_fence.wait.summary()[0], 0);
     }
 
     #[test]

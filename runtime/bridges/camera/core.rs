@@ -172,11 +172,6 @@ pub trait Backend: Send {
     fn stop(&mut self);
     /// Exact recording/probe contract for the next start. Best-effort preview leaves this off.
     fn set_fixed_video(&mut self, _enabled: bool) {}
-    /// Only the opt-in AIDL diagnostic may reach the settings-aware normal-session query for an
-    /// exact 120 Hz tuple whose static duration alone is insufficient. Never a capability signal.
-    fn probe_requires_settings_query(&self, _camera: &CamInfo, _w: i32, _h: i32, _fps: i32) -> bool {
-        false
-    }
     /// Requests an optional second YUV still output stream (`None` = preview-only) for the next `start`.
     fn set_still(&mut self, _size: Option<(i32, i32)>) {}
     fn set_raw_still(&mut self, _enabled: bool) {}
@@ -1160,11 +1155,7 @@ impl Core {
         {
             return Err(libc::ENOTSUP);
         }
-        if exact_video
-            && !private_video
-            && !camera.normal_fixed_request(width, height, fps)
-            && !self.backend.probe_requires_settings_query(&camera, width, height, fps)
-        {
+        if exact_video && !private_video && !camera.normal_fixed_request(width, height, fps) {
             cam_log!("camera {} does not offer exact normal YUV {width}x{height} at [{fps},{fps}]", camera.id);
             return Err(libc::ENOTSUP);
         }

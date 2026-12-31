@@ -29,24 +29,6 @@ pub(super) fn logical_zoom_exact(settings: &[u8], zoom: f32, array: [i32; 4]) ->
         && (0..4).all(|i| crop.i32_at(i) == array[i])
 }
 
-/// Only the exact tuple that will be configured may be used in an affirmative
-/// settings-aware query. In particular, querying with an empty metadata blob
-/// is not a query for 60 fps, even if later capture requests set the FPS.
-pub(super) fn settings_query_tuple(
-    spec: &super::StreamConfigSpec<'_>,
-    format: i32,
-    expected: crate::logical_probe::Case,
-) -> bool {
-    use crate::meta::{find, CAM_META_INT32, CAM_TAG_AE_TARGET_FPS_RANGE};
-    (spec.width, spec.height) == (expected.width, expected.height)
-        && spec.physical_camera_id.is_empty()
-        && spec.still.is_none()
-        && format == super::FORMAT_YCBCR_420_888
-        && find(spec.session_params, CAM_TAG_AE_TARGET_FPS_RANGE).is_ok_and(|e| {
-            e.ty == CAM_META_INT32 && e.count == 2 && e.i32_at(0) == expected.fps && e.i32_at(1) == expected.fps
-        })
-}
-
 /// Known physical members of this logical camera, from its own ID list, with independent
 /// characteristics when available. A camera ID is local to the device; never infer a lens from its number.
 pub(super) type Members = Vec<(String, String, Option<Optics>)>;
@@ -222,63 +204,6 @@ mod tests {
         assert_eq!(route(&bound, false, &members), None);
         assert_eq!(route(&bound, true, &members), Some(Route::Bound));
     }
-    #[test]
-    fn logical_settings_query_uses_requested_dimensions_and_whole_fixed_range() {
-        use super::super::{StreamConfigSpec, FORMAT_YCBCR_420_888};
-        use crate::meta::CAM_TAG_AE_TARGET_FPS_RANGE;
-        let want = crate::logical_probe::Case::new(crate::proto::Role::Wide, 1920, 1080, 120).unwrap();
-        let good = Builder::new().i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &[120, 120]).finish();
-        let bad = Builder::new().i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &[60, 120]).finish();
-        let mut s = StreamConfigSpec {
-            width: 1920,
-            height: 1080,
-            physical_camera_id: "",
-            dataspace: 0,
-            session_params: &good,
-            stream_config_counter: 1,
-            still: None,
-        };
-        assert!(settings_query_tuple(&s, FORMAT_YCBCR_420_888, want));
-        s.session_params = &bad;
-        assert!(!settings_query_tuple(&s, FORMAT_YCBCR_420_888, want));
-    }
-
-    #[test]
-    fn settings_query_cannot_represent_a_slow_or_unqualified_capture_as_uhd60() {
-        use super::super::{StreamConfigSpec, FORMAT_YCBCR_420_888};
-        use crate::meta::CAM_TAG_AE_TARGET_FPS_RANGE;
-        let base = Builder::new().i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &[60, 60]).finish();
-        let variable = Builder::new().i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &[30, 60]).finish();
-        let mut s = StreamConfigSpec {
-            width: 3840,
-            height: 2160,
-            physical_camera_id: "",
-            dataspace: 0,
-            session_params: &base,
-            stream_config_counter: 1,
-            still: None,
-        };
-        assert!(settings_query_tuple(&s, FORMAT_YCBCR_420_888, crate::logical_probe::Case::LEGACY));
-        assert!(!settings_query_tuple(
-            &s,
-            crate::meta::FORMAT_IMPLEMENTATION_DEFINED,
-            crate::logical_probe::Case::LEGACY
-        ));
-        s.session_params = &variable;
-        assert!(!settings_query_tuple(&s, FORMAT_YCBCR_420_888, crate::logical_probe::Case::LEGACY));
-        s.session_params = &[];
-        assert!(!settings_query_tuple(&s, FORMAT_YCBCR_420_888, crate::logical_probe::Case::LEGACY));
-        s.session_params = &base;
-        s.physical_camera_id = "telephoto";
-        assert!(!settings_query_tuple(&s, FORMAT_YCBCR_420_888, crate::logical_probe::Case::LEGACY));
-        s.physical_camera_id = "";
-        s.still = Some((1920, 1080));
-        assert!(!settings_query_tuple(&s, FORMAT_YCBCR_420_888, crate::logical_probe::Case::LEGACY));
-        s.still = None;
-        s.width = 1920;
-        assert!(!settings_query_tuple(&s, FORMAT_YCBCR_420_888, crate::logical_probe::Case::LEGACY));
-    }
-
     #[test]
     fn logical_zoom_patch_is_exact_and_has_no_digital_crop_fallback() {
         use super::super::{TAG_CONTROL_ZOOM_RATIO, TAG_SCALER_CROP_REGION};

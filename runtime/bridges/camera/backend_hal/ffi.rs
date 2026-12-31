@@ -24,8 +24,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-#[path = "logical_photo_query.rs"]
-mod logical_photo_query;
 #[path = "private_capture.rs"]
 mod private_capture;
 #[path = "private_gpu.rs"]
@@ -910,21 +908,12 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
 
 /// The provider sends the earliest focus results through the metadata
 /// queue. A failed read invalidates its cursor for the rest of this session.
-fn result_meta(
-    frame: u32,
-    physical: Option<&str>,
-    partial: Option<u32>,
-    fmq: i64,
-    inline: &[u8],
-    telemetry: Option<&private_telemetry::CallbackTelemetry>,
-) {
+fn result_meta(frame: u32, physical: Option<&str>, partial: Option<u32>, fmq: i64, inline: &[u8]) {
     let mut st = stream();
     let mut queued = None;
     if fmq != 0 {
         if let Some(queue) = st.result_queue.as_mut() {
-            let timing = telemetry.map(|t| t.fmq_read.guard());
             queued = usize::try_from(fmq).ok().and_then(|size| queue.read(size));
-            drop(timing);
             if queued.is_none() {
                 st.result_queue = None;
                 cam_log!("hal: invalid result queue record at frame {frame} ({fmq} bytes), using inline results");
@@ -1093,33 +1082,20 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
             reply_ok(out);
         }
         CALLBACK_RESULT => {
-            let (telemetry, extended_drain) = {
+            let split = {
                 let st = stream();
-                (
-                    st.split.as_ref().map(private_capture::Split::callback_telemetry),
-                    !st.running && st.split.as_ref().is_some_and(private_capture::Split::extended_drain),
-                )
+                st.split.as_ref().map(|s| !st.running && s.extended_drain())
             };
             let mut done = |r| buffer_done(stream(), r);
-            let mut on_meta = |frame, physical: Option<&str>, partial, fmq, inline: &[u8]| {
-                result_meta(frame, physical, partial, fmq, inline, telemetry.as_deref());
-            };
-            if let Some(telemetry) = telemetry.as_deref() {
-                if !read_results_with_physical_measured(
-                    &mut p,
-                    true,
-                    &mut on_meta,
-                    &mut done,
-                    Some(telemetry),
-                    extended_drain,
-                ) {
+            if let Some(extended_drain) = split {
+                if !read_split_results(&mut p, true, &mut result_meta, &mut done, extended_drain) {
                     private_capture::fail(stream(), "malformed PRIVATE capture result parcel", libc::EPROTO);
                 }
             } else {
                 read_results_with_physical(
                     &mut p,
                     true,
-                    &mut |f, id, size, bytes| on_meta(f, id, None, size, bytes),
+                    &mut |f, id, size, bytes| result_meta(f, id, None, size, bytes),
                     &mut done,
                 );
             }
@@ -1183,10 +1159,10 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
             }
         }
         CALLBACK_RETURN_BUFFERS => {
-            let telemetry = stream().split.as_ref().map(private_capture::Split::callback_telemetry);
+            let private = stream().split.is_some();
             let mut done = |r| buffer_done(stream(), r);
-            if let Some(telemetry) = telemetry.as_deref() {
-                if !read_returned_measured(&mut p, &mut done, Some(telemetry)) {
+            if private {
+                if !read_returned_strict(&mut p, &mut done) {
                     private_capture::fail(stream(), "malformed PRIVATE return buffers parcel", libc::EPROTO);
                 }
             } else {
@@ -2062,10 +2038,6 @@ pub struct HalBackend {
     probe_members: probe::Members,
     /// New logical route is local to this provider connection; never merged into the legacy role list.
     logical_groups: logical_topology::LogicalGroups,
-    /// Never enabled by the runtime: diagnostic only, unbound logical parent.
-    logical_probe_case: Option<crate::logical_probe::Case>,
-    legacy_tele3_probe: bool,
-    logical_probe_target: Option<Arc<std::sync::OnceLock<crate::meta::LogicalProbeTarget>>>,
     fixed_video: bool,
     // Only populated during explicit group starts; never an implicit lens fallback.
     pending_group: Option<LogicalVideoGroup>,
@@ -2128,26 +2100,6 @@ impl HalBackend {
     pub(crate) fn for_probe(mut self) -> Self {
         self.probe_only = true;
         self
-    }
-
-    pub(crate) fn for_logical_probe(
-        mut self,
-        case: crate::logical_probe::Case,
-        legacy: bool,
-        target: Arc<std::sync::OnceLock<crate::meta::LogicalProbeTarget>>,
-    ) -> Option<Self> {
-        if !property(c"ro.product.model").starts_with("SM-S948") {
-            return None;
-        }
-        self.probe_only = true;
-        self.logical_probe_case = Some(case);
-        self.legacy_tele3_probe = legacy && case == crate::logical_probe::Case::LEGACY;
-        self.logical_probe_target = Some(target);
-        Some(self)
-    }
-
-    fn diagnostic_target(&self) -> Option<&crate::meta::LogicalProbeTarget> {
-        self.logical_probe_target.as_ref()?.get()
     }
 
     /// Results may follow their buffers. Do not wait for missing evidence indefinitely.
@@ -2510,30 +2462,6 @@ impl HalBackend {
         let step = "configureStreams";
         let mut last_failure: Option<CallFailure> = None;
         let mut skip_v2 = false;
-        // This is a diagnostic-only gate. A 4K YUV row with a 33 ms minimum,
-        // a separate [60,60] range or a vendor mode table does not establish
-        // 4K60. Only test a faster candidate if the *same* device accepts
-        // the actual stream + fixed-FPS session parameters together.
-        let query_device = if let Some(target) = self.diagnostic_target().filter(|t| t.requires_session_query) {
-            let id = &target.parent;
-            let device = self
-                .devices
-                .iter()
-                .find(|(d, _)| d == id)
-                .map(|(_, d)| *d as *mut AIBinder)
-                .ok_or((None, "lost logical probe query device"))?;
-            let version = call_with_status(device, METHOD_INTERFACE_VERSION, "getInterfaceVersion(device)", |_| {})
-                .map_err(|e| (Some(e), "logical probe query device version"))?;
-            let version = AParcelRef(version.0 .0).read_i32().ok_or((None, "invalid logical probe device version"))?;
-            if version < 3 {
-                cam_log!("probe-logical: standard duration does not guarantee requested cadence; device v{version} lacks settings-aware query");
-                return Err((None, "unsupported stream configuration"));
-            }
-            Some((device, target.case))
-        } else {
-            None
-        };
-        let mut queried = Vec::new();
         for &attempt in plan {
             if attempt.use_v2 && skip_v2 {
                 continue;
@@ -2561,43 +2489,12 @@ impl HalBackend {
             };
             let format = still.map_or(FORMAT_YCBCR_420_888, |(_, _, fmt)| fmt);
             let write = |p: &mut AParcelRef| write_configuration_with_use_case(p, &spec, format, attempt.use_case);
-            if let Some((device, case)) = query_device {
-                if !probe::settings_query_tuple(&spec, format, case) {
-                    cam_log!("probe-logical: cannot query exact unbound normal YUV tuple with fixed session FPS");
-                    return Err((None, "unsupported stream configuration"));
-                }
-                // configureStreams and configureStreamsV2 can attempt the same tuple.
-                // Counter/id do not identify a different stream combination.
-                let key = (attempt.dataspace, attempt.use_case);
-                let supported = if let Some((_, result)) = queried.iter().find(|(k, _)| *k == key) {
-                    *result
-                } else {
-                    let r = call_with_status(
-                        device,
-                        DEVICE_STREAM_COMBINATION_WITH_SETTINGS,
-                        "isStreamCombinationWithSettingsSupported",
-                        write,
-                    )
-                    .map_err(|err| (Some(err), "logical probe settings query"))?;
-                    let supported =
-                        AParcelRef(r.0 .0).read_bool().ok_or((None, "invalid logical probe settings query"))?;
-                    cam_log!("probe-logical: {}x{} YUV [{},{}] settings query dataspace={} use_case={} supported={supported}", width,height,case.fps,case.fps, attempt.dataspace, attempt.use_case);
-                    queried.push((key, supported));
-                    supported
-                };
-                if !supported {
-                    continue;
-                }
-            }
             match call_with_status(session, method, name, write) {
                 Ok(reply) => {
-                    // Both independent logical paths requested *one unbound* output.
+                    // The logical group requests one unbound output.
                     // A HAL that echoes a bound member is not delivering the route we asked for.
-                    let expected_member = if self.pending_group.is_some() || self.diagnostic_target().is_some() {
-                        Some("")
-                    } else {
-                        binding.expected_member()
-                    };
+                    let expected_member =
+                        if self.pending_group.is_some() { Some("") } else { binding.expected_member() };
                     let parsed = if attempt.use_v2 {
                         read_configure_streams_ret_for(&mut AParcelRef(reply.0 .0), expected_member)
                     } else {
@@ -2639,9 +2536,6 @@ impl HalBackend {
                     }
                 }
             }
-        }
-        if query_device.is_some() && !queried.iter().any(|(_, supported)| *supported) {
-            return Err((None, "unsupported stream configuration"));
         }
         Err((last_failure, step))
     }
@@ -2715,12 +2609,6 @@ impl HalBackend {
                 cam_log!("hal: the preview template has no frame rate range: the camera's own rate is used");
             }
         }
-        if let Some(target) = self.diagnostic_target() {
-            // The parent owns the active array and request settings. Do not
-            // re-label a physical stream or apply a digital crop fallback.
-            settings = probe::logical_zoom_settings(&settings, target.zoom, camera.active_array)
-                .ok_or_else(|| OpenErr::step("logical probe zoom request"))?;
-        }
         let initial_zoom = self
             .pending_group
             .as_ref()
@@ -2739,8 +2627,7 @@ impl HalBackend {
             && (width, height) == (3840, 2160)
             && fps == [60, 60];
         let opened_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
-        let exact_query_plan = target_uhd60 || self.diagnostic_target().is_some_and(|t| t.requires_session_query);
-        let (has_fixed_fps_session_key, has_video_use_case) = if exact_query_plan {
+        let (has_fixed_fps_session_key, has_video_use_case) = if target_uhd60 {
             self.record_config_caps
                 .iter()
                 .find(|(id, ..)| id == opened_id)
@@ -2749,7 +2636,7 @@ impl HalBackend {
         } else {
             (false, false)
         };
-        let session_params = if exact_query_plan {
+        let session_params = if target_uhd60 {
             // Never send the full vendor RECORD template as session parameters
             // on this path, only the verified standard key if advertised.
             if has_fixed_fps_session_key {
@@ -2783,12 +2670,6 @@ impl HalBackend {
             if initial_zoom.is_some_and(|z| !probe::logical_zoom_exact(&st.settings, z, camera.active_array)) {
                 return Err(OpenErr::step("logical zoom changed in request construction"));
             }
-            if self
-                .diagnostic_target()
-                .is_some_and(|target| !probe::logical_zoom_exact(&st.settings, target.zoom, camera.active_array))
-            {
-                return Err(OpenErr::step("logical Tele3 zoom changed in request construction"));
-            }
         }
         let open_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
         if self.private_mode().is_some() {
@@ -2805,7 +2686,7 @@ impl HalBackend {
 
         let step = "configureStreams";
         let config_begin = begin.map(|_| std::time::Instant::now());
-        let plan = if exact_query_plan {
+        let plan = if target_uhd60 {
             cam_log!("hal: UHD60 config policy cam={} open_device={} fixed_fps_session_key={} video_record_use_case={} (normal CPU YUV; cadence still requires measurement)",
                 camera.id, opened_id, has_fixed_fps_session_key, has_video_use_case);
             configure_uhd60_stream_plan(
@@ -2982,9 +2863,7 @@ impl HalBackend {
         // A successful configure reply is not evidence that an opaque
         // vendor override can be CPU-mapped as YUV. Do not let the legacy
         // allocation fallback reinterpret a private-format UHD60 stream.
-        if (target_uhd60 || self.pending_group.is_some() || self.logical_probe_case.is_some())
-            && !matches!(hal.format, 0 | FORMAT_YCBCR_420_888)
-        {
+        if (target_uhd60 || self.pending_group.is_some()) && !matches!(hal.format, 0 | FORMAT_YCBCR_420_888) {
             cam_log!("hal: fixed CPU YUV configuration refused opaque override format {:#x}", hal.format);
             return Err(OpenErr::step("unsupported stream configuration"));
         }
@@ -3125,17 +3004,6 @@ impl Backend for HalBackend {
         self.pending_group = group;
     }
 
-    fn probe_requires_settings_query(&self, c: &CamInfo, w: i32, h: i32, fps: i32) -> bool {
-        self.probe_only
-            && self.logical_probe_case.is_some()
-            && self.diagnostic_target().is_some_and(|t| {
-                t.requires_session_query
-                    && c.logical
-                    && c.parent.is_empty()
-                    && c.id == t.parent
-                    && (w, h, fps) == (t.case.width, t.case.height, t.case.fps)
-            })
-    }
     fn set_fixed_video(&mut self, enabled: bool) {
         self.fixed_video = enabled;
     }
@@ -3334,47 +3202,6 @@ impl Backend for HalBackend {
                     .and_then(probe::Optics::of);
             }
         }
-        if let Some(case) = self.logical_probe_case {
-            crate::meta::assign_roles(&mut out);
-            // Resolve the production Wide anchor's own group, independently of static mode
-            // eligibility. A different parent exposing a requested tuple is not the same route.
-            let group_target = out
-                .iter()
-                .find(|c| c.role == crate::proto::Role::Wide)
-                .and_then(|wide| self.logical_groups.candidate_where(wide, |_| true))
-                .and_then(|(parent, members)| {
-                    let (id, _) = members.iter().find(|(_, r)| *r == case.role)?;
-                    let optics = self.logical_groups.member_optics(&parent.id, id)?;
-                    Some(crate::meta::logical_group_probe_target(&parent, id, optics, case))
-                });
-            // Keep the original strict bound-member discovery when that is
-            // the only available topology. Either path opens the logical
-            // parent and audits the actual active member for each frame.
-            let target = group_target.unwrap_or_else(|| {
-                if !self.legacy_tele3_probe { return Err("no calibrated logical rear group matching the Wide anchor"); }
-                let target = crate::meta::logical_tele3_probe(&out)?;
-                let parent = out.iter().find(|c| c.id == target.parent && c.parent.is_empty());
-                let member = out.iter().find(|c| c.id == target.member && c.parent == target.parent);
-                if !parent.is_some_and(|p| {
-                    matches!(probe::route(p, false, &self.probe_members), Some(probe::Route::Logical(id)) if id != target.member)
-                }) || !member.is_some_and(|m| {
-                    self.probe_members.iter().filter(|(p, id, optics)| {
-                        p == &target.parent && id == &target.member && optics.is_some_and(|o| o.matches(m))
-                    }).count() == 1
-                }) {
-                    return Err("missing independently calibrated parent/member evidence");
-                }
-                Ok(target)
-            }).map_err(|reason| {
-                cam_log!("probe-logical: {reason}");
-                libc::ENOTSUP
-            })?;
-            let slot = self.logical_probe_target.as_ref().ok_or(libc::ENODEV)?;
-            if slot.get_or_init(|| target.clone()) != &target {
-                cam_log!("probe-logical: target changed during inventory refresh");
-                return Err(libc::ENODEV);
-            }
-        }
         if self.strict_private_inventory && (!complete || out.is_empty()) {
             return Err(libc::EAGAIN);
         }
@@ -3421,21 +3248,6 @@ impl Backend for HalBackend {
                 return Err(libc::ENOTSUP);
             }
         }
-        if self.logical_probe_case.is_some()
-            && (!self.probe_only
-                || !self.fixed_video
-                || self.still_wanted.is_some()
-                || self.raw_wanted
-                || !self.diagnostic_target().is_some_and(|t| {
-                    camera.id == t.parent
-                        && camera.parent.is_empty()
-                        && camera.logical
-                        && (width, height, fps_lo, fps_hi) == (t.case.width, t.case.height, t.case.fps, t.case.fps)
-                }))
-        {
-            cam_log!("probe-logical: attempted non-diagnostic route or capture");
-            return Err(libc::ENOTSUP);
-        }
         if let Some(wait) = self.backoff.check(std::time::Instant::now()) {
             cam_log!(
                 "hal: camera {}: start throttled for {} ms after consecutive HAL failures",
@@ -3478,8 +3290,6 @@ impl Backend for HalBackend {
                                 .is_some();
                         let route = if let Some(target) = &this.private_target {
                             target.member.clone().map_or(probe::Route::Direct, probe::Route::Logical)
-                        } else if let Some(target) = this.diagnostic_target() {
-                            probe::Route::Logical(target.member.clone())
                         } else {
                             probe::route(camera, binding, &this.probe_members)
                                 .ok_or_else(|| StartOpenErr::Open(OpenErr::step("unverified physical probe route")))?

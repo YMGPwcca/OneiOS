@@ -12,8 +12,7 @@ pub const PREVIEW_STREAM: i32 = 0;
 // Stream 1 belongs to the existing dedicated still path.
 pub const RECORD_STREAM: i32 = 2;
 pub const PREVIEW_SIZE: (i32, i32) = (1920, 1080);
-pub const GPU_SAMPLED_IMAGE: i64 = 1 << 8;
-pub const VIDEO_ENCODER: i64 = 1 << 16;
+const GPU_SAMPLED_IMAGE: i64 = 1 << 8;
 const PROTECTED_CONTENT: u64 = 1 << 14;
 const CPU_READ_WRITE_MASK: u64 = 0xff;
 const STREAM_USE_CASE_PREVIEW: i64 = 1;
@@ -104,18 +103,9 @@ impl SplitMode {
 
     /// The ACTUAL opened device's unbound characteristics and a metadata envelope
     /// from that device. Third-party/vendor use cases are never synthesized.
-    pub fn config(
-        self,
-        camera: &CamInfo,
-        template: &[u8],
-        counter: i32,
-        record_usage: i64,
-    ) -> Result<SplitConfig, &'static str> {
+    pub fn config(self, camera: &CamInfo, template: &[u8], counter: i32) -> Result<SplitConfig, &'static str> {
         if counter < 1 {
             return Err("invalid stream configuration counter");
-        }
-        if record_usage == 0 || record_usage & !(GPU_SAMPLED_IMAGE | VIDEO_ENCODER) != 0 {
-            return Err("PRIVATE output needs a real GPU or encoder consumer");
         }
         self.check_advertised(camera)?;
         if !valid_envelope(template) {
@@ -130,7 +120,7 @@ impl SplitMode {
         } else {
             [0, 0] // DEFAULT for both. Never mix a vendor use case and a guessed use case.
         };
-        Ok(SplitConfig { mode: self, params, counter, record_usage, use_cases })
+        Ok(SplitConfig { mode: self, params, counter, use_cases })
     }
 }
 
@@ -139,7 +129,6 @@ pub struct SplitConfig {
     mode: SplitMode,
     params: Vec<u8>,
     counter: i32,
-    record_usage: i64,
     use_cases: [i64; 2],
 }
 
@@ -163,7 +152,7 @@ impl SplitConfig {
             self.mode.record_size(),
             "",
             DATASPACE_JFIF,
-            (FORMAT_IMPLEMENTATION_DEFINED, self.record_usage),
+            (FORMAT_IMPLEMENTATION_DEFINED, GPU_SAMPLED_IMAGE),
             self.use_cases[1],
         );
         p.write_i32(0); // NORMAL, not the distinct constrained-high-speed session
@@ -201,7 +190,7 @@ impl SplitConfig {
         (reply.preview.format == FORMAT_YCBCR_420_888 && reply.preview_dataspace == DATASPACE_JFIF).then_some(())?;
         Some([
             alloc(reply.preview, PREVIEW_SIZE, USAGE_CPU_READ_OFTEN, false)?,
-            alloc(reply.record, self.mode.record_size(), self.record_usage, true)?,
+            alloc(reply.record, self.mode.record_size(), GPU_SAMPLED_IMAGE, true)?,
         ])
     }
 }
@@ -267,21 +256,16 @@ pub fn read_reply(p: &mut impl Parcel, v2: bool) -> Option<SplitReply> {
     Some(SplitReply { preview, record, preview_dataspace, record_dataspace })
 }
 
-/// A single capture request with independent buffer identities. Recording always
-/// has its own buffer; suppressing a redundant preview request does not stall it.
+/// One preview and one GPU-sampled recording buffer on every split capture.
 pub fn write_request(
     p: &mut impl Parcel,
     frame: u32,
     settings: &[u8],
-    preview: Option<RequestBuffer<'_>>,
+    preview: RequestBuffer<'_>,
     record: RequestBuffer<'_>,
 ) {
     p.write_i32(1);
-    if let Some(preview) = preview {
-        write_request_outputs(p, frame, settings, &[(PREVIEW_STREAM, preview), (RECORD_STREAM, record)]);
-    } else {
-        write_request_outputs(p, frame, settings, &[(RECORD_STREAM, record)]);
-    }
+    write_request_outputs(p, frame, settings, &[(PREVIEW_STREAM, preview), (RECORD_STREAM, record)]);
     p.write_i32(0); // cachesToRemove
 }
 
@@ -317,7 +301,7 @@ mod tests {
         SplitMode::new(3840, 2160, 60).unwrap()
     }
     fn config() -> SplitConfig {
-        mode().config(&camera(), &template(), 5, GPU_SAMPLED_IMAGE).unwrap()
+        mode().config(&camera(), &template(), 5).unwrap()
     }
     #[test]
     fn packed_live_uhd30_and_60_without_widening_the_uhd60_experiments() {
@@ -342,7 +326,9 @@ mod tests {
                 let mode = SplitMode::new(w, h, fps).unwrap();
                 assert_eq!(mode.record_size(), (w, h));
                 assert_eq!(mode.fps(), fps);
-                assert!(mode.config(&camera(), &template(), 1, GPU_SAMPLED_IMAGE).is_ok());
+                let config = mode.config(&camera(), &template(), 1).unwrap();
+                let rate = find(&config.params, CAM_TAG_AE_TARGET_FPS_RANGE).unwrap();
+                assert_eq!((rate.i32_at(0), rate.i32_at(1)), (fps, fps));
             }
         }
         for (w, h, fps) in [(1920, 1080, 24), (1920, 1080, 25), (3840, 2160, 120), (1280, 720, 30), (2160, 3840, 60)] {
@@ -358,21 +344,15 @@ mod tests {
                 _ => c.modes.request_keys.clear(),
             }
             assert!(!mode().advertised(&c), "case {i}");
-            assert!(mode().config(&c, &template(), 1, GPU_SAMPLED_IMAGE).is_err(), "case {i}");
-        }
-        for bad_usage in [0, USAGE_CPU_READ_OFTEN, VIDEO_ENCODER | 0x30, -1, 1 << 31] {
-            assert!(mode().config(&camera(), &template(), 1, bad_usage).is_err());
-        }
-        for good_usage in [GPU_SAMPLED_IMAGE, VIDEO_ENCODER, GPU_SAMPLED_IMAGE | VIDEO_ENCODER] {
-            assert!(mode().config(&camera(), &template(), 1, good_usage).is_ok());
+            assert!(mode().config(&c, &template(), 1).is_err(), "case {i}");
         }
         for malformed in [vec![0; 47], vec![0; 48], vec![255; 100]] {
-            assert!(mode().config(&camera(), &malformed, 1, GPU_SAMPLED_IMAGE).is_err());
+            assert!(mode().config(&camera(), &malformed, 1).is_err());
         }
         let mut c = camera();
         c.modes.stream_use_cases = vec![0, 1, 0x1001];
-        assert_eq!(mode().config(&c, &template(), 1, GPU_SAMPLED_IMAGE).unwrap().use_cases, [0, 0]);
-        assert!(mode().config(&camera(), &template(), 0, GPU_SAMPLED_IMAGE).is_err());
+        assert_eq!(mode().config(&c, &template(), 1).unwrap().use_cases, [0, 0]);
+        assert!(mode().config(&camera(), &template(), 0).is_err());
     }
 
     #[test]
@@ -508,7 +488,7 @@ mod tests {
                 1 => bad.record.producer = 0,
                 2 => bad.record.producer |= 0x30,
                 3 => bad.record.producer |= PROTECTED_CONTENT as i64,
-                4 => bad.record.consumer = VIDEO_ENCODER,
+                4 => bad.record.consumer = GPU_SAMPLED_IMAGE,
                 5 => bad.record.max_buffers = 0,
                 6 => bad.preview.producer |= PROTECTED_CONTENT as i64,
                 _ => bad.preview_dataspace = 0x104,
@@ -536,28 +516,25 @@ mod tests {
 
     #[test]
     fn process_capture_requests_target_distinct_outputs_and_hal_returned_fence_is_required() {
-        for preview in [false, true] {
-            let mut p = Fake::default();
-            let input = |id| RequestBuffer::Ours { id, handle: None };
-            write_request(&mut p, 7, &[10], preview.then(|| input(13)), input(16));
-            p.rewind();
-            assert_eq!(p.read_i32(), Some(1));
-            let end = get_begin(&mut p).unwrap();
-            assert_eq!(p.read_i32(), Some(7));
-            assert_eq!(p.read_i64(), Some(0));
-            assert_eq!(get_metadata(&mut p), Some(vec![10]));
-            assert!(skip_parcelable(&mut p));
-            assert_eq!([p.read_i32(), p.read_i32(), p.read_i32()], [Some(0), Some(0), Some(1 + i32::from(preview))]);
-            let ids = if preview { vec![(0, 13), (2, 16)] } else { vec![(2, 16)] };
-            for (stream, id) in ids {
-                let b = get_begin(&mut p).unwrap();
-                assert_eq!((p.read_i32(), p.read_i64()), (Some(stream), Some(id)));
-                assert!(p.set_position(b));
-            }
-            assert_eq!(p.read_i32(), Some(0));
-            assert_eq!(p.position(), end);
-            assert_eq!(p.read_i32(), Some(0));
+        let mut p = Fake::default();
+        let input = |id| RequestBuffer::Ours { id, handle: None };
+        write_request(&mut p, 7, &[10], input(13), input(16));
+        p.rewind();
+        assert_eq!(p.read_i32(), Some(1));
+        let end = get_begin(&mut p).unwrap();
+        assert_eq!(p.read_i32(), Some(7));
+        assert_eq!(p.read_i64(), Some(0));
+        assert_eq!(get_metadata(&mut p), Some(vec![10]));
+        assert!(skip_parcelable(&mut p));
+        assert_eq!([p.read_i32(), p.read_i32(), p.read_i32()], [Some(0), Some(0), Some(2)]);
+        for (stream, id) in [(PREVIEW_STREAM, 13), (RECORD_STREAM, 16)] {
+            let b = get_begin(&mut p).unwrap();
+            assert_eq!((p.read_i32(), p.read_i64()), (Some(stream), Some(id)));
+            assert!(p.set_position(b));
         }
+        assert_eq!(p.read_i32(), Some(0));
+        assert_eq!(p.position(), end);
+        assert_eq!(p.read_i32(), Some(0));
         // Missing/truncated fence or an unexpected ints payload is never a completed buffer.
         for bad in [0, 1, 2, 3] {
             let mut p = Fake::default();

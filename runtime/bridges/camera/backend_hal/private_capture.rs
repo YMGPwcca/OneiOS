@@ -5,7 +5,7 @@
 use super::*;
 use crate::core::PackedWrite;
 use crate::proto::Role;
-use private_telemetry::{CallbackTelemetry, ShutterTelemetry, SHUTTER_BUCKETS_US};
+use private_telemetry::{ShutterTelemetry, SHUTTER_BUCKETS_US};
 use private_video::{Allocation, SplitMode, PREVIEW_STREAM, RECORD_STREAM};
 use split_tracker::{LivePts, PtsDecision, SubmitCompletion, SubmitLifecycle, Tracker, MAX_MANAGED_PENDING};
 use std::sync::mpsc;
@@ -151,7 +151,6 @@ pub(super) struct Split {
     publish_timing: StageTiming,
     submit_timing: StageTiming,
     room_wait_timing: StageTiming,
-    callback_telemetry: Arc<CallbackTelemetry>,
     shutter_telemetry: ShutterTelemetry,
     credits_at_submit: [u64; MAX_MANAGED_PENDING + 1],
     issue_to_shutter: StageTiming,
@@ -169,9 +168,6 @@ pub(super) struct Split {
     accepted_requests: u32,
 }
 impl Split {
-    pub(super) fn callback_telemetry(&self) -> Arc<CallbackTelemetry> {
-        self.callback_telemetry.clone()
-    }
     pub(super) fn note_shutter(&mut self, frame: u32, stamp: u64) {
         self.shutter_telemetry.observe(frame, stamp);
         if stamp == 0 {
@@ -195,7 +191,6 @@ impl Split {
             self.live, self.accepted_requests, self.preview_reads, self.preview_released_unread,
             self.record_reads, self.direct_ring_reads, self.pts.rejected(), self.preview_timing.summary(),
             self.readback_timing.summary(), self.publish_timing.summary(), self.submit_timing.summary(), self.room_wait_timing.summary(), self.tracker.managed_pending_limit(), self.tracker.peak_pending());
-        self.callback_telemetry.log();
         let shutters = &self.shutter_telemetry;
         cam_log!("hal: PRIVATE shutter seen={} contiguous_count_avg_max_us={:?} out_of_order_or_duplicate={} skipped_on_arrival={} nonmonotonic={}",
             shutters.seen, shutters.summary(), shutters.out_of_order, shutters.skipped, shutters.nonmonotonic);
@@ -361,7 +356,6 @@ impl HalBackend {
             && self.probe_only
             && self.fixed_video
             && self.pending_group.is_none()
-            && self.logical_probe_case.is_none()
             && self.still_wanted.is_none()
             && !self.raw_wanted
     }
@@ -381,9 +375,7 @@ impl HalBackend {
         }
         self.stream_config_counter =
             self.stream_config_counter.checked_add(1).ok_or_else(|| OpenErr::step("configuration counter overflow"))?;
-        let cfg = mode
-            .config(camera, &stream().base_settings, self.stream_config_counter, private_video::GPU_SAMPLED_IMAGE)
-            .map_err(OpenErr::step)?;
+        let cfg = mode.config(camera, &stream().base_settings, self.stream_config_counter).map_err(OpenErr::step)?;
         let supported = call(
             device,
             DEVICE_STREAM_COMBINATION_WITH_SETTINGS,
@@ -443,7 +435,6 @@ impl HalBackend {
             publish_timing: StageTiming::default(),
             submit_timing: StageTiming::default(),
             room_wait_timing: StageTiming::default(),
-            callback_telemetry: Arc::new(CallbackTelemetry::default()),
             shutter_telemetry: ShutterTelemetry::default(),
             credits_at_submit: [0; MAX_MANAGED_PENDING + 1],
             issue_to_shutter: StageTiming::default(),
@@ -1220,7 +1211,7 @@ pub(super) fn submit_split() {
         drop(st);
         let start = Instant::now();
         let reply = call(session, SESSION_PROCESS_REQUEST, "PRIVATE capture request", |p| {
-            private_video::write_request(p, frame, &settings, Some(request(&loans[0])), request(&loans[1]))
+            private_video::write_request(p, frame, &settings, request(&loans[0]), request(&loans[1]))
         });
         let elapsed = start.elapsed();
         st = stream();
