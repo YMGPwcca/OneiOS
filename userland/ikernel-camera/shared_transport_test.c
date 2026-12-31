@@ -83,7 +83,22 @@ static void check_startup(void) {
       assert(opts[at++] == 7);
       if (native) { assert(original[n - 1] == 6); assert(opts[at++] == 6); }
       assert(at == used);
+      if (native) {
+        assert(oneios_require_shared(opts, used, used, true, true) == 0);
+        assert(oneios_require_shared(opts, used, sizeof(opts), true, false) == 0);
+        assert(oneios_require_shared(opts, used, sizeof(opts), true, true) == used+1);
+        assert(opts[used-1] == 15 && opts[used] == 6);
+      } else assert(oneios_require_shared(opts, used, sizeof(opts), false, true) == 0);
     }
+  }
+  for (unsigned mapped=0; mapped<2; ++mapped) for (unsigned pending=0; pending<2; ++pending) {
+    assert(!oneios_required_image_allowed(0,mapped,pending,true));
+    assert(!oneios_required_image_allowed(1,mapped,pending,true));
+    assert(oneios_required_image_allowed(5,mapped,pending,false) == !!mapped);
+    assert(oneios_required_image_allowed(6,mapped,pending,false) == !!(mapped && pending));
+    assert(oneios_required_image_allowed(3,mapped,pending,true) == !!(mapped && pending));
+    assert(!oneios_required_image_allowed(3,mapped,pending,false));
+    assert(oneios_required_image_allowed(4,mapped,pending,false));
   }
   uint8_t invalid[5] = {4, 2};
   assert(oneios_request_shared(invalid, 0, sizeof(invalid), true, false) == 0);

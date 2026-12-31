@@ -16,6 +16,7 @@ enum {
   OneIOSSharedUHDOptIn = 5, // original fixed Wide UHD60 implementation
   OneIOSSharedOptIn = 7,    // exact preview header size, not a capability claim
   OneIOSSharedPhotoOptIn = 12, // after marker 7, outside logical zoom digits
+  OneIOSSharedRequiredOptIn = 15, // S26U: all processed NV12 must use the negotiated arena
   OneIOSSharedOffer = 4,
   OneIOSSharedFrame = 5,
   OneIOSSharedStill = 6,
@@ -60,6 +61,25 @@ static size_t oneios_request_shared(uint8_t *opts, size_t n, size_t capacity,
   opts[end++] = OneIOSSharedOptIn;
   if (nativeStart) opts[end++] = 6;
   return end;
+}
+
+// Called only after a complete atomic marker7 startup; maintain READY last.
+static size_t oneios_require_shared(uint8_t *opts, size_t n, size_t cap,
+                                    bool native, bool offered) {
+  if (!native || !offered || !n || n >= cap || opts[n-1] != 6) return 0;
+  opts[n-1] = OneIOSSharedRequiredOptIn;
+  opts[n++] = 6;
+  return n;
+}
+
+// RAW16 is a distinct sensor record, never copied NV12 or a V1 fallback.
+static bool oneios_required_image_allowed(uint8_t tag, bool mapped,
+                                            bool pending, bool rawAllowed) {
+  if (tag == 0 || tag == 1) return false;
+  if (tag == OneIOSSharedFrame) return mapped;
+  if (tag == OneIOSSharedStill) return mapped && pending;
+  if (tag == 3) return mapped && pending && rawAllowed;
+  return true; // the normal metadata/offer parser validates all other tags
 }
 
 static size_t oneios_shared_slot_bytes(uint32_t w, uint32_t h) {

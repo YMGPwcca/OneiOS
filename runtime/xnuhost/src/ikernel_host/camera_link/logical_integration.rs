@@ -147,6 +147,7 @@ mod logical_integration {
         route: Route,
         capability: Capability,
         applied_zoom: bool,
+        auto_arena: Option<LiveArena>,
     }
     impl Session {
         fn open(guest: &Guest, advertise: bool, offer: bool, fps: u32, queued_lens_zoom: bool) -> Self {
@@ -286,10 +287,11 @@ mod logical_integration {
                     _ => (),
                 }
             }
-            if matches!(capability, Capability::DynamicV2(_)) {
-                assert_eq!(wire.last(), Some(&CMD_OPTIONS_READY));
+            assert_eq!(wire.last(), Some(&CMD_OPTIONS_READY));
+            if !photo && !(offer && matches!(capability, Capability::Private(_) | Capability::LegacyCompanion(..))) {
                 wire.insert(wire.len() - 1, shared_nv12::DYNAMIC_REQUEST);
             }
+            wire.insert(wire.len() - 1, shared_nv12::STRICT_REQUEST);
             if applied_zoom {
                 assert_eq!(wire.last(), Some(&CMD_OPTIONS_READY));
                 wire.insert(wire.len() - 1, CMD_APPLIED_ZOOM);
@@ -300,7 +302,7 @@ mod logical_integration {
                 wire.extend_from_slice(&2_500u32.to_le_bytes());
             }
             peer.write_all(&wire).unwrap();
-            Self { peer, helper, server, ring, seq: 0, fps, w, h, route, capability, applied_zoom: applied_zoom && !legacy_zoom }
+            Self { peer, helper, server, ring, seq: 0, fps, w, h, route, capability, applied_zoom: applied_zoom && !legacy_zoom, auto_arena: None }
         }
         fn command(&self, kind: Kind) -> Msg {
             assert_ne!(poll_one(self.helper.as_fd(), libc::POLLIN, 4_000, false).unwrap() & libc::POLLIN, 0);
@@ -362,6 +364,10 @@ mod logical_integration {
             self.frame_from_with_zoom(OC_ROLE_WIDE, member, zoom);
         }
         fn frame_from_with_zoom(&mut self, transport_role: u32, member: u32, zoom: u32) {
+            self.publish_frame(transport_role, member, zoom);
+            msg::send(self.helper.as_fd(), &Msg { seq: self.seq, ..Msg::new(Kind::Frame) }, &[], None).unwrap();
+        }
+        fn publish_frame(&mut self, transport_role: u32, member: u32, zoom: u32) {
             self.seq += 1;
             let slot = self.ring.begin();
             self.ring.picture(slot)[0] = self.seq as u8;
@@ -386,7 +392,6 @@ mod logical_integration {
                 ..OcFrame::default()
             };
             self.ring.commit_with_zoom(slot, &frame, zoom);
-            msg::send(self.helper.as_fd(), &Msg { seq: self.seq, ..Msg::new(Kind::Frame) }, &[], None).unwrap();
         }
         fn header(&mut self) {
             assert_eq!(
@@ -445,16 +450,29 @@ mod logical_integration {
             self.preview_with_zoom(feedback, 0)
         }
         fn preview_with_zoom(&mut self, feedback: Option<u8>, zoom: u32) {
+            if self.auto_arena.is_none() {
+                let mut tag=[0];
+                let mut rights=recv_with_fds(self.peer.as_fd(),&mut tag,1,0).unwrap();
+                assert_eq!(tag,[shared_nv12::OFFER]);
+                let offer=self.read::<16>();
+                let epoch: [u8;8]=offer[..8].try_into().unwrap();
+                self.control(shared_nv12::READY,&epoch);
+                self.auto_arena=Some(LiveArena{
+                    file:std::fs::File::from(rights.fds.pop().unwrap()),epoch,
+                    slot_bytes:u64::from(read_u32_le(&offer,8))
+                });
+            }
             if let Some(role) = feedback {
                 assert_eq!(self.read::<2>(), [2, role], "feedback must follow actual frame, not request");
                 self.read::<4>();
             }
             self.expect_zoom(zoom);
-            assert_eq!(self.read::<1>(), [0]);
-            self.read::<8>();
-            let mut pixels = vec![0; (self.w * self.h * 3 / 2) as usize];
-            self.peer.read_exact(&mut pixels).unwrap();
-            assert_eq!(pixels[0], self.seq as u8);
+            assert_eq!(self.read::<1>(), [shared_nv12::FRAME], "S26U never sends inline NV12");
+            let body=self.read::<28>();
+            let arena=self.auto_arena.as_ref().unwrap();
+            assert_eq!(&body[..8],&arena.epoch);
+            assert_eq!(arena.pixel(&body,0),self.seq as u8);
+            self.control(shared_nv12::RELEASE,&body[..20]);
         }
         // Assert the first acknowledged frame and its exact role. No ACK is allowed for a physical start.
         fn first_preview(&mut self, member: u32, physical: bool) {
@@ -667,7 +685,60 @@ mod logical_integration {
     }
 
     #[test]
-    fn dynamic_video_keeps_first_sample_and_snapshot_preview_shared_unless_full() {
+    fn strict_full_lease_handoff_checks_ring_after_release_and_still_times_out_if_empty() {
+        let guest=Guest::compile();
+        let mut s=Session::mode(&guest,Capability::None,false,(1280,720,30),WIDE,false);
+        s.start(false);
+        s.state(0);
+        s.frame_from(OC_ROLE_WIDE,0);
+        s.header();
+        let mut tag=[0];
+        let mut rights=recv_with_fds(s.peer.as_fd(),&mut tag,1,0).unwrap();
+        assert_eq!(tag,[shared_nv12::OFFER]);
+        let offer=s.read::<16>();
+        let epoch:[u8;8]=offer[..8].try_into().unwrap();
+        let arena=LiveArena{
+            file:std::fs::File::from(rights.fds.pop().unwrap()),epoch,
+            slot_bytes:u64::from(read_u32_le(&offer,8))
+        };
+        s.control(shared_nv12::READY,&epoch);
+        let mut held=vec![s.descriptor(&epoch)];
+        while held.len()<shared_nv12::SLOTS {
+            s.frame_from(OC_ROLE_WIDE,0);
+            held.push(s.descriptor(&epoch));
+        }
+        s.control(OP_SELECT_ROLE,&[OC_ROLE_ULTRAWIDE as u8]);
+        assert_eq!(s.command(Kind::Start).a,OC_ROLE_ULTRAWIDE);
+        s.state(0);
+        // Valid exact ring sample, deliberately no Frame notification.
+        s.publish_frame(OC_ROLE_ULTRAWIDE,0,0);
+        std::thread::sleep(FIRST_FRAME_WAIT+Duration::from_millis(100));
+        assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,0,false).unwrap(),0,"full arena cannot prove a failed route");
+        s.control(shared_nv12::RELEASE,&held.remove(0)[..20]);
+        assert_eq!(s.read::<2>(),[2,OC_ROLE_ULTRAWIDE as u8]);
+        s.read::<4>();
+        let proof=s.descriptor(&epoch);
+        assert_eq!(arena.pixel(&proof,0),s.seq as u8);
+        held.push(proof);
+
+        // An actually empty replacement must still roll back once an
+        // available slot permits a bounded frame-proof window.
+        s.control(OP_SELECT_ROLE,&[OC_ROLE_TELE3 as u8]);
+        assert_eq!(s.command(Kind::Start).a,OC_ROLE_TELE3);
+        s.state(0);
+        std::thread::sleep(FIRST_FRAME_WAIT+Duration::from_millis(100));
+        assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,0,false).unwrap(),0);
+        s.control(shared_nv12::RELEASE,&held.remove(0)[..20]);
+        assert_eq!(s.command(Kind::Start).a,OC_ROLE_ULTRAWIDE);
+        s.state(0);
+        s.frame_from(OC_ROLE_ULTRAWIDE,0);
+        let proof=s.descriptor(&epoch);
+        assert_eq!(arena.pixel(&proof,0),s.seq as u8);
+        s.close();
+    }
+
+    #[test]
+    fn strict_video_keeps_first_sample_and_waits_for_preview_and_snapshot_leases() {
         let guest = Guest::compile();
         let mode = (1280,720,30);
         let cap = Capability::DynamicV2(msg::logical_video_mode_bit(mode.0,mode.1,mode.2).unwrap());
@@ -692,44 +763,51 @@ mod logical_integration {
         assert_eq!(arena.pixel(&first,0),1);
         let second=s.descriptor_with_zoom(&epoch,1100);
         assert_eq!(arena.pixel(&second,0),2);
-        let mut held=vec![first,second];
-        let mut payload=vec![0; arena.slot_bytes as usize];
+        let mut held=vec![(first,1u8),(second,2u8)];
         for (full,applied) in [(false,1200u32),(true,1300u32)] {
             if full {
                 while held.len()<shared_nv12::SLOTS {
                     s.frame_with_zoom(OC_ROLE_WIDE,1100);
-                    held.push(s.descriptor_with_zoom(&epoch,1100));
+                    held.push((s.descriptor_with_zoom(&epoch,1100),s.seq as u8));
                 }
             }
-            // On a video lane, GroupZoom does not send before another preview
-            // unless the shutter barrier completes the target first. Observing
-            // that control proves the shutter is dispatched before publishing.
+            // A non-equal final zoom control proves the shutter barrier has
+            // dispatched before we publish its source frame.
             s.control(OP_GROUP_ZOOM,&applied.to_le_bytes());
             s.peer.write_all(&[CMD_STILL]).unwrap();
             assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(applied as f32/1000.0)));
             s.frame_with_zoom(OC_ROLE_WIDE,applied);
+            let captured=s.seq;
             if full {
-                s.preview_with_zoom(None,applied);
-            } else {
-                let preview=s.descriptor_with_zoom(&epoch,applied);
-                assert_eq!(arena.pixel(&preview,0),s.seq as u8);
-                held.push(preview);
+                assert_eq!(poll_one(s.peer.as_fd(),libc::POLLIN,60,false).unwrap(),0,"no V1 escape while full");
+                s.control(shared_nv12::RELEASE,&held.remove(0).0[..20]);
+            }
+            let preview=s.descriptor_with_zoom(&epoch,applied);
+            assert_eq!(arena.pixel(&preview,0),captured as u8);
+            held.push((preview,captured as u8));
+            if full {
+                // Snapshot uses a second lease and preserves the source even
+                // when newer camera pixels arrive before that lease is freed.
+                s.frame_with_zoom(OC_ROLE_WIDE,1400);
+                assert_eq!(poll_one(s.peer.as_fd(),libc::POLLIN,60,false).unwrap(),0);
+                s.control(shared_nv12::RELEASE,&held.remove(0).0[..20]);
             }
             s.expect_zoom(applied);
-            assert_eq!(s.read::<1>(),[1], "video snapshot remains inline still");
-            let ts=u64::from_le_bytes(s.read::<8>());
-            assert_eq!(ts,s.seq*(1_000_000_000/u64::from(s.fps)));
-            s.peer.read_exact(&mut payload).unwrap();
-            assert_eq!(payload[0],s.seq as u8);
-            for (idx, body) in held.iter().enumerate() {
-                assert_eq!(arena.pixel(body,0),(idx+1) as u8,"held lease changed");
+            assert_eq!(s.read::<1>(),[shared_nv12::STILL]);
+            let still=s.read::<28>();
+            assert_eq!(&still[..8],&epoch);
+            let ts=u64::from_le_bytes(still[20..28].try_into().unwrap());
+            assert_eq!(ts,captured*(1_000_000_000/u64::from(s.fps)));
+            assert_eq!(arena.pixel(&still,0),captured as u8);
+            for (body, pixel) in &held {
+                assert_eq!(arena.pixel(body,0),*pixel,"held lease changed");
             }
+            s.control(shared_nv12::RELEASE,&still[..20]);
         }
-        for body in held {
+        for (body, _) in held {
             s.control(shared_nv12::RELEASE,&body[..20]);
         }
-        s.frame_with_zoom(OC_ROLE_WIDE,1300);
-        let preview=s.descriptor_with_zoom(&epoch,1300);
+        let preview=s.descriptor_with_zoom(&epoch,1400);
         assert_eq!(arena.pixel(&preview,0),s.seq as u8);
         s.close();
     }
@@ -810,11 +888,13 @@ mod logical_integration {
         assert_eq!(tag,[shared_nv12::OFFER]);
         assert_eq!(rights.fds.len(),1);
         s.read::<16>();
-        // A valid but declined arena must return the *same* first physical
-        // preview without waiting for another helper frame.
+        // Physical fallback is a camera route, not a V1 transport fallback.
+        // A declined strict arena closes the connection without inline pixels.
         s.control(shared_nv12::READY,&[0;8]);
-        s.preview(Some(route.role as u8));
-        s.close();
+        s.command(Kind::Stop);
+        msg::send(s.helper.as_fd(), &Msg::new(Kind::State), &[],None).unwrap();
+        assert_eq!(s.peer.read(&mut [0;1]).unwrap(),0);
+        s.server.join().unwrap();
     }
 
     #[test]
@@ -924,7 +1004,6 @@ mod logical_integration {
                 }
                 parser.feed(&[CMD_OPTIONS_READY], &mut commands).unwrap();
                 assert!(parser.shared_dynamic);
-                assert!(!parser.shared_opt_in);
                 assert_eq!(
                     commands,
                     [GuestCommand::NativeStart(NativeStart {
@@ -933,6 +1012,7 @@ mod logical_integration {
                         fps: Some(fps),
                         raw: false,
                         shared_photo: false,
+                        strict_nv12: false,
                         photo_group: false,
                         feedback: true,
                         applied_zoom: false,

@@ -230,11 +230,11 @@ static inline bool oneios_logical_ack_matches(uint8_t tag, bool privateRequested
       tag == (privateRequested ? OneIOSPrivateLogicalReady : photoRequested ? OneIOSPhotoLogicalReady : OneIOSLogicalReady);
 }
 
-// Explicit snapshots retain their existing tagged image lane, but a live
-// PRIVATE stream cannot accept copied preview or unsolicited/raw still data.
+// PRIVATE always requires shared preview. Strict peers also lease snapshots;
+// the existing non-strict peer contract keeps its inline snapshot lane.
 static inline bool oneios_private_payload_allowed(uint8_t tag,bool shared,bool ack,
-                                                  bool arena,unsigned pending) {
-  return ack && arena && ((shared && tag==0) || (!shared && tag==1 && pending>0));
+                                                  bool arena,unsigned pending,bool required) {
+  return ack && arena && ((shared && tag==0) || (shared==required && tag==1 && pending>0));
 }
 static inline bool oneios_logical_ack_valid(const uint8_t ack[2], bool offered, bool active) {
   return offered && !active && ack[0] == OneIOSLogicalRearRoles && (oneios_role_bit(ack[1]) & ack[0]);

@@ -12,16 +12,18 @@ pub(super) const REQUEST: u8 = 5; // original Wide UHD60-only opt-in
 pub(super) const DYNAMIC_REQUEST: u8 = 7; // independent, legacy-ignored startup option
 pub(super) const RETIRED_COMPANION_REQUEST: u8 = 8; // compatibility: old atomic PRIVATE UHD60 START, primary V2 only
 pub(super) const PHOTO_REQUEST: u8 = 12; // after marker 7 within a non-fixed atomic Photo start
+pub(super) const STRICT_REQUEST: u8 = 15; // atomic marker7 peer supports all NV12 still/preview leases
 pub(super) const OFFER: u8 = 4; // SCM_RIGHTS on tag byte only
 pub(super) const FRAME: u8 = 5;
 pub(super) const STILL: u8 = 6; // identical lease body; immutable still header determines the payload extent
 pub(super) const READY: u8 = 0x26;
 pub(super) const RELEASE: u8 = 0x27;
+#[cfg(test)]
 pub(super) const UHD_SLOT_BYTES: usize = onecamera::proto::PRIVATE_UHD_BYTES;
 const MAX_SLOT_BYTES: usize = 4096 * 3072 * 3 / 2;
 
 /// Use the fixed wire header's dimensions, not a HAL hint or a handset resolution table.
-/// Either orientation is valid; out-of-envelope NV12 stays on V1.
+/// Either orientation is valid; an out-of-envelope strict NV12 session is refused.
 pub(super) fn slot_bytes((w, h): (u32, u32)) -> Option<usize> {
     if w < 2 || h < 2 || (w | h) & 1 != 0 || w.max(h) > 4096 || w.min(h) > 3072 {
         return None;
