@@ -32,8 +32,20 @@ const OFF_STILL_SLOTS: usize = 20;
 const OFF_LATEST: usize = 24;
 const OFF_STILL_LATEST: usize = 32;
 const OFF_STILL_SLOT_BYTES: usize = 40;
-// A place's first page: lock (u32, atomic), reserved (u32), the frame's header.
+// The old companion extension occupied header+44 and slot+4. Leave both alone.
+const OFF_ZOOM_MARKER: usize = 48;
+const ZOOM_MARKER: u32 = u32::from_ne_bytes(*b"LZV1");
+// A place's first page: lock, reserved, unchanged OcFrame, optional exact result zoom.
 const OFF_FRAME: usize = 8;
+const OFF_ZOOM: usize = OFF_FRAME + size_of::<OcFrame>();
+
+fn validated_zoom(milli: u32) -> u32 {
+    if (600..=5000).contains(&milli) {
+        milli
+    } else {
+        0
+    }
+}
 
 /// Why a read gave no frame (`cam_ring_read`'s -EAGAIN, -EMSGSIZE, -EIO).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +86,7 @@ struct Mapping {
     slot_bytes: u32,
     still_slots: u32,
     still_slot_bytes: u32,
+    zoom: bool,
 }
 
 // SAFETY: the mapping is plain shared memory; every access that may race goes through atomics (the locks and
@@ -137,6 +150,10 @@ impl Mapping {
 
     fn lock(&self, slot: u32) -> &AtomicU32 {
         self.u32_at(self.slot_offset(slot))
+    }
+
+    fn zoom_word(&self, slot: u32) -> &AtomicU32 {
+        self.u32_at(self.slot_offset(slot) + OFF_ZOOM)
     }
 
     fn data_ptr(&self, slot: u32) -> *mut u8 {
@@ -204,7 +221,7 @@ impl RingWriter {
             return Err(io::Error::last_os_error());
         }
         let at = Mapping::map(fd.as_fd(), size, true)?;
-        let map = Mapping { at, size, fd, slots, slot_bytes, still_slots, still_slot_bytes };
+        let map = Mapping { at, size, fd, slots, slot_bytes, still_slots, still_slot_bytes, zoom: true };
         // SAFETY: the header page is ours to write before anyone else has the descriptor.
         unsafe { std::ptr::copy_nonoverlapping(CAM_RING_MAGIC.as_ptr(), map.at.as_ptr(), 8) };
         map.u32_at(OFF_VERSION).store(CAM_RING_VERSION, Ordering::Relaxed);
@@ -212,6 +229,7 @@ impl RingWriter {
         map.u32_at(OFF_SLOT_BYTES).store(slot_bytes, Ordering::Relaxed);
         map.u32_at(OFF_STILL_SLOTS).store(still_slots, Ordering::Relaxed);
         map.u32_at(OFF_STILL_SLOT_BYTES).store(still_slot_bytes, Ordering::Relaxed);
+        map.u32_at(OFF_ZOOM_MARKER).store(ZOOM_MARKER, Ordering::Relaxed);
         Ok(RingWriter { map, next: 0, aborted_preview: None, next_still: 0 })
     }
 
@@ -290,7 +308,12 @@ impl RingWriter {
 
     /// Publishes place `slot` with `frame` as its header (`cam_ring_commit`).
     pub fn commit(&mut self, slot: u32, frame: &OcFrame) {
+        self.commit_with_zoom(slot, frame, 0)
+    }
+
+    pub fn commit_with_zoom(&mut self, slot: u32, frame: &OcFrame, zoom_milli: u32) {
         assert!(slot < self.map.slots);
+        self.map.zoom_word(slot).store(validated_zoom(zoom_milli), Ordering::Relaxed);
         // SAFETY: the place's header inside our writable mapping; volatile, since a reader may look at it meanwhile.
         unsafe { std::ptr::write_volatile(self.map.frame_ptr(slot), *frame) };
         self.map.lock(slot).fetch_add(1, Ordering::Release); // even: whole
@@ -299,7 +322,12 @@ impl RingWriter {
 
     /// Publishes still-lane place `slot` with `frame` as its header.
     pub fn commit_still(&mut self, slot: u32, frame: &OcFrame) {
+        self.commit_still_with_zoom(slot, frame, 0)
+    }
+
+    pub fn commit_still_with_zoom(&mut self, slot: u32, frame: &OcFrame, zoom_milli: u32) {
         assert!(slot >= self.map.slots && slot < self.map.places());
+        self.map.zoom_word(slot).store(validated_zoom(zoom_milli), Ordering::Relaxed);
         // SAFETY: the place's header inside our writable mapping; volatile, since a reader may look at it meanwhile.
         unsafe { std::ptr::write_volatile(self.map.frame_ptr(slot), *frame) };
         self.map.lock(slot).fetch_add(1, Ordering::Release); // even: whole
@@ -318,8 +346,8 @@ impl PreviewReservation<'_> {
     pub(crate) fn pixels(&mut self) -> &mut [u8] {
         self.ring.picture(self.slot)
     }
-    pub(crate) fn commit(mut self, frame: &OcFrame) {
-        self.ring.commit(self.slot, frame);
+    pub(crate) fn commit(mut self, frame: &OcFrame, zoom_milli: u32) {
+        self.ring.commit_with_zoom(self.slot, frame, zoom_milli);
         self.committed = true;
     }
 }
@@ -352,9 +380,9 @@ impl RingReader {
         let size = st.st_size as usize;
         // Read-only: the reader never writes, and a wrong helper cannot be handed a way into xnuhost.
         let at = Mapping::map(fd.as_fd(), size, false)?;
-        let mut header = [0u8; 44];
+        let mut header = [0u8; OFF_ZOOM_MARKER + 4];
         // SAFETY: the first page is mapped (size >= 2 pages).
-        unsafe { std::ptr::copy_nonoverlapping(at.as_ptr(), header.as_mut_ptr(), 44) };
+        unsafe { std::ptr::copy_nonoverlapping(at.as_ptr(), header.as_mut_ptr(), header.len()) };
         let word = |o: usize| ne::u32(&header, o);
         let (version, slots, slot_bytes, still_slots, raw_still_bytes) = (
             word(OFF_VERSION),
@@ -364,7 +392,16 @@ impl RingReader {
             word(OFF_STILL_SLOT_BYTES),
         );
         let still_slot_bytes = if raw_still_bytes == 0 { slot_bytes } else { raw_still_bytes };
-        let map = Mapping { at, size, fd, slots, slot_bytes, still_slots, still_slot_bytes };
+        let map = Mapping {
+            at,
+            size,
+            fd,
+            slots,
+            slot_bytes,
+            still_slots,
+            still_slot_bytes,
+            zoom: word(OFF_ZOOM_MARKER) == ZOOM_MARKER,
+        };
         if &header[..8] != CAM_RING_MAGIC
             || version != CAM_RING_VERSION
             || !(2..=255).contains(&slots)
@@ -495,7 +532,7 @@ impl RingReader {
         expected_role: Option<u32>,
         frame: &mut OcFrame,
         dst: &mut [u8],
-    ) -> Result<(), ReadError> {
+    ) -> Result<u32, ReadError> {
         for _ in 0..4 {
             let latest = head.load(Ordering::SeqCst);
             let sequence = latest >> 8;
@@ -527,6 +564,7 @@ impl RingReader {
             }
             // SAFETY: the place's header inside the mapping; a racing write is caught by the lock check after.
             let header = unsafe { std::ptr::read_volatile(self.map.frame_ptr(slot)) };
+            let zoom = if self.map.zoom { validated_zoom(self.map.zoom_word(slot).load(Ordering::Relaxed)) } else { 0 };
             let whole = |lock: &AtomicU32| {
                 fence(Ordering::Acquire); // every byte read before the lock is looked at again
                 lock.load(Ordering::Relaxed) == before
@@ -581,7 +619,7 @@ impl RingReader {
             }
             *frame = header;
             *last = header.sequence;
-            return Ok(());
+            return Ok(zoom);
         }
         Err(ReadError::Again)
     }
@@ -595,6 +633,16 @@ impl RingReader {
         frame: &mut OcFrame,
         dst: &mut [u8],
     ) -> Result<(), ReadError> {
+        self.read_for_role_with_zoom(last, expected_role, frame, dst).map(|_| ())
+    }
+
+    pub(crate) fn read_for_role_with_zoom(
+        &self,
+        last: &mut u64,
+        expected_role: Option<u32>,
+        frame: &mut OcFrame,
+        dst: &mut [u8],
+    ) -> Result<u32, ReadError> {
         self.read_lane_for_role(self.map.latest(), (0..self.map.slots, false), last, expected_role, frame, dst)
     }
 
@@ -607,6 +655,16 @@ impl RingReader {
         frame: &mut OcFrame,
         dst: &mut [u8],
     ) -> Result<(), ReadError> {
+        self.read_next_for_role_with_zoom(last, expected_role, frame, dst).map(|_| ())
+    }
+
+    pub(crate) fn read_next_for_role_with_zoom(
+        &self,
+        last: &mut u64,
+        expected_role: Option<u32>,
+        frame: &mut OcFrame,
+        dst: &mut [u8],
+    ) -> Result<u32, ReadError> {
         self.read_lane_for_role(self.map.latest(), (0..self.map.slots, true), last, expected_role, frame, dst)
     }
 
@@ -618,6 +676,16 @@ impl RingReader {
         frame: &mut OcFrame,
         dst: &mut [u8],
     ) -> Result<(), ReadError> {
+        self.read_still_for_role_with_zoom(last, expected_role, frame, dst).map(|_| ())
+    }
+
+    pub(crate) fn read_still_for_role_with_zoom(
+        &self,
+        last: &mut u64,
+        expected_role: Option<u32>,
+        frame: &mut OcFrame,
+        dst: &mut [u8],
+    ) -> Result<u32, ReadError> {
         if self.map.still_slots == 0 {
             return Err(ReadError::Again);
         }
@@ -706,6 +774,44 @@ mod tests {
             assert!(data[..PRIVATE_UHD_BYTES].iter().all(|&x| x == sequence as u8));
             assert!(data[PRIVATE_UHD_BYTES..].iter().all(|&x| x == 0x35));
         }
+    }
+
+    #[test]
+    fn exact_slot_zoom_survives_seqlock_reads_and_still_is_independent() {
+        let mut w = RingWriter::create_with_still(2, 1, 4096).unwrap();
+        let r = reader_of(&w);
+        let mut last = 0;
+        let mut still_last = 0;
+        let mut f = OcFrame::default();
+        let mut buf = [0; 128];
+        for (seq, zoom) in [(1, 1000), (2, 812)] {
+            let slot = w.begin();
+            w.picture(slot)[..128].fill(seq as u8);
+            w.commit_with_zoom(slot, &header(seq, 128), zoom);
+        }
+        for (seq, zoom) in [(1, 1000), (2, 812)] {
+            assert_eq!(r.read_next_for_role_with_zoom(&mut last, None, &mut f, &mut buf), Ok(zoom));
+            assert_eq!((f.sequence, buf[0]), (seq, seq as u8));
+        }
+        let slot = w.begin_still().unwrap();
+        let mut still = header(1, 128);
+        still.set_still_tag(27);
+        still.set_exposure_bias_milli(-321);
+        w.commit_still_with_zoom(slot, &still, 735);
+        // Previous preview slot is reused for an unknown-zoom frame; never inherit 1000.
+        let slot = w.begin();
+        w.commit(slot, &header(3, 128));
+        assert_eq!(r.read_for_role_with_zoom(&mut last, None, &mut f, &mut []), Err(ReadError::TooBig));
+        assert_eq!(r.read_for_role_with_zoom(&mut last, None, &mut f, &mut buf), Ok(0));
+        assert_eq!(r.read_still_for_role_with_zoom(&mut still_last, None, &mut f, &mut buf), Ok(735));
+        assert_eq!(f, still);
+
+        // Ignore every reserved word from a legacy ring without the explicit marker.
+        w.map.u32_at(OFF_ZOOM_MARKER).store(0, Ordering::Relaxed);
+        let legacy = reader_of(&w);
+        let slot = w.begin();
+        w.commit_with_zoom(slot, &header(4, 128), 622);
+        assert_eq!(legacy.read_for_role_with_zoom(&mut last, None, &mut f, &mut buf), Ok(0));
     }
 
     #[test]
@@ -824,7 +930,7 @@ mod tests {
             }
             let mut reservation = w.reserve_preview();
             reservation.pixels()[..128].fill(seq as u8);
-            reservation.commit(&header(seq, 128));
+            reservation.commit(&header(seq, 128), 0);
             assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut buf), Ok(()));
             assert_eq!((last, f.sequence, buf[0], buf[127]), (seq, seq, seq as u8, seq as u8));
         }

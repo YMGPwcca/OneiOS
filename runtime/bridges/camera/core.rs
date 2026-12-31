@@ -31,6 +31,8 @@ pub enum PackedWrite {
 /// The producer synchronously fills the exact packed NV12 slice and returns this
 /// frame's correlated control/member feedback. Failure must never publish pixels.
 pub type PackedProducer<'a> = dyn FnMut(&mut [u8]) -> Result<u32, i32> + 'a;
+/// Packed frames with optional exact applied zoom, atomically committed with their feedback.
+pub type PackedZoomProducer<'a> = dyn FnMut(&mut [u8]) -> Result<(u32, u32), i32> + 'a;
 
 /// Where a back end's pictures go: the core's stream.
 pub trait FrameSink: Send + Sync {
@@ -38,6 +40,9 @@ pub trait FrameSink: Send + Sync {
     fn frame(&self, picture: &Yuv<'_>, timestamp_ns: u64);
     fn frame_with_feedback(&self, picture: &Yuv<'_>, timestamp_ns: u64, _feedback: u32) {
         self.frame(picture, timestamp_ns);
+    }
+    fn frame_with_zoom(&self, picture: &Yuv<'_>, timestamp_ns: u64, feedback: u32, _zoom_milli: u32) {
+        self.frame_with_feedback(picture, timestamp_ns, feedback);
     }
     /// Allow a backend which already produces packed NV12 to write the next ring
     /// slot directly. Only the normal fixed-video Core sink implements this; test/diagnostic
@@ -50,11 +55,30 @@ pub trait FrameSink: Send + Sync {
     ) -> Result<PackedWrite, i32> {
         Ok(PackedWrite::Unsupported)
     }
+    fn write_packed_nv12_with_zoom(
+        &self,
+        size: (usize, usize),
+        timestamp_ns: u64,
+        produce: &mut PackedZoomProducer<'_>,
+    ) -> Result<PackedWrite, i32> {
+        self.write_packed_nv12(size, timestamp_ns, &mut |pixels| produce(pixels).map(|(feedback, _)| feedback))
+    }
     /// One full-resolution still capture picture from the dedicated still output stream, tagged with `tag`.
     fn still(&self, _picture: &Yuv<'_>, _timestamp_ns: u64, _bias_milli: i32, _tag: u32) {}
     /// Actual member from this capture result, zero on an ordinary physical session.
     fn still_with_member(&self, picture: &Yuv<'_>, timestamp_ns: u64, bias: i32, tag: u32, _member: u32) {
         self.still(picture, timestamp_ns, bias, tag);
+    }
+    fn still_with_zoom(
+        &self,
+        picture: &Yuv<'_>,
+        timestamp_ns: u64,
+        bias: i32,
+        tag: u32,
+        member: u32,
+        _zoom_milli: u32,
+    ) {
+        self.still_with_member(picture, timestamp_ns, bias, tag, member);
     }
     /// A calibrated native Bayer still, separate from the processed preview.
     #[allow(clippy::too_many_arguments)]
@@ -664,6 +688,10 @@ impl FrameSink for Stream {
     }
 
     fn frame_with_feedback(&self, picture: &Yuv<'_>, timestamp_ns: u64, feedback: u32) {
+        self.frame_with_zoom(picture, timestamp_ns, feedback, 0)
+    }
+
+    fn frame_with_zoom(&self, picture: &Yuv<'_>, timestamp_ns: u64, feedback: u32, zoom_milli: u32) {
         let (frame, first) = {
             let mut s = self.lock();
             let (w, h) = (picture.width, picture.height);
@@ -685,7 +713,7 @@ impl FrameSink for Stream {
             s.sequence += 1;
             let mut frame = s.preview_header((w, h), bytes, timestamp_ns, s.sequence);
             frame.reserved[1] = feedback;
-            s.ring.commit(slot, &frame);
+            s.ring.commit_with_zoom(slot, &frame, zoom_milli);
             (frame, s.preview_committed(&frame))
         };
         self.note_preview(&frame, first);
@@ -693,9 +721,19 @@ impl FrameSink for Stream {
 
     fn write_packed_nv12(
         &self,
-        (w, h): (usize, usize),
+        size: (usize, usize),
         timestamp_ns: u64,
         produce: &mut PackedProducer<'_>,
+    ) -> Result<PackedWrite, i32> {
+        self.write_packed_nv12_with_zoom(size, timestamp_ns, &mut |pixels| {
+            produce(pixels).map(|feedback| (feedback, 0))
+        })
+    }
+    fn write_packed_nv12_with_zoom(
+        &self,
+        (w, h): (usize, usize),
+        timestamp_ns: u64,
+        produce: &mut PackedZoomProducer<'_>,
     ) -> Result<PackedWrite, i32> {
         let (frame, first) = {
             let mut s = self.lock();
@@ -718,8 +756,9 @@ impl FrameSink for Stream {
             // Hold the Core stream mutex through the synchronous producer, so neither
             // stop/restart nor another writer can publish into this reservation.
             let mut reservation = s.ring.reserve_preview();
-            frame.reserved[1] = produce(&mut reservation.pixels()[..bytes])?;
-            reservation.commit(&frame);
+            let (feedback, zoom_milli) = produce(&mut reservation.pixels()[..bytes])?;
+            frame.reserved[1] = feedback;
+            reservation.commit(&frame, zoom_milli);
             (frame, s.preview_committed(&frame))
         };
         self.note_preview(&frame, first);
@@ -730,12 +769,24 @@ impl FrameSink for Stream {
         self.still_with_member(picture, timestamp_ns, bias_milli, tag, 0);
     }
     fn still_with_member(&self, picture: &Yuv<'_>, timestamp_ns: u64, bias_milli: i32, tag: u32, member: u32) {
+        self.still_with_zoom(picture, timestamp_ns, bias_milli, tag, member, 0)
+    }
+
+    fn still_with_zoom(
+        &self,
+        picture: &Yuv<'_>,
+        timestamp_ns: u64,
+        bias_milli: i32,
+        tag: u32,
+        member: u32,
+        zoom_milli: u32,
+    ) {
         self.publish_still(
             (picture.width, picture.height),
             timestamp_ns,
             bias_milli,
             tag,
-            (OC_FMT_NV12, member),
+            (OC_FMT_NV12, member, zoom_milli),
             |dst| yuv_to_nv12(picture, dst, picture.width),
         );
     }
@@ -760,7 +811,7 @@ impl FrameSink for Stream {
         {
             return;
         }
-        self.publish_still((width, height), timestamp_ns, bias_milli, tag, (OC_FMT_RAW16, 0), |dst| {
+        self.publish_still((width, height), timestamp_ns, bias_milli, tag, (OC_FMT_RAW16, 0, 0), |dst| {
             let (header, raw) = dst.split_at_mut(OC_RAW_HEADER_BYTES);
             header.copy_from_slice(metadata);
             let row = width * 2;
@@ -793,7 +844,7 @@ impl Stream {
         timestamp_ns: u64,
         bias_milli: i32,
         tag: u32,
-        (format, member): (u32, u32),
+        (format, member, zoom_milli): (u32, u32, u32),
         write: impl FnOnce(&mut [u8]),
     ) {
         let (sequence, w, h) = {
@@ -834,7 +885,7 @@ impl Stream {
             };
             frame.set_still_tag(tag);
             frame.set_exposure_bias_milli(bias_milli);
-            s.ring.commit_still(slot, &frame);
+            s.ring.commit_still_with_zoom(slot, &frame, zoom_milli);
             (s.still_sequence, w, h)
         };
         if self.backend != "test" {
@@ -1877,7 +1928,7 @@ mod tests {
             };
             let legacy_reader = RingReader::attach(ordinary.ring_fd().unwrap()).unwrap();
             let reader = RingReader::attach(packed.ring_fd().unwrap()).unwrap();
-            ordinary.stream.frame_with_feedback(&picture, stamp, feedback);
+            ordinary.stream.frame_with_zoom(&picture, stamp, feedback, 721);
             for (size, pts) in [((w, h), 0), ((2, 2), 10)] {
                 assert_eq!(
                     sink.write_packed_nv12(size, pts, &mut |_| panic!("invalid producer ran")),
@@ -1894,16 +1945,16 @@ mod tests {
             );
             assert_eq!((reader.newest(), notes.load(Ordering::Acquire)), (0, 0));
             assert_eq!(
-                sink.write_packed_nv12((w, h), stamp, &mut |dst| {
+                sink.write_packed_nv12_with_zoom((w, h), stamp, &mut |dst| {
                     dst.copy_from_slice(&expected);
-                    Ok(feedback)
+                    Ok((feedback, 721))
                 }),
                 Ok(PackedWrite::Committed)
             );
             assert_eq!((reader.newest(), notes.load(Ordering::Acquire)), (1, 1));
             let read = |ring: &RingReader, role| {
                 let (mut last, mut frame, mut out) = (0, OcFrame::default(), vec![0; expected.len()]);
-                ring.read_next_for_role(&mut last, role, &mut frame, &mut out).unwrap();
+                assert_eq!(ring.read_next_for_role_with_zoom(&mut last, role, &mut frame, &mut out).unwrap(), 721);
                 assert_eq!(last, 1);
                 assert_eq!(out, expected);
                 frame

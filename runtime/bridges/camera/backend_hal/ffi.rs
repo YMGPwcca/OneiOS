@@ -587,6 +587,7 @@ struct CopyJob {
     frame: u32,
     raw: Option<[u8; crate::proto::OC_RAW_HEADER_BYTES]>,
     feedback: u32,
+    zoom_milli: u32,
     buffer: usize,
     index: usize,
     width: usize,
@@ -634,6 +635,7 @@ fn deliver_joined() {
             Poll::Ready(mut job, stamp) => {
                 if let Some(results) = st.logical_frames.as_ref() {
                     let actual = results.role(job.frame);
+                    job.zoom_milli = results.zoom_milli(job.frame);
                     if let Some(role) = actual {
                         job.feedback |= (role as u32) << 12;
                     }
@@ -727,7 +729,7 @@ fn dispatch_still_copy(job: CopyJob) {
 /// Locks `job.buffer`, converts and delivers it to the ring (preview or still lane), unlocks, and releases
 /// buffer ownership (`held = false`, `copying -= 1`) back to the request thread.
 fn copy_out(job: CopyJob) {
-    let CopyJob { buffer, index, width, height, sink, time, still, feedback, raw, .. } = job;
+    let CopyJob { buffer, index, width, height, sink, time, still, feedback, zoom_milli, raw, .. } = job;
     let buffer = buffer as *mut AHardwareBuffer;
     let lock_err = if let Some(header) = raw {
         let result = with_raw_buffer(buffer, width, height, |ptr, len, stride| {
@@ -766,9 +768,9 @@ fn copy_out(job: CopyJob) {
                 if let Some(sink) = &sink {
                     match still {
                         Some((bias_milli, tag)) => {
-                            sink.still_with_member(&picture, time, bias_milli, tag, (feedback >> 12) & 0xf)
+                            sink.still_with_zoom(&picture, time, bias_milli, tag, (feedback >> 12) & 0xf, zoom_milli)
                         }
-                        None => sink.frame_with_feedback(&picture, time, feedback),
+                        None => sink.frame_with_zoom(&picture, time, feedback, zoom_milli),
                     }
                 }
             } else {
@@ -961,7 +963,19 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
         });
         // Keep `held = true` and bump `copying` so neither submit()/CALLBACK_REQUEST_BUFFERS nor teardown()
         // reuses or releases this AHardwareBuffer until the copy + unlock finishes.
-        let job = CopyJob { frame: r.frame, buffer, index, width, height, sink, time, still: still_req, feedback, raw };
+        let job = CopyJob {
+            frame: r.frame,
+            buffer,
+            index,
+            width,
+            height,
+            sink,
+            time,
+            still: still_req,
+            feedback,
+            raw,
+            zoom_milli: 0,
+        };
         if fixed {
             if let Err(job) = st.video_join.submit(r.frame, job, std::time::Instant::now()) {
                 st.video_stamp_drops += 1;

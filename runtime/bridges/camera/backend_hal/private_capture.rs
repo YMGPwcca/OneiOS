@@ -841,6 +841,7 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
             still: None,
             feedback: st.ae.preview_feedback(&st.caps),
             raw: None,
+            zoom_milli: 0,
         };
         if st.video_join.submit(r.frame, job, Instant::now()).is_err() {
             return fail(st, "bounded PRIVATE PTS queue full", libc::ENOBUFS);
@@ -958,7 +959,9 @@ pub(super) fn publish() {
                         why = "record returned without its matching lease or PTS";
                         return Err(libc::EPROTO);
                     }
-                    actual = st.logical_frames.as_ref().and_then(|l| l.role(job.frame));
+                    let (role, zoom) =
+                        st.logical_frames.as_ref().map_or((None, 0), |l| (l.role(job.frame), l.zoom_milli(job.frame)));
+                    actual = role;
                     let mut feedback = job.feedback;
                     if let Some(role) = actual {
                         feedback |= (role as u32) << 12;
@@ -980,12 +983,12 @@ pub(super) fn publish() {
                         return Err(libc::EPROTO);
                     }
                     complete = true;
-                    Ok(feedback)
+                    Ok((feedback, zoom))
                 };
                 let write_started = Instant::now();
                 let direct_result = if direct {
                     job.sink.as_ref().map_or(Ok(PackedWrite::Unsupported), |sink| {
-                        sink.write_packed_nv12((w, h), stamp, &mut produce)
+                        sink.write_packed_nv12_with_zoom((w, h), stamp, &mut produce)
                     })
                 } else {
                     Ok(PackedWrite::Unsupported)
@@ -997,7 +1000,7 @@ pub(super) fn publish() {
                         (Ok(true), direct_elapsed.saturating_sub(gpu_elapsed.unwrap_or_default()))
                     }
                     Ok(PackedWrite::Unsupported) => match produce(&mut bytes) {
-                        Ok(feedback) => {
+                        Ok((feedback, zoom_milli)) => {
                             let (y, uv) = bytes.split_at(w * h);
                             let img = Yuv {
                                 y,
@@ -1011,7 +1014,7 @@ pub(super) fn publish() {
                             };
                             let start = Instant::now();
                             if let Some(sink) = job.sink.as_ref() {
-                                sink.frame_with_feedback(&img, stamp, feedback);
+                                sink.frame_with_zoom(&img, stamp, feedback, zoom_milli);
                             }
                             (Ok(job.sink.is_some()), start.elapsed())
                         }

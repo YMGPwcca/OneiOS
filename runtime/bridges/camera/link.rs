@@ -671,18 +671,24 @@ impl Camera {
 
     /// Preview reads latest; fixed video consumes the oldest retained matching sample without allocating a queue.
     pub fn frame_for_role(&self, role: u32, frame: &mut OcFrame, dst: &mut [u8]) -> Result<(), ReadError> {
+        self.frame_for_role_with_zoom(role, frame, dst).map(|_| ())
+    }
+
+    /// Read pixels, header and exact applied logical zoom from one seqlock snapshot.
+    /// Zero means no reported zoom for this *frame* (e.g. an older helper).
+    pub fn frame_for_role_with_zoom(&self, role: u32, frame: &mut OcFrame, dst: &mut [u8]) -> Result<u32, ReadError> {
         let mut state = self.shared.lock();
         let state = &mut *state;
         match &state.ring {
             Some(ring) if state.fixed_video => {
                 let before = state.last;
-                let result = ring.read_next_for_role(&mut state.last, Some(role), frame, dst);
+                let result = ring.read_next_for_role_with_zoom(&mut state.last, Some(role), frame, dst);
                 if state.last > before {
                     state.fixed_overruns += state.last - before - 1;
                 }
                 result
             }
-            Some(ring) => ring.read_for_role(&mut state.last, Some(role), frame, dst),
+            Some(ring) => ring.read_for_role_with_zoom(&mut state.last, Some(role), frame, dst),
             None => Err(ReadError::Again),
         }
     }
@@ -694,13 +700,23 @@ impl Camera {
     }
 
     pub fn logical_photo_still(&self, tag: u32, frame: &mut OcFrame, dst: &mut [u8]) -> Result<(), ReadError> {
+        self.logical_photo_still_with_zoom(tag, frame, dst).map(|_| ())
+    }
+
+    pub fn logical_photo_still_with_zoom(
+        &self,
+        tag: u32,
+        frame: &mut OcFrame,
+        dst: &mut [u8],
+    ) -> Result<u32, ReadError> {
         let mut st = self.shared.lock();
         let st = &mut *st;
         if !st.photo_running || !st.running || st.gone || tag == 0 {
             return Err(ReadError::Again);
         }
         let mut cursor = st.last_still;
-        st.ring.as_ref().ok_or(ReadError::Again)?.read_still(&mut cursor, frame, dst)?;
+        let zoom =
+            st.ring.as_ref().ok_or(ReadError::Again)?.read_still_for_role_with_zoom(&mut cursor, None, frame, dst)?;
         if frame.still_tag() != tag {
             return Err(ReadError::Again);
         }
@@ -714,7 +730,7 @@ impl Camera {
             return Err(ReadError::Corrupt);
         }
         st.last_still = cursor;
-        Ok(())
+        Ok(zoom)
     }
 
     /// Copies the newest unread still frame from the ring's still lane whose role matches `role`.
