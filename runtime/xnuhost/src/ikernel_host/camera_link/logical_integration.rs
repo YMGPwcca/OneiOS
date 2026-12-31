@@ -448,6 +448,9 @@ mod logical_integration {
         let start=s.command(Kind::StartLogicalPhoto);
         assert_eq!((start.a,start.b,start.c,start.d,start.status,start.seq),
             (OC_ROLE_WIDE,pw,ph,30,msg::pack_dims(sw,sh),1000));
+        // Older guest sends the Fig maximum-FPS AE hint immediately after the
+        // atomic Photo startup. It must not turn the accepted group into a movie.
+        s.control(OP_SET_FPS,&30u32.to_le_bytes());
         msg::send(s.helper.as_fd(),&Msg{a:msg::LOGICAL_PHOTO_CAP_V1,b:pw,c:ph,d:30,
             seq:u64::from(start.status),..Msg::new(Kind::State)},&[],None).unwrap();
         s.frame(0);
@@ -468,6 +471,8 @@ mod logical_integration {
         assert_eq!(arena.file.metadata().unwrap().len(),stride*shared_nv12::SLOTS as u64);
         s.control(shared_nv12::READY,&arena.epoch);
         let mut held=vec![s.descriptor(&arena.epoch)];
+        // Fig can update this hint again after the first shared preview.
+        s.control(OP_SET_FPS,&24u32.to_le_bytes());
         for _ in 1..shared_nv12::SLOTS {
             s.frame(OC_ROLE_WIDE);
             held.push(s.descriptor(&arena.epoch));

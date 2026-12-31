@@ -3137,6 +3137,9 @@ fn stream_peer(
                     {
                         continue;
                     }
+                    // Older Photo graphs replay a standalone maximum-FPS AE hint.
+                    // Keep the proven non-fixed logical session; this is not a movie Start.
+                    GuestCommand::SetFps(_) if tx.logical_photo => continue,
                     GuestCommand::NativeStart(_) | GuestCommand::SetSize(_, _) | GuestCommand::SetFps(_)
                         if tx.logical_roles != 0 || pending_group != 0 =>
                     {
