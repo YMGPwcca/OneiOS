@@ -141,7 +141,7 @@ mod logical_integration {
         w: u32,
         h: u32,
         route: Route,
-        v2: bool,
+        capability: Capability,
     }
     impl Session {
         fn open(guest: &Guest, advertise: bool, offer: bool, fps: u32, queued_lens_zoom: bool) -> Self {
@@ -263,7 +263,7 @@ mod logical_integration {
                 wire.extend_from_slice(&2_500u32.to_le_bytes());
             }
             peer.write_all(&wire).unwrap();
-            Self { peer, helper, server, ring, seq: 0, fps, w, h, route, v2: matches!(capability, Capability::V2(_)) }
+            Self { peer, helper, server, ring, seq: 0, fps, w, h, route, capability }
         }
         fn command(&self, kind: Kind) -> Msg {
             assert_ne!(poll_one(self.helper.as_fd(), libc::POLLIN, 4_000, false).unwrap() & libc::POLLIN, 0);
@@ -276,13 +276,15 @@ mod logical_integration {
         }
         fn start(&self, logical: bool) {
             let m = self.command(Kind::Start);
+            let private =
+                logical && matches!(self.capability, Capability::Private(_) | Capability::LegacyCompanion(..));
             assert_eq!(
                 (m.a, m.b, m.c, m.d),
                 (if logical { OC_ROLE_WIDE } else { self.route.role }, self.w, self.h, self.fps)
             );
             assert_eq!(
                 m.status,
-                if logical && self.v2 { self.route.milli } else { 0 },
+                if private || (logical && matches!(self.capability, Capability::V2(_))) { self.route.milli } else { 0 },
                 "initial framing must reach the same first logical Start"
             );
             assert_eq!(
@@ -290,7 +292,11 @@ mod logical_integration {
                 msg::START_FLAG_EXACT_VIDEO
                     | msg::START_FLAG_FIXED_FPS
                     | if logical { msg::START_FLAG_LOGICAL_VIDEO } else { 0 }
+                    | if private { msg::START_FLAG_PRIVATE_VIDEO } else { 0 }
             );
+            if matches!(self.capability, Capability::LegacyCompanion(..)) {
+                assert_eq!(m.seq & 32, 0, "retired helper flag cannot be sent");
+            }
         }
         fn state(&self, err: u32) {
             msg::send(
@@ -470,20 +476,19 @@ mod logical_integration {
         s.preview(Some(0));
         s.close();
 
-        for (advertise, offer, fps) in [(false, true, 30), (true, false, 30), (true, true, 60)] {
+        for (advertise, offer, fps, refuse) in
+            [(false, true, 30, false), (true, false, 30, false), (true, true, 60, false), (true, true, 30, true)]
+        {
             let mut legacy = Session::open(&guest, advertise, offer, fps, false);
+            if refuse {
+                legacy.start(true);
+                legacy.state(libc::ENOTSUP as u32);
+            }
             legacy.start(false);
             legacy.state(0);
             legacy.first_preview(OC_ROLE_WIDE, true); // Not a tag 7 ACK.
             legacy.close();
         }
-        let mut refused = Session::open(&guest, true, true, 30, false);
-        refused.start(true);
-        refused.state(libc::ENOTSUP as u32);
-        refused.start(false);
-        refused.state(0);
-        refused.first_preview(OC_ROLE_WIDE, true);
-        refused.close();
     }
 
     #[test]
@@ -500,39 +505,21 @@ mod logical_integration {
             (3840, 2160, 30),
         ];
         let mask = stock.iter().fold(0, |acc, &(w, h, f)| acc | msg::logical_video_mode_bit(w, h, f).unwrap());
-        for mode in stock {
-            let mut s = Session::mode(&guest, Capability::V2(mask), true, mode, WIDE, false);
-            s.start(true);
+        // Missing logical UHD60/HD120 still get exact physical starts, and
+        // Front never joins the rear group even when its tuple is advertised.
+        let front = Route { role: OC_ROLE_FRONT, milli: 1000, physical: true };
+        let cases = stock.into_iter().map(|mode| (mode, WIDE, true)).chain([
+            ((3840, 2160, 60), WIDE, false),
+            ((1920, 1080, 120), WIDE, false),
+            ((1920, 1080, 60), front, false),
+        ]);
+        for (mode, route, logical) in cases {
+            let mut s = Session::mode(&guest, Capability::V2(mask), true, mode, route, false);
+            s.start(logical);
             s.state(0);
-            s.first_preview(OC_ROLE_WIDE, false);
+            s.first_preview(route.role, !logical);
             s.close();
         }
-
-        // Deliberately advertise a native fallback for modes missing from the
-        // logical session. A fixed physical rate, UHD30 or an HD60 logical
-        // mode is not an authorization for UHD60; a fast table is not 120.
-        for mode in [(3840, 2160, 60), (1920, 1080, 120)] {
-            let mut s = Session::mode(&guest, Capability::V2(mask), true, mode, WIDE, false);
-            s.start(false);
-            s.state(0);
-            s.first_preview(OC_ROLE_WIDE, true);
-            s.close();
-        }
-
-        // Front is an independent camera. Even an overenthusiastic old client
-        // cannot put it on the rear group simply because the tuple is valid.
-        let mut front = Session::mode(
-            &guest,
-            Capability::V2(mask),
-            true,
-            (1920, 1080, 60),
-            Route { role: OC_ROLE_FRONT, milli: 1000, physical: true },
-            false,
-        );
-        front.start(false);
-        front.state(0);
-        front.first_preview(OC_ROLE_FRONT, true);
-        front.close();
     }
 
     #[test]
@@ -584,15 +571,7 @@ mod logical_integration {
         let route = Route { role: OC_ROLE_TELE3, milli: 3000, physical: true };
         let mut s = Session::mode(&guest, cap, true, (W, H, 60), route, false);
 
-        let m = s.command(Kind::Start);
-        assert_eq!((m.a, m.b, m.c, m.d, m.status), (OC_ROLE_WIDE, W, H, 60, 3000));
-        assert_eq!(
-            m.seq,
-            msg::START_FLAG_EXACT_VIDEO
-                | msg::START_FLAG_FIXED_FPS
-                | msg::START_FLAG_LOGICAL_VIDEO
-                | msg::START_FLAG_PRIVATE_VIDEO
-        );
+        s.start(true);
         s.state(0);
         s.frame(0);
         assert_eq!(poll_one(s.peer.as_fd(), libc::POLLIN, 100, false).unwrap(), 0);
@@ -606,8 +585,7 @@ mod logical_integration {
 
         let mut reject = Session::mode(&guest, cap, true, (W, H, 60), route, false);
 
-        let m = reject.command(Kind::Start);
-        assert_ne!(m.seq & msg::START_FLAG_PRIVATE_VIDEO, 0);
+        reject.start(true);
         reject.state(libc::ENOTSUP as u32);
         // Even though this fixture advertises a physical Tele3 4K60, there is no fallback.
         assert_eq!(reject.peer.read(&mut [0; 1]).unwrap(), 0);
@@ -622,9 +600,7 @@ mod logical_integration {
             let mut s =
                 Session::mode(&guest, Capability::LegacyCompanion(mode, old_guest), true, (W, H, 60), WIDE, false);
 
-            let start = s.command(Kind::Start);
-            assert_ne!(start.seq & msg::START_FLAG_PRIVATE_VIDEO, 0);
-            assert_eq!(start.seq & 32, 0, "retired helper flag cannot be sent");
+            s.start(true);
             let (arena, held) = s.fill_private_arena(true);
             assert_eq!(arena.slot_bytes, proto::PRIVATE_UHD_BYTES as u64);
             let last = s.seq;
@@ -650,7 +626,7 @@ mod logical_integration {
         let cap = Capability::Private(msg::logical_video_mode_bit(w, h, fps).unwrap());
         let mut s = Session::mode(&guest, cap, true, (w, h, fps), WIDE, false);
 
-        assert_ne!(s.command(Kind::Start).seq & msg::START_FLAG_PRIVATE_VIDEO, 0);
+        s.start(true);
         let (arena, held) = s.fill_private_arena(false);
         // Production ring retention is independent of the V2 slots. Fixture uses two ring
         // places; publish exactly two retained frames and send no further camera events.
@@ -699,21 +675,19 @@ mod logical_integration {
         }
 
         let tele = Route { role: OC_ROLE_TELE3, milli: 3000, physical: true };
-        let mut s = Session::mode(&guest, cap, true, mode, tele, false);
-        s.start(true);
-        s.state(libc::ENOTSUP as u32);
-        s.start(false);
-        s.state(0);
-        s.first_preview(OC_ROLE_TELE3, true);
-        s.close();
-
-        // A v1 helper can do only UHD30 at 1x. The exact requested physical
-        // route, not a silent substitution with a logical 1x stream, must win.
-        let mut legacy = Session::mode(&guest, Capability::V1, true, (W, H, 30), tele, false);
-        legacy.start(false);
-        legacy.state(0);
-        legacy.first_preview(OC_ROLE_TELE3, true);
-        legacy.close();
+        // A refused LGV2 or neutral-only LGV1 must preserve the exact
+        // requested physical Tele3, never silently substitute logical 1x.
+        for (cap, mode, refuse) in [(cap, mode, true), (Capability::V1, (W, H, 30), false)] {
+            let mut s = Session::mode(&guest, cap, true, mode, tele, false);
+            if refuse {
+                s.start(true);
+                s.state(libc::ENOTSUP as u32);
+            }
+            s.start(false);
+            s.state(0);
+            s.first_preview(OC_ROLE_TELE3, true);
+            s.close();
+        }
 
         // A logical parent can expose UHD30 even when the physical Tele3 does
         // not. Its mode must not appear or be issued as a standalone mode.
