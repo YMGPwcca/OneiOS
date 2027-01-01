@@ -1223,16 +1223,10 @@ fn photo_hires_peer_digest(runtime: &Path, sums: &str) -> Result<Option<String>>
     // binary stays identical. Force a new receipt on that device build.
     #[cfg(target_os = "android")]
     for property in ["ro.build.fingerprint", "ro.vendor.build.fingerprint"] {
-        let output = Command::new("/system/bin/getprop").arg(property).output()?;
-        let Ok(value) = std::str::from_utf8(&output.stdout) else { return Ok(None) };
-        let value = value.trim();
-        if !output.status.success() || value.is_empty() || value.contains(char::is_whitespace) {
+        let Ok(output) = Command::new("/system/bin/getprop").arg(property).output() else { return Ok(None) };
+        if !output.status.success() || !append_photo_build_property(&mut verified, property, &output.stdout) {
             return Ok(None);
         }
-        verified.push_str(property);
-        verified.push('=');
-        verified.push_str(value);
-        verified.push('\n');
     }
     Ok(Some(oneios_common::sha256_hex(verified.as_bytes())))
 }
