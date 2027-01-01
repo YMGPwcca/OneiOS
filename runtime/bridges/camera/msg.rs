@@ -494,7 +494,6 @@ impl ControlState {
             steps.clamp(lo, hi)
         })
     }
-
 }
 
 /// `struct cam_msg { uint32_t kind, status, a, b, c, d; uint64_t seq; }`
