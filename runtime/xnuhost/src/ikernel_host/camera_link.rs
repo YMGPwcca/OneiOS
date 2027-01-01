@@ -929,7 +929,7 @@ impl StreamTx {
     ) -> Result<(), ()> {
         if let Some(size) = self.highres {
             let target = if still { size } else { onecamera::msg::HIGHRES_PHOTO_PREVIEW };
-            if zoom != 1000
+            if (zoom != 1000 && (still || zoom != 0))
                 || frame.orientation != 90
                 || frame.status != 0
                 || (frame.width, frame.height) != target
@@ -1001,7 +1001,7 @@ impl StreamTx {
     ) -> Result<(), ()> {
         let still = tag == 1;
         if self.logical_photo {
-            if self.highres.is_some() && (zoom != 1000 || (still && frame.role != OC_ROLE_WIDE)) {
+            if self.highres.is_some() && ((zoom != 1000 && (still || zoom != 0)) || (still && frame.role != OC_ROLE_WIDE)) {
                 return Err(());
             }
             self.check_logical_photo(frame, target, still)?;
@@ -2840,8 +2840,9 @@ fn stream_peer(
     } else {
         0
     };
-    if highres.is_some() && pending_group == 0 {
-        return;
+    if let Some(size) = highres {
+        if pending_group == 0 { return; }
+        logi!("ikernel: camera: oneios-camera-photo-hires-v1 requesting Wide 1x {}x{}",size.0,size.1);
     }
     if request_private && pending_group == 0 {
         loge!(

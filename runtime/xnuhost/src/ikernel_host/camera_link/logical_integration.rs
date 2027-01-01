@@ -624,7 +624,7 @@ mod logical_integration {
             let body=s.read::<28>();assert_eq!(&body[..8],&still.epoch);assert_eq!(read_u32_le(&body,16),0);assert_eq!(still.pixel(&body,0),0xab);assert_eq!(still.pixel(&body,still.slot_bytes-1),0xcd);
             s.peer.write_all(&[CMD_STILL]).unwrap(); assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,60,false).unwrap(),0,"do not queue second shutter with owned still lease");
             // A released preview remains independently writable while the still is pinned.
-            s.control(shared_nv12::RELEASE,&held[0][..20]);s.frame_with_zoom(OC_ROLE_WIDE,1000);let next=s.descriptor_with_zoom(&preview.epoch,1000);assert_eq!(still.pixel(&body,0),0xab);
+            s.control(shared_nv12::RELEASE,&held[0][..20]);s.frame_with_zoom(OC_ROLE_WIDE,0);let next=s.descriptor_with_zoom(&preview.epoch,0);assert_eq!(still.pixel(&body,0),0xab);
             s.control(shared_nv12::RELEASE,&body[..20]);let second=s.command(Kind::Still);assert_ne!(second.c,shot.c);
             s.control(shared_nv12::RELEASE,&next[..20]);
             s.peer.shutdown(std::net::Shutdown::Both).unwrap();s.command(Kind::Stop);msg::send(s.helper.as_fd(),&Msg::new(Kind::State),&[],None).unwrap();s.server.join().unwrap();
