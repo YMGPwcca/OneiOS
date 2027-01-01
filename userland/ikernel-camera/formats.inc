@@ -797,7 +797,9 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
   else if (state->photoHiresMask) {
     int pw=0,ph=0;
     if (samePhotoRow && oneios_photo_binding_size(still,state->photoHiresMask,true,&pw,&ph)) {
-      // A pool-only binding is just as authoritative as explicit dimensions.
+      // A pool-only binding is as authoritative as explicit dimensions.
+      // Preserving 12MP evidence on Photo24 is not permission to accept it;
+      // Start requires a native 12MP format row for the ordinary still header.
       still[@"Width"]=@(pw); still[@"Height"]=@(ph);
     } else if (!(samePhotoRow && photo24Row && (still[@"Width"] || still[@"Height"] || still[@"BufferPool"]))) {
       // A changed row starts at its native default. Leave inconsistent explicit
