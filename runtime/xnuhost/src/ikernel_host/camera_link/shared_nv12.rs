@@ -16,6 +16,8 @@ pub(super) const PHOTO_REQUEST: u8 = 12; // after marker 7 within a non-fixed at
 pub(super) const STRICT_REQUEST: u8 = 15; // atomic marker7 peer supports all NV12 still/preview leases
 pub(super) const OFFER: u8 = 4; // SCM_RIGHTS on tag byte only
 pub(super) const FRAME: u8 = 5;
+pub(super) const HIGHRES_OFFER: u8 = 16;
+pub(super) const HIGHRES_STILL: u8 = 17;
 pub(super) const STILL: u8 = 6; // identical lease body; immutable still header determines the payload extent
 pub(super) const READY: u8 = 0x26;
 pub(super) const RELEASE: u8 = 0x27;
@@ -30,6 +32,10 @@ pub(super) fn slot_bytes((w, h): (u32, u32)) -> Option<usize> {
         return None;
     }
     Some(w as usize * h as usize * 3 / 2)
+}
+
+pub(super) fn highres_bytes((w, h): (u32, u32)) -> Option<usize> {
+    onecamera::msg::highres_photo_size_bit((w, h)).map(|_| w as usize * h as usize * 3 / 2)
 }
 
 pub(super) const SLOTS: usize = 4;
@@ -50,6 +56,7 @@ struct Lease {
 pub(super) struct Arena {
     map: FixedArenaMap,
     slot_bytes: usize,
+    count: usize,
     readonly: OwnedFd,
     epoch: u64,
     next_sequence: u64,
@@ -66,7 +73,18 @@ impl Arena {
         if !(6..=MAX_SLOT_BYTES).contains(&slot_bytes) || !slot_bytes.is_multiple_of(6) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "camera v2 slot geometry"));
         }
-        let (map, readonly) = FixedArenaMap::create(c"oneios-camera-v2", slot_bytes * SLOTS)?;
+        Self::create_inner(slot_bytes, SLOTS)
+    }
+
+    pub fn create_highres(slot_bytes: usize) -> io::Result<Self> {
+        if !onecamera::msg::HIGHRES_PHOTO_SIZES.into_iter().any(|s| highres_bytes(s) == Some(slot_bytes)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "highres camera slot geometry"));
+        }
+        Self::create_inner(slot_bytes, 1)
+    }
+
+    fn create_inner(slot_bytes: usize, count: usize) -> io::Result<Self> {
+        let (map, readonly) = FixedArenaMap::create(c"oneios-camera-v2", slot_bytes * count)?;
         static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
         let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
         if epoch == 0 {
@@ -75,6 +93,7 @@ impl Arena {
         Ok(Self {
             map,
             slot_bytes,
+            count,
             readonly,
             epoch,
             next_sequence: 1,
@@ -93,17 +112,24 @@ impl Arena {
         let sock = unsafe { BorrowedFd::borrow_raw(fd) };
         xh_core::fd::send_with_fds(
             sock,
-            &[IoSlice::new(&[OFFER])],
+            &[IoSlice::new(&[self.offer_tag()])],
             &[self.readonly.as_fd()],
             libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
         )
     }
 
     pub fn append_offer(&self, prefix: &mut Vec<u8>) {
-        prefix.push(OFFER);
+        prefix.push(self.offer_tag());
         prefix.extend_from_slice(&self.epoch.to_le_bytes());
         prefix.extend_from_slice(&(self.slot_bytes as u32).to_le_bytes());
-        prefix.extend_from_slice(&(SLOTS as u32).to_le_bytes());
+        prefix.extend_from_slice(&(self.count as u32).to_le_bytes());
+    }
+
+    fn offer_tag(&self) -> u8 {
+        if self.count == 1 { HIGHRES_OFFER } else { OFFER }
+    }
+    pub fn matches_epoch(&self, epoch: u64) -> bool {
+        self.epoch == epoch
     }
 
     pub fn confirm(&mut self, epoch: u64) -> Result<(), ()> {
@@ -135,12 +161,12 @@ impl Arena {
         if !self.active() {
             return None;
         }
-        self.leases.iter().position(Option::is_none)
+        self.leases[..self.count].iter().position(Option::is_none)
     }
 
     /// Slot must remain unpublished while helper ring read writes into it.
     pub fn writable(&mut self, slot: usize) -> Option<&mut [u8]> {
-        if !self.active() || slot >= SLOTS || self.leases[slot].is_some() {
+        if !self.active() || slot >= self.count || self.leases[slot].is_some() {
             return None;
         }
         // SAFETY: valid mapped range, unleased slot, exclusive &mut self. No guest can read a live descriptor for it.
@@ -148,7 +174,13 @@ impl Arena {
     }
 
     pub fn publish(&mut self, slot: usize, ts: u64, still: bool, prefix: &mut Vec<u8>) -> Result<Token, ()> {
-        if !self.active() || slot >= SLOTS || self.leases[slot].is_some() || ts == 0 || ts > i64::MAX as u64 {
+        if !self.active()
+            || slot >= self.count
+            || self.leases[slot].is_some()
+            || (self.count == 1 && !still)
+            || ts == 0
+            || ts > i64::MAX as u64
+        {
             return Err(());
         }
         let token = Token { epoch: self.epoch, sequence: self.next_sequence, slot: slot as u32 };
@@ -157,7 +189,13 @@ impl Arena {
         fence(Ordering::Release);
         self.leases[slot] = Some(Lease { token, since: Instant::now(), announced: false });
         self.peak_inflight = self.peak_inflight.max(self.leases.iter().flatten().count());
-        prefix.push(if still { STILL } else { FRAME });
+        prefix.push(if self.count == 1 {
+            HIGHRES_STILL
+        } else if still {
+            STILL
+        } else {
+            FRAME
+        });
         prefix.extend_from_slice(&token.epoch.to_le_bytes());
         prefix.extend_from_slice(&token.sequence.to_le_bytes());
         prefix.extend_from_slice(&token.slot.to_le_bytes());
@@ -230,6 +268,39 @@ mod tests {
         for bytes in [0, 5, 7, MAX_SLOT_BYTES + 6, usize::MAX] {
             assert!(Arena::create(bytes).is_err());
         }
+    }
+
+    #[test]
+    fn highres_arena_has_only_one_still_lease_and_a_distinct_epoch() {
+        let mut preview = Arena::create(slot_bytes((1440, 1080)).unwrap()).unwrap();
+        preview.confirm(preview.epoch).unwrap();
+        for dims in [(5712, 4284), (8160, 6120)] {
+            let bytes = highres_bytes(dims).unwrap();
+            assert!(Arena::create(bytes).is_err());
+            let mut a = Arena::create_highres(bytes).unwrap();
+            assert_ne!(preview.epoch, a.epoch);
+            assert!(a.confirm(preview.epoch).is_err());
+            let mut offer = Vec::new();
+            a.append_offer(&mut offer);
+            assert_eq!(offer[0], HIGHRES_OFFER);
+            assert_eq!(&offer[9..13], &(bytes as u32).to_le_bytes());
+            assert_eq!(&offer[13..17], &1u32.to_le_bytes());
+            a.confirm(a.epoch).unwrap();
+            assert!(a.writable(1).is_none());
+            assert_eq!(a.writable(0).unwrap().len(), bytes);
+            assert!(a.publish(0, 1, false, &mut Vec::new()).is_err());
+            let mut wire = Vec::new();
+            let token = a.publish(0, 1, true, &mut wire).unwrap();
+            assert_eq!(wire[0], HIGHRES_STILL);
+            assert!(a.free().is_none());
+            assert!(a.release(token).is_err());
+            assert!(preview.release(token).is_err());
+            a.announced(token).unwrap();
+            a.release(token).unwrap();
+            assert!(a.release(token).is_err());
+            assert_eq!(a.free(), Some(0));
+        }
+        assert!(highres_bytes((u32::MAX, u32::MAX)).is_none());
     }
 
     #[test]

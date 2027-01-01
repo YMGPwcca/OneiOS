@@ -43,7 +43,8 @@ struct State {
     fixed_video_map: Option<u64>,
     logical_video_modes: u16,
     logical_photo: Option<msg::PhotoGeometry>,
-    photo_requested: bool,
+    highres_photo: u32,
+    photo_requested: Option<msg::PhotoGeometry>,
     photo_running: bool,
     logical_video_v2_modes: u16,
     private_video_modes: u16,
@@ -105,7 +106,9 @@ impl Shared {
         let mut state = self.lock();
         self.send(message)?;
         if matches!(Kind::from_wire(message.kind), Some(Kind::Start | Kind::StartLogicalPhoto | Kind::Stop)) {
-            state.photo_requested = message.kind == Kind::StartLogicalPhoto as u32;
+            state.photo_requested = (message.kind == Kind::StartLogicalPhoto as u32)
+                .then(|| msg::unpack_dims(message.status).map(|still| ((message.b, message.c), still)))
+                .flatten();
             state.photo_running = false;
         }
         state.torch_strength = None;
@@ -143,6 +146,9 @@ impl Shared {
                         if let Some(pair) = msg::logical_photo_offer(&message) {
                             state.logical_photo = Some(pair);
                         }
+                        if let Some(mask) = msg::highres_photo_offer(&message) {
+                            state.highres_photo |= mask;
+                        }
                         let modes = msg::logical_video_mode_map(&message);
                         state.logical_video_modes |= modes;
                         state.private_video_modes |= msg::private_video_mode_map(&message);
@@ -163,6 +169,7 @@ impl Shared {
                     });
                     if rear_roles != msg::LOGICAL_VIDEO_REAR_ROLES {
                         state.logical_photo = None;
+                        state.highres_photo = 0;
                     }
                     let offered_private_modes = state.private_video_modes;
                     if state.fixed_video_map.is_none() || rear_roles != msg::LOGICAL_VIDEO_REAR_ROLES {
@@ -187,10 +194,10 @@ impl Shared {
                         let mut st = self.lock();
                         st.running = is_running;
                         st.photo_running = is_running
-                            && st.photo_requested
+                            && st.photo_requested.is_some()
                             && message.a == msg::LOGICAL_PHOTO_CAP_V1
                             && message.d == 30
-                            && still.is_some_and(|s| st.logical_photo == Some(((message.b, message.c), s)));
+                            && still.is_some_and(|s| st.photo_requested == Some(((message.b, message.c), s)));
                         if st.photo_running {
                             // No grouped still is requested before the started session is acknowledged.
                             // Discard any old physical still published while this start was queued.
@@ -308,7 +315,8 @@ impl Camera {
             fixed_video_map: None,
             logical_video_modes: 0,
             logical_photo: None,
-            photo_requested: false,
+            highres_photo: 0,
+            photo_requested: None,
             photo_running: false,
             logical_video_v2_modes: 0,
             private_video_modes: 0,
@@ -454,6 +462,17 @@ impl Camera {
         let state = self.shared.lock();
         (state.listed && !state.gone).then_some(state.logical_photo).flatten()
     }
+    pub fn supports_highres_photo(&self, still: (u32, u32)) -> bool {
+        let Some(bit) = msg::highres_photo_size_bit(still) else { return false };
+        let st = self.shared.lock();
+        st.listed
+            && !st.gone
+            && st.highres_photo & bit != 0
+            && st
+                .ring
+                .as_ref()
+                .is_some_and(|r| r.still_slot_bytes() >= still.0 * still.1 * 3 / 2 && r.has_applied_zoom_support())
+    }
     pub fn start_logical_photo_at(
         &self,
         preview: (u32, u32),
@@ -461,7 +480,10 @@ impl Camera {
         fps: u32,
         zoom_milli: u32,
     ) -> Result<(), i32> {
-        if self.logical_photo_geometry() != Some((preview, still)) || fps != 30 {
+        if fps != 30
+            || (self.logical_photo_geometry() != Some((preview, still))
+                && !(preview == msg::HIGHRES_PHOTO_PREVIEW && zoom_milli == 1000 && self.supports_highres_photo(still)))
+        {
             return Err(libc::ENOTSUP);
         }
         if !(600..=5000).contains(&zoom_milli) {
@@ -731,6 +753,8 @@ impl Camera {
             || frame.stride != frame.width
             || frame.bytes != frame.width * frame.height * 3 / 2
             || (1_u8.checked_shl(frame.role).unwrap_or(0) & msg::LOGICAL_VIDEO_REAR_ROLES) == 0
+            || (msg::highres_photo_size_bit((st.still_width, st.still_height)).is_some()
+                && (frame.role != crate::proto::OC_ROLE_WIDE || zoom != 1000))
         {
             return Err(ReadError::Corrupt);
         }
