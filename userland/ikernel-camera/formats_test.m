@@ -482,8 +482,13 @@ static void test_group_photo24_exact_native_row(void) {
   s.photoDefaultHires=0;
   assert(!oneios_select_format_locked(&s,high,NULL));
   s.photoDefaultHires=1;
+  id highPool=make_test_pool(5712,4284);
+  NSMutableDictionary *early=[[s.properties[@"VideoOutputConfigurations"] mutableCopy] autorelease];
+  early[@"StillImage"]=@{@"BufferPool":highPool}; // Fig can bind before FormatIndex.
+  s.properties[@"VideoOutputConfigurations"]=early;
   assert(oneios_select_format_locked(&s,high,NULL));
   assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@5712]);
+  assert(s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"BufferPool"]==highPool);
   assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Height"] isEqual:@4284]);
   assert([s.properties[@"VideoOutputConfigurations"][@"PrimaryScaler"][@"Width"] isEqual:@1920]);
   // Photo24↔12 cannot reuse a live socket with a different still arena.

@@ -619,9 +619,15 @@ static void oneios_movie_snapshot_geometry(NSMutableDictionary *config, int w, i
 }
 
 static void oneios_return_photo_geometry(NSMutableDictionary *config, int w, int h) {
-  int pw = 0, ph = 0;
-  if (config[@"BufferPool"] && (!oneios_pool_size(config[@"BufferPool"], &pw, &ph) || pw != w || ph != h))
-    [config removeObjectForKey:@"BufferPool"];
+  id pool=config[@"BufferPool"];
+  if (pool) {
+    // The target is either the bounded ordinary row or the exact qualified
+    // Photo24 row. A matching Fig pool may precede its FormatIndex write.
+    NSDictionary *attrs=CFGetTypeID((CFTypeRef)pool)==CVPixelBufferPoolGetTypeID()
+        ? (NSDictionary *)CVPixelBufferPoolGetPixelBufferAttributes((CVPixelBufferPoolRef)pool) : nil;
+    if (![attrs[(id)kCVPixelBufferWidthKey] isEqual:@(w)] || ![attrs[(id)kCVPixelBufferHeightKey] isEqual:@(h)])
+      [config removeObjectForKey:@"BufferPool"];
+  }
   config[@"Width"] = @(w);
   config[@"Height"] = @(h);
 }
