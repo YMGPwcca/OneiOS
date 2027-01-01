@@ -419,6 +419,38 @@ static id make_test_pool(int width, int height) {
   return [(id)pool autorelease];
 }
 
+static void test_exact_hires_binding_does_not_expand_other_outputs(void) {
+  NSDictionary *formats = @{@"Photo":mode(4000,3000,30), @"1080p30":mode(1920,1080,30)};
+  NSDictionary *devices = @{@"Photo":@{@"CaptureStreamFormat":@"Photo"},
+                            @"1080p30":@{@"CaptureStreamFormat":@"1080p30"}};
+  NSDictionary *presets = @{@"AVCaptureSessionPresetPhoto":@{@"DeviceFormat":@"Photo"}};
+  struct StreamState s={.width=4000,.height=3000,.photoHiresMask=3,.separateVideoTransport=true,
+                        .formatIndex=-1,.properties=[NSMutableDictionary dictionary]};
+  s.supportedFormats=oneios_supported_formats(formats,devices,presets,s.width,s.height,true,&s.videoFormatNames,
+      &s.fallbackVideoWidth,&s.fallbackVideoHeight,&s.fallbackVideoFPS,nil,NULL,0);
+  NSArray *names=[s.supportedFormats valueForKey:@"FormatName"];
+  int photo=(int)[names indexOfObject:@"Photo"], movie=(int)[names indexOfObject:@"1080p30"];
+  assert(photo>=0&&movie>=0);
+  assert(oneios_select_format_locked(&s,photo,NULL));
+  id pool=make_test_pool(5712,4284);
+  NSDictionary *saved=@{@"Width":@5712,@"Height":@4284,@"BufferPool":pool,@"PixelFormat":@0x34323066};
+  NSMutableDictionary *outputs=[[s.properties[@"VideoOutputConfigurations"] mutableCopy] autorelease];
+  outputs[@"StillImage"]=saved;
+  s.properties[@"VideoOutputConfigurations"]=outputs;
+  assert(oneios_select_format_locked(&s,photo,NULL));
+  NSDictionary *current=s.properties[@"VideoOutputConfigurations"];
+  assert([current[@"StillImage"] isEqual:saved]);
+  assert([current[@"PrimaryScaler"][@"Width"] intValue]==s.fallbackVideoWidth);
+  assert([current[@"StillImageRaw"][@"Width"] intValue]==s.fallbackVideoWidth);
+  assert(oneios_select_format_locked(&s,movie,NULL));
+  current=s.properties[@"VideoOutputConfigurations"];
+  assert([current[@"StillImage"][@"Width"] intValue]==1920 && !current[@"StillImage"][@"BufferPool"]);
+  assert(oneios_select_format_locked(&s,photo,NULL));
+  current=s.properties[@"VideoOutputConfigurations"];
+  assert([current[@"StillImage"][@"Width"] intValue]==4000 && !current[@"StillImage"][@"BufferPool"]);
+  assert(!oneios_keep_hires_still(@{@"Width":@8160,@"Height":@6120,@"BufferPool":pool},3));
+}
+
 static void test_private_fhd_secondary_defaults(void) {
   NSDictionary *formats=@{@"Photo":mode(4000,3000,30),@"1080p60":mode(1920,1080,60),
                            @"2160p30":mode(3840,2160,30),@"2160p60":mode(3840,2160,60)};
@@ -699,6 +731,7 @@ static void test_standby_uhd_graph_config_is_not_physical_capability(void) {
 int main(void) {
   @autoreleasepool {
     test_exact_hires_declaration();
+    test_exact_hires_binding_does_not_expand_other_outputs();
     assert(!oneios_stream_geometry_ok(mode(16320,12240,30)));
     assert(!oneios_stream_geometry_ok((@{@"SensorWidth": @1920.5, @"SensorHeight": @1080})));
     assert(oneios_stream_geometry_ok(mode(3840,2160,120)));
