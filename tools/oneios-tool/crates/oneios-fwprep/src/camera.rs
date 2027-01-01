@@ -2501,26 +2501,34 @@ pub(super) mod tests {
             .unwrap()
             .insert("AVCaptureSessionPresetPhoto".into(), dict([("DeviceFormat", s("5712x4284"))]));
         assert!(!s26_photo_profile_current(&marshal_binary(&PlistValue::Dictionary(wrong_default)).unwrap(), true));
-        // Reject stale profiles with a 12MP option in Photo24, an ordinary
-        // alternate preset, or high-res still dimensions masquerading as AV geometry.
-        for wrong in 0..3 {
+        // Reject stale alternate presets, misleading AV sensor dimensions,
+        // old duplicate Photo24 rows, and missing canonical high-res markers.
+        for wrong in 0..5 {
             let mut stale = unmarshal(&high).unwrap().into_dictionary().unwrap();
             let triple = stale.get_mut("AVCaptureDevices").unwrap().as_array_mut().unwrap()
                 .iter_mut().find_map(|v| v.as_dictionary_mut().filter(|d| d["uniqueName"].as_string() == Some("Back Triple Camera"))).unwrap();
             let ms = triple.get_mut("MultiStream").unwrap().as_dictionary_mut().unwrap();
-            if wrong != 0 {
-                let row = ms.get_mut("AVCaptureDeviceFormats").unwrap().as_dictionary_mut().unwrap()
-                    .get_mut("5712x4284").unwrap().as_dictionary_mut().unwrap();
-                if wrong == 1 {
-                    row.get_mut("HighResStillImageDimensions").unwrap().as_array_mut().unwrap()
-                        .push(dict([("Width", int(4000)), ("Height", int(3000))]));
-                } else {
-                    row.insert("Width".into(), int(5712));
-                    row.insert("Height".into(), int(4284));
+            match wrong {
+                0 => { ms.get_mut("AVCaptureSessionPresets").unwrap().as_dictionary_mut().unwrap()
+                    .insert("AVCaptureSessionPresetPhoto2592x1936".into(), dict([("DeviceFormat", s("5712x4284"))])); }
+                1 | 2 => {
+                    let formats = ms.get_mut("AVCaptureDeviceFormats").unwrap().as_dictionary_mut().unwrap();
+                    if wrong == 1 {
+                        let row = formats.get_mut("4000x3000").unwrap().as_dictionary_mut().unwrap();
+                        row.insert("Width".into(), int(5712));
+                        row.insert("Height".into(), int(4284));
+                    } else {
+                        formats.insert("5712x4284".into(), formats["4000x3000"].clone());
+                    }
                 }
-            } else {
-                ms.get_mut("AVCaptureSessionPresets").unwrap().as_dictionary_mut().unwrap()
-                    .insert("AVCaptureSessionPresetPhoto2592x1936".into(), dict([("DeviceFormat", s("4000x3000"))]));
+                _ => {
+                    let fig = ms.get_mut("FigCaptureStreamFormats").unwrap().as_dictionary_mut().unwrap();
+                    if wrong == 3 {
+                        fig.insert("Photo24".into(), fig["4000x3000"].clone());
+                    } else {
+                        fig.get_mut("4000x3000").unwrap().as_dictionary_mut().unwrap().remove(photo::DEFAULT_HIRES_KEY);
+                    }
+                }
             }
             assert!(!s26_photo_profile_current(&marshal_binary(&PlistValue::Dictionary(stale)).unwrap(), true));
         }
@@ -2584,31 +2592,27 @@ pub(super) mod tests {
             let formats = ms["AVCaptureDeviceFormats"].as_dictionary().unwrap();
             let photo = formats["4000x3000"].as_dictionary().unwrap();
             assert_eq!(photo["Width"].as_signed_integer(), Some(4000));
-            assert_eq!(photo["HighResStillImageDimensions"].as_array().unwrap().len(), 1);
-            let presets = ms["AVCaptureSessionPresets"].as_dictionary().unwrap();
-            assert_eq!(
-                presets["AVCaptureSessionPresetPhoto"].as_dictionary().unwrap()["DeviceFormat"],
-                s(if triple { "5712x4284" } else { "4000x3000" })
-            );
-            assert_eq!(
-                presets["AVCaptureSessionPresetPhoto2592x1936"].as_dictionary().unwrap()["DeviceFormat"],
-                s(if triple { "5712x4284" } else { "4000x3000" })
-            );
-            assert_eq!(formats.contains_key("5712x4284"), rear);
+            assert_eq!(photo["Height"], int(3000));
             if rear {
-                let high = formats["5712x4284"].as_dictionary().unwrap();
-                assert_eq!(high["Width"], int(4000));
-                assert_eq!(high["Height"], int(3000));
-                assert_eq!(high["CaptureStreamFormat"], s("Photo24"));
-                assert_eq!(high["HighResStillImageDimensions"], photo::hires_sizes(if wide { 3 } else { 1 }));
-                let fig = ms["FigCaptureStreamFormats"].as_dictionary().unwrap()["Photo24"].as_dictionary().unwrap();
-                assert_eq!(fig["SensorWidth"], int(4000));
-                assert_eq!(fig["SensorHeight"], int(3000));
-                assert_eq!(fig[photo::DEFAULT_HIRES_KEY], photo::default_hires_size());
+                assert_eq!(photo["HighResStillImageDimensions"], photo::hires_sizes(if wide { 3 } else { 1 }));
+            } else {
+                assert_eq!(photo["HighResStillImageDimensions"].as_array().unwrap().len(), 1);
             }
-            let stream = ms["FigCaptureStreamFormats"].as_dictionary().unwrap()["4000x3000"].as_dictionary().unwrap();
-            assert_eq!(stream["SensorWidth"].as_signed_integer(), Some(4000));
-            assert_eq!(stream["SensorHeight"].as_signed_integer(), Some(3000));
+            let presets = ms["AVCaptureSessionPresets"].as_dictionary().unwrap();
+            assert_eq!(presets["AVCaptureSessionPresetPhoto"].as_dictionary().unwrap()["DeviceFormat"], s("4000x3000"));
+            assert_eq!(presets["AVCaptureSessionPresetPhoto2592x1936"].as_dictionary().unwrap()["DeviceFormat"], s("4000x3000"));
+            assert!(!formats.contains_key("5712x4284"));
+            assert_eq!(photo["CaptureStreamFormat"], s("4000x3000"));
+            let fig = ms["FigCaptureStreamFormats"].as_dictionary().unwrap();
+            assert!(!fig.contains_key("Photo24"));
+            let stream = fig["4000x3000"].as_dictionary().unwrap();
+            assert_eq!(stream["SensorWidth"], int(4000));
+            assert_eq!(stream["SensorHeight"], int(3000));
+            if rear {
+                assert_eq!(stream[photo::DEFAULT_HIRES_KEY], photo::default_hires_size());
+            } else {
+                assert!(!stream.contains_key(photo::DEFAULT_HIRES_KEY));
+            }
         }
     }
 

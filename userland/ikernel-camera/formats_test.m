@@ -457,98 +457,101 @@ static void test_exact_hires_binding_does_not_expand_other_outputs(void) {
 }
 
 static void test_group_photo24_exact_native_row(void) {
-  NSDictionary *formats=@{@"4000x3000":mode(4000,3000,30),
-    @"Photo24":@{@"SensorWidth":@4000,@"SensorHeight":@3000,@"MaxFrameRate":@30,
-                 @"iDroidDefaultPhotoStillSize":@{@"Width":@5712,@"Height":@4284}},
-    @"1080p30":mode(1920,1080,30)};
-  NSDictionary *devices=@{@"4000x3000":@{@"CaptureStreamFormat":@"4000x3000"},
-    @"5712x4284":@{@"CaptureStreamFormat":@"Photo24",@"Width":@4000,@"Height":@3000,
-                   @"HighResStillImageDimensions":@[@{@"Width":@5712,@"Height":@4284},@{@"Width":@8160,@"Height":@6120}]},
-    @"1080p30":@{@"CaptureStreamFormat":@"1080p30"}};
+  NSDictionary *native=@{@"SensorWidth":@4000,@"SensorHeight":@3000,@"MaxFrameRate":@30,
+                         @"iDroidDefaultPhotoStillSize":@{@"Width":@5712,@"Height":@4284}};
+  NSDictionary *format=@{@"CaptureStreamFormat":@"4000x3000",@"Width":@4000,@"Height":@3000,
+                         @"HighResStillImageDimensions":@[@{@"Width":@5712,@"Height":@4284},@{@"Width":@8160,@"Height":@6120}]};
+  NSDictionary *formats=@{@"4000x3000":native,@"Photo24":native, // reject obsolete duplicate
+                           @"1080p30":mode(1920,1080,30)};
+  NSDictionary *devices=@{@"4000x3000":format,@"1080p30":@{@"CaptureStreamFormat":@"1080p30"}};
   NSDictionary *presets=@{@"AVCaptureSessionPresetPhoto":@{@"DeviceFormat":@"4000x3000"}};
   struct StreamState s={.width=4000,.height=3000,.photoHiresMask=3,.photoDefaultHires=1,
                         .separateVideoTransport=true,.formatIndex=-1,.properties=[NSMutableDictionary dictionary]};
   s.supportedFormats=oneios_supported_formats(formats,devices,presets,s.width,s.height,true,&s.videoFormatNames,
       &s.fallbackVideoWidth,&s.fallbackVideoHeight,&s.fallbackVideoFPS,nil,NULL,0);
   NSArray *names=[s.supportedFormats valueForKey:@"FormatName"];
-  int normal=(int)[names indexOfObject:@"4000x3000"], high=(int)[names indexOfObject:@"Photo24"];
-  int movie=(int)[names indexOfObject:@"1080p30"];
-  assert(normal>=0&&high>=0&&movie>=0 && ![s.videoFormatNames containsObject:@"Photo24"]);
-  assert(oneios_initial_mode_index(s.supportedFormats,s.videoFormatNames,@"4000x3000",true,0)==normal);
-  assert(oneios_initial_mode_index(s.supportedFormats,s.videoFormatNames,@"Photo24",true,0)==high);
-  NSDictionary *row=s.supportedFormats[high];
-  assert([row[@"SensorWidth"] isEqual:@4000] && [row[@"SensorHeight"] isEqual:@3000]);
+  int photo=(int)[names indexOfObject:@"4000x3000"], movie=(int)[names indexOfObject:@"1080p30"];
+  assert(names.count==2 && photo>=0 && movie>=0 && ![names containsObject:@"Photo24"]);
+  assert(![s.videoFormatNames containsObject:@"4000x3000"] && [s.videoFormatNames containsObject:@"1080p30"]);
+  assert(oneios_initial_mode_index(s.supportedFormats,s.videoFormatNames,@"4000x3000",true,0)==photo);
+  NSDictionary *row=s.supportedFormats[photo];
+  assert(oneios_photo24_native_format(row) && [row[@"SensorWidth"] isEqual:@4000] && [row[@"SensorHeight"] isEqual:@3000]);
   for (NSString *key in @[@"PrimaryScaler",@"SecondaryScaler",@"IntermediateTap"]) {
     NSDictionary *preview=row[@"SupportedOutputs"][key];
     assert([preview[@"NativeWidth"] isEqual:@1440] && [preview[@"NativeHeight"] isEqual:@1080]);
   }
   CMVideoDimensions description=CMVideoFormatDescriptionGetDimensions((CMVideoFormatDescriptionRef)row[@"FormatDescription"]);
   assert(description.width==1440 && description.height==1080);
-  assert([s.supportedFormats[normal][@"SupportedOutputs"][@"PrimaryScaler"][@"NativeWidth"] isEqual:@1920]);
   assert([s.supportedFormats[movie][@"SupportedOutputs"][@"PrimaryScaler"][@"NativeWidth"] isEqual:@1920]);
   assert([row[@"SupportedOutputs"][@"StillImage"][@"NativeWidth"] isEqual:@5712]);
+  assert([row[@"SupportedOutputs"][@"StillImage"][@"NativeHeight"] isEqual:@4284]);
   assert([row[@"SupportedOutputs"][@"StillImageRaw"][@"NativeWidth"] isEqual:@4000]);
-  assert(oneios_select_format_locked(&s,normal,NULL));
-  assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@4000]);
   s.photoDefaultHires=0;
-  assert(!oneios_select_format_locked(&s,high,NULL));
+  assert(!oneios_select_format_locked(&s,photo,NULL));
   s.photoDefaultHires=1;
-  id highPool=make_test_pool(5712,4284);
-  NSMutableDictionary *early=[[s.properties[@"VideoOutputConfigurations"] mutableCopy] autorelease];
-  early[@"StillImage"]=@{@"BufferPool":highPool}; // Fig can bind before FormatIndex.
-  for (NSString *key in @[@"PrimaryScaler",@"SecondaryScaler",@"IntermediateTap"])
-    early[key]=@{@"BufferPool":make_test_pool(1920,1080)}; // old FHD binding
-  s.properties[@"VideoOutputConfigurations"]=early;
-  assert(oneios_select_format_locked(&s,high,NULL));
+  // Cold native FormatIndex chooses the canonical 4000x3000 row and repeats.
+  assert(oneios_select_format_locked(&s,photo,NULL));
+  assert(oneios_select_format_locked(&s,photo,NULL));
+  assert(s.videoWidth==1440 && s.videoHeight==1080 && s.zoomVideoMode==0);
   assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@5712]);
-  assert(s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"BufferPool"]==highPool);
-  assert(s.videoWidth==1440 && s.videoHeight==1080);
-  for (NSString *key in @[@"PrimaryScaler",@"SecondaryScaler",@"IntermediateTap"]) {
-    NSDictionary *cfg=s.properties[@"VideoOutputConfigurations"][key];
-    assert([cfg[@"Width"] isEqual:@1440] && [cfg[@"Height"] isEqual:@1080] && !cfg[@"BufferPool"]);
-  }
-  id previewPool=make_test_pool(1280,960);
-  early=[[s.properties[@"VideoOutputConfigurations"] mutableCopy] autorelease];
-  early[@"PrimaryScaler"]=@{@"BufferPool":previewPool};
-  early[@"StillImage"]=@{@"BufferPool":highPool};
-  s.properties[@"VideoOutputConfigurations"]=early;
-  assert(oneios_select_format_locked(&s,high,NULL));
-  assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@5712]);
-  assert(s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"BufferPool"]==highPool);
-
   assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Height"] isEqual:@4284]);
-  id wide50=make_test_pool(8160,6120);
-  int w=0,h=0;
+  s.role=s.physicalRole=ONEIOS_ROLE_WIDE;
+  s.zoomGroupMask=s.zoomInventory.calibrated=s.zoomInventory.present=OneIOSLogicalRearRoles;
+  s.zoomInventory.hasModeTable=true;s.groupWideBase=1;
+  g_oneios_logical_mux_ready=true;
+  assert(oneios_group_photo_candidate(&s));
+  s.standbyPort=true;assert(!oneios_group_photo_candidate(&s));s.standbyPort=false;
+  g_oneios_logical_mux_ready=false;
+  assert(oneios_select_format_locked(&s,movie,NULL));
+  id highPool=make_test_pool(5712,4284), previewPool=make_test_pool(1440,1080);
+  NSMutableDictionary *early=[[s.properties[@"VideoOutputConfigurations"] mutableCopy] autorelease];
+  early[@"StillImage"]=@{@"BufferPool":highPool}; // actual native binding may precede FormatIndex
+  early[@"PrimaryScaler"]=@{@"BufferPool":previewPool};
+  early[@"SecondaryScaler"]=@{@"BufferPool":make_test_pool(1920,1080)};
+  s.properties[@"VideoOutputConfigurations"]=early;
+  assert(oneios_select_format_locked(&s,photo,NULL));
+  NSDictionary *cfg=s.properties[@"VideoOutputConfigurations"];
+  assert([cfg[@"StillImage"][@"Width"] isEqual:@5712] && cfg[@"StillImage"][@"BufferPool"]==highPool);
+  assert([cfg[@"PrimaryScaler"][@"Width"] isEqual:@1440] && cfg[@"PrimaryScaler"][@"BufferPool"]==previewPool);
+  assert([cfg[@"SecondaryScaler"][@"Width"] isEqual:@1440] && !cfg[@"SecondaryScaler"][@"BufferPool"]);
+  early=[[cfg mutableCopy] autorelease];early[@"StillImage"]=@{@"BufferPool":highPool};
+  early[@"PrimaryScaler"]=@{@"BufferPool":previewPool};
+  s.properties[@"VideoOutputConfigurations"]=early;
+  assert(oneios_select_format_locked(&s,photo,NULL));
+  cfg=s.properties[@"VideoOutputConfigurations"];
+  assert([cfg[@"StillImage"][@"Width"] isEqual:@5712] && cfg[@"StillImage"][@"BufferPool"]==highPool);
+  assert([cfg[@"PrimaryScaler"][@"Width"] isEqual:@1440] && cfg[@"PrimaryScaler"][@"BufferPool"]==previewPool);
+  // Actual 12 is preserved as evidence, never relabelled as highres; the
+  // failure-ticket predicate (shared_transport_test.c) gates logical use.
+  id pool12=make_test_pool(4000,3000);
+  early=[[cfg mutableCopy] autorelease];early[@"StillImage"]=@{@"BufferPool":pool12};
+  s.properties[@"VideoOutputConfigurations"]=early;
+  assert(oneios_select_format_locked(&s,photo,NULL));
+  assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@4000]);
+  assert(s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"BufferPool"]==pool12);
+  id wide50=make_test_pool(8160,6120);int w=0,h=0;
   assert(oneios_photo_binding_size(@{@"BufferPool":wide50},3,false,&w,&h) && w==8160 && h==6120);
   assert(!oneios_photo_binding_size(@{@"BufferPool":wide50},1,false,&w,&h));
-  assert(oneios_photo_binding_size(@{@"Width":@8160,@"BufferPool":wide50},3,false,&w,&h));
   assert(!oneios_photo_binding_size(@{@"Width":@5712,@"BufferPool":wide50},3,false,&w,&h));
   early=[[s.properties[@"VideoOutputConfigurations"] mutableCopy] autorelease];
   early[@"StillImage"]=@{@"BufferPool":wide50};
   s.properties[@"VideoOutputConfigurations"]=early;
-  assert(oneios_select_format_locked(&s,high,NULL));
+  assert(oneios_select_format_locked(&s,photo,NULL));
   assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@8160]);
   assert(s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"BufferPool"]==wide50);
-  assert([s.properties[@"VideoOutputConfigurations"][@"PrimaryScaler"][@"Width"] isEqual:@1280]);
-  assert([s.properties[@"VideoOutputConfigurations"][@"PrimaryScaler"][@"Height"] isEqual:@960]);
-  assert(s.properties[@"VideoOutputConfigurations"][@"PrimaryScaler"][@"BufferPool"]==previewPool);
-  // Photo24↔12 cannot reuse a live socket with a different still arena.
   s.control=4;s.pumping=true;s.wireWidth=1440;s.wireHeight=1080;s.wireFPS=0;
-  assert(!oneios_can_keep_transport_locked(&s,normal));
+  assert(!oneios_can_keep_transport_locked(&s,movie)); // no logical Photo→Movie reuse
   int retired=-1;
-  assert(oneios_select_format_locked(&s,normal,&retired) && retired==3);
-  assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@4000]);
-  // Malformed backing format never enters the Photo or Video inventory.
-  NSArray *bad=oneios_supported_formats(formats,@{@"4000x3000":devices[@"4000x3000"]},
-      presets,s.width,s.height,true,NULL,NULL,NULL,NULL,nil,NULL,0);
-  assert(![[bad valueForKey:@"FormatName"] containsObject:@"Photo24"]);
-  NSMutableDictionary *stale=[devices mutableCopy];
-  stale[@"5712x4284"]=@{@"CaptureStreamFormat":@"Photo24",@"Width":@5712,@"Height":@4284,
-                         @"HighResStillImageDimensions":devices[@"5712x4284"][@"HighResStillImageDimensions"]};
-  assert(!oneios_photo24_backing(@"Photo24",formats[@"Photo24"],stale));
-  stale[@"5712x4284"]=@{@"CaptureStreamFormat":@"Photo24",@"Width":@4000,@"Height":@3000};
-  assert(!oneios_photo24_backing(@"Photo24",formats[@"Photo24"],stale));
-  [stale release];
+  assert(oneios_select_format_locked(&s,movie,&retired) && retired==3);
+  assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@1920]);
+  // Old/malformed metadata is not qualified by a symbolic key or marker alone.
+  NSDictionary *stale=@{@"5712x4284":format};
+  assert(!oneios_photo24_backing(@"4000x3000",native,stale));
+  assert(!oneios_photo24_backing(@"Photo24",native,devices));
+  NSArray *ordinary=oneios_supported_formats(@{@"4000x3000":mode(4000,3000,30)},devices,presets,
+      s.width,s.height,true,NULL,NULL,NULL,NULL,nil,NULL,0);
+  assert(ordinary.count==1 && !oneios_photo24_native_format(ordinary[0]));
+  assert([ordinary[0][@"SupportedOutputs"][@"StillImage"][@"NativeWidth"] isEqual:@4000]);
 }
 
 static void test_private_fhd_secondary_defaults(void) {

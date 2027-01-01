@@ -12,10 +12,10 @@ pub(super) const REAR_NAMES: [&str; 4] =
     ["Back Camera", "Back Ultra Wide Camera", "Back Telephoto Camera", "Back Triple Camera"];
 pub(super) const HIRES_SIZES: [(i64, i64); 2] = [(5712, 4284), (8160, 6120)];
 const STANDARD: &str = "4000x3000";
-// Stable AV row identifier; dimensions of the capture format are its actual sensor,
-// not the identifier or the independent still-output dimensions.
-const DEFAULT_24: &str = "5712x4284";
-const FIG_24: &str = "Photo24";
+// Retired format identities: native CMCapture matched their duplicate sensor
+// geometry to the ordinary row instead of the independent StillImage dimensions.
+const LEGACY_AV_24: &str = "5712x4284";
+const LEGACY_FIG_24: &str = "Photo24";
 const PHOTO_PRESET: &str = "AVCaptureSessionPresetPhoto";
 
 fn dimensions(w: i64, h: i64) -> Value {
@@ -49,8 +49,7 @@ pub(super) fn local_mask(name: &str, root: u8) -> u8 {
 
 fn native_sizes(mask: u8) -> Value {
     if mask & 1 != 0 {
-        // The Photo24 graph only admits qualified high-resolution stills.
-        // 12MP requires the distinct, real ordinary graph after failure.
+        // AV still dimensions are separate from its 4000x3000 sensor identity.
         return hires_sizes(mask);
     }
     let mut sizes = vec![dimensions(4000, 3000)];
@@ -60,10 +59,10 @@ fn native_sizes(mask: u8) -> Value {
     Value::Array(sizes)
 }
 
-// 24MP is a true processed StillImage default for the full qualified logical
-// graph, not the sensor/preview geometry. 12MP remains an enumerated AV/Fig
-// fallback format, but never the target of a qualified logical Photo preset. 50MP remains
-// an explicit exact size on Wide only; never enable Apple Quadra/RAW/ZSL.
+// Keep exactly one canonical rear Photo sensor/AV row. CMCapture uses its
+// sensor geometry as identity, and constructs the real StillImage pool from
+// the Fig output descriptor. A distinct pool/transport epoch, not a duplicate
+// format identifier, is the fallback contract. 50MP is still explicit Wide only.
 pub(super) fn describe_hires(device: &mut Dictionary, mask: u8) {
     if mask == 0 {
         return;
@@ -76,32 +75,12 @@ pub(super) fn describe_hires(device: &mut Dictionary, mask: u8) {
     let Some(ms) = device.get_mut("MultiStream").and_then(Value::as_dictionary_mut) else { return };
     let Some(formats) = ms.get_mut("AVCaptureDeviceFormats").and_then(Value::as_dictionary_mut) else { return };
     let Some(photo) = formats.get_mut(STANDARD).and_then(Value::as_dictionary_mut) else { return };
-    if mask & 1 == 0 {
-        photo.insert("HighResStillImageDimensions".into(), native_sizes(mask));
-        return;
-    }
-    // Match the native AV video format to the actual bounded Fig sensor. The
-    // independent exact processed StillImage is advertised only in the still
-    // dimensions list and Photo24 backing, never as a fictitious video format.
-    let mut exact = photo.clone();
-    exact.insert("CaptureStreamFormat".into(), s(FIG_24));
-    exact.insert("HighResStillImageDimensions".into(), native_sizes(mask));
-    formats.insert(DEFAULT_24.into(), Value::Dictionary(exact));
-    if let Some(fig) = ms.get_mut("FigCaptureStreamFormats").and_then(Value::as_dictionary_mut) {
-        if let Some(mut row) = fig.get(STANDARD).and_then(Value::as_dictionary).cloned() {
+    photo.insert("HighResStillImageDimensions".into(), native_sizes(mask));
+    if mask & 1 != 0 {
+        if let Some(row) = ms.get_mut("FigCaptureStreamFormats")
+            .and_then(Value::as_dictionary_mut).and_then(|fig| fig.get_mut(STANDARD))
+            .and_then(Value::as_dictionary_mut) {
             row.insert(DEFAULT_HIRES_KEY.into(), default_hires_size());
-            fig.insert(FIG_24.into(), Value::Dictionary(row));
-        }
-    }
-    // The physical backing row has no selectable standalone highres preset.
-    // Only the full logical virtual group owns the native default24 preset.
-    if triple {
-        if let Some(presets) = ms.get_mut("AVCaptureSessionPresets").and_then(Value::as_dictionary_mut) {
-            for (name, preset) in presets.iter_mut() {
-                if name.contains("Photo") {
-                    *preset = dict([("DeviceFormat", s(DEFAULT_24))]);
-                }
-            }
         }
     }
 }
@@ -121,82 +100,56 @@ pub(super) fn hires_device_current(device: &Dictionary, local: u8) -> bool {
     }
     let ms = device.get("MultiStream").and_then(Value::as_dictionary);
     let formats = ms.and_then(|m| m.get("AVCaptureDeviceFormats")).and_then(Value::as_dictionary);
-    let default_format = if local & 1 != 0 { DEFAULT_24 } else { STANDARD };
+    let fig = ms.and_then(|m| m.get("FigCaptureStreamFormats")).and_then(Value::as_dictionary);
     if local != 0 {
-        let Some(formats) = formats else { return false };
-        let Some(row) = formats.get(default_format).and_then(Value::as_dictionary) else { return false };
+        let Some(row) = formats.and_then(|f| f.get(STANDARD)).and_then(Value::as_dictionary) else { return false };
         if row.get("Width") != Some(&int(4000))
             || row.get("Height") != Some(&int(3000))
-            || row.get("CaptureStreamFormat") != Some(&s(if local & 1 != 0 { FIG_24 } else { STANDARD }))
+            || row.get("CaptureStreamFormat") != Some(&s(STANDARD))
             || row.get("HighResStillImageDimensions") != Some(&native_sizes(local))
         {
             return false;
         }
-        let preset = ms
-            .and_then(|m| m.get("AVCaptureSessionPresets"))
-            .and_then(Value::as_dictionary)
-            .and_then(|p| p.get(PHOTO_PRESET))
-            .and_then(Value::as_dictionary);
-        if preset.and_then(|p| p.get("DeviceFormat")) != Some(&s(if default24 { DEFAULT_24 } else { STANDARD })) {
-            return false;
-        }
-        let standard = formats.get(STANDARD).and_then(Value::as_dictionary);
-        if !standard.is_some_and(|r| {
-            r.get("Width") == Some(&int(4000))
-                && r.get("Height") == Some(&int(3000))
-                && r.get("CaptureStreamFormat") == Some(&s(STANDARD))
-                && (local & 1 == 0 || r.get("HighResStillImageDimensions") == Some(&native_sizes(0)))
+        let Some(presets) = ms.and_then(|m| m.get("AVCaptureSessionPresets")).and_then(Value::as_dictionary) else { return false };
+        if !presets.contains_key(PHOTO_PRESET) || presets.iter().any(|(name, row)| {
+            name.contains("Photo") && row.as_dictionary().and_then(|r| r.get("DeviceFormat")) != Some(&s(STANDARD))
         }) {
             return false;
         }
-        let fig = ms
-            .and_then(|m| m.get("FigCaptureStreamFormats"))
-            .and_then(Value::as_dictionary)
-            .and_then(|f| f.get(STANDARD))
-            .and_then(Value::as_dictionary);
-        if !fig.is_some_and(|r| r.get("SensorWidth") == Some(&int(4000)) && r.get("SensorHeight") == Some(&int(3000))) {
+        let Some(row) = fig.and_then(|f| f.get(STANDARD)).and_then(Value::as_dictionary) else { return false };
+        if row.get("SensorWidth") != Some(&int(4000))
+            || row.get("SensorHeight") != Some(&int(3000))
+            || row.get("MaxFrameRate") != Some(&int(30))
+        {
             return false;
         }
-        if local & 1 != 0 {
-            let qualified = ms
-                .and_then(|m| m.get("FigCaptureStreamFormats"))
-                .and_then(Value::as_dictionary)
-                .and_then(|f| f.get(FIG_24))
-                .and_then(Value::as_dictionary);
-            if !qualified.is_some_and(|r| {
-                r.get("SensorWidth") == Some(&int(4000))
-                    && r.get("SensorHeight") == Some(&int(3000))
-                    && r.get("MaxFrameRate") == Some(&int(30))
-                    && r.get(DEFAULT_HIRES_KEY) == Some(&default_hires_size())
-            }) {
+    }
+    if let Some(presets) = ms.and_then(|m| m.get("AVCaptureSessionPresets")).and_then(Value::as_dictionary) {
+        if presets.values().any(|row| row.as_dictionary().and_then(|r| r.get("DeviceFormat")) == Some(&s(LEGACY_AV_24))) {
+            return false;
+        }
+    }
+    if let Some(fig) = fig {
+        for (name, value) in fig {
+            if name == LEGACY_FIG_24 { return false; }
+            let Some(row) = value.as_dictionary() else { continue };
+            let marker = row.get(DEFAULT_HIRES_KEY);
+            if name == STANDARD && local & 1 != 0 {
+                if marker != Some(&default_hires_size()) { return false; }
+            } else if marker.is_some() || (local & 1 != 0 && name != STANDARD
+                && row.get("SensorWidth") == Some(&int(4000)) && row.get("SensorHeight") == Some(&int(3000))) {
                 return false;
             }
         }
     }
-    if let Some(presets) = ms.and_then(|m| m.get("AVCaptureSessionPresets")).and_then(Value::as_dictionary) {
-        if presets.iter().any(|(name, row)| {
-            let high = row.as_dictionary().and_then(|r| r.get("DeviceFormat")) == Some(&s(DEFAULT_24));
-            high != (name.contains("Photo") && default24)
-        }) {
-            return false;
-        }
-    }
-
-    if local & 1 == 0
-        && ms
-            .and_then(|m| m.get("FigCaptureStreamFormats"))
-            .and_then(Value::as_dictionary)
-            .is_some_and(|f| f.contains_key(FIG_24))
-    {
-        return false;
-    }
     if let Some(formats) = formats {
         for (name, format) in formats {
-            if local != 0 && name == default_format {
+            if local != 0 && name == STANDARD {
                 continue;
             }
             let Some(row) = format.as_dictionary() else { continue };
-            if name == DEFAULT_24 || row.get("CaptureStreamFormat") == Some(&s(FIG_24)) {
+            if name == LEGACY_AV_24 || row.get("CaptureStreamFormat") == Some(&s(LEGACY_FIG_24))
+                || (local & 1 != 0 && row.get("Width") == Some(&int(4000)) && row.get("Height") == Some(&int(3000))) {
                 return false;
             }
             if let Some(sizes) = row.get("HighResStillImageDimensions") {

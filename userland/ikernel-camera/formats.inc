@@ -38,8 +38,9 @@ static uint8_t oneios_photo_hires_mask(id rows) {
   return mask;
 }
 
-// Qualified native Photo24 is a separate still-format row sharing the bounded
-// sensor and preview. Its name is never a movie mode or a standalone preset.
+// Qualified Photo24 uses the sole real 4000x3000 sensor format. StillImage
+// resolution is independently negotiated; duplicate identical sensor rows
+// cannot reliably select a different native capture graph.
 static bool oneios_photo_default_hires(id row) {
   if (![row isKindOfClass:[NSDictionary class]] || [row count]!=2) return false;
   id w=row[@"Width"],h=row[@"Height"];
@@ -48,14 +49,18 @@ static bool oneios_photo_default_hires(id row) {
 }
 
 static bool oneios_photo24_backing(id name, id row, id deviceFormats) {
-  if (![@"Photo24" isEqual:name] || !oneios_stream_geometry_ok(row) ||
+  if (![@"4000x3000" isEqual:name] || !oneios_stream_geometry_ok(row) ||
       ![row[@"SensorWidth"] isEqual:@4000] || ![row[@"SensorHeight"] isEqual:@3000] ||
       ![row[@"MaxFrameRate"] isEqual:@30] || !oneios_photo_default_hires(row[@"iDroidDefaultPhotoStillSize"]) ||
       ![deviceFormats isKindOfClass:[NSDictionary class]]) return false;
-  id native=deviceFormats[@"5712x4284"];
+  id native=deviceFormats[@"4000x3000"];
   return [native isKindOfClass:[NSDictionary class]] && [native[@"CaptureStreamFormat"] isEqual:name] &&
          [native[@"Width"] isEqual:@4000] && [native[@"Height"] isEqual:@3000] &&
          (oneios_photo_hires_mask(native[@"HighResStillImageDimensions"]) & 1);
+}
+static bool oneios_photo24_native_format(id row) {
+  return [row isKindOfClass:[NSDictionary class]] && [row[@"FormatName"] isEqual:@"4000x3000"] &&
+      oneios_photo_default_hires(row[@"iDroidDefaultPhotoStillSize"]);
 }
 
 // A placeholder is still a movie format for Fig's cadence/output configuration.
@@ -185,8 +190,8 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
       }
     }];
   }
-  bool photo24Backing = separateVideo && oneios_photo24_backing(@"Photo24", formats[@"Photo24"], deviceFormats);
-  if (photo24Backing) [photoNames addObject:@"Photo24"];
+  bool photo24Backing = separateVideo && oneios_photo24_backing(@"4000x3000", formats[@"4000x3000"], deviceFormats);
+  if (photo24Backing) [photoNames addObject:@"4000x3000"];
   NSMutableSet *videoNames = [NSMutableSet set];
   if (photoStreamName && [deviceFormats isKindOfClass:[NSDictionary class]]) {
     for (id value in deviceFormats.allValues) {
@@ -269,7 +274,8 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
     // leftover/malformed PAL or unsupported graph-only rows.
     if (separateVideo && oneios_named_movie_name(name) && ![videoNames containsObject:name]) continue;
     NSDictionary *entry = value;
-    if (separateVideo && [name isEqual:@"Photo24"] && !photo24Backing) continue;
+    // Reject the obsolete duplicate, even if a stale installed profile retains it.
+    if (separateVideo && [name isEqual:@"Photo24"]) continue;
     if (!oneios_stream_geometry_ok(entry)) continue;
     int width = [entry[@"SensorWidth"] intValue], height = [entry[@"SensorHeight"] intValue];
     NSMutableDictionary *format = [NSMutableDictionary dictionaryWithCapacity:8];
@@ -279,7 +285,8 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
     // Fig matches the named sensor mode above. The continuous sample
     // description must instead match PrimaryScaler, including in Photo.
     BOOL videoMode = [videoNames containsObject:name];
-    BOOL photo24 = photo24Backing && [name isEqual:@"Photo24"];
+    BOOL photo24 = photo24Backing && [name isEqual:@"4000x3000"];
+    if (photo24) format[@"iDroidDefaultPhotoStillSize"] = entry[@"iDroidDefaultPhotoStillSize"];
     // Photo24 uses the qualified 4:3 continuous wire geometry, not FHD video.
     int previewWidth = videoMode ? width : photo24 ? 1440 : fallbackWidth;
     int previewHeight = videoMode ? height : photo24 ? 1080 : fallbackHeight;
@@ -530,8 +537,8 @@ static BOOL oneios_can_keep_transport_locked(const struct StreamState *state, in
   if ((!state->pumping && state->control == 0) || index == state->formatIndex) return YES;
   NSDictionary *format = state->supportedFormats[(NSUInteger)index];
   if (state->formatIndex>=0 && (NSUInteger)state->formatIndex<state->supportedFormats.count) {
-    bool prior24=[state->supportedFormats[(NSUInteger)state->formatIndex][@"FormatName"] isEqual:@"Photo24"];
-    bool next24=[format[@"FormatName"] isEqual:@"Photo24"];
+    bool prior24=oneios_photo24_native_format(state->supportedFormats[(NSUInteger)state->formatIndex]);
+    bool next24=oneios_photo24_native_format(format);
     if (prior24!=next24) return NO; // same preview, different immutable still arena.
   }
   NSDictionary *primary = format[@"SupportedOutputs"][@"PrimaryScaler"];
@@ -687,9 +694,9 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
   BOOL samePhotoRow = state->formatIndex == index;
   BOOL wasMovie = oneios_movie_snapshot_locked(state);
   BOOL wasPrivateSecondary=oneios_private_secondary_defaults_locked(state)!=nil;
-  bool photo24Row = [format[@"FormatName"] isEqual:@"Photo24"];
+  bool photo24Row = oneios_photo24_native_format(format);
   bool wasPhoto24 = state->formatIndex >= 0 && (NSUInteger)state->formatIndex < state->supportedFormats.count &&
-      [state->supportedFormats[(NSUInteger)state->formatIndex][@"FormatName"] isEqual:@"Photo24"];
+      oneios_photo24_native_format(state->supportedFormats[(NSUInteger)state->formatIndex]);
   if (photo24Row && !(state->photoDefaultHires && (state->photoHiresMask&1))) return NO;
   int stillW=photo24Row?5712:state->width, stillH=photo24Row?4284:state->height;
   int oldStillW = wasMovie ? state->videoWidth : state->width;
@@ -818,8 +825,8 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
     int pw=0,ph=0;
     if (samePhotoRow && oneios_photo_binding_size(still,state->photoHiresMask,true,&pw,&ph)) {
       // A pool-only binding is as authoritative as explicit dimensions.
-      // Preserving 12MP evidence on Photo24 is not permission to accept it;
-      // Start requires a native 12MP format row for the ordinary still header.
+      // A real 12MP binding is evidence, not permission for logical fallback.
+      // Start must authenticate the failed24 ticket on a fresh native binding.
       still[@"Width"]=@(pw); still[@"Height"]=@(ph);
     } else if (!(samePhotoRow && photo24Row && (still[@"Width"] || still[@"Height"] || still[@"BufferPool"]))) {
       // A changed row starts at its native default. Leave inconsistent explicit

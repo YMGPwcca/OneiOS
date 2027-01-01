@@ -623,18 +623,18 @@ static size_t oneios_private_primary_sample_bytes(CVPixelBufferRef pixel) {
 static bool oneios_photo24_selected_locked(struct StreamState *state) {
   return state->photoDefaultHires && state->formatIndex>=0 &&
       (NSUInteger)state->formatIndex<state->supportedFormats.count &&
-      [state->supportedFormats[(NSUInteger)state->formatIndex][@"FormatName"] isEqual:@"Photo24"];
+      oneios_photo24_native_format(state->supportedFormats[(NSUInteger)state->formatIndex]);
 }
 static bool oneios_photo24_mandatory_locked(struct StreamState *state) {
   // Native full-group intent is not the same as the ability to start it.
   // Do not let missing mux/calibration/feedback silently authorize 12MP.
   return oneios_photo24_required(state->photoDefaultHires,state->zoomVideoMode!=0,state->front,
       state->physicalRole==ONEIOS_ROLE_WIDE,state->standbyPort,
-      state->zoomGroupMask==OneIOSLogicalRearRoles,oneios_photo24_selected_locked(state));
+      state->zoomGroupMask==OneIOSLogicalRearRoles);
 }
 static void oneios_photo24_failure_locked(struct StreamState *state, const char *reason) {
   if (!oneios_photo24_mandatory_locked(state) || !oneios_group_photo_candidate(state)) return;
-  oneios_photo24_note_failure(&state->photo24Fallback,oneios_record_pool_now(),state->session,state->groupWideBase,state->physicalRole);
+  oneios_photo24_note_failure(&state->photo24Fallback,oneios_record_pool_now(),state->session,state->outputRevision,state->groupWideBase,state->physicalRole);
   os_log(OS_LOG_DEFAULT,"oneios-camera-photo24: confirmed failure=%{public}s; awaiting native 12MP rebind",reason);
 }
 static void oneios_photo24_failure_live(struct StreamState *state, uint64_t session, uint64_t revision, const char *reason) {
@@ -644,14 +644,18 @@ static void oneios_photo24_failure_live(struct StreamState *state, uint64_t sess
     oneios_photo24_failure_locked(state,reason);
   pthread_mutex_unlock(&state->lock);
 }
+static bool oneios_photo_bound_nv12(id still, uint32_t *w, uint32_t *h) {
+  // Dimensions without an actual typed pool may provision preview, never a shutter.
+  if (!oneios_photo_still_geometry(still,w,h) || !still[@"BufferPool"]) return false;
+  CVPixelBufferPoolRef pool=(CVPixelBufferPoolRef)still[@"BufferPool"];
+  CFDictionaryRef attrs=CVPixelBufferPoolGetPixelBufferAttributes(pool);
+  return attrs && CFDictionaryGetValue(attrs,kCVPixelBufferPixelFormatTypeKey) && oneios_still_pool_allows_nv12(pool);
+}
 static BOOL oneios_photo24_exact_native12_locked(struct StreamState *state, id still) {
   if (state->formatIndex<0 || (NSUInteger)state->formatIndex>=state->supportedFormats.count ||
       ![state->supportedFormats[(NSUInteger)state->formatIndex][@"FormatName"] isEqual:@"4000x3000"]) return NO;
   uint32_t w=0,h=0;
-  if (!oneios_photo_still_geometry(still,&w,&h) || w!=4000 || h!=3000 || !still[@"BufferPool"]) return NO;
-  CVPixelBufferPoolRef pool=(CVPixelBufferPoolRef)still[@"BufferPool"];
-  CFDictionaryRef attrs=CVPixelBufferPoolGetPixelBufferAttributes(pool);
-  return attrs && CFDictionaryGetValue(attrs,kCVPixelBufferPixelFormatTypeKey) && oneios_still_pool_allows_nv12(pool);
+  return oneios_photo_bound_nv12(still,&w,&h) && w==4000 && h==3000;
 }
 // A refused native Start with an unusable, enabled Photo24 still pool is
 // actual 24MP graph failure. Ordinary12 requests and unrelated preview
@@ -669,12 +673,13 @@ static bool oneios_photo24_binding_failed_locked(struct StreamState *state) {
   if (!pool || pool==[NSNull null] || CFGetTypeID((CFTypeRef)pool)!=CVPixelBufferPoolGetTypeID()) return false;
   uint32_t w=0,h=0,rw=0,rh=0;
   bool known=oneios_photo_still_geometry(still,&w,&h);
-  // Geometry resolution leaves the actual pool width/height populated even
-  // when conflicting explicit fields make known=false.
-  bool explicit50=oneios_highres_photo_code(w,h)==2 ||
-      (oneios_positive_u32(still[@"Width"],&rw) && oneios_positive_u32(still[@"Height"],&rh) && oneios_highres_photo_code(rw,rh)==2);
-  return !explicit50 && (!known || oneios_highres_photo_code(w,h)!=1 ||
-      !oneios_still_pool_allows_nv12((CVPixelBufferPoolRef)pool));
+  // The canonical sensor row is also valid for standalone/authorized12.
+  // A plain 12MP graph is not evidence of a failed 24MP request.
+  uint8_t poolCode=oneios_highres_photo_code(w,h);
+  uint8_t requestCode=oneios_positive_u32(still[@"Width"],&rw) && oneios_positive_u32(still[@"Height"],&rh)
+      ? oneios_highres_photo_code(rw,rh) : 0;
+  return oneios_photo24_binding_failure(requestCode==1,poolCode==1,requestCode==2||poolCode==2,
+      !known || poolCode!=1 || !oneios_still_pool_allows_nv12((CVPixelBufferPoolRef)pool));
 }
 static bool oneios_hires_output_current_locked(struct StreamState *state) {
   if (!state->photo24FallbackActive && !state->photoHiresSelected && (!state->separateVideoTransport || state->zoomVideoMode)) return true;
@@ -685,10 +690,14 @@ static bool oneios_hires_output_current_locked(struct StreamState *state) {
   if (state->photo24FallbackActive)
     return oneios_photo24_mandatory_locked(state) && oneios_group_photo_candidate(state) && oneios_photo24_exact_native12_locked(state,still);
   if (!state->photoHiresSelected && oneios_photo24_mandatory_locked(state)) return false;
-  if (oneios_photo24_selected_locked(state) && !state->photoHiresSelected) return false;
+  if (oneios_photo24_selected_locked(state) && !state->photoHiresSelected)
+    return oneios_photo24_exact_native12_locked(state,still); // genuine standalone, not group
   // A late resolution change needs a new native session, not a fake enlarged still.
-  return state->photoHiresSelected ? (known && oneios_highres_photo_code(w,h)==state->photoHiresSelected)
-      : ((!known && !state->photoHiresMask) || (known && (uint64_t)w*h<=4096u*3072u));
+  if (state->photoHiresSelected) {
+    bool bound=oneios_photo_bound_nv12(still,&w,&h);
+    return oneios_highres_shutter_geometry_ready(state->photoHiresSelected,bound,w,h);
+  }
+  return (!known && !state->photoHiresMask) || (known && (uint64_t)w*h<=4096u*3072u);
 }
 "#,
             "static void oneios_requested_modes_locked(struct StreamState *state, int wire[3], bool strict) {\n",
@@ -2755,14 +2764,21 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         (uint64_t)requestedW*requestedH>4096u*3072u;
     bool photo24=oneios_photo24_selected_locked(state);
     bool mandatory24=oneios_photo24_mandatory_locked(state);
+    bool hasPool=[still isKindOfClass:[NSDictionary class]] && still[@"BufferPool"] && still[@"BufferPool"]!=[NSNull null];
+    bool hasEvidence=still && (![still isKindOfClass:[NSDictionary class]] ||
+        still[@"Width"] || still[@"Height"] || still[@"BufferPool"]);
+    bool provision24=oneios_photo24_default_provision(mandatory24,photo24,state->hasStillOutput,hasEvidence);
     if (!mandatory24) state->photo24Fallback=(struct OneIOSPhoto24Fallback){0};
-    if (claimedHighres || (uint64_t)w*h>4096u*3072u || photo24) {
+    if (provision24 || ((mandatory24 || !photo24 || state->hasStillOutput || hasPool) &&
+        (claimedHighres || (uint64_t)w*h>4096u*3072u))) {
       // New highres attempt supersedes any old permit; no downgrade after 50MP.
       state->photo24Fallback=(struct OneIOSPhoto24Fallback){0};
-      uint8_t code=oneios_highres_photo_code(w,h);
+      uint8_t code=provision24 ? 1 : oneios_highres_photo_code(w,h);
       bool group=oneios_group_photo_candidate(state);
-      if (!known || !code || !oneios_photo_hires_geometry(state->photoHiresMask,w,h) ||
-          !group || !state->offeredLogicalMilli || !strict || (code==1 && !state->photoDefaultHires) ||
+      bool badPool=hasPool && (CFGetTypeID((CFTypeRef)still[@"BufferPool"])!=CVPixelBufferPoolGetTypeID() ||
+          !oneios_still_pool_allows_nv12((CVPixelBufferPoolRef)still[@"BufferPool"]));
+      if (badPool || (!provision24 && (!known || !oneios_photo_hires_geometry(state->photoHiresMask,w,h))) || !code ||
+          !group || !state->offeredLogicalMilli || !strict || (code==1 && !photo24) ||
           (code==2 && (state->role!=ONEIOS_ROLE_WIDE || state->offeredLogicalMilli!=1000))) {
         static unsigned highresRefused;
         if (__atomic_fetch_add(&highresRefused,1u,__ATOMIC_RELAXED)<16u)
@@ -2775,20 +2791,26 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
       state->photoHiresSelected=code;
       state->photo24AttemptRevision=state->outputRevision;
       wire[0]=1440;wire[1]=1080;
-      os_log(OS_LOG_DEFAULT,"oneios-camera-photo-hires: start role=%{public}u code=%{public}u still=%{public}ux%{public}u pool=%{public}d format=%{public}d default24=%{public}d",
-             state->role,code,w,h,still[@"BufferPool"]!=nil,state->formatIndex,state->photoDefaultHires);
+      os_log(OS_LOG_DEFAULT,"oneios-camera-photo-hires: start role=%{public}u code=%{public}u still=%{public}ux%{public}u pool=%{public}d format=%{public}d default24=%{public}d provision=%{public}d",
+             state->role,code,w,h,hasPool,state->formatIndex,state->photoDefaultHires,provision24);
     } else if (mandatory24) {
-      // Only a real separate native12 row and its bound ordinary NV12 pool
-      // can consume the short-lived permit. We cannot create a Fig graph.
-      bool exact12=oneios_group_photo_candidate(state) && state->hasStillOutput &&
+      // The sole sensor row may bind 12MP only after a real 24MP failure,
+      // a fresh graph generation/revision and actual exact native NV12 pool.
+      bool exact12=photo24 && oneios_group_photo_candidate(state) && state->hasStillOutput &&
           oneios_photo24_exact_native12_locked(state,still);
       if (!oneios_photo24_take_fallback(&state->photo24Fallback,oneios_record_pool_now(),state->session,
-              state->groupWideBase,state->physicalRole,exact12)) {
+              state->outputRevision,state->groupWideBase,state->physicalRole,exact12)) {
         state->formatRestartPending=false; state->hasStillOutput=false;
         pthread_mutex_unlock(&state->lock); shutdown(fd,SHUT_RDWR); close(control); close(fd); return -12784;
       }
       state->photo24FallbackActive=true;
+      wire[0]=1440;wire[1]=1080;
       os_log(OS_LOG_DEFAULT,"oneios-camera-photo24: admitted native 12MP fallback after confirmed failure");
+    } else if (photo24 && state->hasStillOutput && !oneios_photo24_exact_native12_locked(state,still)) {
+      // An actual standalone still may keep native12; do not fabricate a
+      // qualified physical highres path or turn an arbitrary pool into 12MP.
+      state->formatRestartPending=false; state->hasStillOutput=false;
+      pthread_mutex_unlock(&state->lock); shutdown(fd,SHUT_RDWR); close(control); close(fd); return -12784;
     }
   } else state->photo24Fallback=(struct OneIOSPhoto24Fallback){0};
 "#,
@@ -3865,7 +3887,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    uint8_t localHires = oneios_photo_hires_mask(device[@\"iDroidQualifiedPhotoStillSizes\"]);\n",
             "    state->photoHiresMask = dedicated && !front && !(localHires & ~hiresMask) ? localHires & (role==ONEIOS_ROLE_WIDE ? 3 : 1) : 0;\n",
             "    state->photoDefaultHires = (state->photoHiresMask & 1) && oneios_photo_default_hires(profile[@\"iDroidDefaultPhotoStillSize\"]);\n",
-            "    if (state->photoDefaultHires) os_log(OS_LOG_DEFAULT, \"oneios-camera-photo-hires-v2 role=%{public}u\",role);\n",
+            "    if (state->photoDefaultHires) os_log(OS_LOG_DEFAULT, \"oneios-camera-photo-hires-v2 oneios-camera-photo-canonical-v1 role=%{public}u\",role);\n",
             "    if (state->photoHiresMask) os_log(OS_LOG_DEFAULT, \"oneios-camera-photo-hires-v1 qualified mask=%{public}u\", state->photoHiresMask);\n",
             "    uint16_t privateModes = oneios_private_movie_mask(profile[@\"iDroidExperimentalPrivateLogicalVideoModes\"]);\n",
             "    uint16_t localModes = oneios_private_movie_mask(device[@\"iDroidExperimentalPrivateLogicalVideoModes\"]);\n",
@@ -3895,6 +3917,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "        ms[@\"AVCaptureSessionPresets\"], state->width, state->height, state->separateVideoTransport, &state->videoFormatNames,\n",
             "        &state->fallbackVideoWidth, &state->fallbackVideoHeight, &state->fallbackVideoFPS,\n",
             "        standbyDeclarations, &state->standbyVideoModes,state->privateLogicalModes) retain];\n",
+            "    if (state->photoDefaultHires && !oneios_photo24_backing(@\"4000x3000\",formats[@\"4000x3000\"],df)) { CFRelease(stream); return -12784; }\n",
             "    if (state->standbyVideoModes) os_log(OS_LOG_DEFAULT, \"oneios-camera-standby-video-v1 role=%{public}u graph-mask=%{public}x\", role, state->standbyVideoModes);\n",
             "    BOOL initialized = NO;\n",
             "    if (state->supportedFormats.count > 0) {\n",
@@ -7165,6 +7188,11 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert!(patched_provider.contains(r#"oneios_add_target(targets, @"V68");"#));
         assert!(patched_provider.contains("oneios_load_camera_profile"));
         assert!(patched_provider.contains("oneios-camera-photo-hires-v2"));
+        assert!(patched_provider.contains("oneios-camera-photo-canonical-v1"));
+        assert!(patched_provider.contains("oneios_photo24_default_provision(mandatory24,photo24"));
+        assert!(patched_provider.contains("bool bound=oneios_photo_bound_nv12(still,&w,&h);"));
+        assert!(patched_provider.contains("oneios_highres_shutter_geometry_ready(state->photoHiresSelected,bound,w,h)"));
+        assert!(patched_provider.contains("state->outputRevision,state->groupWideBase,state->physicalRole,exact12"));
         // The synthetic fixture omits the production FrameSize header anchor.
         assert!(patched_provider.contains("static bool oneios_photo24_failure_header("));
         assert!(patched_provider.contains("oneios_photo24_failure_live(state,session,boundaryRevision"));
