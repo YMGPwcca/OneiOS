@@ -1237,6 +1237,20 @@ fn photo_hires_peer_digest(runtime: &Path, sums: &str) -> Result<Option<String>>
     Ok(Some(oneios_common::sha256_hex(verified.as_bytes())))
 }
 
+#[cfg(any(target_os = "android", test))]
+fn append_photo_build_property(verified: &mut String, property: &str, bytes: &[u8]) -> bool {
+    let Ok(value) = std::str::from_utf8(bytes) else { return false };
+    let value = value.trim();
+    if value.is_empty() || value.contains(char::is_whitespace) {
+        return false;
+    }
+    verified.push_str(property);
+    verified.push('=');
+    verified.push_str(value);
+    verified.push('\n');
+    true
+}
+
 // No IDs inferred from marketing geometry, aliases, failed queries, or cached
 // inventory. The helper will independently requalify the same parent at Start.
 fn photo_hires_receipt(output: &str) -> Option<u8> {
@@ -1827,6 +1841,14 @@ mod tests {
         attest(&stage, &peers);
         let after = photo_hires_peer_digest(&runtime, &sums()).unwrap().unwrap();
         assert_ne!(before, after);
+        let mut build_a = after.clone();
+        let mut build_b = after.clone();
+        assert!(append_photo_build_property(&mut build_a, "ro.vendor.build.fingerprint", b"vendor/a\n"));
+        assert!(append_photo_build_property(&mut build_b, "ro.vendor.build.fingerprint", b"vendor/b\n"));
+        assert_ne!(oneios_common::sha256_hex(build_a.as_bytes()), oneios_common::sha256_hex(build_b.as_bytes()));
+        assert!(!append_photo_build_property(&mut build_a, "ro.vendor.build.fingerprint", b"\n"));
+        assert!(!append_photo_build_property(&mut build_a, "ro.vendor.build.fingerprint", b"invalid build"));
+
         assert!(same_camera_release(
             &format!("kit{CAMERA_PHOTO_HIRES_STAMP}{before}"),
             &format!("kit{CAMERA_PHOTO_HIRES_STAMP}{after}")
