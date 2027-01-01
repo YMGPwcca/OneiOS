@@ -754,13 +754,13 @@ impl<C: Codec> Session for CodecSession<C> {
 }
 
 /// The size an encoder codes a width x height picture at: at least its smallest (`min`), rounded up to its
-/// alignment (`align`, a power of two; 2 at least: 4:2:0).
-pub fn coded_size(width: u32, height: u32, min: (u32, u32), align: (u32, u32)) -> (u32, u32) {
+/// alignment (`align`, a power of two; 2 at least: 4:2:0). `None` when the aligned size exceeds `u32`.
+pub fn coded_size(width: u32, height: u32, min: (u32, u32), align: (u32, u32)) -> Option<(u32, u32)> {
     let up = |v: u32, m: u32, a: u32| {
         let a = a.max(2);
-        v.max(m).div_ceil(a).saturating_mul(a)
+        v.max(m).div_ceil(a).checked_mul(a)
     };
-    (up(width, min.0, align.0), up(height, min.1, align.1))
+    Some((up(width, min.0, align.0)?, up(height, min.1, align.1)?))
 }
 
 /// Keep a working selection if a codec advertised for this stream refuses
@@ -1012,7 +1012,7 @@ mod ffi {
         }
 
         /// The size it codes a width x height picture at (its smallest, its alignment).
-        pub fn coded_size(&self, width: u32, height: u32) -> (u32, u32) {
+        pub fn coded_size(&self, width: u32, height: u32) -> Option<(u32, u32)> {
             coded_size(width, height, (self.widths.0, self.heights.0), self.align)
         }
     }
@@ -1383,7 +1383,7 @@ mod ffi {
             config: &EncoderConfig,
         ) -> Option<Box<dyn Session>> {
             let caps = caps(codec).ok();
-            let (cw, ch) = caps.map_or((width, height), |c| c.coded_size(width, height));
+            let (cw, ch) = caps.map_or(Some((width, height)), |c| c.coded_size(width, height))?;
             let name = caps.map(|c| c.name.as_c_str()).filter(|n| !n.is_empty());
             let ten = input == MEDIA_PIXFMT_P010;
             let refused =
@@ -1930,11 +1930,11 @@ mod tests {
 
     #[test]
     fn coded_sizes() {
-        assert_eq!(coded_size(84, 84, (96, 96), (2, 2)), (96, 96));
-        assert_eq!(coded_size(84, 84, (128, 128), (16, 16)), (128, 128));
-        assert_eq!(coded_size(130, 98, (96, 96), (16, 8)), (144, 104));
-        assert_eq!(coded_size(84, 84, (0, 0), (0, 0)), (84, 84)); // no capabilities: as it is
-        assert_eq!(coded_size(u32::MAX, 84, (0, 0), (16, 2)), (u32::MAX, 84)); // saturates, never wraps
+        assert_eq!(coded_size(84, 84, (96, 96), (2, 2)), Some((96, 96)));
+        assert_eq!(coded_size(84, 84, (128, 128), (16, 16)), Some((128, 128)));
+        assert_eq!(coded_size(130, 98, (96, 96), (16, 8)), Some((144, 104)));
+        assert_eq!(coded_size(84, 84, (0, 0), (0, 0)), Some((84, 84))); // no capabilities: as it is
+        assert_eq!(coded_size(u32::MAX, 84, (0, 0), (16, 2)), None); // aligned size exceeds u32: refused, not wrapped
     }
 
     #[test]

@@ -489,7 +489,7 @@ fn warm_up(link: Link) {
     let start = Instant::now();
     let found = match caps(MEDIA_PIXFMT_HEVC) {
         Ok(c) => {
-            let (w, h) = c.coded_size(2, 2);
+            let (w, h) = c.coded_size(2, 2).unwrap_or((2, 2));
             format!(
                 "{}{}: widths {}-{}, heights {}-{}, alignment {}x{}; smallest {w}x{h}, Main10 (P010) there {}",
                 c.name.to_string_lossy(),
@@ -506,7 +506,7 @@ fn warm_up(link: Link) {
         Err(why) => format!("no capabilities: {why}"),
     };
     let listed = start.elapsed().as_millis();
-    let (w, h) = caps(MEDIA_PIXFMT_HEVC).map_or((96, 96), |c| c.coded_size(96, 96));
+    let (w, h) = caps(MEDIA_PIXFMT_HEVC).map_or((96, 96), |c| c.coded_size(96, 96).unwrap_or((96, 96)));
     let opened =
         crate::backend_ndk::NdkBackend.open(MEDIA_PIXFMT_HEVC, crate::proto::MEDIA_PIXFMT_NV12, w, h).is_some();
     say(
