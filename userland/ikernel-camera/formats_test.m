@@ -499,6 +499,18 @@ static void test_group_photo24_exact_native_row(void) {
   assert(s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"BufferPool"]==highPool);
 
   assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Height"] isEqual:@4284]);
+  id wide50=make_test_pool(8160,6120);
+  int w=0,h=0;
+  assert(oneios_photo_binding_size(@{@"BufferPool":wide50},3,false,&w,&h) && w==8160 && h==6120);
+  assert(!oneios_photo_binding_size(@{@"BufferPool":wide50},1,false,&w,&h));
+  assert(oneios_photo_binding_size(@{@"Width":@8160,@"BufferPool":wide50},3,false,&w,&h));
+  assert(!oneios_photo_binding_size(@{@"Width":@5712,@"BufferPool":wide50},3,false,&w,&h));
+  early=[[s.properties[@"VideoOutputConfigurations"] mutableCopy] autorelease];
+  early[@"StillImage"]=@{@"BufferPool":wide50};
+  s.properties[@"VideoOutputConfigurations"]=early;
+  assert(oneios_select_format_locked(&s,high,NULL));
+  assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@8160]);
+  assert(s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"BufferPool"]==wide50);
   assert([s.properties[@"VideoOutputConfigurations"][@"PrimaryScaler"][@"Width"] isEqual:@1920]);
   // Photo24↔12 cannot reuse a live socket with a different still arena.
   s.control=4;s.pumping=true;s.wireWidth=1920;s.wireHeight=1080;s.wireFPS=0;
