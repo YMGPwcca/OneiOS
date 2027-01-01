@@ -310,7 +310,7 @@ fn report(s: &Stats, f: &OcFrame, nv12: &[u8], out: &str, raw: Option<&str>, ope
     0
 }
 
-const USAGE: &str = "usage: camctl --features | camctl --backend hal query-private-video[24] | camctl --backend hal query-photo-hires | camctl [--control-caps] [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [--logical-parent ID (rear probe-private-video only)] [-v | -vv] list | inventory | modes | probe-private-video | probe-video | capture | helper PATH-TO-oneios-camera | torch off|1..100";
+const USAGE: &str = "usage: camctl --features | camctl --backend hal query-private-video[24] | camctl --backend hal query-photo-hires[-v2] | camctl [--control-caps] [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [--logical-parent ID (rear probe-private-video only)] [-v | -vv] list | inventory | modes | probe-private-video | probe-video | capture | helper PATH-TO-oneios-camera | torch off|1..100";
 
 #[derive(Clone)]
 struct Options {
@@ -924,12 +924,15 @@ pub fn main() -> i32 {
         println!("oneios-camera-control-caps-v1\noneios-camera-hal-video-probe-v2");
         #[cfg(target_os = "android")]
         println!(
-            "oneios-camera-hal-split-private-probe-v1\noneios-camera-private-video-v1\noneios-camera-photo-hires-v1"
+            "oneios-camera-hal-split-private-probe-v1\noneios-camera-private-video-v1\noneios-camera-photo-hires-v1\noneios-camera-photo-hires-v2"
         );
         return 0; // query does not enumerate a camera, initialize binder, or open streams
     }
-    if args.iter().any(|c| c == "query-photo-hires") {
-        if args.len() != 4 || args[1..] != ["--backend", "hal", "query-photo-hires"] {
+    if args.iter().any(|c| matches!(c.as_str(), "query-photo-hires" | "query-photo-hires-v2")) {
+        if args.len() != 4
+            || args[1..3] != ["--backend", "hal"]
+            || !matches!(args[3].as_str(), "query-photo-hires" | "query-photo-hires-v2")
+        {
             return 2;
         }
         #[cfg(target_os = "android")]
@@ -950,7 +953,16 @@ pub fn main() -> i32 {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            if sizes.is_empty() {
+            if args[3] == "query-photo-hires-v2" {
+                if sizes.is_empty() {
+                    println!("oneios-camera-photo-hires-v2 result=none");
+                } else {
+                    println!(
+                        "oneios-camera-photo-hires-v2 parent_hex=30 members_hex=32,35,36,37 sizes={}",
+                        sizes.join(",")
+                    );
+                }
+            } else if sizes.is_empty() {
                 println!("oneios-camera-photo-hires-v1 result=none");
             } else {
                 println!("oneios-camera-photo-hires-v1 parent_hex=30 wide_hex=35 sizes={}", sizes.join(","));

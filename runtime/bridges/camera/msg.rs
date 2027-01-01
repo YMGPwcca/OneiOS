@@ -538,6 +538,9 @@ pub type PhotoGeometry = ((u32, u32), (u32, u32));
 pub const LOGICAL_PHOTO_CAP_V1: u32 = u32::from_le_bytes(*b"LPH1");
 /// LPH2 is independent of LPH1; only the qualified Wide processed still.
 pub const LOGICAL_PHOTO_CAP_V2: u32 = u32::from_le_bytes(*b"LPH2");
+/// LPH3 offers the independently qualified complete rear 24 MP logical route; each returned frame still needs actual result evidence.
+pub const LOGICAL_PHOTO_CAP_V3: u32 = u32::from_le_bytes(*b"LPH3");
+
 pub const HIGHRES_PHOTO_SIZES: [(u32, u32); 2] = [(5712, 4284), (8160, 6120)];
 pub const HIGHRES_PHOTO_PREVIEW: (u32, u32) = (1440, 1080);
 pub const HIGHRES_PHOTO_MASK: u32 = 3;
@@ -545,6 +548,44 @@ pub const HIGHRES_PHOTO_MAX_BYTES: u32 = 8160 * 6120 * 3 / 2;
 pub fn highres_photo_size_bit(size: (u32, u32)) -> Option<u32> {
     HIGHRES_PHOTO_SIZES.iter().position(|&s| s == size).map(|i| 1 << i)
 }
+pub fn highres_photo_zoom_allowed(size: (u32, u32), milli: u32) -> bool {
+    match highres_photo_size_bit(size) {
+        Some(1) => (600..=5000).contains(&milli),
+        Some(2) => milli == 1000,
+        _ => false,
+    }
+}
+/// Actual returned member, never inferred from the requested zoom. A zero
+/// applied zoom is unknown on preview only; stills always require evidence.
+pub fn highres_photo_frame_allowed(size: (u32, u32), role: u32, milli: u32, still: bool) -> bool {
+    let roles = match highres_photo_size_bit(size) {
+        Some(1) => u32::from(LOGICAL_VIDEO_REAR_ROLES),
+        Some(2) => 1 << crate::proto::Role::Wide as u32,
+        _ => return false,
+    };
+    role < 32 && roles & (1 << role) != 0 && (highres_photo_zoom_allowed(size, milli) || (!still && milli == 0))
+}
+
+pub fn logical_highres_photo_capability() -> Msg {
+    Msg {
+        status: LOGICAL_PHOTO_CAP_V3,
+        a: u32::from(LOGICAL_VIDEO_REAR_ROLES),
+        b: pack_dims(HIGHRES_PHOTO_PREVIEW.0, HIGHRES_PHOTO_PREVIEW.1),
+        c: 1,
+        ..Msg::new(Kind::LogicalVideo)
+    }
+}
+
+pub fn logical_highres_photo_offer(m: &Msg) -> bool {
+    m.kind == Kind::LogicalVideo as u32
+        && m.status == LOGICAL_PHOTO_CAP_V3
+        && m.a == u32::from(LOGICAL_VIDEO_REAR_ROLES)
+        && unpack_dims(m.b) == Some(HIGHRES_PHOTO_PREVIEW)
+        && m.c == 1
+        && m.d == 0
+        && m.seq == 0
+}
+
 pub fn highres_photo_capability(mask: u32) -> Option<Msg> {
     (mask != 0 && mask & !HIGHRES_PHOTO_MASK == 0).then_some(Msg {
         status: LOGICAL_PHOTO_CAP_V2,
@@ -771,5 +812,27 @@ mod highres_tests {
         assert_eq!(highres_photo_size_bit((8000, 6000)), None);
         assert!(highres_photo_capability(0).is_none());
         assert!(highres_photo_capability(4).is_none());
+    }
+    #[test]
+    fn logical24_is_versioned_and_never_widens_50() {
+        let caps = logical_highres_photo_capability();
+        assert!(logical_highres_photo_offer(&caps));
+        assert_eq!(highres_photo_offer(&caps), None);
+        assert!(!logical_highres_photo_offer(&highres_photo_capability(3).unwrap()));
+        for invalid in [Msg { a: 2, ..caps }, Msg { c: 3, ..caps }, Msg { d: 30, ..caps }, Msg { seq: 1000, ..caps }] {
+            assert!(!logical_highres_photo_offer(&invalid));
+        }
+        for (role, zoom) in [(3, 600), (1, 1000), (4, 3000), (5, 5000)] {
+            assert!(highres_photo_frame_allowed(HIGHRES_PHOTO_SIZES[0], role, zoom, true));
+            assert_eq!(
+                highres_photo_frame_allowed(HIGHRES_PHOTO_SIZES[1], role, zoom, true),
+                role == 1 && zoom == 1000
+            );
+        }
+        assert!(highres_photo_frame_allowed(HIGHRES_PHOTO_SIZES[0], 5, 0, false));
+        assert!(!highres_photo_frame_allowed(HIGHRES_PHOTO_SIZES[0], 5, 0, true));
+        assert!(!highres_photo_frame_allowed(HIGHRES_PHOTO_SIZES[0], 2, 1000, true));
+        assert!(!highres_photo_zoom_allowed(HIGHRES_PHOTO_SIZES[0], 5001));
+        assert!(!highres_photo_zoom_allowed(HIGHRES_PHOTO_SIZES[0], 599));
     }
 }

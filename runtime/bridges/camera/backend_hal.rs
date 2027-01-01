@@ -827,6 +827,15 @@ fn wait_fence(p: &mut impl Parcel, buffer_end: i32) -> bool {
     private_fence::wait(fd.as_fd())
 }
 
+#[cfg(any(target_os = "android", test))]
+fn highres_rear_members(members: &[(String, crate::proto::Role)]) -> bool {
+    use crate::proto::Role;
+    members.len() == 4
+        && [("2", Role::Ultrawide), ("5", Role::Wide), ("6", Role::Tele3), ("7", Role::Tele5)]
+            .iter()
+            .all(|&(id, role)| members.iter().any(|(actual, r)| actual == id && *r == role))
+}
+
 /// A single high-res shutter. A dual-output request can lose only its
 /// ordinary preview (the measured Samsung HAL behavior), not the still.
 #[cfg(any(target_os = "android", test))]
@@ -3662,6 +3671,26 @@ pub(crate) mod tests {
         assert_eq!(write_buffer_replies_private(&mut p, &[(0, 1)], true, &limits, &mut b, |_| None), 4);
         assert_eq!(parse(&mut p), (4, vec![(0, 0, 4)]));
         assert_eq!(b, initial);
+    }
+
+    #[test]
+    fn highres_mapping_matches_exact_calibrated_four_members() {
+        use crate::proto::Role;
+        let valid = vec![
+            ("5".into(), Role::Wide),
+            ("2".into(), Role::Ultrawide),
+            ("7".into(), Role::Tele5),
+            ("6".into(), Role::Tele3),
+        ];
+        assert!(highres_rear_members(&valid));
+        let mut wrong = valid.clone();
+        wrong[1].0 = "3".into();
+        assert!(!highres_rear_members(&wrong));
+        let mut swapped = valid.clone();
+        swapped[2].1 = Role::Tele3;
+        swapped[3].1 = Role::Tele5;
+        assert!(!highres_rear_members(&swapped));
+        assert!(!highres_rear_members(&valid[..3]));
     }
 
     #[test]

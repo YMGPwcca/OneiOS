@@ -360,6 +360,8 @@ struct HighresPhoto {
     managed_max: [i32; 2],
     loaned: Vec<bool>,
     failed: bool,
+    initial_zoom_milli: u32,
+    preview_started: bool,
 }
 
 struct Stream {
@@ -664,18 +666,37 @@ fn deliver_joined() {
                     }
                 }
                 if job.highres {
-                    if (job.feedback >> 12) & 0xf != crate::proto::Role::Wide as u32
-                        || !matches!(job.zoom_milli, 0 | 1000)
-                        || job.still.is_some() && job.zoom_milli != 1000
-                    {
+                    let qualified = st.still.is_some_and(|(w, h)| {
+                        crate::msg::highres_photo_frame_allowed(
+                            (w as u32, h as u32),
+                            (job.feedback >> 12) & 0xf,
+                            job.zoom_milli,
+                            job.still.is_some(),
+                        )
+                    });
+                    if !qualified {
                         release_uncopied(&mut st.buffers, job);
                         stream_error(st, libc::EPROTO);
                         return;
                     }
-                    if job.still.is_some() {
-                        if let Some(highres) = st.highres.as_mut() {
-                            highres.shutter.delivered = true;
+                    let highres = st.highres.as_mut().expect("highres job");
+                    // Start settings are not a result. Drop any old/unknown
+                    // initial zoom until this exact logical request is observed.
+                    if !highres.preview_started {
+                        if job.still.is_some() {
+                            release_uncopied(&mut st.buffers, job);
+                            stream_error(st, libc::EPROTO);
+                            return;
                         }
+                        if job.zoom_milli != highres.initial_zoom_milli {
+                            release_uncopied(&mut st.buffers, job);
+                            WAKE.notify_all();
+                            continue;
+                        }
+                        highres.preview_started = true;
+                    }
+                    if job.still.is_some() {
+                        highres.shutter.delivered = true;
                     }
                 }
                 st.copying += 1;
@@ -2382,7 +2403,7 @@ impl HalBackend {
                 && c.modes.outputs.contains(&(FORMAT_YCBCR_420_888, 1440, 1080))
                 && c.pick_fps(30) == Some((30, 30))
         })?;
-        if !members.iter().any(|(id, role)| id == "5" && *role == crate::proto::Role::Wide) {
+        if !highres_rear_members(&members) {
             return None;
         }
         let device = self.devices.iter().find(|(id, _)| id == &parent.id)?.1 as *mut AIBinder;
@@ -3670,8 +3691,11 @@ impl Backend for HalBackend {
                         if highres {
                             (width, height, fps_lo, fps_hi) == (1440, 1080, 30, 30)
                                 && group.parent.id == "0"
-                                && group.initial_zoom_milli == 1000
-                                && group.members.iter().any(|(id, role)| id == "5" && *role == crate::proto::Role::Wide)
+                                && crate::msg::highres_photo_zoom_allowed(
+                                    (sw as u32, sh as u32),
+                                    group.initial_zoom_milli,
+                                )
+                                && highres_rear_members(&group.members)
                                 && self.highres_photo_capacity()
                         } else {
                             group.parent.logical_photo_geometry()
@@ -3725,7 +3749,10 @@ impl Backend for HalBackend {
                     let mut st = stream();
                     (st.width, st.height, st.next_frame) = (width as usize, height as usize, 0);
                     st.active_id = open_id.to_owned();
-                    st.highres = highres.then(HighresPhoto::default);
+                    st.highres = highres.then(|| HighresPhoto {
+                        initial_zoom_milli: this.pending_group.as_ref().map_or(0, |g| g.initial_zoom_milli),
+                        ..HighresPhoto::default()
+                    });
                     st.probe = if this.probe_only {
                         let binding = !camera.parent.is_empty()
                             && StreamBinding::new(&property(c"ro.product.model"), &camera.id, camera.role)
@@ -3937,6 +3964,7 @@ impl Backend for HalBackend {
         if let Some(h) = st.highres.as_ref() {
             if tag == 0
                 || h.failed
+                || !h.preview_started
                 || !st.stills.asks.is_empty()
                 || st.stills.inflight() != 0
                 || h.shutter.frame.is_some() && !h.shutter.delivered
@@ -4072,8 +4100,18 @@ impl Backend for HalBackend {
 
     fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
         let mut st = stream();
-        if st.highres.is_some() && matches!(control, CameraControl::ZoomRatio(z) if z != 1.0) {
-            return Err(libc::ERANGE);
+        if st.highres.is_some() {
+            if let CameraControl::ZoomRatio(z) = control {
+                if !z.is_finite()
+                    || !(0.6..=5.0).contains(&z)
+                    || !st.still.is_some_and(|(w, h)| {
+                        crate::msg::highres_photo_zoom_allowed((w as u32, h as u32), (z * 1000.0).round() as u32)
+                    })
+                    || st.still == Some((8160, 6120)) && z != 1.0
+                {
+                    return Err(libc::ERANGE);
+                }
+            }
         }
         let logical = st.logical_frames.is_some();
         let requested_logical_zoom = if logical {

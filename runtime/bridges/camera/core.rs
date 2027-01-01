@@ -878,8 +878,7 @@ impl Stream {
                     Some(size) => {
                         size != (w, h)
                             || format != OC_FMT_NV12
-                            || member != Role::Wide as u32
-                            || zoom_milli != 1000
+                            || !crate::msg::highres_photo_frame_allowed((w as u32, h as u32), member, zoom_milli, true)
                             || timestamp_ns == 0
                             || tag == 0
                     }
@@ -1167,7 +1166,7 @@ impl Core {
         }
         let ((w, h), (sw, sh)) = pair;
         let group = if crate::msg::highres_photo_size_bit((sw, sh)).is_some() {
-            if zoom_milli != 1000
+            if !crate::msg::highres_photo_zoom_allowed((sw, sh), zoom_milli)
                 || (w, h) != crate::msg::HIGHRES_PHOTO_PREVIEW
                 || self.stream.lock().ring.still_slot_bytes() < crate::msg::HIGHRES_PHOTO_MAX_BYTES
             {
@@ -2399,10 +2398,18 @@ mod tests {
         assert_eq!(core.stream.lock().ring.still_slot_bytes(), crate::msg::HIGHRES_PHOTO_MAX_BYTES);
         for size in crate::msg::HIGHRES_PHOTO_SIZES {
             let pair = (crate::msg::HIGHRES_PHOTO_PREVIEW, size);
-            assert_eq!(core.start_logical_photo_at(wide, pair, 30, 3000), Err(libc::ENOTSUP));
+            let initial = if size == crate::msg::HIGHRES_PHOTO_SIZES[0] {
+                3000
+            } else {
+                assert_eq!(core.start_logical_photo_at(wide, pair, 30, 3000), Err(libc::ENOTSUP));
+                1000
+            };
+            assert_eq!(core.start_logical_photo_at(wide, pair, 30, 599), Err(libc::ENOTSUP));
+            assert_eq!(core.start_logical_photo_at(wide, pair, 30, 5001), Err(libc::ENOTSUP));
             assert_eq!(core.start_logical_photo_at(wide, pair, 60, 1000), Err(libc::ENOTSUP));
             assert_eq!(core.start_logical_photo_at(front, pair, 30, 1000), Err(libc::ENOTSUP));
-            core.start_logical_photo_at(wide, pair, 30, 1000).unwrap();
+            core.start_logical_photo_at(wide, pair, 30, initial).unwrap();
+            assert_eq!(obs.lock().unwrap().initial.last().unwrap().4, initial);
             assert_eq!(core.still_size(), Some((size.0 as i32, size.1 as i32)));
             assert!(core.logical_photo_running());
             if size == crate::msg::HIGHRES_PHOTO_SIZES[0] {
@@ -2420,16 +2427,16 @@ mod tests {
                     cr: &uv[1..],
                 };
                 let reader = RingReader::attach(core.ring_fd().unwrap()).unwrap();
-                core.stream.still_with_zoom(&picture, 123, 0, 7, Role::Tele3 as u32, 1000);
-                core.stream.still_with_zoom(&picture, 123, 0, 7, Role::Wide as u32, 3000);
+                core.stream.still_with_zoom(&picture, 123, 0, 7, Role::Front as u32, 3000);
+                core.stream.still_with_zoom(&picture, 123, 0, 7, Role::Tele3 as u32, 0);
                 assert_eq!(reader.newest_still(), 0);
-                core.stream.still_with_zoom(&picture, 123, 0, 7, Role::Wide as u32, 1000);
+                core.stream.still_with_zoom(&picture, 123, 0, 7, Role::Tele3 as u32, 3000);
                 let mut out = vec![0; w * h * 3 / 2];
                 let mut frame = OcFrame::default();
                 let mut last = 0;
                 assert_eq!(
-                    reader.read_still_for_role_with_zoom(&mut last, Some(Role::Wide as u32), &mut frame, &mut out),
-                    Ok(1000)
+                    reader.read_still_for_role_with_zoom(&mut last, Some(Role::Tele3 as u32), &mut frame, &mut out),
+                    Ok(3000)
                 );
                 assert_eq!(
                     (frame.width, frame.height, frame.bytes, frame.still_tag(), frame.timestamp_ns),

@@ -224,9 +224,14 @@ pub fn main() -> i32 {
         if let Some(geometry) = core.logical_photo_geometry(i) {
             let _ = msg::send(channel, &msg::logical_photo_capability(geometry), &[], None);
         }
-        if let Some(capability) = msg::highres_photo_capability(core.highres_photo_modes(i)) {
+        let highres = core.highres_photo_modes(i);
+        if let Some(capability) = msg::highres_photo_capability(highres) {
             cam_log!("oneios-camera-photo-hires-v1 LPH2 exact qualified mask={:#x}", capability.c);
             let _ = msg::send(channel, &capability, &[], None);
+        }
+        if highres & 1 != 0 {
+            cam_log!("oneios-camera-photo-hires-v2 LPH3 calibrated logical 24MP");
+            let _ = msg::send(channel, &msg::logical_highres_photo_capability(), &[], None);
         }
         for (w, h) in crate::proto::FIXED_VIDEO_SIZES {
             for fps in crate::proto::FIXED_VIDEO_RATES {
