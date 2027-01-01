@@ -38,6 +38,25 @@ static uint8_t oneios_photo_hires_mask(id rows) {
   return mask;
 }
 
+// Qualified native Photo24 is a separate still-format row sharing the bounded
+// sensor and preview. Its name is never a movie mode or a standalone preset.
+static bool oneios_photo_default_hires(id row) {
+  if (![row isKindOfClass:[NSDictionary class]] || [row count]!=2) return false;
+  id w=row[@"Width"],h=row[@"Height"];
+  return [w isKindOfClass:[NSNumber class]] && [h isKindOfClass:[NSNumber class]] &&
+         oneios_photo_hires_geometry(1,[w doubleValue],[h doubleValue]);
+}
+
+static bool oneios_photo24_backing(id name, id row, id deviceFormats) {
+  if (![@"Photo24" isEqual:name] || !oneios_stream_geometry_ok(row) ||
+      ![row[@"SensorWidth"] isEqual:@4000] || ![row[@"SensorHeight"] isEqual:@3000] ||
+      ![row[@"MaxFrameRate"] isEqual:@30] || !oneios_photo_default_hires(row[@"iDroidDefaultPhotoStillSize"]) ||
+      ![deviceFormats isKindOfClass:[NSDictionary class]]) return false;
+  id native=deviceFormats[@"5712x4284"];
+  return [native isKindOfClass:[NSDictionary class]] && [native[@"CaptureStreamFormat"] isEqual:name] &&
+         [native[@"Width"] isEqual:@5712] && [native[@"Height"] isEqual:@4284];
+}
+
 // A placeholder is still a movie format for Fig's cadence/output configuration.
 static bool oneios_uhd_format_name(id name) {
   return [name isEqual:@"2160p24"] || [name isEqual:@"2160p30"] || [name isEqual:@"2160p60"];
@@ -165,6 +184,8 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
       }
     }];
   }
+  bool photo24Backing = separateVideo && oneios_photo24_backing(@"Photo24", formats[@"Photo24"], deviceFormats);
+  if (photo24Backing) [photoNames addObject:@"Photo24"];
   NSMutableSet *videoNames = [NSMutableSet set];
   if (photoStreamName && [deviceFormats isKindOfClass:[NSDictionary class]]) {
     for (id value in deviceFormats.allValues) {
@@ -247,6 +268,7 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
     // leftover/malformed PAL or unsupported graph-only rows.
     if (separateVideo && oneios_named_movie_name(name) && ![videoNames containsObject:name]) continue;
     NSDictionary *entry = value;
+    if (separateVideo && [name isEqual:@"Photo24"] && !photo24Backing) continue;
     if (!oneios_stream_geometry_ok(entry)) continue;
     int width = [entry[@"SensorWidth"] intValue], height = [entry[@"SensorHeight"] intValue];
     NSMutableDictionary *format = [NSMutableDictionary dictionaryWithCapacity:8];
@@ -306,12 +328,15 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
         ? @{ @"NativeWidth" : @(previewWidth), @"NativeHeight" : @(previewHeight),
              @"SupportedPixelFormats" : stillOutput[@"SupportedPixelFormats"] }
         : stillOutput;
+    NSDictionary *nativeStill = photo24Backing && [name isEqual:@"Photo24"]
+        ? @{@"NativeWidth":@5712, @"NativeHeight":@4284, @"SupportedPixelFormats":stillOutput[@"SupportedPixelFormats"]}
+        : processedStill;
     format[@"SupportedOutputs"] = @{
       @"PrimaryScaler" : videoOutput,
       @"IntermediateTap" : videoOutput,
       @"SecondaryScaler" : secondaryOutput,
       @"Depth" : videoOutput,
-      @"StillImage" : processedStill,
+      @"StillImage" : nativeStill,
       @"StillImageRaw" : rawOutput,
       @"Raw" : rawOutput,
       @"StillImageQuadra" : rawOutput,
@@ -353,7 +378,7 @@ static int oneios_default_format_index(NSArray *formats, NSSet *videoNames, uint
     if (![value isKindOfClass:[NSDictionary class]]) continue;
     uint16_t tuple = oneios_video_tuple([value[@"SensorWidth"] intValue], [value[@"SensorHeight"] intValue],
                                        [value[@"VideoMaxFrameRate"] intValue]);
-    if (!(standbyModes & tuple)) return (int)index;
+    if (!(standbyModes & tuple) && ![value[@"FormatName"] isEqual:@"Photo24"]) return (int)index;
   }
   return -1;
 }
@@ -368,7 +393,7 @@ static int oneios_initial_mode_index(NSArray *formats, NSSet *videoNames, id pho
       id name = formats[index][@"FormatName"];
       if (![name isKindOfClass:[NSString class]] || [videoNames containsObject:name]) continue;
       if ([name isEqual:photoName]) return (int)index;
-      if (firstStill < 0) firstStill = (int)index;
+      if (firstStill < 0 && ![name isEqual:@"Photo24"]) firstStill = (int)index;
     }
     if (firstStill >= 0) return firstStill;
   }
@@ -501,6 +526,11 @@ static BOOL oneios_can_keep_transport_locked(const struct StreamState *state, in
   if (index < 0 || (NSUInteger)index >= state->supportedFormats.count) return NO;
   if ((!state->pumping && state->control == 0) || index == state->formatIndex) return YES;
   NSDictionary *format = state->supportedFormats[(NSUInteger)index];
+  if (state->formatIndex>=0 && (NSUInteger)state->formatIndex<state->supportedFormats.count) {
+    bool prior24=[state->supportedFormats[(NSUInteger)state->formatIndex][@"FormatName"] isEqual:@"Photo24"];
+    bool next24=[format[@"FormatName"] isEqual:@"Photo24"];
+    if (prior24!=next24) return NO; // same preview, different immutable still arena.
+  }
   NSDictionary *primary = format[@"SupportedOutputs"][@"PrimaryScaler"];
   bool named = [state->videoFormatNames containsObject:format[@"FormatName"]];
   int fps = named ? [format[@"VideoMaxFrameRate"] intValue] : state->fallbackVideoFPS;
@@ -637,6 +667,9 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
   BOOL samePhotoRow = state->formatIndex == index;
   BOOL wasMovie = oneios_movie_snapshot_locked(state);
   BOOL wasPrivateSecondary=oneios_private_secondary_defaults_locked(state)!=nil;
+  bool photo24Row = [format[@"FormatName"] isEqual:@"Photo24"];
+  if (photo24Row && !(state->photoDefaultHires && (state->photoHiresMask&1))) return NO;
+  int stillW=photo24Row?5712:state->width, stillH=photo24Row?4284:state->height;
   int oldStillW = wasMovie ? state->videoWidth : state->width;
   int oldStillH = wasMovie ? state->videoHeight : state->height;
   // IntermediateTap's prior shared default is the preview, not the still.
@@ -748,14 +781,19 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
   if (videoMode && state->separateVideoTransport)
     oneios_movie_snapshot_geometry(still, state->videoWidth, state->videoHeight, oldStillW, oldStillH);
   else if (wasMovie)
-    oneios_return_photo_geometry(still, state->width, state->height);
-  else if (!(samePhotoRow && oneios_keep_hires_still(still, state->photoHiresMask))) {
-    // A stale high-resolution binding cannot masquerade as the default 12MP.
-    if (state->photoHiresMask) oneios_return_photo_geometry(still, state->width, state->height);
-    else {
-      still[@"Width"] = @(state->width);
-      still[@"Height"] = @(state->height);
-    }
+    oneios_return_photo_geometry(still, stillW, stillH);
+  else if (samePhotoRow && oneios_keep_hires_still(still, state->photoHiresMask)) {
+    // The exact Fig request is authoritative, including explicit Wide 50MP.
+  } else if (state->photoHiresMask) {
+    // A real 12MP binding remains selectable; a changed format starts at its
+    // own exact native default and must not retain the old geometry's pool.
+    int pw=0,ph=0;
+    bool explicit12= samePhotoRow && [still[@"Width"] isEqual:@4000] && [still[@"Height"] isEqual:@3000] &&
+        (!still[@"BufferPool"] || (oneios_pool_size(still[@"BufferPool"],&pw,&ph)&&pw==4000&&ph==3000));
+    if (!explicit12) oneios_return_photo_geometry(still,stillW,stillH);
+  } else {
+    still[@"Width"] = @(state->width);
+    still[@"Height"] = @(state->height);
   }
   if (![still[@"PixelFormat"] isKindOfClass:[NSNumber class]]) still[@"PixelFormat"] = @0x34323066;
   outputs[@"StillImage"] = still;

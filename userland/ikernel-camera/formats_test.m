@@ -27,7 +27,7 @@ struct StreamState {
   bool separateVideoTransport, hasStillOutput, formatRestartPending, opening;
   uint64_t session, outputRevision;
   bool outputsChanged;
-  uint8_t role, physicalRole, zoomGroupMask, logicalRoles, photoHiresMask;
+  uint8_t role, physicalRole, zoomGroupMask, logicalRoles, photoHiresMask, photoDefaultHires;
   float groupWideBase, requestedDisplay, requestedOptical, zoomFactor;
   bool front, standbyPort;
   uint16_t privateLogicalModes;
@@ -75,6 +75,9 @@ static void test_exact_hires_declaration(void) {
   NSDictionary *a = @{@"Width":@5712,@"Height":@4284};
   NSDictionary *b = @{@"Width":@8160,@"Height":@6120};
   assert(oneios_photo_hires_mask(@[a,b]) == 3);
+  assert(oneios_photo_default_hires(a));
+  assert(!oneios_photo_default_hires(b));
+  assert(!oneios_photo_default_hires(@{@"Width":@5712,@"Height":@4284,@"extra":@YES}));
   assert(oneios_photo_hires_mask(@[a]) == 1);
   assert(oneios_photo_hires_mask(@[b]) == 2);
   assert(!oneios_photo_hires_mask(@[a,a]));
@@ -451,6 +454,50 @@ static void test_exact_hires_binding_does_not_expand_other_outputs(void) {
   assert(!oneios_keep_hires_still(@{@"Width":@8160,@"Height":@6120,@"BufferPool":pool},3));
 }
 
+static void test_group_photo24_exact_native_row(void) {
+  NSDictionary *formats=@{@"4000x3000":mode(4000,3000,30),
+    @"Photo24":@{@"SensorWidth":@4000,@"SensorHeight":@3000,@"MaxFrameRate":@30,
+                 @"iDroidDefaultPhotoStillSize":@{@"Width":@5712,@"Height":@4284}},
+    @"1080p30":mode(1920,1080,30)};
+  NSDictionary *devices=@{@"4000x3000":@{@"CaptureStreamFormat":@"4000x3000"},
+    @"5712x4284":@{@"CaptureStreamFormat":@"Photo24",@"Width":@5712,@"Height":@4284},
+    @"1080p30":@{@"CaptureStreamFormat":@"1080p30"}};
+  NSDictionary *presets=@{@"AVCaptureSessionPresetPhoto":@{@"DeviceFormat":@"4000x3000"}};
+  struct StreamState s={.width=4000,.height=3000,.photoHiresMask=3,.photoDefaultHires=1,
+                        .separateVideoTransport=true,.formatIndex=-1,.properties=[NSMutableDictionary dictionary]};
+  s.supportedFormats=oneios_supported_formats(formats,devices,presets,s.width,s.height,true,&s.videoFormatNames,
+      &s.fallbackVideoWidth,&s.fallbackVideoHeight,&s.fallbackVideoFPS,nil,NULL,0);
+  NSArray *names=[s.supportedFormats valueForKey:@"FormatName"];
+  int normal=(int)[names indexOfObject:@"4000x3000"], high=(int)[names indexOfObject:@"Photo24"];
+  int movie=(int)[names indexOfObject:@"1080p30"];
+  assert(normal>=0&&high>=0&&movie>=0 && ![s.videoFormatNames containsObject:@"Photo24"]);
+  assert(oneios_initial_mode_index(s.supportedFormats,s.videoFormatNames,@"4000x3000",true,0)==normal);
+  assert(oneios_initial_mode_index(s.supportedFormats,s.videoFormatNames,@"Photo24",true,0)==high);
+  NSDictionary *row=s.supportedFormats[high];
+  assert([row[@"SensorWidth"] isEqual:@4000] && [row[@"SensorHeight"] isEqual:@3000]);
+  assert([row[@"SupportedOutputs"][@"StillImage"][@"NativeWidth"] isEqual:@5712]);
+  assert([row[@"SupportedOutputs"][@"StillImageRaw"][@"NativeWidth"] isEqual:@4000]);
+  assert(oneios_select_format_locked(&s,normal,NULL));
+  assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@4000]);
+  s.photoDefaultHires=0;
+  assert(!oneios_select_format_locked(&s,high,NULL));
+  s.photoDefaultHires=1;
+  assert(oneios_select_format_locked(&s,high,NULL));
+  assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@5712]);
+  assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Height"] isEqual:@4284]);
+  assert([s.properties[@"VideoOutputConfigurations"][@"PrimaryScaler"][@"Width"] isEqual:@1920]);
+  // Photo24↔12 cannot reuse a live socket with a different still arena.
+  s.control=4;s.pumping=true;s.wireWidth=1920;s.wireHeight=1080;s.wireFPS=0;
+  assert(!oneios_can_keep_transport_locked(&s,normal));
+  int retired=-1;
+  assert(oneios_select_format_locked(&s,normal,&retired) && retired==3);
+  assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@4000]);
+  // Malformed backing format never enters the Photo or Video inventory.
+  NSArray *bad=oneios_supported_formats(formats,@{@"4000x3000":devices[@"4000x3000"]},
+      presets,s.width,s.height,true,NULL,NULL,NULL,NULL,nil,NULL,0);
+  assert(![[bad valueForKey:@"FormatName"] containsObject:@"Photo24"]);
+}
+
 static void test_private_fhd_secondary_defaults(void) {
   NSDictionary *formats=@{@"Photo":mode(4000,3000,30),@"1080p60":mode(1920,1080,60),
                            @"2160p30":mode(3840,2160,30),@"2160p60":mode(3840,2160,60)};
@@ -732,6 +779,7 @@ int main(void) {
   @autoreleasepool {
     test_exact_hires_declaration();
     test_exact_hires_binding_does_not_expand_other_outputs();
+    test_group_photo24_exact_native_row();
     assert(!oneios_stream_geometry_ok(mode(16320,12240,30)));
     assert(!oneios_stream_geometry_ok((@{@"SensorWidth": @1920.5, @"SensorHeight": @1080})));
     assert(oneios_stream_geometry_ok(mode(3840,2160,120)));

@@ -20,8 +20,8 @@ use std::process::Command;
 
 pub(in crate::ikernel) const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
 // Profile generation also depends on fwprep, even when the runtime and CameraUI shim bytes are unchanged.
-const S26_ZOOM_PROFILE: &str = ":s26-zoom-v12=";
-const PREVIOUS_S26_ZOOM_PROFILES: [&str; 9] = [
+const S26_ZOOM_PROFILE: &str = ":s26-zoom-v13=";
+const PREVIOUS_S26_ZOOM_PROFILES: [&str; 10] = [
     ":s26-zoom-v3=",
     ":s26-zoom-v4=",
     ":s26-zoom-v5=",
@@ -31,8 +31,9 @@ const PREVIOUS_S26_ZOOM_PROFILES: [&str; 9] = [
     ":s26-zoom-v9=",
     ":s26-zoom-v10=",
     ":s26-zoom-v11=",
+    ":s26-zoom-v12=",
 ];
-const CAMERA_PHOTO_HIRES_STAMP: &str = ":camera-photo-hires=v1=";
+const CAMERA_PHOTO_HIRES_STAMP: &str = ":camera-photo-hires=v2=";
 const CAMERA_PROVIDER: &str = "System/Library/MediaCapture/ISP.mediacapture";
 pub(in crate::ikernel) const PREVIOUS_PRIVATE_VIDEO_STAMP: &str = ":camera-private-video=v1";
 pub(in crate::ikernel) const CAMERA_PRIVATE_VIDEO_STAMP: &str = ":camera-private-video=v2";
@@ -1159,6 +1160,7 @@ fn same_camera_release(actual: &str, expected: &str) -> bool {
     fn strip_profile_options(stamp: &str) -> &str {
         let stamp = stamp
             .rsplit_once(CAMERA_PHOTO_HIRES_STAMP)
+            .or_else(|| stamp.rsplit_once(":camera-photo-hires=v1="))
             .filter(|(_, digest)| digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()))
             .map_or(stamp, |(base, _)| base);
         let stamp = stamp.strip_suffix(CAMERA_FHD25_ALIAS_STAMP).unwrap_or(stamp);
@@ -1249,10 +1251,10 @@ fn append_photo_build_property(verified: &mut String, property: &str, bytes: &[u
 // inventory. The helper will independently requalify the same parent at Start.
 fn photo_hires_receipt(output: &str) -> Option<u8> {
     match output.trim() {
-        "oneios-camera-photo-hires-v1 result=none" => Some(0),
-        "oneios-camera-photo-hires-v1 parent_hex=30 wide_hex=35 sizes=5712x4284" => Some(1),
-        "oneios-camera-photo-hires-v1 parent_hex=30 wide_hex=35 sizes=8160x6120" => Some(2),
-        "oneios-camera-photo-hires-v1 parent_hex=30 wide_hex=35 sizes=5712x4284,8160x6120" => Some(3),
+        "oneios-camera-photo-hires-v2 result=none" => Some(0),
+        "oneios-camera-photo-hires-v2 parent_hex=30 members_hex=32,35,36,37 sizes=5712x4284" => Some(1),
+        "oneios-camera-photo-hires-v2 parent_hex=30 members_hex=32,35,36,37 sizes=8160x6120" => Some(2),
+        "oneios-camera-photo-hires-v2 parent_hex=30 members_hex=32,35,36,37 sizes=5712x4284,8160x6120" => Some(3),
         _ => None,
     }
 }
@@ -1261,7 +1263,7 @@ fn query_photo_hires(camctl: &Path) -> Option<u8> {
     let output = Command::new("/system/bin/toybox")
         .args(["timeout", "-k", "1", "12"])
         .arg(camctl)
-        .args(["--backend", "hal", "query-photo-hires"])
+        .args(["--backend", "hal", "query-photo-hires-v2"])
         .output()
         .ok()?;
     output.status.success().then_some(())?;
@@ -1402,7 +1404,7 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str, payload: 
     }
     let photo_hires = if model.starts_with("SM-S948") && payload.stamp.contains(CAMERA_PHOTO_HIRES_STAMP) {
         let sizes = query_photo_hires(&camctl);
-        eprintln!("iKernel: exact Wide Photo processed geometry query = {sizes:?}");
+        eprintln!("iKernel: exact logical rear Photo processed geometry query = {sizes:?}");
         sizes
     } else {
         Some(0)
@@ -1851,14 +1853,15 @@ mod tests {
 
     #[test]
     fn camera_photo_hires_requires_exact_current_receipt() {
-        let both = "oneios-camera-photo-hires-v1 parent_hex=30 wide_hex=35 sizes=5712x4284,8160x6120";
+        let both = "oneios-camera-photo-hires-v2 parent_hex=30 members_hex=32,35,36,37 sizes=5712x4284,8160x6120";
         assert_eq!(photo_hires_receipt(both), Some(3));
         assert_eq!(photo_hires_receipt(&both.replace(",8160x6120", "")), Some(1));
         assert_eq!(photo_hires_receipt(&both.replace("5712x4284,", "")), Some(2));
-        assert_eq!(photo_hires_receipt("oneios-camera-photo-hires-v1 result=none"), Some(0));
+        assert_eq!(photo_hires_receipt("oneios-camera-photo-hires-v2 result=none"), Some(0));
         for invalid in [
+            both.replace("oneios-camera-photo-hires-v2", "oneios-camera-photo-hires-v1"),
             both.replace("parent_hex=30", "parent_hex=3230"),
-            both.replace("wide_hex=35", "wide_hex=3536"),
+            both.replace("members_hex=32,35,36,37", "members_hex=32,35,36"),
             both.replace("8160x6120", "8064x6048"),
             format!("{both}\n{both}"),
             both.replace("5712x4284,8160x6120", "8160x6120,5712x4284"),

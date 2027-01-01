@@ -459,7 +459,7 @@ pub const CAMERA_FHD25_ALIAS_KEY: &str = "iDroidFHD25Alias";
 /// Process-local CameraUI policy, not a persistent com.apple.camera preference.
 const S26U_MOVIE_PAL_SUPPORTED: &str = "iDroidMoviePALSupported"; // obsolete UI opt-out
 const S26U_MOVIE_INVENTORY: &str = "iDroidS26UltraMovieInventory";
-pub const CAMERA_PHOTO_HIRES_MARKER: &str = "oneios-camera-photo-hires-v1";
+pub const CAMERA_PHOTO_HIRES_MARKER: &str = "oneios-camera-photo-hires-v2";
 pub const CAMERA_PRIVATE_VIDEO_MARKER: &str = "oneios-camera-private-video-v1";
 pub const CAMERA_PRIVATE_VIDEO_24_MARKER: &str = "oneios-camera-private-video-24-v1";
 pub const CAMERA_PRIVATE_VIDEO_KEY: &str = "iDroidExperimentalPrivateLogicalVideoModes";
@@ -1176,15 +1176,23 @@ fn has_retired_movie_value(value: &PlistValue) -> bool {
     }
 }
 
-/// The marker is the fresh capability of the exact validated Wide route.
+/// The marker is the fresh exact logical rear qualification.
 pub fn s26_photo_profile_current(source: &[u8], allow_hires: bool) -> bool {
     let Ok(profile) = unmarshal(source) else { return false };
     let Some(root) = profile.as_dictionary() else { return false };
-    let declaration = root.get(photo::HIRES_KEY);
-    if declaration.is_some_and(|d| !allow_hires || !(1..=3).any(|m| *d == photo::hires_sizes(m))) {
+    let mask = match root.get(photo::HIRES_KEY) {
+        None => 0,
+        Some(value) if allow_hires => match (1..=3).find(|&m| *value == photo::hires_sizes(m)) {
+            Some(m) => m,
+            None => return false,
+        },
+        _ => return false,
+    };
+    let default = root.get(photo::DEFAULT_HIRES_KEY);
+    if (mask & 1 != 0 && default != Some(&photo::default_hires_size())) || (mask & 1 == 0 && default.is_some()) {
         return false;
     }
-    if declaration.is_some()
+    if mask != 0
         && !root
             .get("AVCaptureDeviceCommonSettings")
             .and_then(PlistValue::as_dictionary)
@@ -1193,67 +1201,32 @@ pub fn s26_photo_profile_current(source: &[u8], allow_hires: bool) -> bool {
         return false;
     }
     let Some(devices) = root.get("AVCaptureDevices").and_then(PlistValue::as_array) else { return false };
-    let mut seen = false;
+    let mut seen = 0;
     for device in devices {
         let Some(d) = device.as_dictionary() else { return false };
-        let name = d.get("uniqueName").and_then(PlistValue::as_string);
-        let wide = name == Some("Back Camera");
-        if declaration.is_some() && name != Some("Microphone") && !photo::processed_flags_clear(d) {
+        let name = d.get("uniqueName").and_then(PlistValue::as_string).unwrap_or_default();
+        let local = photo::local_mask(name, mask);
+        if mask != 0 && name != "Microphone" && !photo::processed_flags_clear(d) {
             return false;
         }
-        if let Some(qualified) = declaration.filter(|_| wide) {
-            if seen || d.get(photo::HIRES_KEY) != Some(qualified) {
+        if local != 0 {
+            let bit = 1 << photo::REAR_NAMES.iter().position(|n| *n == name).unwrap();
+            if seen & bit != 0 {
                 return false;
             }
-            seen = true;
-            let dimensions = d
-                .get("MultiStream")
-                .and_then(PlistValue::as_dictionary)
-                .and_then(|ms| ms.get("AVCaptureDeviceFormats"))
-                .and_then(PlistValue::as_dictionary)
-                .and_then(|formats| formats.get("4000x3000"))
-                .and_then(PlistValue::as_dictionary)
-                .and_then(|format| format.get("HighResStillImageDimensions"))
-                .and_then(PlistValue::as_array);
-            let mut expected = vec![dict([("Width", int(4000)), ("Height", int(3000))])];
-            expected.extend(qualified.as_array().unwrap().iter().cloned());
-            if dimensions != Some(&expected) {
-                return false;
-            }
-        } else if d.contains_key(photo::HIRES_KEY) {
-            return false;
+            seen |= bit;
         }
-        // A stale or hand-modified native size must not outlive its marker.
-        if let Some(formats) = d
-            .get("MultiStream")
-            .and_then(PlistValue::as_dictionary)
-            .and_then(|ms| ms.get("AVCaptureDeviceFormats"))
-            .and_then(PlistValue::as_dictionary)
-        {
-            for (name, format) in formats {
-                if wide && declaration.is_some() && name == "4000x3000" {
-                    continue;
-                }
-                if let Some(sizes) = format.as_dictionary().and_then(|f| f.get("HighResStillImageDimensions")) {
-                    if !sizes.as_array().is_some_and(|rows| {
-                        rows.iter().all(|row| {
-                            row.as_dictionary().is_some_and(|r| {
-                                r.get("Width")
-                                    .and_then(PlistValue::as_signed_integer)
-                                    .is_some_and(|w| (1..=4096).contains(&w))
-                                    && r.get("Height")
-                                        .and_then(PlistValue::as_signed_integer)
-                                        .is_some_and(|h| (1..=3072).contains(&h))
-                            })
-                        })
-                    }) {
-                        return false;
-                    }
-                }
-            }
+        if !photo::hires_device_current(d, local) {
+            return false;
         }
     }
-    declaration.is_none() || seen
+    seen == if mask & 1 != 0 {
+        0xf
+    } else if mask & 2 != 0 {
+        1
+    } else {
+        0
+    }
 }
 
 /// The actual installed plist, rather than the runtime stamp, is the source
@@ -1454,13 +1427,19 @@ pub fn configure_camera_profile_with_photo_hires(
         && complete_rear
         && bounded_s26
         && matches!(photo_hires, 1..=3)
-        && lenses.get("Back Camera").is_some_and(|lens| (lens.width, lens.height) == (4000, 3000))
+        && photo::REAR_NAMES[..3]
+            .iter()
+            .all(|name| lenses.get(*name).is_some_and(|lens| (lens.width, lens.height) == (4000, 3000)))
     {
         photo_hires
     } else {
         0
     };
     profile.remove(photo::HIRES_KEY);
+    profile.remove(photo::DEFAULT_HIRES_KEY);
+    if photo_hires & 1 != 0 {
+        profile.insert(photo::DEFAULT_HIRES_KEY.into(), photo::default_hires_size());
+    }
     if photo_hires != 0 {
         profile.insert(photo::HIRES_KEY.into(), photo::hires_sizes(photo_hires));
     }
@@ -1768,6 +1747,7 @@ pub fn configure_camera_profile_with_photo_hires(
         // Never keep a stale marker if the provider changed, the profile was
         // regenerated for another model, or a previously probed tuple is gone.
         device.remove(photo::HIRES_KEY);
+        device.remove(photo::DEFAULT_HIRES_KEY);
         device.remove("iDroidStandbyVideoModes");
         device.remove(CAMERA_PRIVATE_VIDEO_KEY);
         device.remove(LEGACY_PRIVATE_VIDEO_KEY);
@@ -1872,6 +1852,7 @@ pub fn configure_camera_profile_with_photo_hires(
                 ),
             );
             photo::describe_processed_still(&mut device, bounded_s26);
+            photo::describe_hires(&mut device, photo::local_mask(&raw_name, photo_hires));
             active.push(PlistValue::Dictionary(device));
             continue;
         }
@@ -1992,9 +1973,7 @@ pub fn configure_camera_profile_with_photo_hires(
             device.remove("iDroidTele5LensProperties");
         }
         photo::describe_processed_still(&mut device, bounded_s26);
-        if name == "Back Camera" {
-            photo::describe_hires(&mut device, photo_hires);
-        }
+        photo::describe_hires(&mut device, photo::local_mask(&name, photo_hires));
         active.push(PlistValue::Dictionary(device));
     }
     if active.is_empty() || matched.len() != lenses.len() {
@@ -2453,7 +2432,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn s26_hires_is_exact_wide_only_and_keeps_canonical_photo() {
+    fn s26_hires_defaults_to_exact24_only_on_complete_logical_rear() {
         let mut lenses = s24_ultra_default_lenses();
         normalize_s26_ultra_stills(&mut lenses);
         let source = marshal_binary(&dict([(
@@ -2470,6 +2449,16 @@ pub(super) mod tests {
                 .map(|name| {
                     dict([
                         ("uniqueName", s(name)),
+                        (
+                            "MultiStream",
+                            dict([(
+                                "AVCaptureSessionPresets",
+                                dict([
+                                    ("AVCaptureSessionPresetPhoto", dict([])),
+                                    ("AVCaptureSessionPresetPhoto2592x1936", dict([])),
+                                ]),
+                            )]),
+                        ),
                         (
                             "InheritedOverrides",
                             dict([
@@ -2492,6 +2481,26 @@ pub(super) mod tests {
         let plain = generate(&source, "SM-S948B", 0);
         assert!(s26_photo_profile_current(&high, true));
         assert!(!s26_photo_profile_current(&high, false));
+        assert!(s26_movie_profile_current(&high, false));
+        let mut wrong_default = unmarshal(&high).unwrap().into_dictionary().unwrap();
+        let wide = wrong_default
+            .get_mut("AVCaptureDevices")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find_map(|v| v.as_dictionary_mut().filter(|d| d["uniqueName"].as_string() == Some("Back Camera")))
+            .unwrap();
+        wide.get_mut("MultiStream")
+            .unwrap()
+            .as_dictionary_mut()
+            .unwrap()
+            .get_mut("AVCaptureSessionPresets")
+            .unwrap()
+            .as_dictionary_mut()
+            .unwrap()
+            .insert("AVCaptureSessionPresetPhoto".into(), dict([("DeviceFormat", s("5712x4284"))]));
+        assert!(!s26_photo_profile_current(&marshal_binary(&PlistValue::Dictionary(wrong_default)).unwrap(), true));
         let mut unsafe_flags = unmarshal(&high).unwrap().into_dictionary().unwrap();
         unsafe_flags
             .get_mut("AVCaptureDeviceCommonSettings")
@@ -2523,10 +2532,18 @@ pub(super) mod tests {
         let tree = unmarshal(&high).unwrap();
         let root = tree.as_dictionary().unwrap();
         assert_eq!(root[photo::HIRES_KEY], photo::hires_sizes(3));
+        assert_eq!(root[photo::DEFAULT_HIRES_KEY], photo::default_hires_size());
         for d in root["AVCaptureDevices"].as_array().unwrap() {
             let device = d.as_dictionary().unwrap();
-            let wide = device["uniqueName"].as_string() == Some("Back Camera");
-            assert_eq!(device.contains_key(photo::HIRES_KEY), wide);
+            let name = device["uniqueName"].as_string().unwrap();
+            let wide = name == "Back Camera";
+            let triple = name == "Back Triple Camera";
+            let rear = photo::REAR_NAMES.contains(&name);
+            assert_eq!(device.contains_key(photo::HIRES_KEY), rear);
+            assert_eq!(device.contains_key(photo::DEFAULT_HIRES_KEY), triple);
+            if rear {
+                assert_eq!(device[photo::HIRES_KEY], photo::hires_sizes(if wide { 3 } else { 1 }));
+            }
             for k in [
                 "QuadraSupported",
                 "QuadraHighResolutionStillImageCaptureEnabled",
@@ -2544,7 +2561,28 @@ pub(super) mod tests {
             let formats = ms["AVCaptureDeviceFormats"].as_dictionary().unwrap();
             let photo = formats["4000x3000"].as_dictionary().unwrap();
             assert_eq!(photo["Width"].as_signed_integer(), Some(4000));
-            assert_eq!(photo["HighResStillImageDimensions"].as_array().unwrap().len(), if wide { 3 } else { 1 });
+            assert_eq!(photo["HighResStillImageDimensions"].as_array().unwrap().len(), 1);
+            let presets = ms["AVCaptureSessionPresets"].as_dictionary().unwrap();
+            assert_eq!(
+                presets["AVCaptureSessionPresetPhoto"].as_dictionary().unwrap()["DeviceFormat"],
+                s(if triple { "5712x4284" } else { "4000x3000" })
+            );
+            assert_eq!(
+                presets["AVCaptureSessionPresetPhoto2592x1936"].as_dictionary().unwrap()["DeviceFormat"],
+                s("4000x3000")
+            );
+            assert_eq!(formats.contains_key("5712x4284"), rear);
+            if rear {
+                let high = formats["5712x4284"].as_dictionary().unwrap();
+                assert_eq!(high["Width"], int(5712));
+                assert_eq!(high["Height"], int(4284));
+                assert_eq!(high["CaptureStreamFormat"], s("Photo24"));
+                assert_eq!(high["HighResStillImageDimensions"].as_array().unwrap().len(), if wide { 3 } else { 2 });
+                let fig = ms["FigCaptureStreamFormats"].as_dictionary().unwrap()["Photo24"].as_dictionary().unwrap();
+                assert_eq!(fig["SensorWidth"], int(4000));
+                assert_eq!(fig["SensorHeight"], int(3000));
+                assert_eq!(fig[photo::DEFAULT_HIRES_KEY], photo::default_hires_size());
+            }
             let stream = ms["FigCaptureStreamFormats"].as_dictionary().unwrap()["4000x3000"].as_dictionary().unwrap();
             assert_eq!(stream["SensorWidth"].as_signed_integer(), Some(4000));
             assert_eq!(stream["SensorHeight"].as_signed_integer(), Some(3000));

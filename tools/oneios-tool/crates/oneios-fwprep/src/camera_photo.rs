@@ -3,10 +3,26 @@
 //! Android's optional calibrated Bayer frame is a *source* for that still, not
 //! an Apple sensor RAW output, ProRAW stream, or app-visible DNG.
 
+use crate::plistx::{dict, int, s};
 use plist::{Dictionary, Value};
 
 pub(super) const HIRES_KEY: &str = "iDroidQualifiedPhotoStillSizes";
+pub(super) const DEFAULT_HIRES_KEY: &str = "iDroidDefaultPhotoStillSize";
+pub(super) const REAR_NAMES: [&str; 4] =
+    ["Back Camera", "Back Ultra Wide Camera", "Back Telephoto Camera", "Back Triple Camera"];
 pub(super) const HIRES_SIZES: [(i64, i64); 2] = [(5712, 4284), (8160, 6120)];
+const STANDARD: &str = "4000x3000";
+const DEFAULT_24: &str = "5712x4284";
+const FIG_24: &str = "Photo24";
+const PHOTO_PRESET: &str = "AVCaptureSessionPresetPhoto";
+
+fn dimensions(w: i64, h: i64) -> Value {
+    dict([("Width", int(w)), ("Height", int(h))])
+}
+
+pub(super) fn default_hires_size() -> Value {
+    dimensions(5712, 4284)
+}
 
 pub(super) fn hires_sizes(mask: u8) -> Value {
     Value::Array(
@@ -14,45 +30,197 @@ pub(super) fn hires_sizes(mask: u8) -> Value {
             .iter()
             .enumerate()
             .filter(|(i, _)| mask & (1 << i) != 0)
-            .map(|(_, (w, h))| {
-                crate::plistx::dict([("Width", crate::plistx::int(*w)), ("Height", crate::plistx::int(*h))])
-            })
+            .map(|(_, &(w, h))| dimensions(w, h))
             .collect(),
     )
 }
 
-// Current native evidence is specific to logical parent 0, physical Wide 5,
-// at 1x. This describes exact processed NV12, not Apple Quadra/RAW/ZSL.
+pub(super) fn local_mask(name: &str, root: u8) -> u8 {
+    if name == REAR_NAMES[0] {
+        root
+    } else if REAR_NAMES[1..].contains(&name) {
+        root & 1
+    } else {
+        0
+    }
+}
+
+fn native_sizes(mask: u8) -> Value {
+    let mut sizes = vec![dimensions(4000, 3000)];
+    if mask & 1 != 0 {
+        sizes.insert(0, default_hires_size());
+    }
+    if mask & 2 != 0 {
+        sizes.push(dimensions(8160, 6120));
+    }
+    Value::Array(sizes)
+}
+
+// 24MP is a true processed StillImage default for the full qualified logical
+// graph, not the sensor/preview geometry. 12MP remains an enumerated AV format
+// and the existing alternate Photo presets still point at it. 50MP remains
+// an explicit exact size on Wide only; never enable Apple Quadra/RAW/ZSL.
 pub(super) fn describe_hires(device: &mut Dictionary, mask: u8) {
     if mask == 0 {
         return;
     }
     device.insert(HIRES_KEY.into(), hires_sizes(mask));
-    let Some(formats) = device
-        .get_mut("MultiStream")
-        .and_then(Value::as_dictionary_mut)
-        .and_then(|ms| ms.get_mut("AVCaptureDeviceFormats"))
-        .and_then(Value::as_dictionary_mut)
-    else {
-        return;
-    };
-    let Some(photo) = formats.get_mut("4000x3000").and_then(Value::as_dictionary_mut) else { return };
-    let Some(dimensions) = photo.get_mut("HighResStillImageDimensions").and_then(Value::as_array_mut) else { return };
-    if let Value::Array(extra) = hires_sizes(mask) {
-        dimensions.extend(extra);
+    let triple = device.get("uniqueName").and_then(Value::as_string) == Some(REAR_NAMES[3]);
+    if mask & 1 != 0 && triple {
+        device.insert(DEFAULT_HIRES_KEY.into(), default_hires_size());
     }
+    let Some(ms) = device.get_mut("MultiStream").and_then(Value::as_dictionary_mut) else { return };
+    let Some(formats) = ms.get_mut("AVCaptureDeviceFormats").and_then(Value::as_dictionary_mut) else { return };
+    let Some(photo) = formats.get_mut(STANDARD).and_then(Value::as_dictionary_mut) else { return };
+    if mask & 1 == 0 {
+        photo.insert("HighResStillImageDimensions".into(), native_sizes(mask));
+        return;
+    }
+    // Match the native AV preset to real output dimensions but use the same
+    // bounded Fig sensor stream for logical preview and capture.
+    let mut exact = photo.clone();
+    exact.insert("CaptureStreamFormat".into(), s(FIG_24));
+    exact.insert("Width".into(), int(5712));
+    exact.insert("Height".into(), int(4284));
+    exact.insert("HighResStillImageDimensions".into(), native_sizes(mask));
+    formats.insert(DEFAULT_24.into(), Value::Dictionary(exact));
+    if let Some(fig) = ms.get_mut("FigCaptureStreamFormats").and_then(Value::as_dictionary_mut) {
+        if let Some(mut row) = fig.get(STANDARD).and_then(Value::as_dictionary).cloned() {
+            row.insert(DEFAULT_HIRES_KEY.into(), default_hires_size());
+            fig.insert(FIG_24.into(), Value::Dictionary(row));
+        }
+    }
+    // The physical backing row has no selectable standalone highres preset.
+    // Only the full logical virtual group owns the native default24 preset.
+    if triple {
+        if let Some(presets) = ms.get_mut("AVCaptureSessionPresets").and_then(Value::as_dictionary_mut) {
+            presets.insert(PHOTO_PRESET.into(), dict([("DeviceFormat", s(DEFAULT_24))]));
+        }
+    }
+}
+
+// Reject stale declarations/AV rows even when the installed runtime stamp
+// happens to match. Every constructor row must agree with the exact group mask.
+pub(super) fn hires_device_current(device: &Dictionary, local: u8) -> bool {
+    let marker = device.get(HIRES_KEY);
+    let default = device.get(DEFAULT_HIRES_KEY);
+    let default24 = local & 1 != 0 && device.get("uniqueName").and_then(Value::as_string) == Some(REAR_NAMES[3]);
+    if (local != 0 && marker != Some(&hires_sizes(local)))
+        || (local == 0 && marker.is_some())
+        || (default24 && default != Some(&default_hires_size()))
+        || (!default24 && default.is_some())
+    {
+        return false;
+    }
+    let ms = device.get("MultiStream").and_then(Value::as_dictionary);
+    let formats = ms.and_then(|m| m.get("AVCaptureDeviceFormats")).and_then(Value::as_dictionary);
+    let default_format = if local & 1 != 0 { DEFAULT_24 } else { STANDARD };
+    if local != 0 {
+        let Some(formats) = formats else { return false };
+        let Some(row) = formats.get(default_format).and_then(Value::as_dictionary) else { return false };
+        let (w, h) = if local & 1 != 0 { (5712, 4284) } else { (4000, 3000) };
+        if row.get("Width") != Some(&int(w))
+            || row.get("Height") != Some(&int(h))
+            || row.get("CaptureStreamFormat") != Some(&s(if local & 1 != 0 { FIG_24 } else { STANDARD }))
+            || row.get("HighResStillImageDimensions") != Some(&native_sizes(local))
+        {
+            return false;
+        }
+        let preset = ms
+            .and_then(|m| m.get("AVCaptureSessionPresets"))
+            .and_then(Value::as_dictionary)
+            .and_then(|p| p.get(PHOTO_PRESET))
+            .and_then(Value::as_dictionary);
+        if preset.and_then(|p| p.get("DeviceFormat")) != Some(&s(if default24 { DEFAULT_24 } else { STANDARD })) {
+            return false;
+        }
+        if let Some(presets) = ms.and_then(|m| m.get("AVCaptureSessionPresets")).and_then(Value::as_dictionary) {
+            if presets.iter().any(|(name, row)| {
+                (name != PHOTO_PRESET || !default24)
+                    && row.as_dictionary().and_then(|r| r.get("DeviceFormat")) == Some(&s(DEFAULT_24))
+            }) {
+                return false;
+            }
+        }
+
+        let standard = formats.get(STANDARD).and_then(Value::as_dictionary);
+        if !standard.is_some_and(|r| {
+            r.get("Width") == Some(&int(4000))
+                && r.get("Height") == Some(&int(3000))
+                && r.get("CaptureStreamFormat") == Some(&s(STANDARD))
+        }) {
+            return false;
+        }
+        let fig = ms
+            .and_then(|m| m.get("FigCaptureStreamFormats"))
+            .and_then(Value::as_dictionary)
+            .and_then(|f| f.get(STANDARD))
+            .and_then(Value::as_dictionary);
+        if !fig.is_some_and(|r| r.get("SensorWidth") == Some(&int(4000)) && r.get("SensorHeight") == Some(&int(3000))) {
+            return false;
+        }
+        if local & 1 != 0 {
+            let qualified = ms
+                .and_then(|m| m.get("FigCaptureStreamFormats"))
+                .and_then(Value::as_dictionary)
+                .and_then(|f| f.get(FIG_24))
+                .and_then(Value::as_dictionary);
+            if !qualified.is_some_and(|r| {
+                r.get("SensorWidth") == Some(&int(4000))
+                    && r.get("SensorHeight") == Some(&int(3000))
+                    && r.get("MaxFrameRate") == Some(&int(30))
+                    && r.get(DEFAULT_HIRES_KEY) == Some(&default_hires_size())
+            }) {
+                return false;
+            }
+        }
+    }
+    if local & 1 == 0
+        && ms
+            .and_then(|m| m.get("FigCaptureStreamFormats"))
+            .and_then(Value::as_dictionary)
+            .is_some_and(|f| f.contains_key(FIG_24))
+    {
+        return false;
+    }
+    if let Some(formats) = formats {
+        for (name, format) in formats {
+            if local != 0 && name == default_format {
+                continue;
+            }
+            let Some(row) = format.as_dictionary() else { continue };
+            if name == DEFAULT_24 {
+                return false;
+            }
+            if let Some(sizes) = row.get("HighResStillImageDimensions") {
+                if !sizes.as_array().is_some_and(|rows| {
+                    rows.iter().all(|r| {
+                        r.as_dictionary().is_some_and(|r| {
+                            r.get("Width").and_then(Value::as_signed_integer).is_some_and(|w| (1..=4096).contains(&w))
+                                && r.get("Height")
+                                    .and_then(Value::as_signed_integer)
+                                    .is_some_and(|h| (1..=3072).contains(&h))
+                        })
+                    })
+                }) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 const RAW_OUTPUT_FLAGS: &[&str] =
     &["RAWCaptureSupported", "ProRAWSupported", "AppleProRAWSupported", "sensorRawStillImageOutputEnabled"];
 
 // These are Apple capture-mode flags, not the Android Bayer sensor's optical
-// metadata. The S26 path currently delivers at most 4096x3072 processed pixels.
+// metadata. Qualified high-resolution processed output still does not implement these Apple modes.
 const QUADRA_OUTPUT_FLAGS: &[&str] =
     &["QuadraSupported", "QuadraHighResolutionStillImageCaptureEnabled", "UltraHighResolutionZeroShutterLagSupported"];
 
-/// The *guest output*, not a module's native/marketing resolution. If a future
-/// port selects a larger still, do not use this workaround for its profile.
+/// The bounded canonical sensor/ordinary still, not a native/marketing resolution.
+/// The independent qualified high-resolution still never changes that geometry.
 pub(super) fn fits_processed_still(lens: &super::CameraLens) -> bool {
     (1..=4096).contains(&lens.width)
         && (1..=3072).contains(&lens.height)
