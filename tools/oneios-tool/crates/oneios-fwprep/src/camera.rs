@@ -464,11 +464,61 @@ pub const CAMERA_PRIVATE_VIDEO_MARKER: &str = "oneios-camera-private-video-v1";
 pub const CAMERA_PRIVATE_VIDEO_24_MARKER: &str = "oneios-camera-private-video-24-v1";
 pub const CAMERA_PRIVATE_VIDEO_KEY: &str = "iDroidExperimentalPrivateLogicalVideoModes";
 const LEGACY_PRIVATE_VIDEO_KEY: &str = "iDroidExperimentalPrivateLogicalUHD60";
-// Preserve the historical compact bits 0..3; normal 24 uses bits 4/5.
-pub const PRIVATE_VIDEO_RECEIPT_MODES: [&str; 6] =
-    ["1920x1080@30", "1920x1080@60", "3840x2160@30", "3840x2160@60", "1920x1080@24", "3840x2160@24"];
+// Single source of truth: the guest's PRIVATE movie list in formats.inc
+// (`[name isEqual:@"1080p30"]?oneios_video_tuple(1920,1080,30):...`). fwprep
+// derives its tuples from that list at compile time; a guest edit that breaks
+// the pattern fails the build instead of silently drifting. Declaration order
+// preserves the historical compact bits 0..3; normal 24 uses bits 4/5.
+const PRIVATE_VIDEO_GUEST_CATALOG: &str = include_str!("../../../../../userland/ikernel-camera/formats.inc");
+const fn unfold_private_video_tuples(catalog: &[u8]) -> [VideoConfiguration; 6] {
+    let needle = b"?oneios_video_tuple(";
+    let mut tuples = [(0, 0, 0); 6];
+    let mut found = 0usize;
+    let mut i = 0usize;
+    while i + needle.len() <= catalog.len() {
+        let mut k = 0usize;
+        while k < needle.len() && catalog[i + k] == needle[k] {
+            k += 1;
+        }
+        if k == needle.len() {
+            let mut nums = [0i64; 3];
+            let mut n = 0usize;
+            let mut j = i + needle.len();
+            while j < catalog.len() && catalog[j] != b')' {
+                if catalog[j].is_ascii_digit() {
+                    let mut value: i64 = 0;
+                    while j < catalog.len() && catalog[j].is_ascii_digit() {
+                        value = value * 10 + (catalog[j] - b'0') as i64;
+                        j += 1;
+                    }
+                    if n < 3 {
+                        nums[n] = value;
+                    }
+                    n += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            if found < 6 {
+                tuples[found] = (nums[0], nums[1], nums[2] as u32);
+            }
+            found += 1;
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    if found != 6 {
+        panic!("guest PRIVATE movie catalog must list exactly six tuples");
+    }
+    tuples
+}
 const PRIVATE_VIDEO_TUPLES: [VideoConfiguration; 6] =
-    [(1920, 1080, 30), (1920, 1080, 60), (3840, 2160, 30), (3840, 2160, 60), (1920, 1080, 24), (3840, 2160, 24)];
+    unfold_private_video_tuples(PRIVATE_VIDEO_GUEST_CATALOG.as_bytes());
+/// Receipt names (`1920x1080@30`) in declaration order, derived from the same tuples.
+pub fn private_video_receipt_modes() -> [String; 6] {
+    PRIVATE_VIDEO_TUPLES.map(|(w, h, fps)| format!("{w}x{h}@{fps}"))
+}
 const PRIVATE_REAR_DEVICES: [&str; 4] =
     ["Back Camera", "Back Ultra Wide Camera", "Back Telephoto Camera", "Back Triple Camera"];
 fn private_video_declaration(mask: u8) -> PlistValue {
@@ -3425,38 +3475,6 @@ pub(super) mod tests {
             }
             // Re-preparing the generated profile must not change its bytes.
             assert_eq!(configure_camera_profile(&output, &lenses, model).unwrap(), output);
-        }
-    }
-
-    #[test]
-    fn guest_private_movie_catalog_matches_fwprep_tuples() {
-        // The guest (formats.inc) and fwprep (PRIVATE_VIDEO_TUPLES) each list the six PRIVATE
-        // movie modes in a different language; nothing else keeps them in step, so compare here.
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera/formats.inc");
-        let Ok(source) = std::fs::read_to_string(&path) else { return }; // crate-only builds have no guest tree
-        let mut guest = Vec::new();
-        let mut rest = source.as_str();
-        while let Some(at) = rest.find("?oneios_video_tuple(") {
-            let head = &rest[..at];
-            let name = head
-                .rsplit("isEqual:@\"")
-                .next()
-                .and_then(|s| s.split('"').next())
-                .unwrap_or_default()
-                .to_owned();
-            let args = &rest[at + "?oneios_video_tuple(".len()..];
-            let args = args.split(')').next().unwrap_or_default();
-            let nums: Vec<i64> = args.split(',').filter_map(|n| n.trim().parse().ok()).collect();
-            if nums.len() == 3 {
-                guest.push((name, (nums[0], nums[1], nums[2] as u32)));
-            }
-            rest = &rest[at + 1..];
-        }
-        let expected: Vec<(String, (i64, i64, u32))> =
-            PRIVATE_VIDEO_TUPLES.iter().map(|&(w, h, fps)| (video_format_name(w, h, fps), (w, h, fps))).collect();
-        assert_eq!(guest.len(), expected.len(), "guest PRIVATE catalog drifted from fwprep");
-        for entry in &expected {
-            assert!(guest.contains(entry), "guest catalog missing {entry:?}");
         }
     }
 

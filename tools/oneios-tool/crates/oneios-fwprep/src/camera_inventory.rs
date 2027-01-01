@@ -392,7 +392,8 @@ pub fn private_video_receipt(output: &str) -> Option<u8> {
             return None;
         }
         let mode = words.next()?.strip_prefix("mode=")?;
-        let i = crate::camera::PRIVATE_VIDEO_RECEIPT_MODES.iter().position(|m| *m == mode)?;
+        let modes = crate::camera::private_video_receipt_modes();
+        let i = modes.iter().position(|m| m == mode)?;
         let expected = if i < 4 { "eligibility=static" } else { "eligibility=query" };
         if words.next() != Some(expected) || words.next().is_some() {
             return None;

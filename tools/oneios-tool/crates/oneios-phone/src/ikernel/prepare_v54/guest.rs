@@ -1901,11 +1901,12 @@ mod tests {
         let valid = "oneios-camera-private-video-v1 parent_hex=30 roles=3a mode=3840x2160@60 eligibility=static";
         assert_eq!(private_video_receipt(valid), Some(8));
         assert_eq!(private_video_receipt(&valid.replace("parent_hex=30", "parent_hex=3230")), Some(8));
-        let all = camera::PRIVATE_VIDEO_RECEIPT_MODES
+        let receipt_modes = camera::private_video_receipt_modes();
+        let all = receipt_modes
             .iter()
             .enumerate()
             .map(|(i, m)| {
-                let row = valid.replace("3840x2160@60", m);
+                let row = valid.replace("3840x2160@60", m.as_str());
                 if i < 4 {
                     row
                 } else {
