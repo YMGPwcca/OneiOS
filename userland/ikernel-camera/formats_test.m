@@ -87,6 +87,14 @@ static void test_exact_hires_declaration(void) {
   int w=0,h=0;
   assert(oneios_photo_binding_size(a,1,false,&w,&h) && w==5712 && h==4284);
   assert(!oneios_photo_binding_size(b,1,false,&w,&h));
+  NSDictionary *n48=@{@"Width":@8064,@"Height":@6048};
+  assert(oneios_photo_native_mask(@[a,n48])==3 && !oneios_photo_hires_mask(@[a,n48]));
+  NSDictionary *ordinary=@{@"Width":@4000,@"Height":@3000};
+  assert(oneios_photo_native_mask(@[ordinary,n48])==2);
+  assert(!oneios_photo_native_mask(@[ordinary,b]));
+  assert(!oneios_photo_native_mask(@[a,b]));
+  assert(!oneios_photo_binding_size(b,3,false,&w,&h));
+  assert(oneios_photo_binding_size(n48,3,false,&w,&h) && w==8064 && h==6048);
   assert(!oneios_photo_binding_size(a,0,false,&w,&h));
   assert(!oneios_photo_hires_geometry(3,4284,5712));
 }
@@ -458,9 +466,10 @@ static void test_exact_hires_binding_does_not_expand_other_outputs(void) {
 
 static void test_group_photo24_exact_native_row(void) {
   NSDictionary *native=@{@"SensorWidth":@4000,@"SensorHeight":@3000,@"MaxFrameRate":@30,
-                         @"iDroidDefaultPhotoStillSize":@{@"Width":@5712,@"Height":@4284}};
+                         @"iDroidDefaultPhotoStillSize":@{@"Width":@5712,@"Height":@4284},
+                         @"iDroidNativePhoto48StillSize":@{@"Width":@8064,@"Height":@6048}};
   NSDictionary *format=@{@"CaptureStreamFormat":@"4000x3000",@"Width":@4000,@"Height":@3000,
-                         @"HighResStillImageDimensions":@[@{@"Width":@5712,@"Height":@4284},@{@"Width":@8160,@"Height":@6120}]};
+                         @"HighResStillImageDimensions":@[@{@"Width":@5712,@"Height":@4284},@{@"Width":@8064,@"Height":@6048}]};
   NSDictionary *formats=@{@"4000x3000":native,@"Photo24":native, // reject obsolete duplicate
                            @"1080p30":mode(1920,1080,30)};
   NSDictionary *devices=@{@"4000x3000":format,@"1080p30":@{@"CaptureStreamFormat":@"1080p30"}};
@@ -475,6 +484,8 @@ static void test_group_photo24_exact_native_row(void) {
   assert(![s.videoFormatNames containsObject:@"4000x3000"] && [s.videoFormatNames containsObject:@"1080p30"]);
   assert(oneios_initial_mode_index(s.supportedFormats,s.videoFormatNames,@"4000x3000",true,0)==photo);
   NSDictionary *row=s.supportedFormats[photo];
+  assert(oneios_photo48_backing(native,devices));
+  assert(!oneios_photo48_backing(mode(4000,3000,30),devices));
   assert(oneios_photo24_native_format(row) && [row[@"SensorWidth"] isEqual:@4000] && [row[@"SensorHeight"] isEqual:@3000]);
   for (NSString *key in @[@"PrimaryScaler",@"SecondaryScaler",@"IntermediateTap"]) {
     NSDictionary *preview=row[@"SupportedOutputs"][key];
@@ -529,15 +540,15 @@ static void test_group_photo24_exact_native_row(void) {
   assert(oneios_select_format_locked(&s,photo,NULL));
   assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@4000]);
   assert(s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"BufferPool"]==pool12);
-  id wide50=make_test_pool(8160,6120);int w=0,h=0;
-  assert(oneios_photo_binding_size(@{@"BufferPool":wide50},3,false,&w,&h) && w==8160 && h==6120);
+  id wide50=make_test_pool(8064,6048);int w=0,h=0;
+  assert(oneios_photo_binding_size(@{@"BufferPool":wide50},3,false,&w,&h) && w==8064 && h==6048);
   assert(!oneios_photo_binding_size(@{@"BufferPool":wide50},1,false,&w,&h));
   assert(!oneios_photo_binding_size(@{@"Width":@5712,@"BufferPool":wide50},3,false,&w,&h));
   early=[[s.properties[@"VideoOutputConfigurations"] mutableCopy] autorelease];
   early[@"StillImage"]=@{@"BufferPool":wide50};
   s.properties[@"VideoOutputConfigurations"]=early;
   assert(oneios_select_format_locked(&s,photo,NULL));
-  assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@8160]);
+  assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@8064]);
   assert(s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"BufferPool"]==wide50);
   s.control=4;s.pumping=true;s.wireWidth=1440;s.wireHeight=1080;s.wireFPS=0;
   assert(!oneios_can_keep_transport_locked(&s,movie)); // no logical Photo→Movie reuse

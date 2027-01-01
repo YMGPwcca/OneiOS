@@ -242,9 +242,12 @@ static void check_photo24_fallback(void) {
   assert(!oneios_photo24_default_provision(false,true,false,false)); // standalone preview-only
   assert(!oneios_photo24_default_provision(true,false,false,false)); // stale/missing canonical marker
   assert(!oneios_highres_shutter_geometry_ready(1,false,5712,4284)); // unbound provision/invalid NV12
-  assert(!oneios_highres_shutter_geometry_ready(2,false,8160,6120));
+  assert(!oneios_highres_shutter_geometry_ready(2,false,8064,6048));
   assert(oneios_highres_shutter_geometry_ready(1,true,5712,4284));
-  assert(oneios_highres_shutter_geometry_ready(2,true,8160,6120));
+  assert(oneios_highres_shutter_geometry_ready(2,true,8064,6048));
+  assert(!oneios_highres_shutter_geometry_ready(2,true,8160,6120)); // HAL source is not Apple native
+  assert(oneios_highres_photo_code(8160,6120)==2 && oneios_highres_native_code(8160,6120)==0);
+  assert(oneios_highres_photo_code(8064,6048)==0 && oneios_highres_native_code(8064,6048)==2);
   assert(!oneios_highres_shutter_geometry_ready(1,true,4000,3000));
   assert(!oneios_highres_shutter_geometry_ready(1,true,8160,6120));
   assert(!oneios_highres_shutter_geometry_ready(0,true,4000,3000));
@@ -297,6 +300,24 @@ static void check_photo24_fallback(void) {
 int main(void) {
   check_startup();
   check_photo24_fallback();
+  assert(oneios_photo48_rebind_blocked(false,true,true,2,false));
+  assert(oneios_photo48_rebind_blocked(false,true,true,0,false));
+  assert(oneios_photo48_rebind_blocked(false,true,false,2,false));
+  assert(oneios_photo48_rebind_blocked(true,false,false,1,false));
+  assert(oneios_photo48_rebind_blocked(true,true,false,0,false));
+  assert(!oneios_photo48_rebind_blocked(true,true,false,1,false));
+  assert(!oneios_photo48_rebind_blocked(true,true,true,2,true));
+  assert(oneios_highres_rebind(1,2,3,0,false,true,1000)==1);
+  assert(oneios_highres_rebind(2,1,3,0,false,true,1000)==1);
+  assert(oneios_highres_rebind(1,1,3,0,false,true,1000)==0);
+  assert(oneios_highres_rebind(1,0,3,0,false,true,1000)==0);
+  assert(oneios_highres_rebind(0,2,3,0,false,true,1000)==0);
+  assert(oneios_highres_rebind(1,2,1,0,false,true,1000)==-1);
+  assert(oneios_highres_rebind(1,2,3,1,false,true,1000)==-1);
+  assert(oneios_highres_rebind(2,1,3,0,true,true,1000)==-1);
+  assert(oneios_highres_rebind(1,2,3,0,false,true,1100)==-1);
+  assert(oneios_highres_rebind(1,2,3,0,false,false,1000)==-1);
+
   unsigned pending=0; bool delivering=false;
   assert(oneios_highres_capture_ready(pending,delivering));
   pending=1;

@@ -2502,8 +2502,9 @@ pub(super) mod tests {
             .insert("AVCaptureSessionPresetPhoto".into(), dict([("DeviceFormat", s("5712x4284"))]));
         assert!(!s26_photo_profile_current(&marshal_binary(&PlistValue::Dictionary(wrong_default)).unwrap(), true));
         // Reject stale alternate presets, misleading AV sensor dimensions,
-        // old duplicate Photo24 rows, and missing canonical high-res markers.
-        for wrong in 0..5 {
+        // old duplicate Photo24 rows, missing canonical markers, and transport
+        // source dimensions masquerading as the native 48MP output.
+        for wrong in 0..7 {
             let mut stale = unmarshal(&high).unwrap().into_dictionary().unwrap();
             let triple = stale.get_mut("AVCaptureDevices").unwrap().as_array_mut().unwrap()
                 .iter_mut().find_map(|v| v.as_dictionary_mut().filter(|d| d["uniqueName"].as_string() == Some("Back Triple Camera"))).unwrap();
@@ -2511,14 +2512,17 @@ pub(super) mod tests {
             match wrong {
                 0 => { ms.get_mut("AVCaptureSessionPresets").unwrap().as_dictionary_mut().unwrap()
                     .insert("AVCaptureSessionPresetPhoto2592x1936".into(), dict([("DeviceFormat", s("5712x4284"))])); }
-                1 | 2 => {
+                1 | 2 | 5 => {
                     let formats = ms.get_mut("AVCaptureDeviceFormats").unwrap().as_dictionary_mut().unwrap();
                     if wrong == 1 {
                         let row = formats.get_mut("4000x3000").unwrap().as_dictionary_mut().unwrap();
                         row.insert("Width".into(), int(5712));
                         row.insert("Height".into(), int(4284));
-                    } else {
+                    } else if wrong == 2 {
                         formats.insert("5712x4284".into(), formats["4000x3000"].clone());
+                    } else {
+                        formats.get_mut("4000x3000").unwrap().as_dictionary_mut().unwrap()
+                            .insert("HighResStillImageDimensions".into(), photo::hires_sizes(3));
                     }
                 }
                 _ => {
@@ -2526,7 +2530,8 @@ pub(super) mod tests {
                     if wrong == 3 {
                         fig.insert("Photo24".into(), fig["4000x3000"].clone());
                     } else {
-                        fig.get_mut("4000x3000").unwrap().as_dictionary_mut().unwrap().remove(photo::DEFAULT_HIRES_KEY);
+                        fig.get_mut("4000x3000").unwrap().as_dictionary_mut().unwrap()
+                            .remove(if wrong == 4 { photo::DEFAULT_HIRES_KEY } else { photo::NATIVE_48_KEY });
                     }
                 }
             }
@@ -2573,7 +2578,7 @@ pub(super) mod tests {
             assert_eq!(device.contains_key(photo::HIRES_KEY), rear);
             assert_eq!(device.contains_key(photo::DEFAULT_HIRES_KEY), triple);
             if rear {
-                assert_eq!(device[photo::HIRES_KEY], photo::hires_sizes(if wide { 3 } else { 1 }));
+                assert_eq!(device[photo::HIRES_KEY], photo::hires_sizes(if wide || triple { 3 } else { 1 }));
             }
             for k in [
                 "QuadraSupported",
@@ -2594,7 +2599,7 @@ pub(super) mod tests {
             assert_eq!(photo["Width"].as_signed_integer(), Some(4000));
             assert_eq!(photo["Height"], int(3000));
             if rear {
-                assert_eq!(photo["HighResStillImageDimensions"], photo::hires_sizes(if wide { 3 } else { 1 }));
+                assert_eq!(photo["HighResStillImageDimensions"], photo::native_sizes(if wide || triple { 3 } else { 1 }));
             } else {
                 assert_eq!(photo["HighResStillImageDimensions"].as_array().unwrap().len(), 1);
             }
@@ -2608,6 +2613,11 @@ pub(super) mod tests {
             let stream = fig["4000x3000"].as_dictionary().unwrap();
             assert_eq!(stream["SensorWidth"], int(4000));
             assert_eq!(stream["SensorHeight"], int(3000));
+            if wide || triple {
+                assert_eq!(stream[photo::NATIVE_48_KEY], photo::native_48_size());
+            } else {
+                assert!(!stream.contains_key(photo::NATIVE_48_KEY));
+            }
             if rear {
                 assert_eq!(stream[photo::DEFAULT_HIRES_KEY], photo::default_hires_size());
             } else {

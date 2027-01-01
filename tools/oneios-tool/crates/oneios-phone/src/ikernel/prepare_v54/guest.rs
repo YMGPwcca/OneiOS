@@ -20,8 +20,8 @@ use std::process::Command;
 
 pub(in crate::ikernel) const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
 // Profile generation also depends on fwprep, even when the runtime and CameraUI shim bytes are unchanged.
-const S26_ZOOM_PROFILE: &str = ":s26-zoom-v16=";
-const PREVIOUS_S26_ZOOM_PROFILES: [&str; 13] = [
+const S26_ZOOM_PROFILE: &str = ":s26-zoom-v17=";
+const PREVIOUS_S26_ZOOM_PROFILES: [&str; 14] = [
     ":s26-zoom-v3=",
     ":s26-zoom-v4=",
     ":s26-zoom-v5=",
@@ -35,9 +35,11 @@ const PREVIOUS_S26_ZOOM_PROFILES: [&str; 13] = [
     ":s26-zoom-v13=",
     ":s26-zoom-v14=",
     ":s26-zoom-v15=",
+    ":s26-zoom-v16=",
 ];
 const CAMERA_PHOTO_HIRES_STAMP: &str = ":camera-photo-hires=v2=";
 const CAMERA_PHOTO_CANONICAL_PROVIDER: &[u8] = b"oneios-camera-photo-canonical-v1";
+const CAMERA_PHOTO_NATIVE48_PROVIDER: &[u8] = b"oneios-camera-photo-native48-v1";
 const CAMERA_PROVIDER: &str = "System/Library/MediaCapture/ISP.mediacapture";
 pub(in crate::ikernel) const PREVIOUS_PRIVATE_VIDEO_STAMP: &str = ":camera-private-video=v1";
 pub(in crate::ikernel) const CAMERA_PRIVATE_VIDEO_STAMP: &str = ":camera-private-video=v2";
@@ -1222,6 +1224,10 @@ fn photo_hires_peer_digest(runtime: &Path, sums: &str) -> Result<Option<String>>
         binary_has_marker(fs::File::open(runtime.join(&provider))?, CAMERA_PHOTO_CANONICAL_PROVIDER)?,
         "staged ISP lacks canonical Photo support; rebuild the matching iKernel guest kit before takeover"
     );
+    ensure!(
+        binary_has_marker(fs::File::open(runtime.join(&provider))?, CAMERA_PHOTO_NATIVE48_PROVIDER)?,
+        "staged ISP lacks native 48MP support; rebuild the matching iKernel guest kit before takeover"
+    );
     let mut verified = String::new();
     for rel in peers {
         verify_runtime_file(sums, rel, &runtime.join(rel)).context("staged Photo high-resolution peer integrity")?;
@@ -1843,6 +1849,10 @@ mod tests {
         assert!(photo_hires_peer_digest(&runtime, &sums()).unwrap_err().to_string().contains("rebuild"));
         let canonical = [marker, CAMERA_PHOTO_CANONICAL_PROVIDER].concat();
         member(&runtime, &provider, &canonical);
+        attest(&stage, &peers);
+        assert!(photo_hires_peer_digest(&runtime, &sums()).unwrap_err().to_string().contains("native 48MP"));
+        let native48 = [marker, CAMERA_PHOTO_CANONICAL_PROVIDER, CAMERA_PHOTO_NATIVE48_PROVIDER].concat();
+        member(&runtime, &provider, &native48);
         assert!(photo_hires_peer_digest(&runtime, &sums()).is_err());
         attest(&stage, &peers);
         let before = photo_hires_peer_digest(&runtime, &sums()).unwrap().unwrap();

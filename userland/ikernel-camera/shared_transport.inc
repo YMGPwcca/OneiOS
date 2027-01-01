@@ -126,8 +126,14 @@ static uint8_t oneios_highres_photo_code(uint32_t w, uint32_t h) {
   if (w == 8160 && h == 6120) return 2;
   return 0;
 }
+// Apple's exact 48MP native geometry differs from the qualified HAL source.
+static uint8_t oneios_highres_native_code(uint32_t w, uint32_t h) {
+  if (w == 5712 && h == 4284) return 1;
+  if (w == 8064 && h == 6048) return 2;
+  return 0;
+}
 static bool oneios_highres_shutter_geometry_ready(uint8_t code, bool bound, uint32_t w, uint32_t h) {
-  return bound && code && oneios_highres_photo_code(w,h)==code;
+  return bound && code && oneios_highres_native_code(w,h)==code;
 }
 static size_t oneios_highres_slot_bytes(uint32_t w, uint32_t h) {
   return oneios_highres_photo_code(w,h) ? (size_t)w * h * 3 / 2 : 0;
@@ -145,6 +151,23 @@ static size_t oneios_request_highres_photo(uint8_t *opts, size_t n, size_t cap, 
 // until the copied Fig delivery returns, even after its host lease is free.
 static bool oneios_highres_capture_ready(unsigned pending, bool delivering) {
   return !pending && !delivering;
+}
+// Only a bound, qualified change of highres mode may replace the immutable arena.
+// 0: no change, 1: restart, -1: refuse while busy or outside Wide1x for 48MP.
+static int oneios_highres_rebind(uint8_t current, uint8_t next, uint8_t mask,
+                                 unsigned pending, bool delivering, bool wide, uint16_t milli) {
+  if ((current!=1 && current!=2) || !next || next>2 || current==next) return 0;
+  if (!(mask & (1u<<(next-1))) || !oneios_highres_capture_ready(pending,delivering) ||
+      (next==2 && (!wide || milli!=1000))) return -1;
+  return 1;
+}
+// A failed explicit 48MP binding must not silently permit the old 24MP pool.
+// Only a fresh explicit native binding can clear this shutter guard.
+static bool oneios_photo48_rebind_blocked(bool blocked, bool stillUpdate, bool claimed48,
+                                          uint8_t bound, bool accepted48) {
+  if (!stillUpdate) return blocked;
+  if (claimed48 || bound==2) return !accepted48;
+  return bound==1 ? false : blocked;
 }
 static bool oneios_highres_take_delivery(unsigned *pending, bool *delivering) {
   if (*pending!=1 || *delivering) return false;

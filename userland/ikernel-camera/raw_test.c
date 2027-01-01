@@ -138,21 +138,33 @@ static void dng_test(void) {
 }
 
 static void test_highres(unsigned w,unsigned h) {
-  size_t pixels=(size_t)w*h, stride=w+16;
-  uint8_t *src=malloc(pixels*3/2), *dst=malloc(stride*h*3/2);
+  unsigned dw=w==8160?8064:w,dh=h==6120?6048:h;
+  size_t pixels=(size_t)w*h, stride=dw+16, x=(w-dw)/2, y0=(h-dh)/2;
+  uint8_t *src=malloc(pixels*3/2), *dst=malloc(stride*dh*3/2);
   assert(src && dst);
-  memset(src,42,pixels); memset(src+pixels,91,pixels/2);
-  memset(dst,0xcc,stride*h*3/2);
-  Pixel p={.width=w,.height=h,.stride=(unsigned)stride,.format=1,.planes=2,
-           .bigY=dst,.bigUV=dst+stride*h};
+  // Spatially varying source checks exact crop offsets, chroma-pair phase and full rows.
+  for (size_t row=0;row<h;++row) for (size_t col=0;col<w;++col)
+    src[row*w+col]=(uint8_t)((row*13+col*7)%251);
+  for (size_t row=0;row<h/2;++row) for (size_t col=0;col<w;++col)
+    src[pixels+row*w+col]=(uint8_t)((row*17+col*11+(col&1)*53)%251);
+  memset(dst,0xcc,stride*dh*3/2);
+  Pixel p={.width=dw,.height=dh,.stride=(unsigned)stride,.format=1,.planes=2,
+           .bigY=dst,.bigUV=dst+stride*dh};
   assert(!oneios_processed_nv12_output(&p)); // legacy/RAW cap remains unchanged
   assert(!oneios_highres_fill(&p,src,w-2,h) && !p.locked && dst[0]==0xcc);
+  p.width=dw+2;assert(!oneios_highres_fill(&p,src,w,h) && !p.locked && dst[0]==0xcc);p.width=dw;
   p.lockError=1;
   assert(!oneios_highres_fill(&p,src,w,h) && !p.locked && dst[0]==0xcc);
   p.lockError=0;
   assert(oneios_highres_fill(&p,src,w,h) && !p.locked);
-  assert(dst[0]==42 && dst[(h-1)*stride+w-1]==42 && dst[w]==0xcc);
-  assert(p.bigUV[0]==91 && p.bigUV[(h/2-1)*stride+w-1]==91 && p.bigUV[w]==0xcc);
+  for (size_t row=0;row<dh;++row) {
+    assert(!memcmp(dst+row*stride,src+(row+y0)*w+x,dw));
+    for(size_t col=dw;col<stride;++col) assert(dst[row*stride+col]==0xcc);
+  }
+  for (size_t row=0;row<dh/2;++row) {
+    assert(!memcmp(p.bigUV+row*stride,src+pixels+(row+y0/2)*w+x,dw));
+    for(size_t col=dw;col<stride;++col) assert(p.bigUV[row*stride+col]==0xcc);
+  }
   p.unlockError=1; assert(!oneios_highres_fill(&p,src,w,h) && !p.locked);
   free(src);free(dst);
 }

@@ -8,6 +8,7 @@ use plist::{Dictionary, Value};
 
 pub(super) const HIRES_KEY: &str = "iDroidQualifiedPhotoStillSizes";
 pub(super) const DEFAULT_HIRES_KEY: &str = "iDroidDefaultPhotoStillSize";
+pub(super) const NATIVE_48_KEY: &str = "iDroidNativePhoto48StillSize";
 pub(super) const REAR_NAMES: [&str; 4] =
     ["Back Camera", "Back Ultra Wide Camera", "Back Telephoto Camera", "Back Triple Camera"];
 pub(super) const HIRES_SIZES: [(i64, i64); 2] = [(5712, 4284), (8160, 6120)];
@@ -40,6 +41,9 @@ pub(super) fn hires_sizes(mask: u8) -> Value {
 pub(super) fn local_mask(name: &str, root: u8) -> u8 {
     if name == REAR_NAMES[0] {
         root
+    } else if name == REAR_NAMES[3] && root == 3 {
+        // Conditional virtual 48MP uses ONLY Wide 1x, not a common lens mode.
+        root
     } else if REAR_NAMES[1..].contains(&name) {
         root & 1
     } else {
@@ -47,14 +51,15 @@ pub(super) fn local_mask(name: &str, root: u8) -> u8 {
     }
 }
 
-fn native_sizes(mask: u8) -> Value {
-    if mask & 1 != 0 {
-        // AV still dimensions are separate from its 4000x3000 sensor identity.
-        return hires_sizes(mask);
-    }
-    let mut sizes = vec![dimensions(4000, 3000)];
+pub(super) fn native_48_size() -> Value {
+    dimensions(8064, 6048)
+}
+
+pub(super) fn native_sizes(mask: u8) -> Value {
+    let mut sizes = vec![if mask & 1 != 0 { default_hires_size() } else { dimensions(4000, 3000) }];
     if mask & 2 != 0 {
-        sizes.push(dimensions(8160, 6120));
+        // Apple-facing still size; HAL code2 retains the qualified 8160x6120 source.
+        sizes.push(native_48_size());
     }
     Value::Array(sizes)
 }
@@ -76,11 +81,14 @@ pub(super) fn describe_hires(device: &mut Dictionary, mask: u8) {
     let Some(formats) = ms.get_mut("AVCaptureDeviceFormats").and_then(Value::as_dictionary_mut) else { return };
     let Some(photo) = formats.get_mut(STANDARD).and_then(Value::as_dictionary_mut) else { return };
     photo.insert("HighResStillImageDimensions".into(), native_sizes(mask));
-    if mask & 1 != 0 {
-        if let Some(row) = ms.get_mut("FigCaptureStreamFormats")
-            .and_then(Value::as_dictionary_mut).and_then(|fig| fig.get_mut(STANDARD))
-            .and_then(Value::as_dictionary_mut) {
+    if let Some(row) = ms.get_mut("FigCaptureStreamFormats")
+        .and_then(Value::as_dictionary_mut).and_then(|fig| fig.get_mut(STANDARD))
+        .and_then(Value::as_dictionary_mut) {
+        if mask & 1 != 0 {
             row.insert(DEFAULT_HIRES_KEY.into(), default_hires_size());
+        }
+        if mask & 2 != 0 {
+            row.insert(NATIVE_48_KEY.into(), native_48_size());
         }
     }
 }
@@ -133,6 +141,12 @@ pub(super) fn hires_device_current(device: &Dictionary, local: u8) -> bool {
         for (name, value) in fig {
             if name == LEGACY_FIG_24 { return false; }
             let Some(row) = value.as_dictionary() else { continue };
+            let native48 = row.get(NATIVE_48_KEY);
+            if name == STANDARD && local & 2 != 0 {
+                if native48 != Some(&native_48_size()) { return false; }
+            } else if native48.is_some() {
+                return false;
+            }
             let marker = row.get(DEFAULT_HIRES_KEY);
             if name == STANDARD && local & 1 != 0 {
                 if marker != Some(&default_hires_size()) { return false; }

@@ -107,12 +107,15 @@ An ordinary 4000×3000 still is allowed for the logical group only after a
 confirmed 24MP failure and a fresh native binding with an exact 12MP pool.
 A terminal failure never retries the same shutter or changes geometry in
 the current connection. Native automatic rebind is unverified.
-8160×6120 is restricted to Wide 1×: isolated Tele3 success is not group proof;
-Ultra and Tele5 failed in the vendor pipeline despite successful buffer loans.
-Exact format/pool selection and matching receipt/profile/helper/host/ISP gate
-`LPH3` (logical 24MP) or `LPH2` (Wide 50MP) and the separate single-slot strict NV12 V2 still arena. Preview retains
-its ordinary leases. Camera.app selection, saved dimensions and optical detail
-remain unverified; the HAL probes saved no images.
+Native 48MP (8064×6048) is restricted to qualified Wide 1×. The HAL source
+and V2 arena remain 8160×6120; the guest copies an exact centered NV12 crop
+(48 columns and 36 rows removed from each edge), without upscaling. A different
+native still geometry requires a fresh transport and an exact bound pool.
+Isolated Tele3 success is not group proof; Ultra and Tele5 failed the 50MP
+vendor path. `LPH3` (24MP) and `LPH2` (Wide source50) retain their separate
+single-slot V2 still arena. Preview retains ordinary leases.
+Native 24MP was verified on all four rear members (five original 5712×4284
+JPEGs); native 48MP selection and saved dimensions are not yet verified.
 
 ### Normal PRIVATE Video
 

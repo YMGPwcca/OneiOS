@@ -23,17 +23,33 @@ static bool oneios_photo_hires_geometry(uint8_t mask, double w, double h) {
          ((mask & 2) && w == 8160 && h == 6120);
 }
 
-static uint8_t oneios_photo_hires_mask(id rows) {
+static bool oneios_photo_native_geometry(uint8_t mask, double w, double h) {
+  return ((mask & 1) && w == 5712 && h == 4284) ||
+         ((mask & 2) && w == 8064 && h == 6048);
+}
+
+static uint8_t oneios_photo_geometry_mask(id rows, bool native) {
   if (![rows isKindOfClass:[NSArray class]] || ![rows count] || [rows count] > 2) return 0;
   uint8_t mask = 0;
   for (id row in rows) {
     if (![row isKindOfClass:[NSDictionary class]] || [row count] != 2) return 0;
     id w = row[@"Width"], h = row[@"Height"];
     if (![w isKindOfClass:[NSNumber class]] || ![h isKindOfClass:[NSNumber class]]) return 0;
-    uint8_t bit = oneios_photo_hires_geometry(1, [w doubleValue], [h doubleValue]) ? 1 :
-                  oneios_photo_hires_geometry(2, [w doubleValue], [h doubleValue]) ? 2 : 0;
+    bool (*geometry)(uint8_t,double,double)=native?oneios_photo_native_geometry:oneios_photo_hires_geometry;
+    uint8_t bit = geometry(1,[w doubleValue],[h doubleValue]) ? 1 :
+                  geometry(2,[w doubleValue],[h doubleValue]) ? 2 : 0;
     if (!bit || (mask & bit)) return 0;
     mask |= bit;
+  }
+  return mask;
+}
+static uint8_t oneios_photo_hires_mask(id rows) { return oneios_photo_geometry_mask(rows,false); }
+static uint8_t oneios_photo_native_mask(id rows) {
+  uint8_t mask=oneios_photo_geometry_mask(rows,true);
+  // Existing 50-only qualification retains ordinary12 and exact Apple48.
+  if (!mask && [rows isKindOfClass:[NSArray class]] && [rows count]==2) {
+    id ordinary=@{@"Width":@4000,@"Height":@3000}, large=@{@"Width":@8064,@"Height":@6048};
+    if ([rows containsObject:ordinary] && [rows containsObject:large]) return 2;
   }
   return mask;
 }
@@ -56,7 +72,18 @@ static bool oneios_photo24_backing(id name, id row, id deviceFormats) {
   id native=deviceFormats[@"4000x3000"];
   return [native isKindOfClass:[NSDictionary class]] && [native[@"CaptureStreamFormat"] isEqual:name] &&
          [native[@"Width"] isEqual:@4000] && [native[@"Height"] isEqual:@3000] &&
-         (oneios_photo_hires_mask(native[@"HighResStillImageDimensions"]) & 1);
+         (oneios_photo_native_mask(native[@"HighResStillImageDimensions"]) & 1);
+}
+static bool oneios_photo48_backing(id row, id deviceFormats) {
+  if (!oneios_stream_geometry_ok(row) || ![row[@"SensorWidth"] isEqual:@4000] ||
+      ![row[@"SensorHeight"] isEqual:@3000] || ![row[@"MaxFrameRate"] isEqual:@30] ||
+      ![deviceFormats isKindOfClass:[NSDictionary class]]) return false;
+  id native=deviceFormats[@"4000x3000"], size=row[@"iDroidNativePhoto48StillSize"];
+  return [native isKindOfClass:[NSDictionary class]] && [native[@"CaptureStreamFormat"] isEqual:@"4000x3000"] &&
+      [native[@"Width"] isEqual:@4000] && [native[@"Height"] isEqual:@3000] &&
+      [size isKindOfClass:[NSDictionary class]] && [size count]==2 &&
+      [size[@"Width"] isEqual:@8064] && [size[@"Height"] isEqual:@6048] &&
+      (oneios_photo_native_mask(native[@"HighResStillImageDimensions"]) & 2);
 }
 static bool oneios_photo24_native_format(id row) {
   return [row isKindOfClass:[NSDictionary class]] && [row[@"FormatName"] isEqual:@"4000x3000"] &&
@@ -618,7 +645,7 @@ static BOOL oneios_photo_binding_size(id config, uint8_t mask, bool allow12, int
   }
   if (![w isKindOfClass:[NSNumber class]] || ![h isKindOfClass:[NSNumber class]]) return NO;
   double x=[w doubleValue], y=[h doubleValue];
-  if (!oneios_photo_hires_geometry(mask,x,y) && !(allow12 && x==4000 && y==3000)) return NO;
+  if (!oneios_photo_native_geometry(mask,x,y) && !(allow12 && x==4000 && y==3000)) return NO;
   *width=(int)x; *height=(int)y;
   return YES;
 }

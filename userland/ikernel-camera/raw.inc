@@ -255,18 +255,21 @@ static bool oneios_processed_nv12_output(CVPixelBufferRef dest) {
 
 // High-resolution processed NV12 is a separate, exact still-only path.
 static bool oneios_highres_fill(CVPixelBufferRef dest, const uint8_t *src, size_t w, size_t h) {
-  if (!src || !dest || !((w==5712 && h==4284) || (w==8160 && h==6120)) ||
-      !oneios_processed_nv12_format(CVPixelBufferGetPixelFormatType(dest)) ||
-      CVPixelBufferGetPlaneCount(dest)!=2 || CVPixelBufferGetWidthOfPlane(dest,0)!=w ||
-      CVPixelBufferGetHeightOfPlane(dest,0)!=h || CVPixelBufferGetWidthOfPlane(dest,1)!=w/2 ||
-      CVPixelBufferGetHeightOfPlane(dest,1)!=h/2 || CVPixelBufferLockBaseAddress(dest,0)) return false;
+  if (!src || !dest || !((w==5712 && h==4284) || (w==8160 && h==6120))) return false;
+  // HAL50 -> Apple48 is a fixed, chroma-aligned centre crop, never scaling.
+  size_t dw=w==8160?8064:w, dh=h==6120?6048:h;
+  size_t x=(w-dw)/2,y0=(h-dh)/2;
+  if (!oneios_processed_nv12_format(CVPixelBufferGetPixelFormatType(dest)) ||
+      CVPixelBufferGetPlaneCount(dest)!=2 || CVPixelBufferGetWidthOfPlane(dest,0)!=dw ||
+      CVPixelBufferGetHeightOfPlane(dest,0)!=dh || CVPixelBufferGetWidthOfPlane(dest,1)!=dw/2 ||
+      CVPixelBufferGetHeightOfPlane(dest,1)!=dh/2 || CVPixelBufferLockBaseAddress(dest,0)) return false;
   uint8_t *y=CVPixelBufferGetBaseAddressOfPlane(dest,0), *uv=CVPixelBufferGetBaseAddressOfPlane(dest,1);
   size_t ys=CVPixelBufferGetBytesPerRowOfPlane(dest,0), us=CVPixelBufferGetBytesPerRowOfPlane(dest,1);
-  bool valid=y && uv && ys>=w && us>=w && ys<=SIZE_MAX/h && us<=SIZE_MAX/(h/2);
+  bool valid=y && uv && ys>=dw && us>=dw && ys<=SIZE_MAX/dh && us<=SIZE_MAX/(dh/2);
   if (valid) {
-    for (size_t row=0;row<h;++row) memcpy(y+row*ys,src+row*w,w);
+    for (size_t row=0;row<dh;++row) memcpy(y+row*ys,src+(y0+row)*w+x,dw);
     src += w*h;
-    for (size_t row=0;row<h/2;++row) memcpy(uv+row*us,src+row*w,w);
+    for (size_t row=0;row<dh/2;++row) memcpy(uv+row*us,src+(y0/2+row)*w+x,dw);
   }
   return CVPixelBufferUnlockBaseAddress(dest,0)==0 && valid;
 }
