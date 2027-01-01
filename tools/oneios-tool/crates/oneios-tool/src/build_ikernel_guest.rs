@@ -2678,9 +2678,14 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
     bool photo24=oneios_photo24_selected_locked(state);
     if (claimedHighres || (uint64_t)w*h>4096u*3072u || photo24) {
       uint8_t code=oneios_highres_photo_code(w,h);
+      bool group=oneios_group_photo_candidate(state);
       if (!known || !code || !oneios_photo_hires_geometry(state->photoHiresMask,w,h) ||
-          !oneios_group_photo_candidate(state) || !state->offeredLogicalMilli || !strict ||
+          !group || !state->offeredLogicalMilli || !strict || (code==1 && !state->photoDefaultHires) ||
           (code==2 && (state->role!=ONEIOS_ROLE_WIDE || state->offeredLogicalMilli!=1000))) {
+        static unsigned highresRefused;
+        if (__atomic_fetch_add(&highresRefused,1u,__ATOMIC_RELAXED)<16u)
+          os_log(OS_LOG_DEFAULT,"oneios-camera-photo-hires: refused format=%{public}d role=%{public}u requested=%{public}ux%{public}u resolved=%{public}ux%{public}u known=%{public}d group=%{public}d mask=%{public}u",
+                 state->formatIndex,state->role,requestedW,requestedH,w,h,known,group,state->photoHiresMask);
         state->formatRestartPending=false; state->hasStillOutput=false;
         pthread_mutex_unlock(&state->lock); shutdown(fd,SHUT_RDWR); close(control); close(fd); return -12784;
       }
