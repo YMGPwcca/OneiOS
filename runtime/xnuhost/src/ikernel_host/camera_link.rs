@@ -3996,7 +3996,7 @@ fn stream_peer(
         }
         // Await confirmed V2/free lease before any image, including a saved
         // snapshot whose source must remain untouched in tx.raw.
-        if tx.is_busy() || !tx.highres_ready() || (highres.is_none() && tx.shared_blocked()) {
+        if tx.is_busy() || (header_sent && !tx.highres_ready()) || (highres.is_none() && tx.shared_blocked()) {
             continue;
         }
         if let Some((still, zoom)) = video_snapshot.take() {
