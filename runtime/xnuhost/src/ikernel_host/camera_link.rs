@@ -1536,6 +1536,61 @@ impl PhotoZoomPacer {
     }
 }
 
+/// Post-preview zoom advance shared by the shared-arena and inline output paths:
+/// logical-photo pacer when both flags are set, else group zoom unless a video
+/// zoom hold is active. Returns true when the advance failed (caller breaks).
+fn frame_zoom_advance_failed(
+    camera: &Camera,
+    controls: &mut ControlState,
+    pacer: &mut PhotoZoomPacer,
+    logical_photo: bool,
+    applied_zoom: bool,
+    hold_active: bool,
+    target: Option<u32>,
+    fps: u32,
+) -> bool {
+    if logical_photo && applied_zoom {
+        pacer.advance(camera, controls, target, Some(fps)).is_err()
+    } else {
+        !hold_active && send_group_zoom(camera, controls, target, Some(fps)).is_err()
+    }
+}
+
+const MAX_PENDING_STILLS: usize = 16;
+
+/// Enqueue a tagged dedicated still when negotiated; otherwise enqueue the
+/// explicitly permitted preview fallback. True when either was accepted.
+fn enqueue_still(
+    camera: &Camera,
+    role: u32,
+    negotiated: Option<(u32, u32)>,
+    allow_fallback: bool,
+    header_prev: (u32, u32),
+    header_still: (u32, u32),
+    next_tag: &mut u32,
+    pending: &mut VecDeque<u32>,
+    fallback: &mut u32,
+) -> bool {
+    if negotiated.is_some() {
+        let tag = *next_tag;
+        *next_tag = tag.wrapping_add(1).max(1);
+        if camera.request_still(role, 0, tag).is_ok() {
+            if pending.len() >= MAX_PENDING_STILLS {
+                pending.pop_front();
+            }
+            pending.push_back(tag);
+            return true;
+        }
+    }
+    // Explicit preview fallback when no dedicated still stream was negotiated (or request_still failed and
+    // still header dimensions match preview).
+    if allow_fallback && (negotiated.is_none() || header_still == header_prev) {
+        *fallback = fallback.saturating_add(1);
+        return true;
+    }
+    false
+}
+
 /// Replays active user controls (AF mode/region, AE mode/lock/EV bias/region, ISO, duration, flash) onto the
 /// newly selected lens after a live `SelectRole` switch so exposure bias / AE lock / AF settings persist across
 /// 0.5x / 1x / 3x / 5x lens switches. Digital zoom is intentionally not carried across distinct optical lenses.
@@ -3057,37 +3112,6 @@ fn stream_peer(
     // this watermark. Keep parsing a fragmented NativeStart in its own batch.
     const DEFERRED_COMMAND_WATERMARK: usize = 64;
 
-    const MAX_PENDING_STILLS: usize = 16;
-    let enqueue_still = |camera: &Camera,
-                         role: u32,
-                         negotiated: Option<(u32, u32)>,
-                         allow_fallback: bool,
-                         header_prev: (u32, u32),
-                         header_still: (u32, u32),
-                         next_tag: &mut u32,
-                         pending: &mut VecDeque<u32>,
-                         fallback: &mut u32|
-     -> bool {
-        if negotiated.is_some() {
-            let tag = *next_tag;
-            *next_tag = tag.wrapping_add(1).max(1);
-            if camera.request_still(role, 0, tag).is_ok() {
-                if pending.len() >= MAX_PENDING_STILLS {
-                    pending.pop_front();
-                }
-                pending.push_back(tag);
-                return true;
-            }
-        }
-        // Explicit preview fallback when no dedicated still stream was negotiated (or request_still failed and
-        // still header dimensions match preview).
-        if allow_fallback && (negotiated.is_none() || header_still == header_prev) {
-            *fallback = fallback.saturating_add(1);
-            return true;
-        }
-        false
-    };
-
     while !stopped.load(Ordering::Acquire) {
         let now = Instant::now();
         // A committed logical movie owns an immutable tuple on this socket:
@@ -4237,12 +4261,16 @@ fn stream_peer(
                 }
             }
             if still_deadline.is_none()
-                && if tx.logical_photo && tx.applied_zoom {
-                    photo_zoom.advance(&session.camera, &mut active_controls, logical_target, Some(frame.fps)).is_err()
-                } else {
-                    video_zoom_hold.is_none()
-                        && send_group_zoom(&session.camera, &mut active_controls, logical_target, Some(frame.fps)).is_err()
-                }
+                && frame_zoom_advance_failed(
+                    &session.camera,
+                    &mut active_controls,
+                    &mut photo_zoom,
+                    tx.logical_photo,
+                    tx.applied_zoom,
+                    video_zoom_hold.is_some(),
+                    logical_target,
+                    frame.fps,
+                )
             {
                 break;
             }
@@ -4508,12 +4536,16 @@ fn stream_peer(
         }
         if tag == 0
             && still_deadline.is_none()
-            && if tx.logical_photo && tx.applied_zoom {
-                photo_zoom.advance(&session.camera, &mut active_controls, logical_target, Some(frame.fps)).is_err()
-            } else {
-                video_zoom_hold.is_none()
-                    && send_group_zoom(&session.camera, &mut active_controls, logical_target, Some(frame.fps)).is_err()
-            }
+            && frame_zoom_advance_failed(
+                &session.camera,
+                &mut active_controls,
+                &mut photo_zoom,
+                tx.logical_photo,
+                tx.applied_zoom,
+                video_zoom_hold.is_some(),
+                logical_target,
+                frame.fps,
+            )
         {
             break;
         }
