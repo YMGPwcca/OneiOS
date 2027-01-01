@@ -536,6 +536,36 @@ pub const LOGICAL_VIDEO_REAR_ROLES: u8 = (1 << crate::proto::OC_ROLE_WIDE)
 /// processed still on the same calibrated rear parent, not proof configureStreams will accept both.
 pub type PhotoGeometry = ((u32, u32), (u32, u32));
 pub const LOGICAL_PHOTO_CAP_V1: u32 = u32::from_le_bytes(*b"LPH1");
+/// LPH2 is independent of LPH1; only the qualified Wide processed still.
+pub const LOGICAL_PHOTO_CAP_V2: u32 = u32::from_le_bytes(*b"LPH2");
+pub const HIGHRES_PHOTO_SIZES: [(u32, u32); 2] = [(5712, 4284), (8160, 6120)];
+pub const HIGHRES_PHOTO_PREVIEW: (u32, u32) = (1440, 1080);
+pub const HIGHRES_PHOTO_MASK: u32 = 3;
+pub const HIGHRES_PHOTO_MAX_BYTES: u32 = 8160 * 6120 * 3 / 2;
+pub fn highres_photo_size_bit(size: (u32, u32)) -> Option<u32> {
+    HIGHRES_PHOTO_SIZES.iter().position(|&s| s == size).map(|i| 1 << i)
+}
+pub fn highres_photo_capability(mask: u32) -> Option<Msg> {
+    (mask != 0 && mask & !HIGHRES_PHOTO_MASK == 0).then_some(Msg {
+        status: LOGICAL_PHOTO_CAP_V2,
+        a: 1 << crate::proto::Role::Wide as u32,
+        b: pack_dims(HIGHRES_PHOTO_PREVIEW.0, HIGHRES_PHOTO_PREVIEW.1),
+        c: mask,
+        ..Msg::new(Kind::LogicalVideo)
+    })
+}
+pub fn highres_photo_offer(m: &Msg) -> Option<u32> {
+    (m.kind == Kind::LogicalVideo as u32
+        && m.status == LOGICAL_PHOTO_CAP_V2
+        && m.a == 1 << crate::proto::Role::Wide as u32
+        && unpack_dims(m.b) == Some(HIGHRES_PHOTO_PREVIEW)
+        && m.d == 0
+        && m.seq == 0
+        && m.c != 0
+        && m.c & !HIGHRES_PHOTO_MASK == 0)
+        .then_some(m.c)
+}
+
 pub(crate) fn photo_preview((w, h): (u32, u32)) -> bool {
     (1440..=1920).contains(&w) && (1080..=1440).contains(&h) && w % 2 == 0 && h % 2 == 0 && w * 3 == h * 4
 }
@@ -715,5 +745,31 @@ pub fn recv(socket: BorrowedFd<'_>, buffer: &mut [u8]) -> io::Result<(usize, Opt
             Err(e) => return Err(e),
             Ok(mut got) => return Ok((got.length, got.fds.pop())),
         }
+    }
+}
+
+#[cfg(test)]
+mod highres_tests {
+    use super::*;
+    #[test]
+    fn highres_offer_is_separate_wide_exact_and_bounded() {
+        for mask in 1..=3 {
+            let valid = highres_photo_capability(mask).unwrap();
+            assert_eq!(highres_photo_offer(&valid), Some(mask));
+            assert_eq!(logical_photo_offer(&valid), None);
+            for broken in [
+                Msg { a: LOGICAL_VIDEO_REAR_ROLES as u32, ..valid },
+                Msg { b: pack_dims(1920, 1440), ..valid },
+                Msg { d: 30, ..valid },
+                Msg { c: 4, ..valid },
+            ] {
+                assert_eq!(highres_photo_offer(&broken), None);
+            }
+        }
+        assert_eq!(highres_photo_size_bit((5712, 4284)), Some(1));
+        assert_eq!(highres_photo_size_bit((8160, 6120)), Some(2));
+        assert_eq!(highres_photo_size_bit((8000, 6000)), None);
+        assert!(highres_photo_capability(0).is_none());
+        assert!(highres_photo_capability(4).is_none());
     }
 }

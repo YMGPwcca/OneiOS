@@ -827,6 +827,48 @@ fn wait_fence(p: &mut impl Parcel, buffer_end: i32) -> bool {
     private_fence::wait(fd.as_fd())
 }
 
+/// A single high-res shutter. A dual-output request can lose only its
+/// ordinary preview (the measured Samsung HAL behavior), not the still.
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+struct HighresShutter {
+    frame: Option<u32>,
+    preview: Option<bool>,
+    preview_error: bool,
+    delivered: bool,
+}
+#[cfg(any(target_os = "android", test))]
+impl HighresShutter {
+    fn arm(&mut self, frame: u32) -> bool {
+        if self.frame.is_some() && !self.delivered {
+            return false;
+        }
+        *self = Self { frame: Some(frame), ..Self::default() };
+        true
+    }
+    fn notify(&mut self, frame: u32, stream: i32, code: i32) -> bool {
+        if self.frame != Some(frame) || stream != 0 || code != 4 || self.preview == Some(true) || self.preview_error {
+            return false;
+        }
+        self.preview_error = true;
+        true
+    }
+    fn result(&mut self, frame: u32, stream: i32, picture: bool) -> bool {
+        if self.frame == Some(frame) && stream == 0 {
+            if self.preview.is_some() || (picture && self.preview_error) {
+                return false;
+            }
+            self.preview = Some(picture);
+            true
+        } else {
+            picture
+        }
+    }
+    fn preview_verified(&self, frame: u32) -> bool {
+        self.frame == Some(frame) && self.preview.is_some_and(|picture| picture != self.preview_error)
+    }
+}
+
 /// A buffer the HAL gave back: its id (1.. are ours), the frame, whether it holds a picture of a result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Returned {
@@ -1474,7 +1516,7 @@ pub struct HalStream {
     pub hal_buffers: bool,
 }
 
-fn read_one_hal_stream(p: &mut impl Parcel, expected_member: Option<&str>) -> Option<(i32, HalStream)> {
+fn read_one_hal_stream(p: &mut impl Parcel, expected_member: Option<&str>, strict: bool) -> Option<(i32, HalStream)> {
     let end = get_begin(p)?;
     let id = p.read_i32()?;
     let mut s =
@@ -1500,11 +1542,13 @@ fn read_one_hal_stream(p: &mut impl Parcel, expected_member: Option<&str>) -> Op
         (p.position() < end).then_some(())?;
         p.read_bool()?; // supportOffline
         if p.position() < end {
-            s.hal_buffers = p.read_bool().unwrap_or(false);
+            s.hal_buffers = if strict { p.read_bool()? } else { p.read_bool().unwrap_or(false) };
         }
         Some(())
     })();
-    let _ = rest;
+    if strict && (rest.is_none() || p.position() > end) {
+        return None;
+    }
     let _ = p.set_position(end);
     (!conflicting_member).then_some((id, s))
 }
@@ -1519,6 +1563,15 @@ fn read_hal_streams_for(
     expected_member: Option<&str>,
     logical_photo: bool,
 ) -> Option<Vec<(i32, HalStream)>> {
+    read_hal_streams_for_checked(p, expected_member, logical_photo, false)
+}
+
+fn read_hal_streams_for_checked(
+    p: &mut impl Parcel,
+    expected_member: Option<&str>,
+    logical_photo: bool,
+    strict: bool,
+) -> Option<Vec<(i32, HalStream)>> {
     let count = p.read_i32()?;
     // Unbound Video is exactly [0]; unbound Photo is exactly [0, STILL_STREAM].
     // A bound, missing, extra or duplicate stream is not proof of the requested session.
@@ -1528,7 +1581,7 @@ fn read_hal_streams_for(
     }
     let mut out = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        let row = read_one_hal_stream(p, expected_member)?;
+        let row = read_one_hal_stream(p, expected_member, strict)?;
         if logical
             && (row.0 != 0 && !(logical_photo && row.0 == STILL_STREAM) || out.iter().any(|(id, _)| *id == row.0))
         {
@@ -1560,8 +1613,20 @@ fn read_configure_streams_ret_for(
     expected_member: Option<&str>,
     logical_photo: bool,
 ) -> Option<Vec<(i32, HalStream)>> {
+    read_configure_streams_ret_for_checked(p, expected_member, logical_photo, false)
+}
+
+fn read_configure_streams_ret_for_checked(
+    p: &mut impl Parcel,
+    expected_member: Option<&str>,
+    logical_photo: bool,
+    strict: bool,
+) -> Option<Vec<(i32, HalStream)>> {
     let end = get_begin(p)?;
-    let streams = read_hal_streams_for(p, expected_member, logical_photo)?;
+    let streams = read_hal_streams_for_checked(p, expected_member, logical_photo, strict)?;
+    if strict && p.position() > end {
+        return None;
+    }
     let _ = p.set_position(end);
     Some(streams)
 }
@@ -3597,6 +3662,37 @@ pub(crate) mod tests {
         assert_eq!(write_buffer_replies_private(&mut p, &[(0, 1)], true, &limits, &mut b, |_| None), 4);
         assert_eq!(parse(&mut p), (4, vec![(0, 0, 4)]));
         assert_eq!(b, initial);
+    }
+
+    #[test]
+    fn highres_shutter_allows_only_the_matching_preview_error_and_one_pending_still() {
+        let mut h = HighresShutter::default();
+        assert!(h.arm(14));
+        assert!(!h.arm(15));
+        assert!(!h.notify(13, 0, 4));
+        assert!(!h.notify(14, STILL_STREAM, 4));
+        assert!(!h.notify(14, 0, 3));
+        assert!(h.notify(14, 0, 4));
+        assert!(!h.notify(14, 0, 4));
+        assert!(!h.result(14, 0, true));
+        assert!(h.result(14, 0, false));
+        assert!(!h.result(14, 0, false));
+        assert!(h.preview_verified(14));
+        assert!(!h.result(14, STILL_STREAM, false));
+        assert!(h.result(14, STILL_STREAM, true));
+        assert!(!h.arm(15));
+        h.delivered = true;
+        assert!(h.arm(15));
+        assert!(h.result(15, 0, false));
+        assert!(!h.preview_verified(15));
+        assert!(h.notify(15, 0, 4));
+        assert!(h.preview_verified(15));
+        assert!(!h.result(14, 0, false));
+        let mut normal = HighresShutter::default();
+        assert!(normal.arm(16));
+        assert!(normal.result(16, 0, true));
+        assert!(normal.preview_verified(16));
+        assert!(!normal.notify(16, 0, 4));
     }
 
     #[test]

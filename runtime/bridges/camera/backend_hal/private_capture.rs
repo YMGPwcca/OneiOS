@@ -857,6 +857,7 @@ pub(super) fn returned(mut st: MutexGuard<'static, Stream>, r: Returned) {
         s.stats.preview_reads = s.stats.preview_reads.saturating_add(1);
     } else {
         let job = CopyJob {
+            highres: false,
             frame: r.frame,
             buffer: buffer as usize,
             index: i,

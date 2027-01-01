@@ -224,6 +224,9 @@ pub fn main() -> i32 {
         if let Some(geometry) = core.logical_photo_geometry(i) {
             let _ = msg::send(channel, &msg::logical_photo_capability(geometry), &[], None);
         }
+        if let Some(capability) = msg::highres_photo_capability(core.highres_photo_modes(i)) {
+            let _ = msg::send(channel, &capability, &[], None);
+        }
         for (w, h) in crate::proto::FIXED_VIDEO_SIZES {
             for fps in crate::proto::FIXED_VIDEO_RATES {
                 if core.logical_video_roles(i, w as i32, h as i32, fps as i32) == msg::LOGICAL_VIDEO_REAR_ROLES {

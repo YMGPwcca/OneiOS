@@ -310,7 +310,7 @@ fn report(s: &Stats, f: &OcFrame, nv12: &[u8], out: &str, raw: Option<&str>, ope
     0
 }
 
-const USAGE: &str = "usage: camctl --features | camctl --backend hal query-private-video[24] | camctl [--control-caps] [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [--logical-parent ID (rear probe-private-video only)] [-v | -vv] list | inventory | modes | probe-private-video | probe-video | capture | helper PATH-TO-oneios-camera | torch off|1..100";
+const USAGE: &str = "usage: camctl --features | camctl --backend hal query-private-video[24] | camctl --backend hal query-photo-hires | camctl [--control-caps] [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [--logical-parent ID (rear probe-private-video only)] [-v | -vv] list | inventory | modes | probe-private-video | probe-video | capture | helper PATH-TO-oneios-camera | torch off|1..100";
 
 #[derive(Clone)]
 struct Options {
@@ -923,8 +923,44 @@ pub fn main() -> i32 {
     if args.len() == 2 && args[1] == "--features" {
         println!("oneios-camera-control-caps-v1\noneios-camera-hal-video-probe-v2");
         #[cfg(target_os = "android")]
-        println!("oneios-camera-hal-split-private-probe-v1\noneios-camera-private-video-v1");
+        println!(
+            "oneios-camera-hal-split-private-probe-v1\noneios-camera-private-video-v1\noneios-camera-photo-hires-v1"
+        );
         return 0; // query does not enumerate a camera, initialize binder, or open streams
+    }
+    if args.iter().any(|c| c == "query-photo-hires") {
+        if args.len() != 4 || args[1..] != ["--backend", "hal", "query-photo-hires"] {
+            return 2;
+        }
+        #[cfg(target_os = "android")]
+        {
+            use crate::core::Backend;
+            let mut backend = crate::backend_hal::HalBackend::default().for_private_inventory();
+            let Ok(mut cameras) = backend.list(crate::meta::CAM_MAX_LIST) else { return 1 };
+            crate::meta::assign_roles(&mut cameras);
+            let sizes = cameras
+                .iter()
+                .find(|c| c.role == Role::Wide)
+                .map(|wide| {
+                    crate::msg::HIGHRES_PHOTO_SIZES
+                        .iter()
+                        .copied()
+                        .filter(|&size| backend.highres_photo_inventory(wide, size))
+                        .map(|(w, h)| format!("{w}x{h}"))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if sizes.is_empty() {
+                println!("oneios-camera-photo-hires-v1 result=none");
+            } else {
+                println!("oneios-camera-photo-hires-v1 parent_hex=30 wide_hex=35 sizes={}", sizes.join(","));
+            }
+            return 0;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            return 1;
+        }
     }
     if args.iter().any(|c| matches!(c.as_str(), "query-private-video" | "query-private-video24")) {
         if args.len() != 4
