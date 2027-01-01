@@ -89,6 +89,20 @@ static size_t oneios_request_highres_photo(uint8_t *opts, size_t n, size_t cap, 
   return n;
 }
 
+// Called under the StreamState lock. A highres request remains exclusive
+// until the copied Fig delivery returns, even after its host lease is free.
+static bool oneios_highres_capture_ready(unsigned pending, bool delivering) {
+  return !pending && !delivering;
+}
+static bool oneios_highres_take_delivery(unsigned *pending, bool *delivering) {
+  if (*pending!=1 || *delivering) return false;
+  *pending=0; *delivering=true;
+  return true;
+}
+static void oneios_highres_finish_delivery(bool *delivering, uint64_t session, uint64_t owner) {
+  if (session==owner) *delivering=false;
+}
+
 // RAW16 is a distinct sensor record, never copied NV12 or a V1 fallback.
 static bool oneios_required_image_allowed(uint8_t tag, bool mapped,
                                             bool pending, bool rawAllowed) {

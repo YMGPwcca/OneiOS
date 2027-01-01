@@ -396,6 +396,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  bool wireMovieOnly, wireNativeStart; // Atomic movie intent, independent of later legacy AE hints.\n",
             "  bool sharedOfferRequested, photoStillRequested;\n",
             "  uint8_t photoHiresMask, photoHiresSelected;\n",
+            "  bool highresDelivering;\n",
             "  unsigned outputWrites; // Maps supplied since the last Stop.\n",
             "  uint64_t outputRevision; // Monotonic admission token, not consumed by pump.\n",
             "  struct OneIOSPoolStartup recordPoolStartup;\n",
@@ -524,7 +525,7 @@ static size_t oneios_private_primary_sample_bytes(CVPixelBufferRef pixel) {
             "  }\n",
             "  state->logicalRequested = state->privateLogicalRequested = state->sharedArenaReady = state->photoStillRequested = false; state->shuttersPending = 0; state->logicalRoles = 0; state->logicalMilli = state->offeredLogicalMilli = state->logicalAppliedMilli = 0;\n",
             "  state->logicalZoomWire = OneIOSZoomWireUnknown; state->appliedZoomRequested = state->logicalSetterOwns = false;\n",
-            "  state->photoHiresSelected = 0;\n",
+            "  state->photoHiresSelected = 0; state->highresDelivering=false;\n",
             "  pthread_mutex_lock(&g_oneios_active_lock);\n",
             "  if (g_oneios_active_stream == state) {\n",
             "    g_oneios_active_stream = NULL;\n",
@@ -1538,7 +1539,7 @@ static size_t oneios_private_primary_sample_bytes(CVPixelBufferRef pixel) {
         )?;
         out = replace_once(&out,
             "    if (state->control && state->hasStillOutput) {",
-            "    if (state->control && state->hasStillOutput && oneios_hires_output_current_locked(state) && (!state->separateVideoTransport || (state->sharedArenaReady && state->shuttersPending < (state->photoHiresSelected ? 1u : OneIOSPhotoMaxPending))) && (!state->privateLogicalRequested || state->shuttersPending==0)) {",
+            "    if (state->control && state->hasStillOutput && oneios_hires_output_current_locked(state) && (!state->separateVideoTransport || (state->sharedArenaReady && (state->photoHiresSelected ? oneios_highres_capture_ready(state->shuttersPending,state->highresDelivering) : state->shuttersPending < OneIOSPhotoMaxPending))) && (!state->privateLogicalRequested || state->shuttersPending==0)) {",
             "camera shutter readiness")?;
         out = replace_once(
             &out,
@@ -2043,7 +2044,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "      pthread_mutex_lock(&state->lock);\n",
             "      active = (state->session == session && state->control != 0);\n",
             "      if (active && sharedRequired && tag) {\n",
-            "        if (state->shuttersPending) --state->shuttersPending;\n",
+            "        if (highresFrame) active=oneios_highres_take_delivery(&state->shuttersPending,&state->highresDelivering);\n",
+            "        else if (state->shuttersPending) --state->shuttersPending;\n",
             "        else active = false; // unsolicited lease: close and revoke the socket\n",
             "      }\n",
             "      // An offer is only live BEFORE the first preview (or Photo shutter). Legacy hosts\n",
@@ -2146,7 +2148,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "          CVPixelBufferRef pixel = NULL;\n",
             "          uint64_t allocationStart = timePrivateUHD ? torch_now_ns() : 0;\n",
             "          CVReturn allocation = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(\n",
-            "                  NULL, pool, still ? NULL : (CFDictionaryRef)captureLimits, &pixel);\n",
+            "                  NULL, pool, highresFrame ? (CFDictionaryRef)@{(id)kCVPixelBufferPoolAllocationThresholdKey:@2} : still ? NULL : (CFDictionaryRef)captureLimits, &pixel);\n",
             "          if (timePrivateUHD) oneios_guest_timing_note(&perfAlloc[stats], allocationStart, torch_now_ns());\n",
             r#"          bool privatePrimary = timePrivateUHD && privateUHD60 && stats==0 && [output[@"OneIOSOutputName"] isEqualToString:@"PrimaryScaler"];
           unsigned privateDeclared=privatePrimary ? oneios_private_primary_minimum(pool) : 0;
@@ -2406,8 +2408,13 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "                if (__atomic_fetch_add(&discardedStill, 1u, __ATOMIC_RELAXED) < 16u)\n",
             "                  os_log(OS_LOG_DEFAULT, \"oneios-frame: discarded superseded queued still\");\n",
             "              }\n",
-            "              CFRelease(stream);\n",
-            "              CVPixelBufferRelease(pixel);\n",
+            "              if (highresFrame) {\n",
+            "                CVPixelBufferRelease(pixel);\n",
+            "                pthread_mutex_lock(&state->lock);\n",
+            "                oneios_highres_finish_delivery(&state->highresDelivering,state->session,session);\n",
+            "                pthread_mutex_unlock(&state->lock);\n",
+            "                CFRelease(stream);\n",
+            "              } else { CFRelease(stream); CVPixelBufferRelease(pixel); }\n",
             "              Block_release(copiedEmit);\n",
             "            });\n",
             "          } else {\n",
@@ -2418,6 +2425,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "          if (output == outputs.firstObject)\n",
             "            count++;\n",
             "          CVPixelBufferRelease(pixel);\n",
+            "          if (highresFrame && !stillQueue) { pthread_mutex_lock(&state->lock); oneios_highres_finish_delivery(&state->highresDelivering,state->session,session); pthread_mutex_unlock(&state->lock); }\n",
             "          // A handler can stop its own stream without waiting for the pump.\n",
             "          if (output != outputs.lastObject) {\n",
             "            pthread_mutex_lock(&state->lock);\n",
@@ -2618,7 +2626,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  float initialDisplay = state->requestedDisplay > 0 ? state->requestedDisplay : oneios_display_base(&state->zoomInventory, state->role);\n",
             "  state->offeredLogicalMilli = oneios_logical_milli(initialDisplay);\n",
             "  bool requirePrivate = oneios_private_group_mode(state, state->zoomGroupMask, state->zoomVideoMode);\n",
-            r#"  state->photoHiresSelected = 0;
+            r#"  state->photoHiresSelected = 0; state->highresDelivering=false;
   if (state->separateVideoTransport && !state->zoomVideoMode && !wire[2]) {
     id configs = state->properties[@"VideoOutputConfigurations"];
     id still = [configs isKindOfClass:[NSDictionary class]] ? configs[@"StillImage"] : nil;
@@ -7007,7 +7015,10 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert!(patched_provider.contains("stillBytes > sharedSlotBytes ? stillBytes : sharedSlotBytes"));
         assert!(patched_provider.contains("oneios_shared_read_tag(fd, &tag, &arenaFd)"));
         assert!(patched_provider.contains("!sensor && !shared && !read_all"));
-        assert!(patched_provider.contains("oneios_shared_frame(&arena, descriptor"));
+        assert!(patched_provider.contains("oneios_shared_frame(sourceArena, descriptor"));
+        assert!(patched_provider.contains("highresFrame ? (CFDictionaryRef)@{(id)kCVPixelBufferPoolAllocationThresholdKey:@2}"));
+        assert!(patched_provider.contains("oneios_highres_take_delivery(&state->shuttersPending,&state->highresDelivering)"));
+        assert!(patched_provider.contains("oneios_highres_finish_delivery(&state->highresDelivering,state->session,session)"));
         assert!(patched_provider
             .contains("oneios_require_shared(opts, n, sizeof(opts), strict, state->sharedOfferRequested)"));
         assert!(patched_provider.contains("sharedRequired && mapped != OneIOSSharedMapped"));

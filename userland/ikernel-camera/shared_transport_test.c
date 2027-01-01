@@ -230,6 +230,18 @@ static void check_highres(uint32_t w,uint32_t h,uint8_t code) {
 
 int main(void) {
   check_startup();
+  unsigned pending=0; bool delivering=false;
+  assert(oneios_highres_capture_ready(pending,delivering));
+  pending=1;
+  assert(!oneios_highres_capture_ready(pending,delivering));
+  assert(oneios_highres_take_delivery(&pending,&delivering) && delivering && !pending);
+  assert(!oneios_highres_capture_ready(pending,delivering));
+  assert(!oneios_highres_take_delivery(&pending,&delivering)); // unsolicited second frame
+  oneios_highres_finish_delivery(&delivering,12,11); // old session callback
+  assert(delivering && !oneios_highres_capture_ready(pending,delivering));
+  oneios_highres_finish_delivery(&delivering,12,12);
+  assert(oneios_highres_capture_ready(pending,delivering)); // next shutter
+
   check_highres(5712,4284,1); check_highres(8160,6120,2);
   assert(!oneios_highres_slot_bytes(8064,6048));
   assert(!oneios_highres_slot_bytes(4000,3000));
