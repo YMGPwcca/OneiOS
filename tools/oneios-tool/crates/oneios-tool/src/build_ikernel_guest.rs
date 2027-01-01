@@ -628,7 +628,7 @@ static bool oneios_hires_output_current_locked(struct StreamState *state) {
   id still=[configs isKindOfClass:[NSDictionary class]] ? configs[@"StillImage"] : nil;
   uint32_t w=0,h=0;
   bool known=oneios_photo_still_geometry(still,&w,&h);
-  if (oneios_photo24_selected_locked(state) && state->photoHiresSelected!=1) return false;
+  if (oneios_photo24_selected_locked(state) && !state->photoHiresSelected) return false;
   // A late resolution change needs a new native session, not a fake enlarged still.
   return state->photoHiresSelected ? (known && oneios_highres_photo_code(w,h)==state->photoHiresSelected)
       : ((!known && !state->photoHiresMask) || (known && (uint64_t)w*h<=4096u*3072u));
@@ -2678,7 +2678,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
     bool photo24=oneios_photo24_selected_locked(state);
     if (claimedHighres || (uint64_t)w*h>4096u*3072u || photo24) {
       uint8_t code=oneios_highres_photo_code(w,h);
-      if (!known || !code || (photo24 && code!=1) || !oneios_photo_hires_geometry(state->photoHiresMask,w,h) ||
+      if (!known || !code || !oneios_photo_hires_geometry(state->photoHiresMask,w,h) ||
           !oneios_group_photo_candidate(state) || !state->offeredLogicalMilli || !strict ||
           (code==2 && (state->role!=ONEIOS_ROLE_WIDE || state->offeredLogicalMilli!=1000))) {
         state->formatRestartPending=false; state->hasStillOutput=false;
