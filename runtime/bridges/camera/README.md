@@ -104,7 +104,7 @@ Photo preset defaults to `Photo24`; the ordinary 4000×3000 row remains.
 8160×6120 is restricted to Wide 1×: isolated Tele3 success is not group proof;
 Ultra and Tele5 failed in the vendor pipeline despite successful buffer loans.
 Exact format/pool selection and matching receipt/profile/helper/host/ISP gate
-`LPH2` and its separate single-slot strict NV12 V2 still arena. Preview retains
+`LPH3` (logical 24MP) or `LPH2` (Wide 50MP) and the separate single-slot strict NV12 V2 still arena. Preview retains
 its ordinary leases. Camera.app selection, saved dimensions and optical detail
 remain unverified; the HAL probes saved no images.
 
