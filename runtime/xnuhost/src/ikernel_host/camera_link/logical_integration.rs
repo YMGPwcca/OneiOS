@@ -302,8 +302,13 @@ mod logical_integration {
                 wire.insert(wire.len() - 1, CMD_APPLIED_ZOOM);
             }
             if let Capability::Highres(size) = capability {
-                let bit = msg::highres_photo_size_bit(size).unwrap() as u8;
-                wire.splice(wire.len()-1..wire.len()-1,[OP_HIGHRES_PHOTO,1,bit]);
+                // Unlike ordinary Photo, the explicit high-res startup never offers RAW.
+                wire = vec![MODE_BACK];
+                wire.extend(group_start_prefix(CMD_PHOTO_GROUP_AT,1000));
+                wire.extend([CMD_FEEDBACK,CMD_APPLIED_ZOOM,shared_nv12::DYNAMIC_REQUEST,shared_nv12::PHOTO_REQUEST,shared_nv12::STRICT_REQUEST]);
+                push_ext(&mut wire,OP_SELECT_ROLE,&[OC_ROLE_WIDE as u8]);
+                push_ext(&mut wire,OP_HIGHRES_PHOTO,&[msg::highres_photo_size_bit(size).unwrap() as u8]);
+                wire.push(CMD_OPTIONS_READY);
             }
             if queued_lens_zoom {
                 // CMCapture can replay a lens-relative crop immediately after startup.
