@@ -14,26 +14,29 @@ logical rear-group discovery, PRIVATE probing and V2 transport.
 - S26 Ultra Photo defaults to processed YUV. A negotiated logical rear Photo
   session keeps preview and dedicated still output in one provider session,
   while the HAL selects the physical member and reports each captured lens.
-  Separate V2 still descriptors share the bounded preview arena when negotiated;
-  legacy physical Photo and RAW16 remain available. Video snapshots retain their
-  movie frame and PTS. The 4096×3072 still bound is unchanged; no 24MP claim.
+  On S26 Ultra all processed NV12, including physical Photo and movie
+  snapshots, requires the negotiated V2 arena; RAW16 sensor records remain
+  separate. Video snapshots retain their movie frame and PTS. The current
+  4096×3072 still bound does not establish 24MP output.
 - The CameraUI adapter checks selectors, layouts and generated route evidence
-  across 27.x. Preserve stock settings and PAL preferences; rebuild matching
-  profile and ISP for contract changes. ABI checks do not certify all builds.
+  across 27.x. The native-only picker suppresses PAL aliases and exposes exact
+  qualified 24 FPS modes. Rebuild the matching profile and ISP for contract
+  changes. ABI checks do not certify all builds.
 
 ## Recording
 
 - Atomic FVM1 Video starts own the exact requested tuple until a fresh Start.
   Fixed AE alone does not prove recorded FPS. Refuse unsupported size, rate or
   lens rather than relabeling footage or silently changing the optic.
-- PRIVATE targets HD30/60 and UHD30/60 with individually qualified tuples,
-  atomic acknowledgement and primary NV12 V2. The guest derives preview;
-  older companion requests remain compatible with primary V2.
+- NORMAL PRIVATE targets exact FHD/UHD 24/30/60 candidates with individually
+  qualified tuples, atomic acknowledgement and mandatory NV12 V2. The guest
+  derives preview; settings-aware admission does not measure cadence.
 - Native UHD30/60 RAW1 avoids excess encoder input copies while preserving
   actual PTS, leases and one terminal result. Validate distinct saved MOV
   frames, not only source or encoder delivery.
-- Normal 24 and constrained high-speed 120 require separate evidence. No
-  inserted frames, rate aliases or native PAL labels establish their cadence.
+- Normal 24 requires its own exact-output duration and settings-aware evidence;
+  constrained high-speed 120 remains separate and unsupported. Actual saved
+  frame cadence must be measured, without inserting frames or relabeling rates.
 
 ## Acceptance
 
