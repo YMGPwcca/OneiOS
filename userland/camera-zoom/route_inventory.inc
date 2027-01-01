@@ -239,6 +239,15 @@ static inline bool oneios_logical_ack_valid(const uint8_t ack[2], bool offered, 
   return offered && !active && ack[0] == OneIOSLogicalRearRoles && (oneios_role_bit(ack[1]) & ack[0]);
 }
 
+// High-resolution Photo keeps the exact per-image role and applied ratio.
+static inline bool oneios_hires_role_allowed(bool wide50, uint8_t role) {
+  return (wide50 ? oneios_role_bit(ONEIOS_ROLE_WIDE) : OneIOSLogicalRearRoles) & oneios_role_bit(role);
+}
+static inline bool oneios_hires_applied_allowed(bool wide50, bool knownRequired, int milli) {
+  return milli >= 0 && oneios_valid_applied_zoom((uint32_t)milli) &&
+      (milli ? (!wide50 || milli==1000) : !knownRequired);
+}
+
 static inline uint32_t oneios_logical_milli(float display) {
   if (!isfinite(display) || display < .59999f || display > 100.f) return 0;
   return (uint32_t)lroundf(fminf(5.f, display) * 1000.f);

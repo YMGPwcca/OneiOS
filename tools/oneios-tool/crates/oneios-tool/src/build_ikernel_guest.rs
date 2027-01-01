@@ -396,6 +396,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  bool wireMovieOnly, wireNativeStart; // Atomic movie intent, independent of later legacy AE hints.\n",
             "  bool sharedOfferRequested, photoStillRequested;\n",
             "  uint8_t photoHiresMask, photoHiresSelected;\n",
+            "  bool photoDefaultHires;\n",
             "  bool highresDelivering;\n",
             "  unsigned outputWrites; // Maps supplied since the last Stop.\n",
             "  uint64_t outputRevision; // Monotonic admission token, not consumed by pump.\n",
@@ -520,6 +521,10 @@ static size_t oneios_private_primary_sample_bytes(CVPixelBufferRef pixel) {
             "static void oneios_unpublish_locked(struct StreamState *state) {\n",
             "  if (state->logicalRoles) {\n",
             "    bool keep = oneios_preserve_movie_zoom_for_restart(state);\n",
+            "    if (!keep && state->photoDefaultHires && state->formatRestartPending && !state->wireFPS && !state->zoomVideoMode && state->logicalRoles==OneIOSLogicalRearRoles && oneios_group_photo_candidate(state) && oneios_logical_milli(state->requestedDisplay)) {\n",
+            "      uint8_t intended=oneios_choose_zoom_role(&state->zoomInventory,state->zoomGroupMask,0,state->requestedDisplay);\n",
+            "      if (intended) { state->role=intended;state->requestedOptical=0;keep=true; }\n",
+            "    }\n",
             "    if (!keep) { state->requestedDisplay = state->requestedOptical = 0; state->zoomFactor = 1; }\n",
             "    state->clientZoom = 0; state->feedbackRole = 0;\n",
             "  }\n",
@@ -556,7 +561,7 @@ static size_t oneios_private_primary_sample_bytes(CVPixelBufferRef pixel) {
             "  pthread_mutex_unlock(&g_oneios_active_lock);\n",
             "}\n",
             "static bool oneios_selector_accepts_zoom(const struct StreamState *state, float zoom) {\n",
-            "  return !(state->logicalRoles && state->logicalZoomWire == OneIOSZoomWireApplied && state->logicalSetterOwns) && state->clientZoom != zoom;\n",
+            "  return !(((state->logicalRoles && state->logicalZoomWire == OneIOSZoomWireApplied) || (state->photoHiresSelected==1 && state->logicalRequested)) && state->logicalSetterOwns) && state->clientZoom != zoom;\n",
             "}\n",
             "static void oneios_commit_logical_zoom_locked(struct StreamState *state, int applied) {\n",
             "  if (!state->logicalRoles) return;\n",
@@ -601,16 +606,32 @@ static size_t oneios_private_primary_sample_bytes(CVPixelBufferRef pixel) {
             "  *out = (uint32_t)number;\n",
             "  return true;\n",
             "}\n",
-            r#"static bool oneios_hires_output_current_locked(struct StreamState *state) {
+            r#"static bool oneios_photo_still_geometry(id still, uint32_t *w, uint32_t *h) {
+  if (![still isKindOfClass:[NSDictionary class]]) return false;
+  id pool=still[@"BufferPool"];
+  if (!pool) return oneios_positive_u32(still[@"Width"],w) && oneios_positive_u32(still[@"Height"],h);
+  if (CFGetTypeID((CFTypeRef)pool)!=CVPixelBufferPoolGetTypeID()) return false;
+  NSDictionary *attrs=(NSDictionary *)CVPixelBufferPoolGetPixelBufferAttributes((CVPixelBufferPoolRef)pool);
+  return oneios_positive_u32(attrs[(id)kCVPixelBufferWidthKey],w) &&
+      oneios_positive_u32(attrs[(id)kCVPixelBufferHeightKey],h) &&
+      (!still[@"Width"] || [still[@"Width"] isEqual:@(*w)]) &&
+      (!still[@"Height"] || [still[@"Height"] isEqual:@(*h)]);
+}
+static bool oneios_photo24_selected_locked(struct StreamState *state) {
+  return state->photoDefaultHires && state->formatIndex>=0 &&
+      (NSUInteger)state->formatIndex<state->supportedFormats.count &&
+      [state->supportedFormats[(NSUInteger)state->formatIndex][@"FormatName"] isEqual:@"Photo24"];
+}
+static bool oneios_hires_output_current_locked(struct StreamState *state) {
   if (!state->photoHiresSelected && (!state->separateVideoTransport || state->zoomVideoMode)) return true;
   id configs=state->properties[@"VideoOutputConfigurations"];
   id still=[configs isKindOfClass:[NSDictionary class]] ? configs[@"StillImage"] : nil;
   uint32_t w=0,h=0;
-  bool known=[still isKindOfClass:[NSDictionary class]] && oneios_positive_u32(still[@"Width"],&w) &&
-      oneios_positive_u32(still[@"Height"],&h);
+  bool known=oneios_photo_still_geometry(still,&w,&h);
+  if (oneios_photo24_selected_locked(state) && state->photoHiresSelected!=1) return false;
   // A late resolution change needs a new native session, not a fake enlarged still.
   return state->photoHiresSelected ? (known && oneios_highres_photo_code(w,h)==state->photoHiresSelected)
-      : (!known || (uint64_t)w*h<=4096u*3072u);
+      : ((!known && !state->photoHiresMask) || (known && (uint64_t)w*h<=4096u*3072u));
 }
 "#,
             "static void oneios_requested_modes_locked(struct StreamState *state, int wire[3], bool strict) {\n",
@@ -789,12 +810,12 @@ static size_t oneios_private_primary_sample_bytes(CVPixelBufferRef pixel) {
             "static bool oneios_group_role_exact_locked(struct StreamState *state, int fd, uint8_t role, bool grouped) {\n",
             "  if (state->front || role == ONEIOS_ROLE_FRONT) return false;\n",
             "  role = oneios_effective_group_role(state->role, role, grouped);\n",
-            "  if (state->photoHiresSelected) return role==ONEIOS_ROLE_WIDE;\n",
+            "  if (state->photoHiresSelected==2) return role==ONEIOS_ROLE_WIDE;\n",
             "  uint8_t members = state->zoomGroupMask ?: state->zoomInventory.present;\n",
-            "  if (state->logicalRoles) {\n",
+            "  if (state->logicalRoles || (state->photoHiresSelected==1 && state->logicalRequested)) {\n",
             "    // Fig may select the Tele graph port while a logical parent continues on Back.\n",
             "    // The global zoom setter drives the HAL; a port echo is not a lens observation.\n",
-            "    return grouped && members == OneIOSLogicalRearRoles && state->logicalRoles == members && (members & oneios_role_bit(role));\n",
+            "    return grouped && members == OneIOSLogicalRearRoles && (!state->logicalRoles || state->logicalRoles == members) && (members & oneios_role_bit(role));\n",
             "  }\n",
             "  if (!oneios_group_movie_route_allowed(&state->zoomInventory, members, role, state->zoomVideoMode, state->standbyVideoModes) &&\n",
             "      !(grouped && fd < 0 && oneios_can_try_group_for_missing_physical(state, members, role, state->zoomVideoMode))) return false;\n",
@@ -984,8 +1005,8 @@ static size_t oneios_private_primary_sample_bytes(CVPixelBufferRef pixel) {
             "static bool oneios_apply_rear_zoom_and_lens_locked(struct StreamState *state, int fd, float totalZoom, float wideBase) {\n",
             "  // Any standalone physical stream reports lens-relative zoom, including Wide. It cannot route other optics.\n",
             "  if (!isfinite(totalZoom) || totalZoom <= 0 || !isfinite(wideBase)) return true;\n",
-            "  if (state->photoHiresSelected) return fd>=0 && !state->front && wideBase>0 && oneios_logical_milli(totalZoom/wideBase)==1000;\n",
-            "  if (state->logicalRoles && (state->front || wideBase <= 0)) return false;\n",
+            "  if (state->photoHiresSelected==2) return fd>=0 && !state->front && wideBase>0 && oneios_logical_milli(totalZoom/wideBase)==1000;\n",
+            "  if ((state->logicalRoles || state->photoHiresSelected==1) && (state->front || wideBase <= 0)) return false;\n",
             "  if (state->front || wideBase <= 0) {\n",
             "    state->requestedDisplay = state->requestedOptical = 0;\n",
             "    float z = totalZoom < 1.0f ? 1.0f : (totalZoom > 10.0f ? 10.0f : totalZoom);\n",
@@ -995,6 +1016,11 @@ static size_t oneios_private_primary_sample_bytes(CVPixelBufferRef pixel) {
             "  }\n",
             "  float display = totalZoom / wideBase;\n",
             "  uint8_t members = state->zoomGroupMask ? state->zoomGroupMask : state->zoomInventory.present;\n",
+            "  if (state->photoHiresSelected==1 && state->logicalRequested && !state->logicalRoles) {\n",
+            "    // No physical control during highres ACK flight. Apply the latest group target after ACK.\n",
+            "    if (!oneios_logical_zoom_allowed(&state->zoomInventory,members,OneIOSLogicalRearRoles,display)) return false;\n",
+            "    state->requestedDisplay=display; return true;\n",
+            "  }\n",
             "  if (state->logicalRoles) {\n",
             "    if (fd < 0 || state->front || state->physicalRole != ONEIOS_ROLE_WIDE ||\n",
             "        !oneios_logical_zoom_allowed(&state->zoomInventory, members, state->logicalRoles, display)) return false;\n",
@@ -1058,11 +1084,11 @@ static size_t oneios_private_primary_sample_bytes(CVPixelBufferRef pixel) {
             "  uint8_t saved = st->zoomGroupMask;\n",
             "  uint8_t members = declaredMembers ? (saved ? saved & declaredMembers : declaredMembers)\n",
             "                                    : (saved ? saved : st->zoomInventory.present);\n",
-            "  if (st->photoHiresSelected) return st->groupWideBase>0 && oneios_apply_rear_zoom_and_lens_locked(st,fd,zoom,st->groupWideBase);\n",
-            "  if (st->logicalRoles) {\n",
+            "  if (st->photoHiresSelected==2) return st->groupWideBase>0 && oneios_apply_rear_zoom_and_lens_locked(st,fd,zoom,st->groupWideBase);\n",
+            "  if (st->logicalRoles || (st->photoHiresSelected==1 && st->logicalRequested)) {\n",
             "    // The applied-frame mux base is not the controller's optical origin.\n",
-            "    if (st->logicalZoomWire == OneIOSZoomWireApplied) base = st->groupWideBase;\n",
-            "    if (base <= 0 || !oneios_logical_zoom_allowed(&st->zoomInventory, members, st->logicalRoles, zoom/base)) return false;\n",
+            "    if (st->logicalZoomWire == OneIOSZoomWireApplied || st->photoHiresSelected==1) base = st->groupWideBase;\n",
+            "    if (base <= 0 || !oneios_logical_zoom_allowed(&st->zoomInventory, members, st->logicalRoles ?: OneIOSLogicalRearRoles, zoom/base)) return false;\n",
             "    st->zoomGroupMask = members;\n",
             "    bool ok = oneios_apply_rear_zoom_and_lens_locked(st, fd, zoom, base);\n",
             "    st->zoomGroupMask = saved;\n",
@@ -1174,6 +1200,8 @@ static size_t oneios_private_primary_sample_bytes(CVPixelBufferRef pixel) {
             "  if (CFEqual(k, CFSTR(\"VideoOutputConfigurations\"))) {\n",
             "    pthread_mutex_lock(&state->lock);\n",
             "    bool movie = oneios_movie_snapshot_locked(state);\n",
+            "    bool qualifiedPhoto = !movie && state->photoHiresMask;\n",
+            "    bool defaultHires = qualifiedPhoto && oneios_photo24_selected_locked(state);\n",
             "    NSDictionary *movieStill = movie ? @{@\"Width\":@(state->videoWidth), @\"Height\":@(state->videoHeight), @\"PixelFormat\":@0x34323066} : nil;\n",
             "    NSDictionary *secondaryBase = oneios_private_secondary_defaults_locked(state);\n",
             "    id saved = [state->properties[@\"VideoOutputConfigurations\"] retain];\n",
@@ -1193,6 +1221,14 @@ static size_t oneios_private_primary_sample_bytes(CVPixelBufferRef pixel) {
             "      }\n",
             "      NSMutableDictionary *config = [NSMutableDictionary dictionaryWithDictionary:base];\n",
             "      if ([resolved[key] isKindOfClass:[NSDictionary class]]) [config addEntriesFromDictionary:resolved[key]];\n",
+            "      if (qualifiedPhoto && [key isEqualToString:@\"StillImage\"]) {\n",
+            "        uint32_t w=0,h=0; id prior=resolved[key];\n",
+            "        if (oneios_photo_still_geometry(prior,&w,&h)) { config[@\"Width\"]=@(w);config[@\"Height\"]=@(h); }\n",
+            "        else if ([prior isKindOfClass:[NSDictionary class]] && (prior[@\"BufferPool\"] || prior[@\"Width\"] || prior[@\"Height\"])) {\n",
+            "          if (!prior[@\"Width\"]) [config removeObjectForKey:@\"Width\"];\n",
+            "          if (!prior[@\"Height\"]) [config removeObjectForKey:@\"Height\"];\n",
+            "        } else if (defaultHires) { config[@\"Width\"]=@5712;config[@\"Height\"]=@4284; }\n",
+            "      }\n",
             "      if (![config[@\"PixelFormat\"] intValue]) config[@\"PixelFormat\"] = base[@\"PixelFormat\"];\n",
             "      resolved[key] = config;\n",
             "    }\n",
@@ -1867,6 +1903,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
     bool photoRequested = state->session == session && state->photoStillRequested;
     bool sharedRequired = state->session == session && state->separateVideoTransport;
     bool highres = state->session==session && state->photoHiresSelected!=0;
+    bool wide50 = highres && state->photoHiresSelected==2;
+    unsigned highresLogs=0;
     bool rawAllowed = !state->wireMovieOnly && !privateRequested && !highres;
     size_t stillBytes = highres ? oneios_highres_slot_bytes(sizes[1].width,sizes[1].height) :
         sharedRequired ? oneios_shared_slot_bytes(sizes[1].width, sizes[1].height) : 0;
@@ -1904,7 +1942,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         uint8_t ratio[4];
         if (!read_all(fd, ratio, sizeof(ratio))) break;
         uint32_t milli = oneios_shared_u32(ratio);
-        if (!oneios_valid_applied_zoom(milli) || (highres && milli && milli!=1000)) break;
+        if (!oneios_valid_applied_zoom(milli) || (highres && !oneios_hires_applied_allowed(wide50,false,(int)milli))) break;
         pendingApplied = (int)milli;
         continue;
       }
@@ -1921,11 +1959,11 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         os_log(OS_LOG_DEFAULT, "oneios-camera-shared: required arena payload refused tag=%{public}u", tag); break;
       }
       if ((tag==OneIOSHighresStill && !highres) || (tag==OneIOSSharedStill && highres)) break;
-      if (highres && (tag==OneIOSHighresStill || (tag==OneIOSSharedFrame && appliedWire==OneIOSZoomWireUnknown)) && pendingApplied!=1000) break;
-      if (highres && tag==OneIOSSharedFrame && pendingApplied<0) break;
+      if (highres && (tag==OneIOSHighresStill || tag==OneIOSSharedFrame) &&
+          !oneios_hires_applied_allowed(wide50,tag==OneIOSHighresStill || appliedWire==OneIOSZoomWireUnknown,pendingApplied)) break;
       if (tag == OneIOSPhotoStillRole) {
         uint8_t role = 0;
-        if (!read_all(fd, &role, 1) || (role && !(OneIOSLogicalRearRoles & oneios_role_bit(role))) || (highres && role!=ONEIOS_ROLE_WIDE)) break;
+        if (!read_all(fd, &role, 1) || (role && !(OneIOSLogicalRearRoles & oneios_role_bit(role))) || (highres && !oneios_hires_role_allowed(wide50,role))) break;
         stillRole = role;
         continue;
       }
@@ -1985,7 +2023,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "        if (!read_all(fd, ack, sizeof(ack))) break;\n",
             "        pthread_mutex_lock(&state->lock);\n",
             "        bool accept = state->session == session && state->control && state->groupWideBase > 0 &&\n",
-            "            state->zoomGroupMask == OneIOSLogicalRearRoles && (highres ? (state->logicalRequested && !state->logicalRoles && ack[0]==oneios_role_bit(ONEIOS_ROLE_WIDE) && ack[1]==ONEIOS_ROLE_WIDE) : oneios_logical_ack_valid(ack, state->logicalRequested, state->logicalRoles != 0));\n",
+            "            state->zoomGroupMask == OneIOSLogicalRearRoles && (wide50 ? (state->logicalRequested && !state->logicalRoles && ack[0]==oneios_role_bit(ONEIOS_ROLE_WIDE) && ack[1]==ONEIOS_ROLE_WIDE) : oneios_logical_ack_valid(ack, state->logicalRequested, state->logicalRoles != 0));\n",
             "        if (accept) {\n",
             "          // May have received a legacy physical zoom while opening; translate\n",
             "          // the *latest* requested view into the new coordinate once.\n",
@@ -2003,7 +2041,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "      if (tag == 2) {\n",
             "        // Latest HAL preview feedback (little endian). Stills keep their separate tag and bias.\n",
             "        uint8_t record[5];\n",
-            "        if (!read_all(fd, record, sizeof(record)) || (highres && record[0]!=ONEIOS_ROLE_WIDE)) break;\n",
+            "        if (!read_all(fd, record, sizeof(record)) || (highres && !oneios_hires_role_allowed(wide50,record[0]))) break;\n",
             "        pthread_mutex_lock(&state->lock);\n",
             "        if (state->session == session) {\n",
             "          memcpy(&state->previewFeedback, record + 1, 4);\n",
@@ -2393,6 +2431,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
           }
 "#,
             "          ++frameStats[stats].admitted;\n",
+            "          if (highresFrame && highresLogs++<16u) os_log(OS_LOG_DEFAULT, \"oneios-camera-photo-hires: admitted role=%{public}u ratio=%{public}d pixel=%{public}zux%{public}zu pts=%{public}lld/%{public}d revision=%{public}llu\", frameRole,frameApplied,CVPixelBufferGetWidth(pixel),CVPixelBufferGetHeight(pixel),(long long)pts.value,pts.timescale,(unsigned long long)frameOutputRevision);\n",
             "          if (still && stillQueue) {\n",
             "            CFRetain(stream);\n",
             "            CVPixelBufferRetain(pixel);\n",
@@ -2631,16 +2670,24 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
     id configs = state->properties[@"VideoOutputConfigurations"];
     id still = [configs isKindOfClass:[NSDictionary class]] ? configs[@"StillImage"] : nil;
     uint32_t w=0,h=0;
-    if ([still isKindOfClass:[NSDictionary class]] && oneios_positive_u32(still[@"Width"],&w) &&
-        oneios_positive_u32(still[@"Height"],&h) && (uint64_t)w*h>4096u*3072u) {
+    bool known=oneios_photo_still_geometry(still,&w,&h);
+    uint32_t requestedW=0,requestedH=0;
+    bool claimedHighres=[still isKindOfClass:[NSDictionary class]] &&
+        oneios_positive_u32(still[@"Width"],&requestedW) && oneios_positive_u32(still[@"Height"],&requestedH) &&
+        (uint64_t)requestedW*requestedH>4096u*3072u;
+    bool photo24=oneios_photo24_selected_locked(state);
+    if (claimedHighres || (uint64_t)w*h>4096u*3072u || photo24) {
       uint8_t code=oneios_highres_photo_code(w,h);
-      if (!code || !oneios_photo_hires_geometry(state->photoHiresMask,w,h) || state->role!=ONEIOS_ROLE_WIDE ||
-          !oneios_group_photo_candidate(state) || state->offeredLogicalMilli!=1000 || !strict) {
+      if (!known || !code || (photo24 && code!=1) || !oneios_photo_hires_geometry(state->photoHiresMask,w,h) ||
+          !oneios_group_photo_candidate(state) || !state->offeredLogicalMilli || !strict ||
+          (code==2 && (state->role!=ONEIOS_ROLE_WIDE || state->offeredLogicalMilli!=1000))) {
         state->formatRestartPending=false; state->hasStillOutput=false;
         pthread_mutex_unlock(&state->lock); shutdown(fd,SHUT_RDWR); close(control); close(fd); return -12784;
       }
       state->photoHiresSelected=code;
       wire[0]=1440;wire[1]=1080;
+      os_log(OS_LOG_DEFAULT,"oneios-camera-photo-hires: start role=%{public}u code=%{public}u still=%{public}ux%{public}u pool=%{public}d format=%{public}d default24=%{public}d",
+             state->role,code,w,h,still[@"BufferPool"]!=nil,state->formatIndex,state->photoDefaultHires);
     }
   }
 "#,
@@ -3704,7 +3751,9 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    state->separateVideoTransport = dedicated;\n",
             "    uint8_t hiresMask = oneios_photo_hires_mask(profile[@\"iDroidQualifiedPhotoStillSizes\"]);\n",
             "    uint8_t localHires = oneios_photo_hires_mask(device[@\"iDroidQualifiedPhotoStillSizes\"]);\n",
-            "    state->photoHiresMask = dedicated && role==ONEIOS_ROLE_WIDE && hiresMask==localHires ? hiresMask : 0;\n",
+            "    state->photoHiresMask = dedicated && !front && !(localHires & ~hiresMask) ? localHires & (role==ONEIOS_ROLE_WIDE ? 3 : 1) : 0;\n",
+            "    state->photoDefaultHires = (state->photoHiresMask & 1) && oneios_photo_default_hires(profile[@\"iDroidDefaultPhotoStillSize\"]);\n",
+            "    if (state->photoDefaultHires) os_log(OS_LOG_DEFAULT, \"oneios-camera-photo-hires-logical24-v1 role=%{public}u\",role);\n",
             "    if (state->photoHiresMask) os_log(OS_LOG_DEFAULT, \"oneios-camera-photo-hires-v1 qualified mask=%{public}u\", state->photoHiresMask);\n",
             "    uint16_t privateModes = oneios_private_movie_mask(profile[@\"iDroidExperimentalPrivateLogicalVideoModes\"]);\n",
             "    uint16_t localModes = oneios_private_movie_mask(device[@\"iDroidExperimentalPrivateLogicalVideoModes\"]);\n",
@@ -7331,7 +7380,7 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
   int wireWidth, wireHeight, wireFPS;
   uint32_t logicalMilli, logicalAppliedMilli;
   uint8_t logicalZoomWire;
-  bool logicalSetterOwns;
+  bool logicalSetterOwns, logicalRequested;
   uint16_t zoomVideoMode;
   uint16_t standbyVideoModes;
   struct OneIOSRateBounds movieRateBounds;
@@ -7416,6 +7465,17 @@ int main(void) {
   assert(oneios_set_client_zoom_locked(&logical,1,14,2,OneIOSLogicalRearRoles));
   assert(g_oneios_mux_client_base_q10000==50000 && fabsf(logical.zoomFactor-1.4f)<1e-5f);
   logical.photoHiresSelected=1;
+  assert(oneios_set_client_zoom_locked(&logical,1,1.2f,99,OneIOSLogicalRearRoles));
+  assert(last[ONEIOS_OP_GROUP_ZOOM]==600);
+  assert(oneios_group_role_exact_locked(&logical,1,ONEIOS_ROLE_TELE3,true));
+  logical.logicalRequested=true; logical.logicalRoles=0;
+  int groupSends=sends[ONEIOS_OP_GROUP_ZOOM];
+  assert(oneios_set_client_zoom_locked(&logical,1,10,99,OneIOSLogicalRearRoles));
+  assert(logical.requestedDisplay==5 && sends[ONEIOS_OP_GROUP_ZOOM]==groupSends && !sends[ONEIOS_OP_SELECT_ROLE]);
+  assert(!oneios_selector_accepts_zoom(&logical,2));
+  assert(oneios_group_role_exact_locked(&logical,1,ONEIOS_ROLE_ULTRAWIDE,true));
+  logical.logicalRoles=OneIOSLogicalRearRoles;
+  logical.photoHiresSelected=2;
   assert(oneios_set_client_zoom_locked(&logical,1,2,99,OneIOSLogicalRearRoles));
   assert(!oneios_set_client_zoom_locked(&logical,1,6,2,OneIOSLogicalRearRoles));
   assert(oneios_group_role_exact_locked(&logical,1,ONEIOS_ROLE_WIDE,true));
@@ -7709,6 +7769,19 @@ int main(void) {
   assert(nRequired==nApplied+1 && photo[nRequired-3]==14 && photo[nRequired-2]==15 && photo[nRequired-1]==6);
   assert(oneios_valid_applied_zoom(0) && oneios_valid_applied_zoom(600) && oneios_valid_applied_zoom(5000));
   assert(!oneios_valid_applied_zoom(599) && !oneios_valid_applied_zoom(5001));
+  for (unsigned r=1;r<=5;++r) {
+    assert(oneios_hires_role_allowed(false,r)==(r!=ONEIOS_ROLE_FRONT));
+    assert(oneios_hires_role_allowed(true,r)==(r==ONEIOS_ROLE_WIDE));
+  }
+  assert(!oneios_hires_role_allowed(false,0) && !oneios_hires_role_allowed(false,255));
+  for (int milli=600;milli<=5000;milli+=100) {
+    assert(oneios_hires_applied_allowed(false,true,milli));
+    assert(oneios_hires_applied_allowed(true,true,milli)==(milli==1000));
+  }
+  assert(oneios_hires_applied_allowed(false,false,0) && oneios_hires_applied_allowed(true,false,0));
+  assert(!oneios_hires_applied_allowed(false,true,0) && !oneios_hires_applied_allowed(true,true,0));
+  assert(!oneios_hires_applied_allowed(false,false,-1) && !oneios_hires_applied_allowed(false,false,5001));
+
   assert(oneios_applied_zoom_record_allowed(13,true,true,OneIOSZoomWireUnknown,-1));
   assert(!oneios_applied_zoom_record_allowed(13,true,false,OneIOSZoomWireUnknown,-1));
   assert(!oneios_applied_zoom_record_allowed(13,true,true,OneIOSZoomWireLegacy,-1));
