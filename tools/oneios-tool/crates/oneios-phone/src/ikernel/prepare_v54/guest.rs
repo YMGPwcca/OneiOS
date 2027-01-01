@@ -32,7 +32,7 @@ const PREVIOUS_S26_ZOOM_PROFILES: [&str; 9] = [
     ":s26-zoom-v10=",
     ":s26-zoom-v11=",
 ];
-const CAMERA_PHOTO_HIRES_STAMP: &str = ":camera-photo-hires=v1";
+const CAMERA_PHOTO_HIRES_STAMP: &str = ":camera-photo-hires=v1=";
 const CAMERA_PROVIDER: &str = "System/Library/MediaCapture/ISP.mediacapture";
 pub(in crate::ikernel) const PREVIOUS_PRIVATE_VIDEO_STAMP: &str = ":camera-private-video=v1";
 pub(in crate::ikernel) const CAMERA_PRIVATE_VIDEO_STAMP: &str = ":camera-private-video=v2";
@@ -523,19 +523,9 @@ impl Payload {
             }
         }
         if model.starts_with("SM-S948") {
-            let rel = format!("{}/{}", pack::IKERNEL_GUEST, CAMERA_PROVIDER);
-            let provider = runtime.join(&rel);
-            let camctl = runtime.join("bin/camctl");
-            let marker = camera::CAMERA_PHOTO_HIRES_MARKER.as_bytes();
-            if regular(&provider).is_ok()
-                && regular(&camctl).is_ok()
-                && binary_has_marker(fs::File::open(&provider)?, marker)?
-                && binary_has_marker(fs::File::open(&camctl)?, marker)?
-            {
-                verify_runtime_file(&sums, &rel, &provider).context("staged ISP Photo capability integrity")?;
-                verify_runtime_file(&sums, "bin/camctl", &camctl)
-                    .context("staged camctl Photo capability integrity")?;
+            if let Some(peer_digest) = photo_hires_peer_digest(&runtime, &sums)? {
                 stamp.push_str(CAMERA_PHOTO_HIRES_STAMP);
+                stamp.push_str(&peer_digest);
             }
         }
         for (src, _, _) in &files {
@@ -695,7 +685,7 @@ impl Payload {
         for (src, rel, mode) in &self.files {
             if Path::new(rel).starts_with(pack::IKERNEL_APP)
                 || rel == pack::IKERNEL_CAMERA_ZOOM
-                || (self.camera_standby && rel == CAMERA_PROVIDER)
+                || ((self.camera_standby || self.stamp.contains(CAMERA_PHOTO_HIRES_STAMP)) && rel == CAMERA_PROVIDER)
                 || rel == pack::IKERNEL_VPN_AUTH
                 || rel == pack::IKERNEL_BOOT_GUARD
                 || rel == pack::IKERNEL_PASSCODE
@@ -1167,7 +1157,10 @@ fn camera_probe_policy(model: &str, config: &str, camctl: &Path) -> Result<Camer
 
 fn same_camera_release(actual: &str, expected: &str) -> bool {
     fn strip_profile_options(stamp: &str) -> &str {
-        let stamp = stamp.strip_suffix(CAMERA_PHOTO_HIRES_STAMP).unwrap_or(stamp);
+        let stamp = stamp
+            .rsplit_once(CAMERA_PHOTO_HIRES_STAMP)
+            .filter(|(_, digest)| digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()))
+            .map_or(stamp, |(base, _)| base);
         let stamp = stamp.strip_suffix(CAMERA_FHD25_ALIAS_STAMP).unwrap_or(stamp);
         let stamp = stamp
             .strip_suffix(CAMERA_PRIVATE_VIDEO_STAMP)
@@ -1203,6 +1196,30 @@ fn private_video_markers(provider: &Path, camctl: &Path) -> Result<bool> {
     }
     let marker = camera::CAMERA_PRIVATE_VIDEO_MARKER.as_bytes();
     Ok(binary_has_marker(fs::File::open(provider)?, marker)? && binary_has_marker(fs::File::open(camctl)?, marker)?)
+}
+
+// All four staged peers must speak this exact protocol. Include their
+// digests in the profile stamp so a helper-only update triggers a fresh query.
+fn photo_hires_peer_digest(runtime: &Path, sums: &str) -> Result<Option<String>> {
+    let provider = format!("{}/{}", pack::IKERNEL_GUEST, CAMERA_PROVIDER);
+    let peers = [provider.as_str(), "bin/camctl", "bin/oneios-camera", "bin/xnuhost"];
+    let marker = camera::CAMERA_PHOTO_HIRES_MARKER.as_bytes();
+    for rel in peers {
+        let path = runtime.join(rel);
+        if regular(&path).is_err() || !binary_has_marker(fs::File::open(path)?, marker)? {
+            return Ok(None);
+        }
+    }
+    let mut verified = String::new();
+    for rel in peers {
+        verify_runtime_file(sums, rel, &runtime.join(rel)).context("staged Photo high-resolution peer integrity")?;
+        // Each of these manifest entries has just been checked for uniqueness
+        // and exact file digest. Avoid reading large binary files a second time.
+        let line = sums.lines().find(|line| line.split_ascii_whitespace().nth(1) == Some(rel)).unwrap();
+        verified.push_str(line);
+        verified.push('\n');
+    }
+    Ok(Some(oneios_common::sha256_hex(verified.as_bytes())))
 }
 
 // No IDs inferred from marketing geometry, aliases, failed queries, or cached
@@ -1771,6 +1788,34 @@ mod tests {
         stage_camera_profile(&root, &updated, "SM-S948B", INVENTORY, true, false).unwrap();
         assert_eq!(fs::read(updated.join(CAM)).unwrap(), output);
         assert!(!updated.join(CAM_ORIG).exists());
+    }
+
+    #[test]
+    fn camera_photo_hires_requires_all_current_manifest_peers() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let runtime = stage.join("runtime");
+        let provider = format!("{}/{}", pack::IKERNEL_GUEST, CAMERA_PROVIDER);
+        let peers = [provider.as_str(), "bin/camctl", "bin/oneios-camera", "bin/xnuhost"];
+        let marker = camera::CAMERA_PHOTO_HIRES_MARKER.as_bytes();
+        for rel in &peers[..3] {
+            member(&runtime, rel, marker);
+        }
+        attest(&stage, &peers[..3]);
+        let sums = || fs::read_to_string(stage.join("runtime.sha256")).unwrap();
+        assert!(photo_hires_peer_digest(&runtime, &sums()).unwrap().is_none());
+        member(&runtime, peers[3], marker);
+        assert!(photo_hires_peer_digest(&runtime, &sums()).is_err());
+        attest(&stage, &peers);
+        let before = photo_hires_peer_digest(&runtime, &sums()).unwrap().unwrap();
+        member(&runtime, peers[2], format!("{} updated", camera::CAMERA_PHOTO_HIRES_MARKER).as_bytes());
+        assert!(photo_hires_peer_digest(&runtime, &sums()).is_err());
+        attest(&stage, &peers);
+        let after = photo_hires_peer_digest(&runtime, &sums()).unwrap().unwrap();
+        assert_ne!(before, after);
+        assert!(same_camera_release(
+            &format!("kit{CAMERA_PHOTO_HIRES_STAMP}{before}"),
+            &format!("kit{CAMERA_PHOTO_HIRES_STAMP}{after}")
+        ));
     }
 
     #[test]
