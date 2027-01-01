@@ -3758,7 +3758,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    uint8_t localHires = oneios_photo_hires_mask(device[@\"iDroidQualifiedPhotoStillSizes\"]);\n",
             "    state->photoHiresMask = dedicated && !front && !(localHires & ~hiresMask) ? localHires & (role==ONEIOS_ROLE_WIDE ? 3 : 1) : 0;\n",
             "    state->photoDefaultHires = (state->photoHiresMask & 1) && oneios_photo_default_hires(profile[@\"iDroidDefaultPhotoStillSize\"]);\n",
-            "    if (state->photoDefaultHires) os_log(OS_LOG_DEFAULT, \"oneios-camera-photo-hires-logical24-v1 role=%{public}u\",role);\n",
+            "    if (state->photoDefaultHires) os_log(OS_LOG_DEFAULT, \"oneios-camera-photo-hires-v2 role=%{public}u\",role);\n",
             "    if (state->photoHiresMask) os_log(OS_LOG_DEFAULT, \"oneios-camera-photo-hires-v1 qualified mask=%{public}u\", state->photoHiresMask);\n",
             "    uint16_t privateModes = oneios_private_movie_mask(profile[@\"iDroidExperimentalPrivateLogicalVideoModes\"]);\n",
             "    uint16_t localModes = oneios_private_movie_mask(device[@\"iDroidExperimentalPrivateLogicalVideoModes\"]);\n",
