@@ -724,7 +724,9 @@ impl FrameSink for Stream {
             if !s.running || w == 0 || h == 0 || w & 1 != 0 || h & 1 != 0 {
                 return;
             }
-            let bytes = w * h * 3 / 2;
+            let Some(bytes) = w.checked_mul(h).and_then(|n| n.checked_mul(3)).map(|n| n / 2) else {
+                return;
+            };
             if bytes > s.ring.slot_bytes() as usize {
                 return;
             }
@@ -1950,6 +1952,24 @@ mod tests {
         core.stream.frame(&picture, 300);
         let s = core.stream.lock();
         assert_eq!((s.frames, s.video_rejected, s.first_ns, s.last_ns), (2, 3, 100, 300));
+    }
+
+    #[test]
+    fn oversized_backend_frame_is_rejected_without_overflow() {
+        let core = Core::new(Some("test"), None, None).unwrap();
+        let picture = Yuv {
+            y: &[0; 8],
+            cb: &[128; 2],
+            cr: &[128; 2],
+            y_stride: 4,
+            c_stride: 2,
+            c_step: 1,
+            width: 1 << (usize::BITS - 1),
+            height: 2,
+        };
+        core.stream.lock().running = true;
+        core.stream.frame(&picture, 100);
+        assert_eq!(core.stream.lock().frames, 0);
     }
 
     #[test]

@@ -3429,6 +3429,38 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn guest_private_movie_catalog_matches_fwprep_tuples() {
+        // The guest (formats.inc) and fwprep (PRIVATE_VIDEO_TUPLES) each list the six PRIVATE
+        // movie modes in a different language; nothing else keeps them in step, so compare here.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera/formats.inc");
+        let Ok(source) = std::fs::read_to_string(&path) else { return }; // crate-only builds have no guest tree
+        let mut guest = Vec::new();
+        let mut rest = source.as_str();
+        while let Some(at) = rest.find("?oneios_video_tuple(") {
+            let head = &rest[..at];
+            let name = head
+                .rsplit("isEqual:@\"")
+                .next()
+                .and_then(|s| s.split('"').next())
+                .unwrap_or_default()
+                .to_owned();
+            let args = &rest[at + "?oneios_video_tuple(".len()..];
+            let args = args.split(')').next().unwrap_or_default();
+            let nums: Vec<i64> = args.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+            if nums.len() == 3 {
+                guest.push((name, (nums[0], nums[1], nums[2] as u32)));
+            }
+            rest = &rest[at + 1..];
+        }
+        let expected: Vec<(String, (i64, i64, u32))> =
+            PRIVATE_VIDEO_TUPLES.iter().map(|&(w, h, fps)| (video_format_name(w, h, fps), (w, h, fps))).collect();
+        assert_eq!(guest.len(), expected.len(), "guest PRIVATE catalog drifted from fwprep");
+        for entry in &expected {
+            assert!(guest.contains(entry), "guest catalog missing {entry:?}");
+        }
+    }
+
+    #[test]
     fn virtual_camera_uses_only_common_shared_telephoto_video_modes() {
         let mk_dev = |name: &str| {
             dict([

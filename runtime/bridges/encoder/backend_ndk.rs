@@ -758,7 +758,7 @@ impl<C: Codec> Session for CodecSession<C> {
 pub fn coded_size(width: u32, height: u32, min: (u32, u32), align: (u32, u32)) -> (u32, u32) {
     let up = |v: u32, m: u32, a: u32| {
         let a = a.max(2);
-        v.max(m).div_ceil(a) * a
+        v.max(m).div_ceil(a).saturating_mul(a)
     };
     (up(width, min.0, align.0), up(height, min.1, align.1))
 }
@@ -1934,6 +1934,7 @@ mod tests {
         assert_eq!(coded_size(84, 84, (128, 128), (16, 16)), (128, 128));
         assert_eq!(coded_size(130, 98, (96, 96), (16, 8)), (144, 104));
         assert_eq!(coded_size(84, 84, (0, 0), (0, 0)), (84, 84)); // no capabilities: as it is
+        assert_eq!(coded_size(u32::MAX, 84, (0, 0), (16, 2)), (u32::MAX, 84)); // saturates, never wraps
     }
 
     #[test]

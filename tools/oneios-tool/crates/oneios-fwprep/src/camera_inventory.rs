@@ -123,7 +123,7 @@ fn parse_record(line: &str) -> Result<Record<'_>> {
     let measured_video_modes = parse_measured_video_modes(fields.get("measuredVideoModes").copied().unwrap_or("-"))?;
     let controls: HashMap<String, bool> = match fields.get("controlCaps") {
         None => HashMap::new(), // v1's old inventory omitted independently verifiable controls
-        Some(raw) => serde_json::from_str(raw).map_err(|_| errorf!("invalid controlCaps object"))?,
+        Some(raw) => parse_control_caps(raw)?,
     };
     if controls.keys().any(|key| !matches!(key.as_str(), "autoFocus" | "manualFocus" | "manualExposure")) {
         return Err(errorf!("unrecognized controlCaps field"));
@@ -153,6 +153,37 @@ fn parse_record(line: &str) -> Result<Record<'_>> {
         telephoto: TelephotoRoute::Standard,
     };
     Ok(Record { fields, role, id, parent, logical, lens })
+}
+
+/// `HashMap` deserialization would silently let a repeated key win; the inventory is a
+/// trust boundary, so a duplicated control capability is malformed input, not a mode.
+fn parse_control_caps(raw: &str) -> Result<HashMap<String, bool>> {
+    struct ControlCaps(HashMap<String, bool>);
+    impl<'de> serde::Deserialize<'de> for ControlCaps {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+            struct CapsVisitor;
+            impl<'de> serde::de::Visitor<'de> for CapsVisitor {
+                type Value = ControlCaps;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a controlCaps object")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    let mut caps = HashMap::new();
+                    while let Some((key, value)) = map.next_entry::<String, bool>()? {
+                        if caps.insert(key, value).is_some() {
+                            return Err(serde::de::Error::custom("duplicate controlCaps field"));
+                        }
+                    }
+                    Ok(ControlCaps(caps))
+                }
+            }
+            deserializer.deserialize_map(CapsVisitor)
+        }
+    }
+    serde_json::from_str::<ControlCaps>(raw).map(|caps| caps.0).map_err(|_| errorf!("invalid controlCaps object"))
 }
 
 fn parse_video_modes(raw: &str) -> Result<Vec<VideoMode>> {
@@ -463,7 +494,7 @@ mod tests {
             assert_eq!(d["manualExposureSupported"], b(me), "{}", names[i]);
             assert_eq!(d["smoothAutoFocusSupported"], b(false), "{}", names[i]);
         }
-        for bad in [r#"{"autoFocus":1}"#, r#"{"laserFocus":true}"#, "null"] {
+        for bad in [r#"{"autoFocus":1}"#, r#"{"laserFocus":true}"#, "null", r#"{"autoFocus":true,"autoFocus":false}"#] {
             assert!(parse_inventory(&format!("{}\n{FRONT}", mk(WIDE, bad))).is_err());
         }
     }

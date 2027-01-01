@@ -72,8 +72,10 @@ fn slot_span(slot_bytes: u32) -> usize {
     CAM_RING_PAGE + (slot_bytes as usize).div_ceil(CAM_RING_PAGE) * CAM_RING_PAGE
 }
 
-fn ring_size_split(slots: u32, slot_bytes: u32, still_slots: u32, still_slot_bytes: u32) -> usize {
-    CAM_RING_PAGE + slots as usize * slot_span(slot_bytes) + still_slots as usize * slot_span(still_slot_bytes)
+fn ring_size_split(slots: u32, slot_bytes: u32, still_slots: u32, still_slot_bytes: u32) -> Option<usize> {
+    CAM_RING_PAGE
+        .checked_add((slots as usize).checked_mul(slot_span(slot_bytes))?)
+        .and_then(|n| n.checked_add((still_slots as usize).checked_mul(slot_span(still_slot_bytes))?))
 }
 
 /// A shared mapping of the ring's memfd, unmapped on drop.
@@ -214,7 +216,8 @@ impl RingWriter {
         {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        let size = ring_size_split(slots, slot_bytes, still_slots, still_slot_bytes);
+        let size = ring_size_split(slots, slot_bytes, still_slots, still_slot_bytes)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
         let fd = xh_core::fd::memfd(c"oneios-camera", libc::MFD_CLOEXEC)?;
         // SAFETY: our descriptor; the size is a plain number.
         if unsafe { libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) } != 0 {
@@ -377,7 +380,7 @@ impl RingReader {
         if st.st_size < (2 * CAM_RING_PAGE) as libc::off_t {
             return Err(einval());
         }
-        let size = st.st_size as usize;
+        let Ok(size) = usize::try_from(st.st_size) else { return Err(einval()) };
         // Read-only: the reader never writes, and a wrong helper cannot be handed a way into xnuhost.
         let at = Mapping::map(fd.as_fd(), size, false)?;
         let mut header = [0u8; OFF_ZOOM_MARKER + 4];
@@ -411,7 +414,7 @@ impl RingReader {
             || slot_bytes > 1 << 28
             || still_slot_bytes == 0
             || still_slot_bytes > 1 << 28
-            || ring_size_split(slots, slot_bytes, still_slots, still_slot_bytes) > size
+            || !matches!(ring_size_split(slots, slot_bytes, still_slots, still_slot_bytes), Some(expected) if expected <= size)
         {
             return Err(einval()); // `map` unmaps on the way out
         }
@@ -736,6 +739,12 @@ mod tests {
 
     fn header(sequence: u64, bytes: u32) -> OcFrame {
         OcFrame { magic: OC_FRAME_MAGIC, sequence, bytes, ..Default::default() }
+    }
+
+    #[test]
+    fn ring_size_overflow_is_rejected() {
+        assert_eq!(ring_size_split(u32::MAX, u32::MAX, u32::MAX, u32::MAX), None);
+        assert!(ring_size_split(247, 1 << 28, 8, 1 << 28).is_some());
     }
 
     #[test]
