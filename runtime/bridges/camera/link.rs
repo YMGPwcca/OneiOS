@@ -44,6 +44,7 @@ struct State {
     logical_video_modes: u16,
     logical_photo: Option<msg::PhotoGeometry>,
     highres_photo: u32,
+    logical_highres_photo: bool,
     photo_requested: Option<msg::PhotoGeometry>,
     photo_running: bool,
     logical_video_v2_modes: u16,
@@ -149,6 +150,7 @@ impl Shared {
                         if let Some(mask) = msg::highres_photo_offer(&message) {
                             state.highres_photo |= mask;
                         }
+                        state.logical_highres_photo |= msg::logical_highres_photo_offer(&message);
                         let modes = msg::logical_video_mode_map(&message);
                         state.logical_video_modes |= modes;
                         state.private_video_modes |= msg::private_video_mode_map(&message);
@@ -170,6 +172,7 @@ impl Shared {
                     if rear_roles != msg::LOGICAL_VIDEO_REAR_ROLES {
                         state.logical_photo = None;
                         state.highres_photo = 0;
+                        state.logical_highres_photo = false;
                     }
                     let offered_private_modes = state.private_video_modes;
                     if state.fixed_video_map.is_none() || rear_roles != msg::LOGICAL_VIDEO_REAR_ROLES {
@@ -316,6 +319,7 @@ impl Camera {
             logical_video_modes: 0,
             logical_photo: None,
             highres_photo: 0,
+            logical_highres_photo: false,
             photo_requested: None,
             photo_running: false,
             logical_video_v2_modes: 0,
@@ -467,7 +471,7 @@ impl Camera {
         let st = self.shared.lock();
         st.listed
             && !st.gone
-            && st.highres_photo & bit != 0
+            && (if bit == 1 { st.logical_highres_photo } else { st.highres_photo & bit != 0 })
             && st
                 .ring
                 .as_ref()
@@ -482,7 +486,7 @@ impl Camera {
     ) -> Result<(), i32> {
         if fps != 30
             || (self.logical_photo_geometry() != Some((preview, still))
-                && !(preview == msg::HIGHRES_PHOTO_PREVIEW && zoom_milli == 1000 && self.supports_highres_photo(still)))
+                && !(preview == msg::HIGHRES_PHOTO_PREVIEW && msg::highres_photo_zoom_allowed(still, zoom_milli) && self.supports_highres_photo(still)))
         {
             return Err(libc::ENOTSUP);
         }
@@ -754,7 +758,7 @@ impl Camera {
             || frame.bytes != frame.width * frame.height * 3 / 2
             || (1_u8.checked_shl(frame.role).unwrap_or(0) & msg::LOGICAL_VIDEO_REAR_ROLES) == 0
             || (msg::highres_photo_size_bit((st.still_width, st.still_height)).is_some()
-                && (frame.role != crate::proto::OC_ROLE_WIDE || zoom != 1000))
+                && !msg::highres_photo_frame_allowed((st.still_width, st.still_height), frame.role, zoom, true))
         {
             return Err(ReadError::Corrupt);
         }

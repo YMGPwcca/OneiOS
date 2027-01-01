@@ -118,7 +118,7 @@ mod logical_integration {
         LegacyZoomV2(u16),
         Private(u16),
         Photo,
-        Highres((u32,u32)),
+        Highres((u32,u32), bool),
         LegacyCompanion(u16, bool), // old helper, including optionally old guest marker8
     }
 
@@ -188,8 +188,8 @@ mod logical_integration {
             );
             // An old helper used larger slots; an old LPC1 announcement must not
             // change the primary-only V2 contract to the guest.
-            let photo = matches!(capability, Capability::Photo | Capability::Highres(_));
-            let (sw, sh) = match capability { Capability::Highres(size) => size, _ => PHOTO.1 };
+            let photo = matches!(capability, Capability::Photo | Capability::Highres(..));
+            let (sw, sh) = match capability { Capability::Highres(size, _) => size, _ => PHOTO.1 };
             let ring = if photo {
                 RingWriter::create_with_still_bytes(2, 1, w * h * 3 / 2, sw * sh * 3 / 2).unwrap()
             } else if matches!(capability, Capability::LegacyCompanion(..)) {
@@ -209,9 +209,12 @@ mod logical_integration {
             match capability {
                 Capability::None => {}
                 Capability::Photo => send(msg::logical_photo_capability(PHOTO), &[], None),
-                Capability::Highres(size) => {
+                Capability::Highres(size, logical24) => {
                     send(msg::logical_photo_capability(PHOTO), &[], None);
                     send(msg::highres_photo_capability(msg::highres_photo_size_bit(size).unwrap()).unwrap(), &[], None);
+                    if logical24 && size == msg::HIGHRES_PHOTO_SIZES[0] {
+                        send(msg::logical_highres_photo_capability(), &[], None);
+                    }
                 }
                 Capability::V1 => send(msg::logical_video_capability(u32::from(mask)).unwrap(), &[], None),
                 Capability::V2(bitset) | Capability::DynamicV2(bitset) | Capability::LegacyZoomV2(bitset) => {
@@ -301,12 +304,12 @@ mod logical_integration {
                 assert_eq!(wire.last(), Some(&CMD_OPTIONS_READY));
                 wire.insert(wire.len() - 1, CMD_APPLIED_ZOOM);
             }
-            if let Capability::Highres(size) = capability {
+            if let Capability::Highres(size, _) = capability {
                 // Unlike ordinary Photo, the explicit high-res startup never offers RAW.
                 wire = vec![MODE_BACK];
-                wire.extend(group_start_prefix(CMD_PHOTO_GROUP_AT,1000));
+                wire.extend(group_start_prefix(CMD_PHOTO_GROUP_AT,route.milli));
                 wire.extend([CMD_FEEDBACK,CMD_APPLIED_ZOOM,shared_nv12::DYNAMIC_REQUEST,shared_nv12::PHOTO_REQUEST,shared_nv12::STRICT_REQUEST]);
-                push_ext(&mut wire,OP_SELECT_ROLE,&[OC_ROLE_WIDE as u8]);
+                push_ext(&mut wire,OP_SELECT_ROLE,&[route.role as u8]);
                 push_ext(&mut wire,OP_HIGHRES_PHOTO,&[msg::highres_photo_size_bit(size).unwrap() as u8]);
                 wire.push(CMD_OPTIONS_READY);
             }
@@ -593,17 +596,32 @@ mod logical_integration {
     }
 
     #[test]
+    fn highres_legacy_wide_offer_cannot_admit_default_logical24() {
+        let guest = Guest::compile();
+        let (pw,ph) = PHOTO.0;
+        let mut s = Session::mode_with_zoom(&guest, Capability::Highres(msg::HIGHRES_PHOTO_SIZES[0],false),true,(pw,ph,30),WIDE,false,true);
+        let mut tag=[0];
+        assert_eq!(s.peer.read(&mut tag).unwrap(),0,"LPH2 only cannot masquerade as LPH3");
+        s.server.join().unwrap();
+    }
+
+    #[test]
     fn highres_still_has_independent_single_lease_with_full_preview_arena() {
         let guest = Guest::compile();
         let (pw,ph) = PHOTO.0;
         for (sw,sh) in [(5712,4284),(8160,6120)] {
-            let mut s=Session::mode_with_zoom(&guest,Capability::Highres((sw,sh)),true,(pw,ph,30),WIDE,false,true);
+            let full = (sw, sh) == msg::HIGHRES_PHOTO_SIZES[0];
+            let route = if full { Route { role: OC_ROLE_ULTRAWIDE, milli: 600, physical: true } } else { WIDE };
+            let mut s=Session::mode_with_zoom(&guest,Capability::Highres((sw,sh),full),true,(pw,ph,30),route,false,true);
             let start=s.command(Kind::StartLogicalPhoto);
             assert_eq!(msg::unpack_dims(start.status),Some((sw,sh)));
+            assert_eq!(start.seq,u64::from(route.milli));
             msg::send(s.helper.as_fd(),&Msg{a:msg::LOGICAL_PHOTO_CAP_V1,b:pw,c:ph,d:30,seq:u64::from(start.status),..Msg::new(Kind::State)},&[],None).unwrap();
-            s.frame_with_zoom(OC_ROLE_WIDE,1000);
+            s.frame_with_zoom(route.role,0);
+            assert_eq!(poll_one(s.peer.as_fd(),libc::POLLIN,60,false).unwrap(),0,"do not acknowledge unknown first zoom");
+            s.frame_with_zoom(route.role,route.milli);
             let hdr=s.read::<16>(); assert_eq!([0,4,8,12].map(|i|read_u32_le(&hdr,i)),[pw,ph,sw,sh]);
-            assert_eq!(s.read::<3>(),[TAG_PHOTO_GROUP,1<<OC_ROLE_WIDE,OC_ROLE_WIDE as u8]);
+            assert_eq!(s.read::<3>(),[TAG_PHOTO_GROUP,if full {LOGICAL_REAR_ROLES} else {1<<OC_ROLE_WIDE},route.role as u8]);
             let offer=|s:&mut Session, expected, bytes:u64,count:u64| {
                 let mut tag=[0]; let mut rights=recv_with_fds(s.peer.as_fd(),&mut tag,1,0).unwrap(); assert_eq!(tag,[expected]);
                 let offer=s.read::<16>(); let arena=LiveArena{file:std::fs::File::from(rights.fds.pop().unwrap()),epoch:offer[..8].try_into().unwrap(),slot_bytes:bytes};
@@ -613,14 +631,33 @@ mod logical_integration {
             let preview=offer(&mut s,shared_nv12::OFFER,u64::from(pw*ph*3/2),4);
             let still=offer(&mut s,shared_nv12::HIGHRES_OFFER,u64::from(sw*sh*3/2),1);
             assert_ne!(preview.epoch,still.epoch);
-            let mut held=vec![s.descriptor_with_zoom(&preview.epoch,1000)];
-            for _ in 1..4 {s.frame_with_zoom(OC_ROLE_WIDE,1000);held.push(s.descriptor_with_zoom(&preview.epoch,1000));}
-            s.peer.write_all(&[CMD_STILL]).unwrap();let shot=s.command(Kind::Still);
+            let mut held=vec![s.descriptor_with_zoom(&preview.epoch,route.milli)];
+            if full {
+                s.control(OP_GROUP_ZOOM,&5000u32.to_le_bytes());
+                assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(0.66)));
+                std::thread::sleep(Duration::from_millis(40)); // one nominal Photo period after immediate step
+            }
+            let subsequent = if full { [(OC_ROLE_WIDE,1000), (OC_ROLE_TELE3,3000), (OC_ROLE_TELE5,5000)] } else { [(OC_ROLE_WIDE,1000);3] };
+            let mut issued = 660;
+            for (member, zoom) in subsequent {
+                s.frame_with_zoom(member,zoom);
+                held.push(s.descriptor_with_zoom(&preview.epoch,zoom));
+                if full {
+                    issued = group_zoom_step(issued,5000,30);
+                    assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(issued as f32/1000.0)));
+                }
+            }
+            let (member, applied) = subsequent[2];
+            s.peer.write_all(&[CMD_STILL]).unwrap();
+            if full {
+                assert_eq!(CameraControl::from_msg(&s.command(Kind::Control)),Some(CameraControl::ZoomRatio(5.0)));
+            }
+            let shot=s.command(Kind::Still);
             let slot=s.ring.begin_still().unwrap();let pixels=s.ring.picture(slot);pixels[0]=0xab;pixels[(sw*sh*3/2-1) as usize]=0xcd;
-            let frame=OcFrame{magic:OC_FRAME_MAGIC,sequence:1,timestamp_ns:800_000_000,width:sw,height:sh,stride:sw,format:OC_FMT_NV12,bytes:sw*sh*3/2,role:OC_ROLE_WIDE,orientation:90,fps:30,reserved:[shot.c,0],..Default::default()};
-            s.ring.commit_still_with_zoom(slot,&frame,1000);
+            let frame=OcFrame{magic:OC_FRAME_MAGIC,sequence:1,timestamp_ns:800_000_000,width:sw,height:sh,stride:sw,format:OC_FMT_NV12,bytes:sw*sh*3/2,role:member,orientation:90,fps:30,reserved:[shot.c,0],..Default::default()};
+            s.ring.commit_still_with_zoom(slot,&frame,applied);
             msg::send(s.helper.as_fd(),&Msg{a:shot.c,seq:1,..Msg::new(Kind::StillFrame)},&[],None).unwrap();
-            s.expect_zoom(1000);assert_eq!(s.read::<3>(),[TAG_STILL_ROLE,OC_ROLE_WIDE as u8,shared_nv12::HIGHRES_STILL]);
+            s.expect_zoom(applied);assert_eq!(s.read::<3>(),[TAG_STILL_ROLE,member as u8,shared_nv12::HIGHRES_STILL]);
             let body=s.read::<28>();assert_eq!(&body[..8],&still.epoch);assert_eq!(read_u32_le(&body,16),0);assert_eq!(still.pixel(&body,0),0xab);assert_eq!(still.pixel(&body,still.slot_bytes-1),0xcd);
             s.peer.write_all(&[CMD_STILL]).unwrap(); assert_eq!(poll_one(s.helper.as_fd(),libc::POLLIN,60,false).unwrap(),0,"do not queue second shutter with owned still lease");
             // A released preview remains independently writable while the still is pinned.

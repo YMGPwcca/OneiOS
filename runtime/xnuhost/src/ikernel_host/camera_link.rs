@@ -77,6 +77,14 @@ const TAG_STILL_ROLE: u8 = 12;
 const TAG_APPLIED_ZOOM: u8 = 13; // one u32 milli ratio for the next image (0 = unknown)
 const OP_GROUP_ZOOM: u8 = 0x28;
 const OP_HIGHRES_PHOTO: u8 = 0x29;
+
+fn highres_role_mask(size: (u32, u32)) -> u8 {
+    if size == onecamera::msg::HIGHRES_PHOTO_SIZES[0] { LOGICAL_REAR_ROLES } else { 1 << OC_ROLE_WIDE }
+}
+
+fn valid_highres_zoom(size: (u32, u32), zoom: u32, required: bool) -> bool {
+    (!required && zoom == 0) || onecamera::msg::highres_photo_zoom_allowed(size, zoom)
+}
 const LOGICAL_REAR_ROLES: u8 =
     (1 << OC_ROLE_WIDE) | (1 << OC_ROLE_ULTRAWIDE) | (1 << OC_ROLE_TELE3) | (1 << OC_ROLE_TELE5);
 
@@ -411,8 +419,7 @@ impl ControlStreamParser {
                             {
                                 return Err(());
                             }
-                            if start.highres.is_some()
-                                && !(start.fps.is_none()
+                            if start.highres.is_some_and(|size| !(start.fps.is_none()
                                     && start.strict_nv12
                                     && start.shared_photo
                                     && start.photo_group
@@ -421,9 +428,9 @@ impl ControlStreamParser {
                                     && start.applied_zoom
                                     && !start.raw
                                     && !start.private
-                                    && start.role == Some(OC_ROLE_WIDE)
+                                    && start.role.is_some_and(|role| highres_role_mask(size) & (1u8.checked_shl(role).unwrap_or(0)) != 0)
                                     && start.size.is_none_or(|size| size == onecamera::msg::HIGHRES_PHOTO_PREVIEW)
-                                    && start.initial_group_zoom == Some(1000))
+                                    && start.initial_group_zoom.is_some_and(|z| onecamera::msg::highres_photo_zoom_allowed(size, z))))
                             {
                                 return Err(());
                             }
@@ -929,7 +936,7 @@ impl StreamTx {
     ) -> Result<(), ()> {
         if let Some(size) = self.highres {
             let target = if still { size } else { onecamera::msg::HIGHRES_PHOTO_PREVIEW };
-            if (zoom != 1000 && (still || zoom != 0))
+            if !valid_highres_zoom(size, zoom, still)
                 || frame.orientation != 90
                 || frame.status != 0
                 || (frame.width, frame.height) != target
@@ -1001,7 +1008,7 @@ impl StreamTx {
     ) -> Result<(), ()> {
         let still = tag == 1;
         if self.logical_photo {
-            if self.highres.is_some() && ((zoom != 1000 && (still || zoom != 0)) || (still && frame.role != OC_ROLE_WIDE)) {
+            if self.highres.is_some_and(|size| !valid_highres_zoom(size, zoom, still)) {
                 return Err(());
             }
             self.check_logical_photo(frame, target, still)?;
@@ -2809,8 +2816,8 @@ fn stream_peer(
     if highres.is_some_and(|size| {
         !is_s26
             || raw_still
-            || requested_role != OC_ROLE_WIDE
-            || role != OC_ROLE_WIDE
+            || requested_role != role
+            || highres_role_mask(size) & (1u8.checked_shl(role).unwrap_or(0)) == 0
             || !session.camera.supports_highres_photo(size)
     }) {
         return;
@@ -2836,13 +2843,17 @@ fn stream_peer(
                 initial_group_zoom,
                 request_private,
             )) {
-        if highres.is_some() { 1 << OC_ROLE_WIDE } else { LOGICAL_REAR_ROLES }
+        highres.map_or(LOGICAL_REAR_ROLES, highres_role_mask)
     } else {
         0
     };
     if let Some(size) = highres {
         if pending_group == 0 { return; }
-        logi!("ikernel: camera: oneios-camera-photo-hires-v1 requesting Wide 1x {}x{}",size.0,size.1);
+        if size == onecamera::msg::HIGHRES_PHOTO_SIZES[0] {
+            logi!("ikernel: camera: oneios-camera-photo-hires-v2 requesting logical 24MP {}x{} initial zoom={:?}", size.0, size.1, initial_group_zoom);
+        } else {
+            logi!("ikernel: camera: oneios-camera-photo-hires-v1 requesting Wide 1x {}x{}",size.0,size.1);
+        }
     }
     if request_private && pending_group == 0 {
         loge!(
@@ -3374,13 +3385,17 @@ fn stream_peer(
                         })
                 });
                 let cmd = cmds.remove(0);
-                if highres.is_some() && matches!(cmd, GuestCommand::RawStill | GuestCommand::SelectRole(OC_ROLE_FRONT | OC_ROLE_ULTRAWIDE | OC_ROLE_TELE3 | OC_ROLE_TELE5)) {
+                if highres.is_some_and(|size| match &cmd {
+                    GuestCommand::RawStill => true,
+                    GuestCommand::SelectRole(wanted) => highres_role_mask(size) & (1u8.checked_shl(*wanted).unwrap_or(0)) == 0,
+                    _ => false,
+                }) {
                     peer_closed = true;
                     break;
                 }
                 match cmd {
                     GuestCommand::GroupZoom(z) => {
-                        if highres.is_some() && z != 1000 {
+                        if highres.is_some_and(|size| !valid_highres_zoom(size, z, true)) {
                             peer_closed = true;
                             break;
                         }
@@ -4018,15 +4033,16 @@ fn stream_peer(
             && notify.still_ready.swap(false, Ordering::AcqRel)
         {
             let tag = stream_start.still_tags.front().copied().unwrap_or(0);
-            if highres.is_some() {
+            if let Some(size) = highres {
                 let Some(dst) = tx.highres_arena.as_mut().and_then(|a| a.writable(0)) else {
                     break;
                 };
                 match session.camera.logical_photo_still_with_zoom(tag, &mut still_frame, dst) {
-                    Ok(1000)
-                        if still_frame.status == 0
+                    Ok(zoom)
+                        if valid_highres_zoom(size, zoom, true)
+                            && still_frame.status == 0
                             && still_frame.still_tag() == tag
-                            && still_frame.role == OC_ROLE_WIDE
+                            && tx.logical_roles & (1u8.checked_shl(still_frame.role).unwrap_or(0)) != 0
                             && still_frame.orientation == 90
                             && (still_frame.width, still_frame.height) == header_still_dims
                             && still_frame.bytes as usize == dst.len()
@@ -4036,7 +4052,7 @@ fn stream_peer(
                             break;
                         }
                         last_still_ts_ns = still_frame.timestamp_ns;
-                        if tx.send_shared(peer.as_raw_fd(), &still_frame, 0, last_still_ts_ns, true, 1000).is_err() {
+                        if tx.send_shared(peer.as_raw_fd(), &still_frame, 0, last_still_ts_ns, true, zoom).is_err() {
                             break;
                         }
                     }
@@ -4280,7 +4296,7 @@ fn stream_peer(
                         || frame.format != onecamera::proto::OC_FMT_NV12
                         || (frame.width, frame.height) != preview
                 })
-                || (highres.is_some() && (zoom != 1000 || frame.orientation != 90)))
+                || highres.is_some_and(|size| !valid_highres_zoom(size, zoom, true) || zoom != start_milli || frame.orientation != 90))
         {
             // The provider may deliver initial buffers before physical-result
             // metadata. Do not reset the original deadline or publish unknown as Wide.
@@ -6821,7 +6837,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_highres_selection_is_atomic_wide_only() {
+    fn exact_highres_selection_is_atomic_with_size_specific_zoom() {
         let mut bytes = group_start_prefix(CMD_PHOTO_GROUP_AT, 1000);
         bytes.extend([
             CMD_FEEDBACK,
@@ -6840,6 +6856,22 @@ mod tests {
         }
         assert!(matches!(out.as_slice(), [GuestCommand::NativeStart(NativeStart { highres: Some((5712, 4284)), .. })]));
         assert!(ControlStreamParser::default().feed(&[OP_HIGHRES_PHOTO, 1, 1], &mut Vec::new()).is_err());
+        for (code, role, zoom, accepted) in [
+            (1, OC_ROLE_ULTRAWIDE, 600, true),
+            (1, OC_ROLE_TELE3, 3000, true),
+            (1, OC_ROLE_TELE5, 5000, true),
+            (1, OC_ROLE_FRONT, 1000, false),
+            (2, OC_ROLE_WIDE, 1000, true),
+            (2, OC_ROLE_WIDE, 3000, false),
+            (2, OC_ROLE_TELE3, 3000, false),
+        ] {
+            let mut bytes = group_start_prefix(CMD_PHOTO_GROUP_AT, zoom);
+            bytes.extend([CMD_FEEDBACK, CMD_APPLIED_ZOOM, shared_nv12::DYNAMIC_REQUEST, shared_nv12::PHOTO_REQUEST, shared_nv12::STRICT_REQUEST]);
+            push_ext(&mut bytes, OP_SELECT_ROLE, &[role as u8]);
+            push_ext(&mut bytes, OP_HIGHRES_PHOTO, &[code]);
+            bytes.push(CMD_OPTIONS_READY);
+            assert_eq!(ControlStreamParser::default().feed(&bytes, &mut Vec::new()).is_ok(), accepted);
+        }
     }
 
     #[test]
