@@ -458,15 +458,6 @@ impl RingReader {
         latest != 0 && (latest >> 8) != last
     }
 
-    /// True when the still lane holds a frame newer than `last`.
-    pub fn has_new_still(&self, last: u64) -> bool {
-        if self.map.still_slots == 0 {
-            return false;
-        }
-        let latest = self.map.still_latest().load(Ordering::SeqCst);
-        latest != 0 && (latest >> 8) != last
-    }
-
     fn has_new_lane_for_role(
         &self,
         head: &AtomicU64,

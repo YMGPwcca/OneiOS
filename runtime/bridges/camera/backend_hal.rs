@@ -152,8 +152,6 @@ pub const DEVICE_OPEN: u32 = 4;
 pub const DEVICE_SET_TORCH_MODE: u32 = 6;
 /// `ICameraDevice::turnOnTorchWithStrengthLevel(int torchStrength)` (AIDL v1+/Android 13+).
 pub const DEVICE_TURN_ON_TORCH_STRENGTH: u32 = 7;
-/// `ICameraDevice::getTorchStrengthLevel() -> int`.
-pub const DEVICE_GET_TORCH_STRENGTH: u32 = 8;
 /// ICameraDevice AIDL v3: isStreamCombinationWithSettingsSupported(StreamConfiguration).
 pub const DEVICE_STREAM_COMBINATION_WITH_SETTINGS: u32 = 10;
 pub const SESSION_CLOSE: u32 = 0;

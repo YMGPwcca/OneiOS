@@ -808,18 +808,6 @@ pub fn argv_for_guest(s: &Settings, panel: Panel, ppi: u32, guest_os: GuestOs, t
     argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, "", 3, GpuEngine::Reims, true)
 }
 
-pub fn argv_for_guest_display(
-    s: &Settings,
-    panel: Panel,
-    ppi: u32,
-    guest_os: GuestOs,
-    touch_rotate: u32,
-    profile: &str,
-    scale: u32,
-) -> Vec<String> {
-    argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, profile, scale, GpuEngine::Reims, true)
-}
-
 /// Guest-OS- and GPU-engine-aware `ikernel` command line:
 /// - [`GpuEngine::Reims`]: passes `--gpu @oneios-ikernel-gpu` when a GPU host is active (default).
 /// - [`GpuEngine::NativeMetal`]: passes `--gpu-engine nativemetal` (direct KGSL `NativeAdrenoMetalV2`, no Reims host).

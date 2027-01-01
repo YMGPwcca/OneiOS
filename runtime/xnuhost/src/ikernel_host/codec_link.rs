@@ -131,8 +131,6 @@ pub const ERR_BAD_PARAM: i32 = -12902; // kVTParameterErr
 /// Encoder codecs bitmask (`bit 0 = H.264`, `bit 1 = HEVC`).
 pub const ENCODER_CODECS: [u32; 2] = [MEDIA_PIXFMT_H264, MEDIA_PIXFMT_HEVC];
 #[allow(dead_code)]
-pub const DEFAULT_DECODE_CODECS: u32 = 0x0f; // H264 | HEVC | VP9 | AV1
-#[allow(dead_code)]
 pub const DEFAULT_ENCODE_CODECS: u32 = 0x03; // H264 | HEVC
 
 /// CAPTURE buffers allocated per decode session on each layout.

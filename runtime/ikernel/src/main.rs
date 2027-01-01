@@ -113,12 +113,6 @@ pub struct BootCliOptions {
 
 static BOOT_CLI: std::sync::Mutex<Option<BootCliOptions>> = std::sync::Mutex::new(None);
 
-pub fn with_boot_cli<R>(f: impl FnOnce(&BootCliOptions) -> R) -> R {
-    let mut guard = BOOT_CLI.lock().unwrap_or_else(|e| e.into_inner());
-    let opts = guard.get_or_insert_with(BootCliOptions::default);
-    f(opts)
-}
-
 fn with_boot_cli_mut<R>(f: impl FnOnce(&mut BootCliOptions) -> R) -> R {
     let mut guard = BOOT_CLI.lock().unwrap_or_else(|e| e.into_inner());
     let opts = guard.get_or_insert_with(BootCliOptions::default);

@@ -1289,12 +1289,6 @@ pub fn prepare_24c69_root_for_gsi(adb: &Adb, firmware_dir: Option<&Path>, check:
     prepare_v54::remote_with_options(adb, firmware_dir, Some(oneios_fwprep::install::V54_24C69_BUILD), check, false)
 }
 
-/// On-device / local entrypoint for preparing a fresh first-time iOS 27.3 (`24C69`) iKernel root
-/// inside `stage` (used by `phone gsi` local flows and host integration tests).
-pub fn prepare_24c69_root_local_for_gsi(stage: &Path, firmware_dir: Option<&Path>, check: bool) -> Result<()> {
-    prepare_v54::local_for_build(stage, firmware_dir, Some(oneios_fwprep::install::V54_24C69_BUILD), check, false)
-}
-
 pub fn stage(adb: &Adb, dir: &Path) -> Result<()> {
     let files = stage_files(dir)?;
     adb.refuse_in_session()?;

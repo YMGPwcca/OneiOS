@@ -132,11 +132,6 @@ impl MeteringRegion {
         self.weight <= 0 || self.x1 <= self.x0 || self.y1 <= self.y0
     }
 
-    /// Maps normalized 0..=10000 coordinates to sensor active-array pixel coordinates `[x0, y0, x1, y1, weight]`.
-    pub fn to_sensor_array(self, array_w: i32, array_h: i32) -> Option<[i32; 5]> {
-        self.to_active_array(0, 0, array_w, array_h)
-    }
-
     /// Maps normalized 0..=10000 coordinates into an explicit `ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE`
     /// `[left, top, width, height]` rectangle `[x0, y0, x1, y1, weight]`.
     pub fn to_active_array(self, array_x: i32, array_y: i32, array_w: i32, array_h: i32) -> Option<[i32; 5]> {
@@ -500,10 +495,6 @@ impl ControlState {
         })
     }
 
-    /// Converts milli-EV bias into Android `ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION` steps (default 1/3 EV step).
-    pub fn ae_compensation_steps(&self) -> Option<i32> {
-        self.ae_compensation_steps_for(1, 3, -12, 12)
-    }
 }
 
 /// `struct cam_msg { uint32_t kind, status, a, b, c, d; uint64_t seq; }`
