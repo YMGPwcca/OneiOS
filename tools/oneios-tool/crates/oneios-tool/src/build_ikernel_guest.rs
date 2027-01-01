@@ -221,6 +221,56 @@ fn replace_once(src: &str, needle: &str, replacement: &str, label: &str) -> Resu
     Ok(out)
 }
 
+/// Source-family capabilities of the upstream provider, always detected on the
+/// original source before any patch stage mutates it.
+struct ProviderFlags {
+    bgra: bool,
+    metering: bool,
+    multiport: bool,
+}
+
+impl ProviderFlags {
+    fn from_source(source: &str) -> Self {
+        Self {
+            bgra: source.contains("#include \"nv12.h\""),
+            metering: source.contains("static void start_controls("),
+            // #722 added a third stream device. The OneiOS host selects all rear
+            // lenses on its existing back stream with ONEIOS_OP_SELECT_ROLE. Keep
+            // the two-device --src layout as well as the current port-aware one.
+            multiport: source.contains("  CFStringRef unique;"),
+        }
+    }
+}
+
+/// Remove the standalone encoder registration: iDroid #2746 links
+/// guest/camera/encoder.m, which opens /dev/idroid-camera-encoder. The Rust
+/// iKernel has no such device, so the camera unit leaves the encoder out.
+/// #4136 moved camera registration into the provider. Strip the pair together.
+/// Camera and avconferenced use OneiOS's paravirtual VideoToolbox service.
+fn strip_standalone_encoder(source: &str) -> Result<String> {
+    let source = if source.contains("#include \"encoder.h\"") {
+        let without_header = replace_once(source, "#include \"encoder.h\"\n", "", "camera encoder header")?;
+        replace_once(
+            &without_header,
+            concat!(
+                "__attribute__((constructor)) static void registerCameraEncoder(void) {\n",
+                "  registerVideoEncoder(kCMVideoCodecType_H264, nil);\n",
+                "}",
+            ),
+            "",
+            "camera encoder registration",
+        )?
+    } else {
+        source.to_owned()
+    };
+    let encoder_hook = "extern bool cameraEncoderStarting(void);";
+    if source.contains(encoder_hook) {
+        replace_once(&source, encoder_hook, "", "standalone camera encoder startup hook")
+    } else {
+        Ok(source)
+    }
+}
+
 /// Patches upstream iDroid's `guest/camera/provider.m` in our build scratch directory (never touching
 /// `out/ref/idroid/`) so `ISP.mediacapture`:
 /// 1. Resolves `CMCapture.framework/<TARGET>/AVCaptureSession.plist` dynamically (`V54` on iPhone18,2, `D27`, etc.);
@@ -241,41 +291,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         let stop = source.find(end).unwrap();
         source.get(start..stop).ok_or_else(|| format!("camera provider: reversed {begin:?}..{end:?}"))
     }
-    let bgra = source.contains("#include \"nv12.h\"");
-    let metering = source.contains("static void start_controls(");
-    // #722 added a third stream device. The OneiOS host selects all rear
-    // lenses on its existing back stream with ONEIOS_OP_SELECT_ROLE. Keep
-    // the two-device --src layout as well as the current port-aware one.
-    let multiport = source.contains("  CFStringRef unique;");
-    // iDroid #2746 links guest/camera/encoder.m, which opens /dev/idroid-camera-encoder.
-    // The Rust iKernel has no such device, so the camera unit leaves the encoder out.
-    // #4136 moved camera registration into the provider. Strip the pair together.
-    // Camera and avconferenced use OneiOS's paravirtual VideoToolbox service.
-    let standalone;
-    let source = if source.contains("#include \"encoder.h\"") {
-        let without_header = replace_once(source, "#include \"encoder.h\"\n", "", "camera encoder header")?;
-        standalone = replace_once(
-            &without_header,
-            concat!(
-                "__attribute__((constructor)) static void registerCameraEncoder(void) {\n",
-                "  registerVideoEncoder(kCMVideoCodecType_H264, nil);\n",
-                "}",
-            ),
-            "",
-            "camera encoder registration",
-        )?;
-        &standalone
-    } else {
-        source
-    };
-    let encoder_hook = "extern bool cameraEncoderStarting(void);";
-    let without_encoder;
-    let source = if source.contains(encoder_hook) {
-        without_encoder = replace_once(source, encoder_hook, "", "standalone camera encoder startup hook")?;
-        without_encoder.as_str()
-    } else {
-        source
-    };
+    let ProviderFlags { bgra, metering, multiport } = ProviderFlags::from_source(source);
+    let normalized = strip_standalone_encoder(source)?;
+    let source = normalized.as_str();
     let mut out = replace_once(
         source,
         "#import <Foundation/Foundation.h>",
