@@ -134,20 +134,12 @@ pub(super) fn hires_device_current(device: &Dictionary, local: u8) -> bool {
         if preset.and_then(|p| p.get("DeviceFormat")) != Some(&s(if default24 { DEFAULT_24 } else { STANDARD })) {
             return false;
         }
-        if let Some(presets) = ms.and_then(|m| m.get("AVCaptureSessionPresets")).and_then(Value::as_dictionary) {
-            if presets.iter().any(|(name, row)| {
-                (name != PHOTO_PRESET || !default24)
-                    && row.as_dictionary().and_then(|r| r.get("DeviceFormat")) == Some(&s(DEFAULT_24))
-            }) {
-                return false;
-            }
-        }
-
         let standard = formats.get(STANDARD).and_then(Value::as_dictionary);
         if !standard.is_some_and(|r| {
             r.get("Width") == Some(&int(4000))
                 && r.get("Height") == Some(&int(3000))
                 && r.get("CaptureStreamFormat") == Some(&s(STANDARD))
+                && (local & 1 == 0 || r.get("HighResStillImageDimensions") == Some(&native_sizes(0)))
         }) {
             return false;
         }
@@ -175,6 +167,15 @@ pub(super) fn hires_device_current(device: &Dictionary, local: u8) -> bool {
             }
         }
     }
+    if let Some(presets) = ms.and_then(|m| m.get("AVCaptureSessionPresets")).and_then(Value::as_dictionary) {
+        if presets.iter().any(|(name, row)| {
+            (name != PHOTO_PRESET || !default24)
+                && row.as_dictionary().and_then(|r| r.get("DeviceFormat")) == Some(&s(DEFAULT_24))
+        }) {
+            return false;
+        }
+    }
+
     if local & 1 == 0
         && ms
             .and_then(|m| m.get("FigCaptureStreamFormats"))
@@ -189,7 +190,7 @@ pub(super) fn hires_device_current(device: &Dictionary, local: u8) -> bool {
                 continue;
             }
             let Some(row) = format.as_dictionary() else { continue };
-            if name == DEFAULT_24 {
+            if name == DEFAULT_24 || row.get("CaptureStreamFormat") == Some(&s(FIG_24)) {
                 return false;
             }
             if let Some(sizes) = row.get("HighResStillImageDimensions") {
