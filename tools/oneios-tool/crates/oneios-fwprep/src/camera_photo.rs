@@ -12,6 +12,8 @@ pub(super) const REAR_NAMES: [&str; 4] =
     ["Back Camera", "Back Ultra Wide Camera", "Back Telephoto Camera", "Back Triple Camera"];
 pub(super) const HIRES_SIZES: [(i64, i64); 2] = [(5712, 4284), (8160, 6120)];
 const STANDARD: &str = "4000x3000";
+// Stable AV row identifier; dimensions of the capture format are its actual sensor,
+// not the identifier or the independent still-output dimensions.
 const DEFAULT_24: &str = "5712x4284";
 const FIG_24: &str = "Photo24";
 const PHOTO_PRESET: &str = "AVCaptureSessionPresetPhoto";
@@ -78,12 +80,11 @@ pub(super) fn describe_hires(device: &mut Dictionary, mask: u8) {
         photo.insert("HighResStillImageDimensions".into(), native_sizes(mask));
         return;
     }
-    // Match the native AV preset to real output dimensions but use the same
-    // bounded Fig sensor stream for logical preview and capture.
+    // Match the native AV video format to the actual bounded Fig sensor. The
+    // independent exact processed StillImage is advertised only in the still
+    // dimensions list and Photo24 backing, never as a fictitious video format.
     let mut exact = photo.clone();
     exact.insert("CaptureStreamFormat".into(), s(FIG_24));
-    exact.insert("Width".into(), int(5712));
-    exact.insert("Height".into(), int(4284));
     exact.insert("HighResStillImageDimensions".into(), native_sizes(mask));
     formats.insert(DEFAULT_24.into(), Value::Dictionary(exact));
     if let Some(fig) = ms.get_mut("FigCaptureStreamFormats").and_then(Value::as_dictionary_mut) {
@@ -124,9 +125,8 @@ pub(super) fn hires_device_current(device: &Dictionary, local: u8) -> bool {
     if local != 0 {
         let Some(formats) = formats else { return false };
         let Some(row) = formats.get(default_format).and_then(Value::as_dictionary) else { return false };
-        let (w, h) = if local & 1 != 0 { (5712, 4284) } else { (4000, 3000) };
-        if row.get("Width") != Some(&int(w))
-            || row.get("Height") != Some(&int(h))
+        if row.get("Width") != Some(&int(4000))
+            || row.get("Height") != Some(&int(3000))
             || row.get("CaptureStreamFormat") != Some(&s(if local & 1 != 0 { FIG_24 } else { STANDARD }))
             || row.get("HighResStillImageDimensions") != Some(&native_sizes(local))
         {

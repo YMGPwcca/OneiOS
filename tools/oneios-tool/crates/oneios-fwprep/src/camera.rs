@@ -2501,18 +2501,23 @@ pub(super) mod tests {
             .unwrap()
             .insert("AVCaptureSessionPresetPhoto".into(), dict([("DeviceFormat", s("5712x4284"))]));
         assert!(!s26_photo_profile_current(&marshal_binary(&PlistValue::Dictionary(wrong_default)).unwrap(), true));
-        // A stale qualified profile could otherwise let native Photo pick 12MP
-        // within the 24MP pool or via an alternate named Photo preset.
-        for wrong_size in [false, true] {
+        // Reject stale profiles with a 12MP option in Photo24, an ordinary
+        // alternate preset, or high-res still dimensions masquerading as AV geometry.
+        for wrong in 0..3 {
             let mut stale = unmarshal(&high).unwrap().into_dictionary().unwrap();
             let triple = stale.get_mut("AVCaptureDevices").unwrap().as_array_mut().unwrap()
                 .iter_mut().find_map(|v| v.as_dictionary_mut().filter(|d| d["uniqueName"].as_string() == Some("Back Triple Camera"))).unwrap();
             let ms = triple.get_mut("MultiStream").unwrap().as_dictionary_mut().unwrap();
-            if wrong_size {
+            if wrong != 0 {
                 let row = ms.get_mut("AVCaptureDeviceFormats").unwrap().as_dictionary_mut().unwrap()
                     .get_mut("5712x4284").unwrap().as_dictionary_mut().unwrap();
-                row.get_mut("HighResStillImageDimensions").unwrap().as_array_mut().unwrap()
-                    .push(dict([("Width", int(4000)), ("Height", int(3000))]));
+                if wrong == 1 {
+                    row.get_mut("HighResStillImageDimensions").unwrap().as_array_mut().unwrap()
+                        .push(dict([("Width", int(4000)), ("Height", int(3000))]));
+                } else {
+                    row.insert("Width".into(), int(5712));
+                    row.insert("Height".into(), int(4284));
+                }
             } else {
                 ms.get_mut("AVCaptureSessionPresets").unwrap().as_dictionary_mut().unwrap()
                     .insert("AVCaptureSessionPresetPhoto2592x1936".into(), dict([("DeviceFormat", s("4000x3000"))]));
@@ -2592,8 +2597,8 @@ pub(super) mod tests {
             assert_eq!(formats.contains_key("5712x4284"), rear);
             if rear {
                 let high = formats["5712x4284"].as_dictionary().unwrap();
-                assert_eq!(high["Width"], int(5712));
-                assert_eq!(high["Height"], int(4284));
+                assert_eq!(high["Width"], int(4000));
+                assert_eq!(high["Height"], int(3000));
                 assert_eq!(high["CaptureStreamFormat"], s("Photo24"));
                 assert_eq!(high["HighResStillImageDimensions"], photo::hires_sizes(if wide { 3 } else { 1 }));
                 let fig = ms["FigCaptureStreamFormats"].as_dictionary().unwrap()["Photo24"].as_dictionary().unwrap();

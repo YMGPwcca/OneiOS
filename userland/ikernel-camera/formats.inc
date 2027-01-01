@@ -54,7 +54,8 @@ static bool oneios_photo24_backing(id name, id row, id deviceFormats) {
       ![deviceFormats isKindOfClass:[NSDictionary class]]) return false;
   id native=deviceFormats[@"5712x4284"];
   return [native isKindOfClass:[NSDictionary class]] && [native[@"CaptureStreamFormat"] isEqual:name] &&
-         [native[@"Width"] isEqual:@5712] && [native[@"Height"] isEqual:@4284];
+         [native[@"Width"] isEqual:@4000] && [native[@"Height"] isEqual:@3000] &&
+         (oneios_photo_hires_mask(native[@"HighResStillImageDimensions"]) & 1);
 }
 
 // A placeholder is still a movie format for Fig's cadence/output configuration.
@@ -278,8 +279,10 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
     // Fig matches the named sensor mode above. The continuous sample
     // description must instead match PrimaryScaler, including in Photo.
     BOOL videoMode = [videoNames containsObject:name];
-    int previewWidth = videoMode ? width : fallbackWidth;
-    int previewHeight = videoMode ? height : fallbackHeight;
+    BOOL photo24 = photo24Backing && [name isEqual:@"Photo24"];
+    // Photo24 uses the qualified 4:3 continuous wire geometry, not FHD video.
+    int previewWidth = videoMode ? width : photo24 ? 1440 : fallbackWidth;
+    int previewHeight = videoMode ? height : photo24 ? 1080 : fallbackHeight;
     CMVideoFormatDescriptionRef description = NULL;
     if (CMVideoFormatDescriptionCreate(NULL, 0x34323066u, previewWidth, previewHeight, NULL, &description) == noErr &&
         description != NULL) {
@@ -328,7 +331,7 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
         ? @{ @"NativeWidth" : @(previewWidth), @"NativeHeight" : @(previewHeight),
              @"SupportedPixelFormats" : stillOutput[@"SupportedPixelFormats"] }
         : stillOutput;
-    NSDictionary *nativeStill = photo24Backing && [name isEqual:@"Photo24"]
+    NSDictionary *nativeStill = photo24
         ? @{@"NativeWidth":@5712, @"NativeHeight":@4284, @"SupportedPixelFormats":stillOutput[@"SupportedPixelFormats"]}
         : processedStill;
     format[@"SupportedOutputs"] = @{
@@ -565,6 +568,11 @@ static NSDictionary *oneios_update_outputs(NSDictionary *previous, NSDictionary 
   return merged;
 }
 
+static BOOL oneios_continuous_preview_port(NSString *key) {
+  return [key isEqualToString:@"PrimaryScaler"] || [key isEqualToString:@"SecondaryScaler"] ||
+         [key isEqualToString:@"IntermediateTap"];
+}
+
 // Processed movie-frame snapshot and its passive tap only, never RAW.
 static BOOL oneios_processed_still_port(NSString *key) {
   return [key isEqualToString:@"StillImage"] || [key isEqualToString:@"StillImageIntermediateTap"];
@@ -680,6 +688,8 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
   BOOL wasMovie = oneios_movie_snapshot_locked(state);
   BOOL wasPrivateSecondary=oneios_private_secondary_defaults_locked(state)!=nil;
   bool photo24Row = [format[@"FormatName"] isEqual:@"Photo24"];
+  bool wasPhoto24 = state->formatIndex >= 0 && (NSUInteger)state->formatIndex < state->supportedFormats.count &&
+      [state->supportedFormats[(NSUInteger)state->formatIndex][@"FormatName"] isEqual:@"Photo24"];
   if (photo24Row && !(state->photoDefaultHires && (state->photoHiresMask&1))) return NO;
   int stillW=photo24Row?5712:state->width, stillH=photo24Row?4284:state->height;
   int oldStillW = wasMovie ? state->videoWidth : state->width;
@@ -704,8 +714,8 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
   BOOL videoMode = [state->videoFormatNames containsObject:format[@"FormatName"]];
   BOOL preserveLegacyConfiguration = !videoMode && state->videoFormatNames.count == 0 &&
       state->fallbackVideoFPS > 0;
-  state->videoWidth = videoMode ? [width intValue] : state->fallbackVideoWidth;
-  state->videoHeight = videoMode ? [height intValue] : state->fallbackVideoHeight;
+  state->videoWidth = videoMode ? [width intValue] : photo24Row ? 1440 : state->fallbackVideoWidth;
+  state->videoHeight = videoMode ? [height intValue] : photo24Row ? 1080 : state->fallbackVideoHeight;
   NSNumber *rate = videoMode && [format[@"VideoMaxFrameRate"] isKindOfClass:[NSNumber class]]
       ? format[@"VideoMaxFrameRate"] : nil;
   state->videoFPS = rate ? [rate intValue] : state->fallbackVideoFPS;
@@ -775,6 +785,16 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
         outputs[key]=oneios_movie_snapshot_readback(config,secondaryBase);
         continue;
       }
+    } else if ((photo24Row || wasPhoto24) && oneios_continuous_preview_port(key)) {
+      NSDictionary *base = @{@"Width":@(state->videoWidth), @"Height":@(state->videoHeight),
+                              @"PixelFormat":@0x34323066};
+      // Preserve actual same-row bindings, including pool-only writes.
+      // A different row may retire a stale incompatible pool, never relabel it.
+      if (samePhotoRow) {
+        outputs[key] = oneios_movie_snapshot_readback(config,base);
+        continue;
+      }
+      oneios_return_photo_geometry(config,state->videoWidth,state->videoHeight);
     } else if (videoMode && state->separateVideoTransport && oneios_processed_still_port(key)) {
       oneios_movie_snapshot_geometry(config, state->videoWidth, state->videoHeight, oldPreviewW, oldPreviewH);
     } else if (wasMovie && !videoMode && oneios_processed_still_port(key)) {

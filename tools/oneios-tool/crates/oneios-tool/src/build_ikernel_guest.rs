@@ -1272,6 +1272,11 @@ static bool oneios_hires_output_current_locked(struct StreamState *state) {
             "        resolved[key] = oneios_movie_snapshot_readback(resolved[key], secondaryBase);\n",
             "        continue;\n",
             "      }\n",
+            "      if (defaultHires && oneios_continuous_preview_port(key)) {\n",
+            "        NSDictionary *photoPreview = @{@\"Width\":@1440, @\"Height\":@1080, @\"PixelFormat\":@0x34323066};\n",
+            "        resolved[key] = oneios_movie_snapshot_readback(resolved[key],photoPreview);\n",
+            "        continue;\n",
+            "      }\n",
             "      if (movieStill && oneios_processed_still_port(key)) {\n",
             "        resolved[key] = oneios_movie_snapshot_readback(resolved[key], movieStill);\n",
             "        continue;\n",
@@ -7169,6 +7174,8 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert!(patched_provider.contains("state->photo24FallbackActive && (!state->logicalRequested || !state->appliedZoomRequested)"));
 
         assert!(patched_provider.contains("oneios_photo24_selected_locked(state)"));
+        assert!(patched_provider.contains("defaultHires && oneios_continuous_preview_port(key)"));
+        assert!(patched_provider.contains(r#"@"Width":@1440, @"Height":@1080, @"PixelFormat":@0x34323066"#));
         assert!(patched_provider.contains("oneios_hires_applied_allowed(wide50,tag==OneIOSHighresStill"));
 
         assert!(patched_provider.contains("oneios_disable_ane_smartstyle"));

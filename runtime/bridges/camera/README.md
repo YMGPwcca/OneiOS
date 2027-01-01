@@ -101,6 +101,8 @@ Direct HAL 5712×4284 YUV probes passed Wide, Ultra, Tele3 and Tele5 in one
 logical parent `0` session, with three matched preview frames before/after
 capture, return to Wide and clean close. All qualified native rear Triple
 Photo presets select `Photo24`, whose still dimension list excludes 12MP.
+Its AV/Fig capture geometry stays 4000×3000 with a 1440×1080 continuous
+preview; the independent still output is 5712×4284.
 The separate ordinary 4000×3000 row remains for fallback only after a
 confirmed 24MP failure. A fresh native 12MP graph and matching pool are
 required; a terminal failure never retries the same shutter or changes
