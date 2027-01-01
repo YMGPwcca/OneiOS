@@ -592,14 +592,20 @@ static BOOL oneios_pool_size(id pool, int *w, int *h) {
 
 // Preserve only a matching explicit binding on repeated Photo selection. A
 // high-resolution pool never changes preview/RAW dimensions or movie snapshots.
-static BOOL oneios_keep_hires_still(id config, uint8_t mask) {
-  id w = config[@"Width"], h = config[@"Height"], pool = config[@"BufferPool"];
-  if (![w isKindOfClass:[NSNumber class]] || ![h isKindOfClass:[NSNumber class]] ||
-      !oneios_photo_hires_geometry(mask, [w doubleValue], [h doubleValue])) return NO;
-  if (!pool) return YES;
-  if (CFGetTypeID((CFTypeRef)pool) != CVPixelBufferPoolGetTypeID()) return NO;
-  NSDictionary *attrs = (NSDictionary *)CVPixelBufferPoolGetPixelBufferAttributes((CVPixelBufferPoolRef)pool);
-  return [attrs[(id)kCVPixelBufferWidthKey] isEqual:w] && [attrs[(id)kCVPixelBufferHeightKey] isEqual:h];
+static BOOL oneios_photo_binding_size(id config, uint8_t mask, bool allow12, int *width, int *height) {
+  id w=config[@"Width"], h=config[@"Height"], pool=config[@"BufferPool"];
+  if (pool) {
+    if (CFGetTypeID((CFTypeRef)pool)!=CVPixelBufferPoolGetTypeID()) return NO;
+    NSDictionary *attrs=(NSDictionary *)CVPixelBufferPoolGetPixelBufferAttributes((CVPixelBufferPoolRef)pool);
+    id pw=attrs[(id)kCVPixelBufferWidthKey], ph=attrs[(id)kCVPixelBufferHeightKey];
+    if ((w && ![w isEqual:pw]) || (h && ![h isEqual:ph])) return NO;
+    w=pw; h=ph;
+  }
+  if (![w isKindOfClass:[NSNumber class]] || ![h isKindOfClass:[NSNumber class]]) return NO;
+  double x=[w doubleValue], y=[h doubleValue];
+  if (!oneios_photo_hires_geometry(mask,x,y) && !(allow12 && x==4000 && y==3000)) return NO;
+  *width=(int)x; *height=(int)y;
+  return YES;
 }
 
 // A pool is immutable. Never report a new Width/Height while handing back
@@ -788,15 +794,17 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
     oneios_movie_snapshot_geometry(still, state->videoWidth, state->videoHeight, oldStillW, oldStillH);
   else if (wasMovie)
     oneios_return_photo_geometry(still, stillW, stillH);
-  else if (samePhotoRow && oneios_keep_hires_still(still, state->photoHiresMask)) {
-    // The exact Fig request is authoritative, including explicit Wide 50MP.
-  } else if (state->photoHiresMask) {
-    // A real 12MP binding remains selectable; a changed format starts at its
-    // own exact native default and must not retain the old geometry's pool.
+  else if (state->photoHiresMask) {
     int pw=0,ph=0;
-    bool explicit12= samePhotoRow && [still[@"Width"] isEqual:@4000] && [still[@"Height"] isEqual:@3000] &&
-        (!still[@"BufferPool"] || (oneios_pool_size(still[@"BufferPool"],&pw,&ph)&&pw==4000&&ph==3000));
-    if (!explicit12) oneios_return_photo_geometry(still,stillW,stillH);
+    if (samePhotoRow && oneios_photo_binding_size(still,state->photoHiresMask,true,&pw,&ph)) {
+      // A pool-only binding is just as authoritative as explicit dimensions.
+      still[@"Width"]=@(pw); still[@"Height"]=@(ph);
+    } else if (!(samePhotoRow && photo24Row && (still[@"Width"] || still[@"Height"] || still[@"BufferPool"]))) {
+      // A changed row starts at its native default. Leave inconsistent explicit
+      // Photo24 bindings untouched on repeat, so Start refuses rather than
+      // relabeling an unsupported pool as the required high-resolution output.
+      oneios_return_photo_geometry(still,stillW,stillH);
+    }
   } else {
     still[@"Width"] = @(state->width);
     still[@"Height"] = @(state->height);

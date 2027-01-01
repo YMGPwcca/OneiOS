@@ -84,9 +84,10 @@ static void test_exact_hires_declaration(void) {
   assert(!oneios_photo_hires_mask(@[a,@{@"Width":@8160.5,@"Height":@6120}]));
   assert(!oneios_photo_hires_mask(@[a,@{@"Width":@"8160",@"Height":@6120}]));
   assert(!oneios_photo_hires_mask(@[a,@{@"Width":@8160,@"Height":@6120,@"Other":@YES}]));
-  assert(oneios_keep_hires_still(a,1));
-  assert(!oneios_keep_hires_still(b,1));
-  assert(!oneios_keep_hires_still(a,0));
+  int w=0,h=0;
+  assert(oneios_photo_binding_size(a,1,false,&w,&h) && w==5712 && h==4284);
+  assert(!oneios_photo_binding_size(b,1,false,&w,&h));
+  assert(!oneios_photo_binding_size(a,0,false,&w,&h));
   assert(!oneios_photo_hires_geometry(3,4284,5712));
 }
 
@@ -451,7 +452,8 @@ static void test_exact_hires_binding_does_not_expand_other_outputs(void) {
   assert(oneios_select_format_locked(&s,photo,NULL));
   current=s.properties[@"VideoOutputConfigurations"];
   assert([current[@"StillImage"][@"Width"] intValue]==4000 && !current[@"StillImage"][@"BufferPool"]);
-  assert(!oneios_keep_hires_still(@{@"Width":@8160,@"Height":@6120,@"BufferPool":pool},3));
+  int w=0,h=0;
+  assert(!oneios_photo_binding_size(@{@"Width":@8160,@"Height":@6120,@"BufferPool":pool},3,false,&w,&h));
 }
 
 static void test_group_photo24_exact_native_row(void) {
@@ -489,6 +491,13 @@ static void test_group_photo24_exact_native_row(void) {
   assert(oneios_select_format_locked(&s,high,NULL));
   assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@5712]);
   assert(s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"BufferPool"]==highPool);
+  early=[[s.properties[@"VideoOutputConfigurations"] mutableCopy] autorelease];
+  early[@"StillImage"]=@{@"BufferPool":highPool};
+  s.properties[@"VideoOutputConfigurations"]=early;
+  assert(oneios_select_format_locked(&s,high,NULL));
+  assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Width"] isEqual:@5712]);
+  assert(s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"BufferPool"]==highPool);
+
   assert([s.properties[@"VideoOutputConfigurations"][@"StillImage"][@"Height"] isEqual:@4284]);
   assert([s.properties[@"VideoOutputConfigurations"][@"PrimaryScaler"][@"Width"] isEqual:@1920]);
   // Photo24↔12 cannot reuse a live socket with a different still arena.
