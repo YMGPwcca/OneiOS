@@ -225,6 +225,7 @@ pub fn main() -> i32 {
             let _ = msg::send(channel, &msg::logical_photo_capability(geometry), &[], None);
         }
         if let Some(capability) = msg::highres_photo_capability(core.highres_photo_modes(i)) {
+            cam_log!("oneios-camera-photo-hires-v1 LPH2 exact qualified mask={:#x}", capability.c);
             let _ = msg::send(channel, &capability, &[], None);
         }
         for (w, h) in crate::proto::FIXED_VIDEO_SIZES {
