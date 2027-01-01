@@ -88,12 +88,24 @@ sensor input remains separate.
 
 S26 Ultra processed NV12 uses [camera socket V2](../../xnuhost/src/ikernel_host/camera_link/shared_nv12.rs)
 for all five roles, including preview, Photo stills and movie snapshots.
-Marker 7/15 startup requires a connection-local, read-only four-slot arena
+Ordinary marker 7/15 startup requires a connection-local, read-only four-slot arena
 with the negotiated preview/still geometry (even axes, at most 4096×3072
 or rotated). Exact epoch/sequence/slot releases follow the guest's independent
 Fig pool copy. Reject missing or unsupported negotiation instead of sending
 inline NV12. Other devices retain their compatibility paths. RAW16 tag 3 is
 not an NV12 fallback.
+
+### Qualified high-resolution Wide Photo
+
+Direct HAL probes on S26 Ultra returned exact processed YUV stills at
+5712×4284 and 8160×6120 on logical parent `0`, physical member `5` (Wide, 1×),
+with at least three preview frames before and three after each shutter.
+The matching receipt, profile, helper, host and ISP qualify each exact size;
+`LPH2` uses a separate single-slot read-only high-resolution V2 still arena,
+while preview keeps its ordinary lease path. Unsupported requests fail closed.
+Regular 12 MP multi-lens Photo remains unchanged. No image was saved by these
+probes: native Fig/CameraUI selection, default 24 MP, 48 MP UI and actual
+optical detail are not established.
 
 ### Normal PRIVATE Video
 
