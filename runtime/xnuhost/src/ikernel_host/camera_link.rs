@@ -90,6 +90,7 @@ fn send_photo24_failure(peer: RawFd, header_sent: bool) {
     let bytes: &[u8] = if header_sent { &[PHOTO24_FAILURE_TAG] } else { &PHOTO24_FAILURE_HEADER };
     // A terminal marker may be sent only when no other packet is pending.
     // A short/nonblocking send terminates without valid proof (no wire retry).
+    // SAFETY: peer is a live socket descriptor; bytes outlives the nonblocking send.
     if unsafe { libc::send(peer, bytes.as_ptr().cast(), bytes.len(), libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) }
         == bytes.len() as isize
     {
@@ -1539,6 +1540,7 @@ impl PhotoZoomPacer {
 /// Post-preview zoom advance shared by the shared-arena and inline output paths:
 /// logical-photo pacer when both flags are set, else group zoom unless a video
 /// zoom hold is active. Returns true when the advance failed (caller breaks).
+#[allow(clippy::too_many_arguments)] // explicit stream state, mirrors the call sites
 fn frame_zoom_advance_failed(
     camera: &Camera,
     controls: &mut ControlState,
@@ -1560,6 +1562,7 @@ const MAX_PENDING_STILLS: usize = 16;
 
 /// Enqueue a tagged dedicated still when negotiated; otherwise enqueue the
 /// explicitly permitted preview fallback. True when either was accepted.
+#[allow(clippy::too_many_arguments)] // explicit stream state, mirrors the former closure
 fn enqueue_still(
     camera: &Camera,
     role: u32,
@@ -4078,10 +4081,12 @@ fn stream_peer(
                 break;
             }
         }
-        if highres.is_some() && tx.shared.as_ref().is_some_and(|a| a.active()) && tx.highres_arena.is_none() {
-            if tx.offer_highres(peer.as_raw_fd()).is_err() {
-                break;
-            }
+        if highres.is_some()
+            && tx.shared.as_ref().is_some_and(|a| a.active())
+            && tx.highres_arena.is_none()
+            && tx.offer_highres(peer.as_raw_fd()).is_err()
+        {
+            break;
         }
         // Await confirmed V2/free lease before any image, including a saved
         // snapshot whose source must remain untouched in tx.raw.
