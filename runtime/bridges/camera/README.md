@@ -95,17 +95,18 @@ Fig pool copy. Reject missing or unsupported negotiation instead of sending
 inline NV12. Other devices retain their compatibility paths. RAW16 tag 3 is
 not an NV12 fallback.
 
-### Qualified high-resolution Wide Photo
+### Qualified high-resolution rear Photo
 
-Direct HAL probes on S26 Ultra returned exact processed YUV stills at
-5712×4284 and 8160×6120 on logical parent `0`, physical member `5` (Wide, 1×),
-with at least three preview frames before and three after each shutter.
-The matching receipt, profile, helper, host and ISP qualify each exact size;
-`LPH2` uses a separate single-slot read-only high-resolution V2 still arena,
-while preview keeps its ordinary lease path. Unsupported requests fail closed.
-Regular 12 MP multi-lens Photo remains unchanged. No image was saved by these
-probes: native Fig/CameraUI selection, default 24 MP, 48 MP UI and actual
-optical detail are not established.
+Direct HAL 5712×4284 YUV probes passed Wide, Ultra, Tele3 and Tele5 in one
+logical parent `0` session, with three matched preview frames before/after
+capture, return to Wide and clean close. The qualified native rear Triple
+Photo preset defaults to `Photo24`; the ordinary 4000×3000 row remains.
+8160×6120 is restricted to Wide 1×: isolated Tele3 success is not group proof;
+Ultra and Tele5 failed in the vendor pipeline despite successful buffer loans.
+Exact format/pool selection and matching receipt/profile/helper/host/ISP gate
+`LPH2` and its separate single-slot strict NV12 V2 still arena. Preview retains
+its ordinary leases. Camera.app selection, saved dimensions and optical detail
+remain unverified; the HAL probes saved no images.
 
 ### Normal PRIVATE Video
 
