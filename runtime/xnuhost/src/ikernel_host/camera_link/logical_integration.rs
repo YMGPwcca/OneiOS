@@ -600,8 +600,60 @@ mod logical_integration {
         let guest = Guest::compile();
         let (pw,ph) = PHOTO.0;
         let mut s = Session::mode_with_zoom(&guest, Capability::Highres(msg::HIGHRES_PHOTO_SIZES[0],false),true,(pw,ph,30),WIDE,false,true);
+        // No Start could have occurred: explicit proof requires a new 12MP graph.
+        assert_eq!(s.read::<16>(),PHOTO24_FAILURE_HEADER);
         let mut tag=[0];
-        assert_eq!(s.peer.read(&mut tag).unwrap(),0,"LPH2 only cannot masquerade as LPH3");
+        assert_eq!(s.peer.read(&mut tag).unwrap(),0,"LPH2 cannot masquerade as LPH3");
+        s.server.join().unwrap();
+    }
+
+    #[test]
+    fn photo24_start_refusal_is_typed_but_busy_and_photo50_are_not() {
+        let guest=Guest::compile();
+        let (pw,ph)=PHOTO.0;
+        for (size,error,typed) in [
+            (msg::HIGHRES_PHOTO_SIZES[0],libc::ENOTSUP,true),
+            (msg::HIGHRES_PHOTO_SIZES[0],libc::EBUSY,false),
+            (msg::HIGHRES_PHOTO_SIZES[0],libc::EINVAL,false),
+            (msg::HIGHRES_PHOTO_SIZES[1],libc::ENOTSUP,false),
+        ] {
+            let mut s=Session::mode_with_zoom(&guest,Capability::Highres(size,true),true,(pw,ph,30),WIDE,false,true);
+            assert_eq!(msg::unpack_dims(s.command(Kind::StartLogicalPhoto).status),Some(size));
+            s.state(error as u32);
+            if typed {
+                assert_eq!(s.read::<16>(),PHOTO24_FAILURE_HEADER);
+            }
+            let mut tag=[0]; assert_eq!(s.peer.read(&mut tag).unwrap(),0);
+            s.server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn photo24_stopped_error_with_pending_still_ends_graph_without_replay() {
+        let guest=Guest::compile();
+        let (pw,ph)=PHOTO.0;
+        let (sw,sh)=msg::HIGHRES_PHOTO_SIZES[0];
+        let mut s=Session::mode_with_zoom(&guest,Capability::Highres((sw,sh),true),true,(pw,ph,30),WIDE,false,true);
+        let start=s.command(Kind::StartLogicalPhoto);
+        msg::send(s.helper.as_fd(),&Msg{a:msg::LOGICAL_PHOTO_CAP_V1,b:pw,c:ph,d:30,seq:u64::from(start.status),..Msg::new(Kind::State)},&[],None).unwrap();
+        s.frame_with_zoom(OC_ROLE_WIDE,1000);
+        let hdr=s.read::<16>(); assert_eq!([0,4,8,12].map(|i|read_u32_le(&hdr,i)),[pw,ph,sw,sh]);
+        assert_eq!(s.read::<3>(),[TAG_PHOTO_GROUP,LOGICAL_REAR_ROLES,OC_ROLE_WIDE as u8]);
+        let receive=|s:&mut Session,expected| {
+            let mut tag=[0]; let rights=recv_with_fds(s.peer.as_fd(),&mut tag,1,0).unwrap();
+            assert_eq!(tag,[expected]); assert_eq!(rights.fds.len(),1);
+            let offer=s.read::<16>(); let epoch:[u8;8]=offer[..8].try_into().unwrap();
+            s.control(shared_nv12::READY,&epoch);epoch
+        };
+        let preview=receive(&mut s,shared_nv12::OFFER);
+        let _still=receive(&mut s,shared_nv12::HIGHRES_OFFER);
+        let _held=s.descriptor_with_zoom(&preview,1000);
+        s.peer.write_all(&[CMD_STILL]).unwrap(); let _shot=s.command(Kind::Still);
+        // Helper's asynchronous error reports that the highres session is
+        // already stopped and the failed shutter cannot be delivered.
+        s.state(libc::EIO as u32);
+        assert_eq!(s.read::<1>(),[PHOTO24_FAILURE_TAG]);
+        let mut tag=[0];assert_eq!(s.peer.read(&mut tag).unwrap(),0);
         s.server.join().unwrap();
     }
 

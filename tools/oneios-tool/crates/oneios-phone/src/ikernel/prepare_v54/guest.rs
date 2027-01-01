@@ -20,8 +20,8 @@ use std::process::Command;
 
 pub(in crate::ikernel) const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
 // Profile generation also depends on fwprep, even when the runtime and CameraUI shim bytes are unchanged.
-const S26_ZOOM_PROFILE: &str = ":s26-zoom-v13=";
-const PREVIOUS_S26_ZOOM_PROFILES: [&str; 10] = [
+const S26_ZOOM_PROFILE: &str = ":s26-zoom-v14=";
+const PREVIOUS_S26_ZOOM_PROFILES: [&str; 11] = [
     ":s26-zoom-v3=",
     ":s26-zoom-v4=",
     ":s26-zoom-v5=",
@@ -32,6 +32,7 @@ const PREVIOUS_S26_ZOOM_PROFILES: [&str; 10] = [
     ":s26-zoom-v10=",
     ":s26-zoom-v11=",
     ":s26-zoom-v12=",
+    ":s26-zoom-v13=",
 ];
 const CAMERA_PHOTO_HIRES_STAMP: &str = ":camera-photo-hires=v2=";
 const CAMERA_PROVIDER: &str = "System/Library/MediaCapture/ISP.mediacapture";

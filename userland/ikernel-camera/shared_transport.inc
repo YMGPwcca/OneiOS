@@ -21,6 +21,7 @@ enum {
   OneIOSSharedStill = 6,
   OneIOSHighresOffer = 16,
   OneIOSHighresStill = 17,
+  OneIOSPhoto24Failed = 18, // terminal, complete record boundary; never an image
   OneIOSHighresPhoto = 0x29,
   OneIOSSharedReady = 0x26,
   OneIOSSharedRelease = 0x27,
@@ -49,6 +50,48 @@ static uint32_t oneios_shared_u32(const uint8_t *p) {
 
 static uint64_t oneios_shared_u64(const uint8_t *p) {
   return oneios_shared_u32(p) | (uint64_t)oneios_shared_u32(p + 4) << 32;
+}
+
+// A terminal Photo24 failure before the ordinary 16-byte geometry header.
+// Any short, malformed, 50MP or non-Photo response is NOT fallback evidence.
+static bool oneios_photo24_failure_header(const void *data, size_t length) {
+  if (!data || length!=16) return false;
+  const uint8_t *p=data;
+  return !oneios_shared_u64(p) && oneios_shared_u32(p+8)==0x46343250u &&
+         oneios_shared_u32(p+12)==1u; // P24F, version 1
+}
+
+static bool oneios_photo24_failure_record(uint8_t tag, uint8_t code, int pendingApplied, int stillRole, int arenaFd) {
+  return tag==OneIOSPhoto24Failed && code==1 && pendingApplied<0 && stillRole<0 && arenaFd<0;
+}
+
+// Full native group intent is independent of current HAL/mux readiness.
+static bool oneios_photo24_required(bool qualified, bool movie, bool front, bool wideOwner,
+                                   bool standby, bool fullGroup, bool selected24) {
+  return qualified && !movie && !front && wideOwner && !standby && (fullGroup || selected24);
+}
+static bool oneios_photo24_promotion_allowed(bool mandatoryGroup, bool running, uint8_t hires, bool fallback) {
+  return !mandatoryGroup || !running || hires || fallback;
+}
+
+// Per-stream, single-use permit. A fresh Start increments generation; Fig
+// may issue one explicit Stop during graph rebind. No previous shutter is replayed.
+struct OneIOSPhoto24Fallback {
+  uint64_t failedAt, failedSession;
+  float groupBase;
+  uint8_t ownerRole;
+};
+static void oneios_photo24_note_failure(struct OneIOSPhoto24Fallback *p, uint64_t now,
+                                       uint64_t session, float groupBase, uint8_t ownerRole) {
+  *p = (struct OneIOSPhoto24Fallback){now,session,groupBase,ownerRole};
+}
+static bool oneios_photo24_take_fallback(struct OneIOSPhoto24Fallback *p,
+    uint64_t now, uint64_t session, float groupBase, uint8_t ownerRole, bool exactNative12) {
+  if (!p->failedAt || now<p->failedAt || now-p->failedAt>UINT64_C(10000000000) ||
+      session<=p->failedSession || session-p->failedSession>2 ||
+      groupBase!=p->groupBase || ownerRole!=p->ownerRole || !exactNative12) return false;
+  *p=(struct OneIOSPhoto24Fallback){0};
+  return true;
 }
 
 static size_t oneios_request_shared(uint8_t *opts, size_t n, size_t capacity,

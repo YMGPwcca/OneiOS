@@ -100,6 +100,21 @@ fn send_state(channel: BorrowedFd<'_>, core: &Core, status: i32) -> bool {
     msg::send(channel, &state, &[], None).is_ok()
 }
 
+fn terminal_photo24_still_error(error: i32) -> bool {
+    // An in-flight shutter or not-yet-ready preview is not a broken 24MP graph.
+    matches!(error, libc::EIO | libc::ENOSYS)
+}
+
+#[cfg(test)]
+#[test]
+fn busy_photo24_shutter_is_not_a_terminal_graph_failure() {
+    for error in [libc::EBUSY, libc::EAGAIN, libc::EINVAL] {
+        assert!(!terminal_photo24_still_error(error));
+    }
+    assert!(terminal_photo24_still_error(libc::EIO));
+    assert!(terminal_photo24_still_error(libc::ENOSYS));
+}
+
 /// The helper's main: its exit code.
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().collect();
@@ -414,8 +429,19 @@ pub fn main() -> i32 {
                 }
             }
             Some(Kind::Still) => {
+                let photo24 = core.logical_photo_running() && core.still_size() == Some((5712, 4284));
                 if let Err(e) = core.request_still(message.b as i32, message.c) {
                     cam_log!("still tag {} bias {}mEV: {}", message.c, message.b as i32, strerror(e));
+                    if photo24 && terminal_photo24_still_error(e) {
+                        // A terminal default-24 shutter failure belongs to the failed session.
+                        // Never replay it at 12MP; the peer may negotiate a fresh
+                        // geometry only after the strict HAL stop has completed.
+                        logical_active = false;
+                        core.stop();
+                        if !send_state(channel, &core, e) {
+                            break;
+                        }
+                    }
                 }
             }
             _ => {}

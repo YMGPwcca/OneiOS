@@ -99,8 +99,12 @@ not an NV12 fallback.
 
 Direct HAL 5712×4284 YUV probes passed Wide, Ultra, Tele3 and Tele5 in one
 logical parent `0` session, with three matched preview frames before/after
-capture, return to Wide and clean close. The qualified native rear Triple
-Photo preset defaults to `Photo24`; the ordinary 4000×3000 row remains.
+capture, return to Wide and clean close. All qualified native rear Triple
+Photo presets select `Photo24`, whose still dimension list excludes 12MP.
+The separate ordinary 4000×3000 row remains for fallback only after a
+confirmed 24MP failure. A fresh native 12MP graph and matching pool are
+required; a terminal failure never retries the same shutter or changes
+geometry in the current connection. Native automatic rebind is unverified.
 8160×6120 is restricted to Wide 1×: isolated Tele3 success is not group proof;
 Ultra and Tele5 failed in the vendor pipeline despite successful buffer loans.
 Exact format/pool selection and matching receipt/profile/helper/host/ISP gate

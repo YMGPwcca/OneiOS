@@ -77,6 +77,25 @@ const TAG_STILL_ROLE: u8 = 12;
 const TAG_APPLIED_ZOOM: u8 = 13; // one u32 milli ratio for the next image (0 = unknown)
 const OP_GROUP_ZOOM: u8 = 0x28;
 const OP_HIGHRES_PHOTO: u8 = 0x29;
+// Terminal proof that this explicitly requested Photo24 route is unavailable.
+// A new native 12MP graph/socket is required; no pixels or shutter are retried.
+const PHOTO24_FAILURE_HEADER: [u8;16] = [0,0,0,0,0,0,0,0,b'P',b'2',b'4',b'F',1,0,0,0];
+const PHOTO24_FAILURE_TAG: u8 = 18;
+
+fn photo24_failure_eligible(error: i32) -> bool {
+    matches!(error, libc::ENOTSUP | libc::EPROTO | libc::EIO | libc::ENOMEM | libc::ENOSYS)
+}
+
+fn send_photo24_failure(peer: RawFd, header_sent: bool) {
+    let bytes: &[u8] = if header_sent { &[PHOTO24_FAILURE_TAG] } else { &PHOTO24_FAILURE_HEADER };
+    // A terminal marker may be sent only when no other packet is pending.
+    // A short/nonblocking send terminates without valid proof (no wire retry).
+    if unsafe { libc::send(peer, bytes.as_ptr().cast(), bytes.len(), libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) }
+        == bytes.len() as isize
+    {
+        logi!("ikernel: camera: verified Photo24 unavailable; new native 12MP graph required");
+    }
+}
 
 fn highres_role_mask(size: (u32, u32)) -> u8 {
     if size == onecamera::msg::HIGHRES_PHOTO_SIZES[0] { LOGICAL_REAR_ROLES } else { 1 << OC_ROLE_WIDE }
@@ -2243,6 +2262,8 @@ fn serve_loop(
 struct StateNotice {
     seq: u64,
     error: i32,
+    /// Only actual helper State(error), never a synthetic timeout/validation failure.
+    remote_error: bool,
 }
 
 struct StreamNotify {
@@ -2278,6 +2299,7 @@ impl StreamNotify {
         state.seq += 1;
         if error != 0 {
             state.error = error;
+            state.remote_error = true;
         }
     }
 
@@ -2289,6 +2311,7 @@ impl StreamNotify {
         let mut state = self.state.lock().unwrap();
         let notice = *state;
         state.error = 0;
+        state.remote_error = false;
         notice
     }
 
@@ -2813,6 +2836,12 @@ fn stream_peer(
     let physical_ok = can_start_video(session, requested_role, role, (req_w, req_h), requested_fps.video());
     // RAW capability in a native Photo packet is not a request to force RAW.
     // An old helper has no LPH1 pair; leave it on the exact requested physical role.
+    let photo24_fallback = is_s26
+        && highres == Some(onecamera::msg::HIGHRES_PHOTO_SIZES[0])
+        && !raw_still
+        && requested_role == role
+        && highres_role_mask(onecamera::msg::HIGHRES_PHOTO_SIZES[0]) & (1u8.checked_shl(role).unwrap_or(0)) != 0
+        && session.camera.logical_photo_geometry() == Some((onecamera::msg::HIGHRES_PHOTO_PREVIEW, (4000,3000)));
     if highres.is_some_and(|size| {
         !is_s26
             || raw_still
@@ -2820,6 +2849,13 @@ fn stream_peer(
             || highres_role_mask(size) & (1u8.checked_shl(role).unwrap_or(0)) == 0
             || !session.camera.supports_highres_photo(size)
     }) {
+        // No HAL Start has been issued. A legacy/unsupported Photo24 helper
+        // may still have an exact ordinary logical group ready for a new graph.
+        if photo24_fallback && !session.camera.is_gone() && !session.camera.is_running()
+            && !stopped.load(Ordering::Acquire) && !peer_already_closed(peer.as_raw_fd())
+        {
+            send_photo24_failure(peer.as_raw_fd(), false);
+        }
         return;
     }
     let photo_geometry = (request_photo_group
@@ -3818,7 +3854,21 @@ fn stream_peer(
         }
         // Single-flight Start prevents a late ordinary reply poisoning a newer
         // generation. EPIPE and asynchronous device errors still fail closed.
-        let StateNotice { seq: state_seq, error: err } = notify.take_state();
+        let StateNotice { seq: state_seq, error: err, remote_error } = notify.take_state();
+        // Highres is immutable and never dynamically restarted on this socket.
+        // A real current Start refusal or the following stopped-state error
+        // proves failed Photo24, but never replays a pending shutter or changes
+        // the graph in place. Synthetic failures and unknown teardown fail closed.
+        if photo24_fallback && remote_error && photo24_failure_eligible(err)
+            && ((!stream_start.started && state_seq == stream_start.seq)
+                || (stream_start.started && state_seq == stream_start.seq + 1))
+            && !session.camera.is_running() && !session.camera.is_gone()
+            && !tx.is_busy() && !stopped.load(Ordering::Acquire) && !peer_already_closed(peer.as_raw_fd())
+        {
+            session.camera.listen(None);
+            send_photo24_failure(peer.as_raw_fd(), header_sent);
+            return;
+        }
         if state_seq > stream_start.seq {
             // More States than issued Starts means a duplicate or spontaneous
             // stream-end event. It cannot advance another capture generation.
@@ -6366,6 +6416,7 @@ mod tests {
                 let state = notify.take_state();
                 if state.error != 0 {
                     assert_eq!(state.error, libc::ENOTSUP);
+                    assert!(state.remote_error);
                     assert_eq!(state.seq, seq, "an error must never precede its State sequence");
                     break;
                 }
@@ -6376,6 +6427,11 @@ mod tests {
         }
         thread.join().unwrap();
         assert_eq!(notify.state().seq, 300);
+        notify.inject_error(libc::EPROTO);
+        let synthetic = notify.take_state();
+        assert_eq!(synthetic.error, libc::EPROTO);
+        assert_eq!(synthetic.seq, 300);
+        assert!(!synthetic.remote_error);
     }
 
     #[test]

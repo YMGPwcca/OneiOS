@@ -228,8 +228,57 @@ static void check_highres(uint32_t w,uint32_t h,uint8_t code) {
   close(ro);close(wr);close(sockets[0]);close(sockets[1]);
 }
 
+static void check_photo24_fallback(void) {
+  assert(oneios_photo24_required(true,false,false,true,false,true,false)); // cold qualified full master, no mux yet
+  assert(oneios_photo24_required(true,false,false,true,false,false,true)); // native 24 row before group
+  assert(!oneios_photo24_required(true,false,false,true,false,false,false)); // genuine standalone
+  assert(!oneios_photo24_required(false,false,false,true,false,true,true)); // unqualified device
+  assert(!oneios_photo24_required(true,true,false,true,false,true,true)); // Video
+  assert(!oneios_photo24_required(true,false,true,true,false,true,true)); // Front
+  assert(!oneios_photo24_required(true,false,false,false,false,true,true)); // nonmaster
+  assert(!oneios_photo24_required(true,false,false,true,true,true,true)); // standby
+  assert(!oneios_photo24_promotion_allowed(true,true,0,false)); // live standalone12 cannot join logical group
+  assert(oneios_photo24_promotion_allowed(true,true,1,false));
+  assert(oneios_photo24_promotion_allowed(true,true,2,false));
+  assert(oneios_photo24_promotion_allowed(true,true,0,true));
+  assert(oneios_photo24_promotion_allowed(true,false,0,false));
+  assert(oneios_photo24_promotion_allowed(false,true,0,false));
+  uint8_t header[16]={0};
+  memcpy(header+8,"P24F",4); put32(header+12,1);
+  assert(oneios_photo24_failure_header(header,sizeof header));
+  assert(!oneios_photo24_failure_header(header,sizeof header-1));
+  assert(!oneios_photo24_failure_header(NULL,sizeof header));
+  for (size_t i=0;i<sizeof header;++i) {
+    header[i]^=1; assert(!oneios_photo24_failure_header(header,sizeof header)); header[i]^=1;
+  }
+  assert(oneios_photo24_failure_record(18,1,-1,-1,-1));
+  assert(!oneios_photo24_failure_record(18,0,-1,-1,-1)); // ordinary12
+  assert(!oneios_photo24_failure_record(18,2,-1,-1,-1)); // explicit50
+  assert(!oneios_photo24_failure_record(18,1,1000,-1,-1)); // applied sideband incomplete
+  assert(!oneios_photo24_failure_record(18,1,-1,1,-1)); // still role sideband incomplete
+  assert(!oneios_photo24_failure_record(18,1,-1,-1,2)); // unexpected FD
+  assert(!oneios_photo24_failure_record(17,1,-1,-1,-1));
+  struct OneIOSPhoto24Fallback p={0};
+  assert(!oneios_photo24_take_fallback(&p,100,2,2,1,true)); // no failed24
+  oneios_photo24_note_failure(&p,100,1,2,1);
+  assert(!oneios_photo24_take_fallback(&p,101,1,2,1,true)); // same session, no teardown
+  assert(!oneios_photo24_take_fallback(&p,101,2,2,1,false)); // stale/wrong pool not consumed
+  assert(!oneios_photo24_take_fallback(&p,101,2,1,1,true)); // different group
+  assert(!oneios_photo24_take_fallback(&p,101,2,2,3,true)); // wrong owner
+  assert(!oneios_photo24_take_fallback(&p,101,4,2,1,true)); // stale generation
+  assert(!oneios_photo24_take_fallback(&p,99,2,2,1,true)); // invalid clock
+  assert(!oneios_photo24_take_fallback(&p,UINT64_C(10000000101),2,2,1,true)); // expired
+  assert(oneios_photo24_take_fallback(&p,101,2,2,1,true));
+  assert(!oneios_photo24_take_fallback(&p,102,3,2,1,true)); // no replay
+  oneios_photo24_note_failure(&p,200,7,2,1);
+  assert(oneios_photo24_take_fallback(&p,UINT64_C(10000000200),9,2,1,true)); // one Stop + rebind
+  oneios_photo24_note_failure(&p,0,9,2,1);
+  assert(!oneios_photo24_take_fallback(&p,100,10,2,1,true)); // bad clock cannot grant
+}
+
 int main(void) {
   check_startup();
+  check_photo24_fallback();
   unsigned pending=0; bool delivering=false;
   assert(oneios_highres_capture_ready(pending,delivering));
   pending=1;

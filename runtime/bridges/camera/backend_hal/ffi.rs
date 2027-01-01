@@ -2861,6 +2861,12 @@ impl HalBackend {
             let write = |p: &mut AParcelRef| write_configuration_with_use_case(p, &spec, format, attempt.use_case);
             match call_with_status(session, method, name, write) {
                 Ok(reply) => {
+                    if self.highres_active && self.still_wanted == Some((5712, 4284)) {
+                        // The transaction succeeded even if the reply below
+                        // cannot prove exact geometry. Require FLUSH + CLOSE
+                        // before reporting that this 24MP start failed cleanly.
+                        self.streams_configured = true;
+                    }
                     // The logical group requests one unbound output.
                     // A HAL that echoes a bound member is not delivering the route we asked for.
                     let expected_member =
@@ -2942,7 +2948,14 @@ impl HalBackend {
 
         let begin = (verbose() != 0).then(std::time::Instant::now);
         let callback = self.callback as *mut AIBinder;
+        let photo24 = self.highres_active && self.still_wanted == Some((5712, 4284));
         let reply = call_with_status(device, DEVICE_OPEN, "open", |p| p.write_binder(callback)).map_err(|f| {
+            if photo24 && matches!(f, CallFailure::Transaction(_)) {
+                // No trustworthy open result/session to close. A terminal
+                // helper disconnect is not a clean 24MP refusal for fallback.
+                cam_log!("hal: ambiguous 24MP DEVICE_OPEN; ending camera helper");
+                private_capture::terminate_live_helper();
+            }
             if f.is_dead_object() {
                 OpenErr::dead("")
             } else {
@@ -2950,7 +2963,12 @@ impl HalBackend {
             }
         })?;
         let opened = begin.map(|_| std::time::Instant::now());
-        let session = AParcelRef(reply.0 .0).read_binder().ok_or_else(|| OpenErr::step("open"))?;
+        let session = AParcelRef(reply.0 .0).read_binder();
+        if photo24 && !session.is_some_and(|s| !s.is_null()) {
+            cam_log!("hal: 24MP DEVICE_OPEN omitted its session; ending camera helper");
+            private_capture::terminate_live_helper();
+        }
+        let session = session.ok_or_else(|| OpenErr::step("open"))?;
         stream().session = session;
         drop(reply);
         // SAFETY: a live binder and our class.
@@ -3962,6 +3980,9 @@ impl Backend for HalBackend {
             return Err(libc::ENOSYS);
         }
         if let Some(h) = st.highres.as_ref() {
+            if h.failed && st.still == Some((5712, 4284)) {
+                return Err(libc::EIO);
+            }
             if tag == 0
                 || h.failed
                 || !h.preview_started

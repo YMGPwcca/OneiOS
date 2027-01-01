@@ -46,10 +46,12 @@ pub(super) fn local_mask(name: &str, root: u8) -> u8 {
 }
 
 fn native_sizes(mask: u8) -> Value {
-    let mut sizes = vec![dimensions(4000, 3000)];
     if mask & 1 != 0 {
-        sizes.insert(0, default_hires_size());
+        // The Photo24 graph only admits qualified high-resolution stills.
+        // 12MP requires the distinct, real ordinary graph after failure.
+        return hires_sizes(mask);
     }
+    let mut sizes = vec![dimensions(4000, 3000)];
     if mask & 2 != 0 {
         sizes.push(dimensions(8160, 6120));
     }
@@ -57,8 +59,8 @@ fn native_sizes(mask: u8) -> Value {
 }
 
 // 24MP is a true processed StillImage default for the full qualified logical
-// graph, not the sensor/preview geometry. 12MP remains an enumerated AV format
-// and the existing alternate Photo presets still point at it. 50MP remains
+// graph, not the sensor/preview geometry. 12MP remains an enumerated AV/Fig
+// fallback format, but never the target of a qualified logical Photo preset. 50MP remains
 // an explicit exact size on Wide only; never enable Apple Quadra/RAW/ZSL.
 pub(super) fn describe_hires(device: &mut Dictionary, mask: u8) {
     if mask == 0 {
@@ -94,7 +96,11 @@ pub(super) fn describe_hires(device: &mut Dictionary, mask: u8) {
     // Only the full logical virtual group owns the native default24 preset.
     if triple {
         if let Some(presets) = ms.get_mut("AVCaptureSessionPresets").and_then(Value::as_dictionary_mut) {
-            presets.insert(PHOTO_PRESET.into(), dict([("DeviceFormat", s(DEFAULT_24))]));
+            for (name, preset) in presets.iter_mut() {
+                if name.contains("Photo") {
+                    *preset = dict([("DeviceFormat", s(DEFAULT_24))]);
+                }
+            }
         }
     }
 }
@@ -169,8 +175,8 @@ pub(super) fn hires_device_current(device: &Dictionary, local: u8) -> bool {
     }
     if let Some(presets) = ms.and_then(|m| m.get("AVCaptureSessionPresets")).and_then(Value::as_dictionary) {
         if presets.iter().any(|(name, row)| {
-            (name != PHOTO_PRESET || !default24)
-                && row.as_dictionary().and_then(|r| r.get("DeviceFormat")) == Some(&s(DEFAULT_24))
+            let high = row.as_dictionary().and_then(|r| r.get("DeviceFormat")) == Some(&s(DEFAULT_24));
+            high != (name.contains("Photo") && default24)
         }) {
             return false;
         }
