@@ -253,6 +253,24 @@ static bool oneios_processed_nv12_output(CVPixelBufferRef dest) {
   return yStride >= w && uvStride >= w && yStride <= SIZE_MAX/h && uvStride <= SIZE_MAX/(h/2);
 }
 
+// High-resolution processed NV12 is a separate, exact still-only path.
+static bool oneios_highres_fill(CVPixelBufferRef dest, const uint8_t *src, size_t w, size_t h) {
+  if (!src || !dest || !((w==5712 && h==4284) || (w==8160 && h==6120)) ||
+      !oneios_processed_nv12_format(CVPixelBufferGetPixelFormatType(dest)) ||
+      CVPixelBufferGetPlaneCount(dest)!=2 || CVPixelBufferGetWidthOfPlane(dest,0)!=w ||
+      CVPixelBufferGetHeightOfPlane(dest,0)!=h || CVPixelBufferGetWidthOfPlane(dest,1)!=w/2 ||
+      CVPixelBufferGetHeightOfPlane(dest,1)!=h/2 || CVPixelBufferLockBaseAddress(dest,0)) return false;
+  uint8_t *y=CVPixelBufferGetBaseAddressOfPlane(dest,0), *uv=CVPixelBufferGetBaseAddressOfPlane(dest,1);
+  size_t ys=CVPixelBufferGetBytesPerRowOfPlane(dest,0), us=CVPixelBufferGetBytesPerRowOfPlane(dest,1);
+  bool valid=y && uv && ys>=w && us>=w && ys<=SIZE_MAX/h && us<=SIZE_MAX/(h/2);
+  if (valid) {
+    for (size_t row=0;row<h;++row) memcpy(y+row*ys,src+row*w,w);
+    src += w*h;
+    for (size_t row=0;row<h/2;++row) memcpy(uv+row*us,src+row*w,w);
+  }
+  return CVPixelBufferUnlockBaseAddress(dest,0)==0 && valid;
+}
+
 // The caller checks packet lengths and holds the destination's CoreVideo lock.
 // Return 1 only when both Accelerate operations completed on every strip,
 // 2 for a completed software fallback, 0 for invalid input or resource failure.

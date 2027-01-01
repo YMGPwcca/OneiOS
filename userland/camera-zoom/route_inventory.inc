@@ -218,7 +218,7 @@ static inline bool oneios_valid_applied_zoom(uint32_t milli) {
 // A Photo shutter may insert only its exact role record before its image.
 static inline bool oneios_applied_zoom_record_allowed(uint8_t tag, bool offered, bool logical,
                                                       unsigned wire, int pending) {
-  bool image = tag == 0 || tag == 1 || tag == 5 || tag == 6;
+  bool image = tag == 0 || tag == 1 || tag == 5 || tag == 6 || tag == 17;
   if (tag == OneIOSAppliedZoomFrame)
     return offered && logical && wire != OneIOSZoomWireLegacy && pending < 0;
   if (pending >= 0) return image || tag == OneIOSPhotoStillRole;

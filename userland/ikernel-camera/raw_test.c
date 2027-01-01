@@ -37,11 +37,15 @@ typedef const PoolAttrs *CFDictionaryRef, *CVPixelBufferPoolRef;
 typedef struct {
   unsigned width, height, stride, format, planes, chromaWidthExtra, chromaHeightExtra;
   uint8_t y[48*80], uv[48*40];
+  uint8_t *bigY, *bigUV;
+  int lockError, unlockError, locked;
 } Pixel, *CVPixelBufferRef;
 #define CVPixelBufferGetPlaneCount(p) ((p)->planes)
 #define CVPixelBufferGetWidthOfPlane(p,i) (((p)->width >> (i)) + ((i) ? (p)->chromaWidthExtra : 0))
 #define CVPixelBufferGetHeightOfPlane(p,i) (((p)->height >> (i)) + ((i) ? (p)->chromaHeightExtra : 0))
-#define CVPixelBufferGetBaseAddressOfPlane(p,i) ((i) ? (p)->uv : (p)->y)
+#define CVPixelBufferGetBaseAddressOfPlane(p,i) ((i) ? ((p)->bigUV ?: (p)->uv) : ((p)->bigY ?: (p)->y))
+#define CVPixelBufferLockBaseAddress(p,i) ((p)->lockError ? (p)->lockError : ((p)->locked=1,0))
+#define CVPixelBufferUnlockBaseAddress(p,i) ((p)->locked=0,(p)->unlockError)
 #define CVPixelBufferGetBytesPerRowOfPlane(p,i) ((p)->stride)
 #define CVPixelBufferGetPixelFormatType(p) ((p)->format)
 #include "raw.inc"
@@ -133,7 +137,28 @@ static void dng_test(void) {
   assert(oneios_dng_header(bytes,m,4000,3000));
 }
 
+static void test_highres(unsigned w,unsigned h) {
+  size_t pixels=(size_t)w*h, stride=w+16;
+  uint8_t *src=malloc(pixels*3/2), *dst=malloc(stride*h*3/2);
+  assert(src && dst);
+  memset(src,42,pixels); memset(src+pixels,91,pixels/2);
+  memset(dst,0xcc,stride*h*3/2);
+  Pixel p={.width=w,.height=h,.stride=(unsigned)stride,.format=1,.planes=2,
+           .bigY=dst,.bigUV=dst+stride*h};
+  assert(!oneios_processed_nv12_output(&p)); // legacy/RAW cap remains unchanged
+  assert(!oneios_highres_fill(&p,src,w-2,h) && !p.locked && dst[0]==0xcc);
+  p.lockError=1;
+  assert(!oneios_highres_fill(&p,src,w,h) && !p.locked && dst[0]==0xcc);
+  p.lockError=0;
+  assert(oneios_highres_fill(&p,src,w,h) && !p.locked);
+  assert(dst[0]==42 && dst[(h-1)*stride+w-1]==42 && dst[w]==0xcc);
+  assert(p.bigUV[0]==91 && p.bigUV[(h/2-1)*stride+w-1]==91 && p.bigUV[w]==0xcc);
+  p.unlockError=1; assert(!oneios_highres_fill(&p,src,w,h) && !p.locked);
+  free(src);free(dst);
+}
+
 int main(void) {
+  test_highres(5712,4284); test_highres(8160,6120);
   dng_test();
   PoolValue full = {.type=1, .number=1}, limited = {.type=1, .number=2}, raw = {.type=1, .number=0x62703136u};
   PoolValue wide = {.type=1, .number=0x100000001LL}, wrong = {.type=3};

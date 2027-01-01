@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Shared camera transport V2. One optional read-only arena per socket; no
+// Shared camera transport V2. One preview arena plus optional high-resolution still arena; no
 // reinterpretation of legacy records. The producer owns slots until released,
 // the guest copies into its normal Fig pools before it returns a slot.
 #include <errno.h>
@@ -19,6 +19,9 @@ enum {
   OneIOSSharedOffer = 4,
   OneIOSSharedFrame = 5,
   OneIOSSharedStill = 6,
+  OneIOSHighresOffer = 16,
+  OneIOSHighresStill = 17,
+  OneIOSHighresPhoto = 0x29,
   OneIOSSharedReady = 0x26,
   OneIOSSharedRelease = 0x27,
   // The largest packed wire surface is bounded by the helper camera ABI.
@@ -37,6 +40,7 @@ struct OneIOSSharedArena {
   uint64_t epoch;
   uint64_t lastSeq;
   size_t slotBytes;
+  unsigned slots;
 };
 
 static uint32_t oneios_shared_u32(const uint8_t *p) {
@@ -66,12 +70,31 @@ static size_t oneios_require_shared(uint8_t *opts, size_t n, size_t cap,
   return n;
 }
 
+// Only the exact proven Wide Photo tuples may be selected. Code and geometry
+// are local facts; a host offer cannot broaden the mapping cap.
+static uint8_t oneios_highres_photo_code(uint32_t w, uint32_t h) {
+  if (w == 5712 && h == 4284) return 1;
+  if (w == 8160 && h == 6120) return 2;
+  return 0;
+}
+static size_t oneios_highres_slot_bytes(uint32_t w, uint32_t h) {
+  return oneios_highres_photo_code(w,h) ? (size_t)w * h * 3 / 2 : 0;
+}
+static size_t oneios_request_highres_photo(uint8_t *opts, size_t n, size_t cap, uint8_t code) {
+  if (!n || n > cap || cap-n < 3 || opts[n-1] != 6 || code < 1 || code > 2) return 0;
+  opts[n-1] = OneIOSHighresPhoto;
+  opts[n++] = 1;
+  opts[n++] = code;
+  opts[n++] = 6;
+  return n;
+}
+
 // RAW16 is a distinct sensor record, never copied NV12 or a V1 fallback.
 static bool oneios_required_image_allowed(uint8_t tag, bool mapped,
                                             bool pending, bool rawAllowed) {
   if (tag == 0 || tag == 1) return false;
   if (tag == OneIOSSharedFrame) return mapped;
-  if (tag == OneIOSSharedStill) return mapped && pending;
+  if (tag == OneIOSSharedStill || tag == OneIOSHighresStill) return mapped && pending;
   if (tag == 3) return mapped && pending && rawAllowed;
   return true; // the normal metadata/offer parser validates all other tags
 }
@@ -128,7 +151,7 @@ static bool oneios_shared_read_tag(int socketFd, uint8_t *tag, int *arenaFd) {
       else close(item);
     }
   }
-  const bool offer = *tag == OneIOSSharedOffer;
+  const bool offer = *tag == OneIOSSharedOffer || *tag == OneIOSHighresOffer;
   // The optional paired V3 route was retired. Never interpret its tag or rights as V2.
   if (*tag == 9 || *tag == 10) valid = false;
   if (!valid || (offer ? count != 1 : count != 0)) {
@@ -145,7 +168,7 @@ static bool oneios_shared_read_tag(int socketFd, uint8_t *tag, int *arenaFd) {
 }
 
 static void oneios_shared_unmap(struct OneIOSSharedArena *arena) {
-  if (arena->epoch) munmap(arena->data, arena->slotBytes * OneIOSSharedSlots);
+  if (arena->epoch) munmap(arena->data, arena->slotBytes * arena->slots);
   memset(arena, 0, sizeof(*arena));
 }
 
@@ -159,21 +182,21 @@ enum OneIOSSharedMapResult {
 
 typedef void *(*OneIOSSharedMapFn)(void *, size_t, int, int, int, off_t);
 
-static enum OneIOSSharedMapResult oneios_shared_map_with(
+static enum OneIOSSharedMapResult oneios_shared_map_slots(
     struct OneIOSSharedArena *arena, int fd, const uint8_t offer[OneIOSSharedOfferBytes],
-    size_t expectedSlotBytes, OneIOSSharedMapFn map) {
+    size_t expectedSlotBytes, unsigned slots, size_t maxBytes, OneIOSSharedMapFn map) {
   enum OneIOSSharedMapResult result = OneIOSSharedInvalid;
   uint64_t epoch = oneios_shared_u64(offer);
   struct stat st;
   int flags = fcntl(fd, F_GETFL);
   // expectedSlotBytes is derived locally from the negotiated output
   // dimensions; never size a map or compute a stride from the peer alone.
-  if (!arena->epoch && epoch && expectedSlotBytes >= 6 && expectedSlotBytes <= OneIOSSharedMaxSlotBytes &&
+  if (!arena->epoch && epoch && expectedSlotBytes >= 6 && expectedSlotBytes <= maxBytes &&
       expectedSlotBytes % 6 == 0 && flags >= 0 && (flags & O_ACCMODE) == O_RDONLY &&
-      oneios_shared_u32(offer + 8) == expectedSlotBytes && oneios_shared_u32(offer + 12) == OneIOSSharedSlots &&
+      oneios_shared_u32(offer + 8) == expectedSlotBytes && oneios_shared_u32(offer + 12) == slots &&
       fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-      st.st_size == (off_t)(expectedSlotBytes * OneIOSSharedSlots)) {
-    size_t arenaBytes = expectedSlotBytes * OneIOSSharedSlots;
+      st.st_size == (off_t)(expectedSlotBytes * slots)) {
+    size_t arenaBytes = expectedSlotBytes * slots;
     void *mapped = map(NULL, arenaBytes, PROT_READ, MAP_SHARED, fd, 0);
     if (mapped == MAP_FAILED) {
       result = OneIOSSharedUnavailable;
@@ -183,6 +206,7 @@ static enum OneIOSSharedMapResult oneios_shared_map_with(
     } else {
       arena->data = mapped;
       arena->slotBytes = expectedSlotBytes;
+      arena->slots = slots;
       arena->epoch = epoch;
       result = OneIOSSharedMapped;
     }
@@ -191,6 +215,18 @@ static enum OneIOSSharedMapResult oneios_shared_map_with(
   return result;
 }
 
+static enum OneIOSSharedMapResult oneios_shared_map_with(
+    struct OneIOSSharedArena *arena, int fd, const uint8_t offer[OneIOSSharedOfferBytes],
+    size_t expectedSlotBytes, OneIOSSharedMapFn map) {
+  return oneios_shared_map_slots(arena, fd, offer, expectedSlotBytes, OneIOSSharedSlots,
+                                OneIOSSharedMaxSlotBytes, map);
+}
+static enum OneIOSSharedMapResult oneios_highres_map(
+    struct OneIOSSharedArena *arena, int fd, const uint8_t offer[OneIOSSharedOfferBytes],
+    uint32_t width, uint32_t height) {
+  size_t expected = oneios_highres_slot_bytes(width,height);
+  return oneios_shared_map_slots(arena, fd, offer, expected, 1, expected, mmap);
+}
 static enum OneIOSSharedMapResult oneios_shared_map(
     struct OneIOSSharedArena *arena, int fd, const uint8_t offer[OneIOSSharedOfferBytes],
     size_t expectedSlotBytes) {
@@ -204,7 +240,7 @@ static uint8_t *oneios_shared_frame(struct OneIOSSharedArena *arena,
   uint32_t slot = oneios_shared_u32(frame + 16);
   uint64_t ts = oneios_shared_u64(frame + 20);
   if (!bytes || bytes > arena->slotBytes || !arena->epoch || epoch != arena->epoch || seq <= arena->lastSeq ||
-      slot >= OneIOSSharedSlots || !ts || ts > INT64_MAX)
+      slot >= arena->slots || !ts || ts > INT64_MAX)
     return NULL;
   __atomic_thread_fence(__ATOMIC_ACQUIRE);
   arena->lastSeq = seq;

@@ -187,8 +187,52 @@ static void check_mapping(uint32_t w, uint32_t h) {
   close(ro); close(writable); close(sv[0]); close(sv[1]);
 }
 
+static void check_highres(uint32_t w,uint32_t h,uint8_t code) {
+  size_t bytes=oneios_highres_slot_bytes(w,h);
+  assert(bytes==(size_t)w*h*3/2 && !oneios_shared_slot_bytes(w,h));
+  uint8_t startup[12]={4,7,15,6};
+  assert(oneios_request_highres_photo(startup,4,6,code)==0);
+  assert(oneios_request_highres_photo(startup,4,sizeof(startup),code)==7);
+  assert(startup[3]==OneIOSHighresPhoto && startup[4]==1 && startup[5]==code && startup[6]==6);
+  char path[]="/tmp/oneios-hires-XXXXXX";
+  int wr=mkstemp(path); assert(wr>=0 && ftruncate(wr,(off_t)bytes)==0);
+  int ro=open(path,O_RDONLY); assert(ro>=0 && !unlink(path));
+  uint8_t sentinel=91;
+  assert(pwrite(wr,&sentinel,1,(off_t)bytes-1)==1);
+  int sockets[2]; assert(!socketpair(AF_UNIX,SOCK_STREAM,0,sockets));
+  uint8_t tag; int fd;
+  send_tag(sockets[0],OneIOSHighresOffer,NULL,0);
+  assert(!oneios_shared_read_tag(sockets[1],&tag,&fd));
+  send_tag(sockets[0],OneIOSHighresStill,&ro,1);
+  assert(!oneios_shared_read_tag(sockets[1],&tag,&fd));
+  uint8_t offer[16]={0}; put64(offer,101); put32(offer+8,(uint32_t)bytes); put32(offer+12,4);
+  struct OneIOSSharedArena still={0};
+  assert(oneios_highres_map(&still,dup(ro),offer,w,h)==OneIOSSharedInvalid);
+  put32(offer+12,1);
+  assert(oneios_shared_map(&still,dup(ro),offer,bytes)==OneIOSSharedInvalid);
+  assert(oneios_highres_map(&still,dup(wr),offer,w,h)==OneIOSSharedInvalid);
+  assert(oneios_highres_map(&still,dup(ro),offer,h,w)==OneIOSSharedInvalid);
+  send_tag(sockets[0],OneIOSHighresOffer,&ro,1);
+  assert(oneios_shared_read_tag(sockets[1],&tag,&fd) && tag==OneIOSHighresOffer);
+  assert(oneios_highres_map(&still,fd,offer,w,h)==OneIOSSharedMapped);
+  assert(still.slots==1 && still.slotBytes==bytes && still.epoch==101);
+  uint8_t frame[28]={0}; put64(frame,101); put64(frame+8,1); put32(frame+16,1); put64(frame+20,100);
+  int64_t timestamp=0;
+  assert(!oneios_shared_frame(&still,frame,bytes,&timestamp));
+  put32(frame+16,0); put64(frame,102);
+  assert(!oneios_shared_frame(&still,frame,bytes,&timestamp));
+  put64(frame,101);
+  assert(oneios_shared_frame(&still,frame,bytes,&timestamp)[bytes-1]==sentinel && timestamp==100);
+  assert(!oneios_shared_frame(&still,frame,bytes,&timestamp));
+  oneios_shared_unmap(&still);
+  close(ro);close(wr);close(sockets[0]);close(sockets[1]);
+}
+
 int main(void) {
   check_startup();
+  check_highres(5712,4284,1); check_highres(8160,6120,2);
+  assert(!oneios_highres_slot_bytes(8064,6048));
+  assert(!oneios_highres_slot_bytes(4000,3000));
   static const uint32_t valid[][2] = {
     {2,2}, {640,480}, {1280,720}, {1920,1080}, {1080,1920},
     {3840,2160}, {4000,3000}, {4096,3072}, {3072,4096},
