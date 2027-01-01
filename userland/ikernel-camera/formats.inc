@@ -16,6 +16,28 @@ static BOOL oneios_stream_geometry_ok(id format) {
 
 // The fwprep-only marker names graph placeholders, not physical AV device
 // formats. Validate the exact row and reject any malformed or conflicting marker.
+// Exact processed still declarations are independent of bounded sensor/preview
+// geometry. Never infer from a marketing pixel count or enable RAW/Quadra.
+static bool oneios_photo_hires_geometry(uint8_t mask, double w, double h) {
+  return ((mask & 1) && w == 5712 && h == 4284) ||
+         ((mask & 2) && w == 8160 && h == 6120);
+}
+
+static uint8_t oneios_photo_hires_mask(id rows) {
+  if (![rows isKindOfClass:[NSArray class]] || ![rows count] || [rows count] > 2) return 0;
+  uint8_t mask = 0;
+  for (id row in rows) {
+    if (![row isKindOfClass:[NSDictionary class]] || [row count] != 2) return 0;
+    id w = row[@"Width"], h = row[@"Height"];
+    if (![w isKindOfClass:[NSNumber class]] || ![h isKindOfClass:[NSNumber class]]) return 0;
+    uint8_t bit = oneios_photo_hires_geometry(1, [w doubleValue], [h doubleValue]) ? 1 :
+                  oneios_photo_hires_geometry(2, [w doubleValue], [h doubleValue]) ? 2 : 0;
+    if (!bit || (mask & bit)) return 0;
+    mask |= bit;
+  }
+  return mask;
+}
+
 // A placeholder is still a movie format for Fig's cadence/output configuration.
 static bool oneios_uhd_format_name(id name) {
   return [name isEqual:@"2160p24"] || [name isEqual:@"2160p30"] || [name isEqual:@"2160p60"];
@@ -538,6 +560,18 @@ static BOOL oneios_pool_size(id pool, int *w, int *h) {
   return *w && *h;
 }
 
+// Preserve only a matching explicit binding on repeated Photo selection. A
+// high-resolution pool never changes preview/RAW dimensions or movie snapshots.
+static BOOL oneios_keep_hires_still(id config, uint8_t mask) {
+  id w = config[@"Width"], h = config[@"Height"], pool = config[@"BufferPool"];
+  if (![w isKindOfClass:[NSNumber class]] || ![h isKindOfClass:[NSNumber class]] ||
+      !oneios_photo_hires_geometry(mask, [w doubleValue], [h doubleValue])) return NO;
+  if (!pool) return YES;
+  if (CFGetTypeID((CFTypeRef)pool) != CVPixelBufferPoolGetTypeID()) return NO;
+  NSDictionary *attrs = (NSDictionary *)CVPixelBufferPoolGetPixelBufferAttributes((CVPixelBufferPoolRef)pool);
+  return [attrs[(id)kCVPixelBufferWidthKey] isEqual:w] && [attrs[(id)kCVPixelBufferHeightKey] isEqual:h];
+}
+
 // A pool is immutable. Never report a new Width/Height while handing back
 // the old pool. Fig also writes pool-only bindings without Width or Height.
 static void oneios_movie_snapshot_geometry(NSMutableDictionary *config, int w, int h, int oldW, int oldH) {
@@ -600,6 +634,7 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
   NSDictionary *format = state->supportedFormats[(NSUInteger)index];
   NSNumber *width = format[@"SensorWidth"], *height = format[@"SensorHeight"];
   if (![width isKindOfClass:[NSNumber class]] || ![height isKindOfClass:[NSNumber class]]) return NO;
+  BOOL samePhotoRow = state->formatIndex == index;
   BOOL wasMovie = oneios_movie_snapshot_locked(state);
   BOOL wasPrivateSecondary=oneios_private_secondary_defaults_locked(state)!=nil;
   int oldStillW = wasMovie ? state->videoWidth : state->width;
@@ -714,9 +749,13 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index, in
     oneios_movie_snapshot_geometry(still, state->videoWidth, state->videoHeight, oldStillW, oldStillH);
   else if (wasMovie)
     oneios_return_photo_geometry(still, state->width, state->height);
-  else {
-    still[@"Width"] = @(state->width);
-    still[@"Height"] = @(state->height);
+  else if (!(samePhotoRow && oneios_keep_hires_still(still, state->photoHiresMask))) {
+    // A stale high-resolution binding cannot masquerade as the default 12MP.
+    if (state->photoHiresMask) oneios_return_photo_geometry(still, state->width, state->height);
+    else {
+      still[@"Width"] = @(state->width);
+      still[@"Height"] = @(state->height);
+    }
   }
   if (![still[@"PixelFormat"] isKindOfClass:[NSNumber class]]) still[@"PixelFormat"] = @0x34323066;
   outputs[@"StillImage"] = still;

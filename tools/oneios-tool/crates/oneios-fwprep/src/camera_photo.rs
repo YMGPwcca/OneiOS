@@ -5,6 +5,44 @@
 
 use plist::{Dictionary, Value};
 
+pub(super) const HIRES_KEY: &str = "iDroidQualifiedPhotoStillSizes";
+pub(super) const HIRES_SIZES: [(i64, i64); 2] = [(5712, 4284), (8160, 6120)];
+
+pub(super) fn hires_sizes(mask: u8) -> Value {
+    Value::Array(
+        HIRES_SIZES
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, (w, h))| {
+                crate::plistx::dict([("Width", crate::plistx::int(*w)), ("Height", crate::plistx::int(*h))])
+            })
+            .collect(),
+    )
+}
+
+// Current native evidence is specific to logical parent 0, physical Wide 5,
+// at 1x. This describes exact processed NV12, not Apple Quadra/RAW/ZSL.
+pub(super) fn describe_hires(device: &mut Dictionary, mask: u8) {
+    if mask == 0 {
+        return;
+    }
+    device.insert(HIRES_KEY.into(), hires_sizes(mask));
+    let Some(formats) = device
+        .get_mut("MultiStream")
+        .and_then(Value::as_dictionary_mut)
+        .and_then(|ms| ms.get_mut("AVCaptureDeviceFormats"))
+        .and_then(Value::as_dictionary_mut)
+    else {
+        return;
+    };
+    let Some(photo) = formats.get_mut("4000x3000").and_then(Value::as_dictionary_mut) else { return };
+    let Some(dimensions) = photo.get_mut("HighResStillImageDimensions").and_then(Value::as_array_mut) else { return };
+    if let Value::Array(extra) = hires_sizes(mask) {
+        dimensions.extend(extra);
+    }
+}
+
 const RAW_OUTPUT_FLAGS: &[&str] =
     &["RAWCaptureSupported", "ProRAWSupported", "AppleProRAWSupported", "sensorRawStillImageOutputEnabled"];
 
@@ -38,6 +76,27 @@ pub(super) fn describe_processed_still(settings: &mut Dictionary, bounded_s26: b
     if bounded_s26 {
         clear_flags(settings, QUADRA_OUTPUT_FLAGS);
     }
+}
+
+pub(super) fn processed_flags_clear(settings: &Dictionary) -> bool {
+    fn inspect(value: &Value) -> bool {
+        match value {
+            Value::Array(values) => values.iter().all(inspect),
+            Value::Dictionary(dict) => dict.iter().all(|(key, value)| {
+                if RAW_OUTPUT_FLAGS.contains(&key.as_str()) || QUADRA_OUTPUT_FLAGS.contains(&key.as_str()) {
+                    value.as_boolean() == Some(false)
+                } else {
+                    key.starts_with("iDroid") || inspect(value)
+                }
+            }),
+            _ => true,
+        }
+    }
+    RAW_OUTPUT_FLAGS
+        .iter()
+        .chain(QUADRA_OUTPUT_FLAGS)
+        .all(|key| settings.get(*key).and_then(Value::as_boolean) == Some(false))
+        && settings.iter().all(|(key, value)| key.starts_with("iDroid") || inspect(value))
 }
 
 fn clear_inherited_flags(settings: &mut Dictionary, flags: &[&str]) {

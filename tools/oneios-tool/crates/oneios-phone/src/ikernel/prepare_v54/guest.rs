@@ -20,8 +20,8 @@ use std::process::Command;
 
 pub(in crate::ikernel) const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
 // Profile generation also depends on fwprep, even when the runtime and CameraUI shim bytes are unchanged.
-const S26_ZOOM_PROFILE: &str = ":s26-zoom-v11=";
-const PREVIOUS_S26_ZOOM_PROFILES: [&str; 8] = [
+const S26_ZOOM_PROFILE: &str = ":s26-zoom-v12=";
+const PREVIOUS_S26_ZOOM_PROFILES: [&str; 9] = [
     ":s26-zoom-v3=",
     ":s26-zoom-v4=",
     ":s26-zoom-v5=",
@@ -30,7 +30,9 @@ const PREVIOUS_S26_ZOOM_PROFILES: [&str; 8] = [
     ":s26-zoom-v8=",
     ":s26-zoom-v9=",
     ":s26-zoom-v10=",
+    ":s26-zoom-v11=",
 ];
+const CAMERA_PHOTO_HIRES_STAMP: &str = ":camera-photo-hires=v1";
 const CAMERA_PROVIDER: &str = "System/Library/MediaCapture/ISP.mediacapture";
 pub(in crate::ikernel) const PREVIOUS_PRIVATE_VIDEO_STAMP: &str = ":camera-private-video=v1";
 pub(in crate::ikernel) const CAMERA_PRIVATE_VIDEO_STAMP: &str = ":camera-private-video=v2";
@@ -520,6 +522,22 @@ impl Payload {
                 );
             }
         }
+        if model.starts_with("SM-S948") {
+            let rel = format!("{}/{}", pack::IKERNEL_GUEST, CAMERA_PROVIDER);
+            let provider = runtime.join(&rel);
+            let camctl = runtime.join("bin/camctl");
+            let marker = camera::CAMERA_PHOTO_HIRES_MARKER.as_bytes();
+            if regular(&provider).is_ok()
+                && regular(&camctl).is_ok()
+                && binary_has_marker(fs::File::open(&provider)?, marker)?
+                && binary_has_marker(fs::File::open(&camctl)?, marker)?
+            {
+                verify_runtime_file(&sums, &rel, &provider).context("staged ISP Photo capability integrity")?;
+                verify_runtime_file(&sums, "bin/camctl", &camctl)
+                    .context("staged camctl Photo capability integrity")?;
+                stamp.push_str(CAMERA_PHOTO_HIRES_STAMP);
+            }
+        }
         for (src, _, _) in &files {
             let size = regular(src).context("incomplete iKernel guest kit. Update the runtime")?;
             ensure!(size > 0 || src.ends_with("wire-version-3"), "empty guest file {}", src.display());
@@ -729,7 +747,8 @@ impl Payload {
             // profile replacement. Legacy PAL/HFR declarations also forbid a
             // pending takeover on the second native prepare check.
             if matches!(state, InstalledGuest::Current | InstalledGuest::CameraPending)
-                && !camera::s26_movie_profile_current(&bytes, self.stamp.contains(CAMERA_PRIVATE_VIDEO_STAMP))
+                && (!camera::s26_movie_profile_current(&bytes, self.stamp.contains(CAMERA_PRIVATE_VIDEO_STAMP))
+                    || !camera::s26_photo_profile_current(&bytes, self.stamp.contains(CAMERA_PHOTO_HIRES_STAMP)))
             {
                 state = InstalledGuest::CameraProfileStale;
             }
@@ -964,12 +983,12 @@ impl Payload {
                         "camera profile refresh failed ({e}); leaving the previous guest kit untouched"
                     );
                     regular(&current_profile)?;
+                    let previous = fs::read(&current_profile)?;
                     ensure!(
                         camera::s26_movie_profile_current(
-                            &fs::read(&current_profile)?,
-                            self.stamp.contains(CAMERA_PRIVATE_VIDEO_STAMP)
-                        ),
-                        "camera profile refresh failed ({e}); refusing to retain an incompatible movie profile"
+                            &previous, self.stamp.contains(CAMERA_PRIVATE_VIDEO_STAMP)
+                        ) && camera::s26_photo_profile_current(&previous, false),
+                        "camera profile refresh failed ({e}); refusing to retain an incompatible or unqualified camera profile"
                     );
                     stamp.push_str(CAMERA_PENDING);
                 }
@@ -1148,6 +1167,7 @@ fn camera_probe_policy(model: &str, config: &str, camctl: &Path) -> Result<Camer
 
 fn same_camera_release(actual: &str, expected: &str) -> bool {
     fn strip_profile_options(stamp: &str) -> &str {
+        let stamp = stamp.strip_suffix(CAMERA_PHOTO_HIRES_STAMP).unwrap_or(stamp);
         let stamp = stamp.strip_suffix(CAMERA_FHD25_ALIAS_STAMP).unwrap_or(stamp);
         let stamp = stamp
             .strip_suffix(CAMERA_PRIVATE_VIDEO_STAMP)
@@ -1183,6 +1203,29 @@ fn private_video_markers(provider: &Path, camctl: &Path) -> Result<bool> {
     }
     let marker = camera::CAMERA_PRIVATE_VIDEO_MARKER.as_bytes();
     Ok(binary_has_marker(fs::File::open(provider)?, marker)? && binary_has_marker(fs::File::open(camctl)?, marker)?)
+}
+
+// No IDs inferred from marketing geometry, aliases, failed queries, or cached
+// inventory. The helper will independently requalify the same parent at Start.
+fn photo_hires_receipt(output: &str) -> Option<u8> {
+    match output.trim() {
+        "oneios-camera-photo-hires-v1 result=none" => Some(0),
+        "oneios-camera-photo-hires-v1 parent_hex=30 wide_hex=35 sizes=5712x4284" => Some(1),
+        "oneios-camera-photo-hires-v1 parent_hex=30 wide_hex=35 sizes=8160x6120" => Some(2),
+        "oneios-camera-photo-hires-v1 parent_hex=30 wide_hex=35 sizes=5712x4284,8160x6120" => Some(3),
+        _ => None,
+    }
+}
+
+fn query_photo_hires(camctl: &Path) -> Option<u8> {
+    let output = Command::new("/system/bin/toybox")
+        .args(["timeout", "-k", "1", "12"])
+        .arg(camctl)
+        .args(["--backend", "hal", "query-photo-hires"])
+        .output()
+        .ok()?;
+    output.status.success().then_some(())?;
+    photo_hires_receipt(std::str::from_utf8(&output.stdout).ok()?)
 }
 
 fn private_discovery_result(result: std::io::Result<std::process::Output>) -> Option<u8> {
@@ -1317,9 +1360,25 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str, payload: 
             "iKernel: experimental unbound PRIVATE rear-group discovery = {private_video:?} (metadata/query only, not cadence or encoder measurement)"
         );
     }
-    stage_discovered_camera(private_video, |mask| {
-        stage_camera_profile_with_private(root, tmp, model, &records, microphone, payload.camera_standby, mask)
-    })
+    let photo_hires = if model.starts_with("SM-S948") && payload.stamp.contains(CAMERA_PHOTO_HIRES_STAMP) {
+        let sizes = query_photo_hires(&camctl);
+        eprintln!("iKernel: exact Wide Photo processed geometry query = {sizes:?}");
+        sizes
+    } else {
+        Some(0)
+    };
+    let prepared = stage_discovered_camera(private_video, |mask| {
+        stage_camera_profile_with_photo_hires(
+            root,
+            tmp,
+            model,
+            &records,
+            microphone,
+            payload.camera_standby,
+            (mask, photo_hires.unwrap_or(0)),
+        )
+    })?;
+    Ok(if photo_hires.is_none() { PreparedCamera::RetryPrivate } else { prepared })
 }
 
 fn run_uhd60_probe(
@@ -1352,6 +1411,7 @@ fn stage_camera_profile(
     stage_camera_profile_with_private(root, tmp, model, records, microphone, camera_standby, 0)
 }
 
+#[cfg(test)]
 fn stage_camera_profile_with_private(
     root: &Path,
     tmp: &Path,
@@ -1361,24 +1421,40 @@ fn stage_camera_profile_with_private(
     camera_standby: bool,
     private_video: u8,
 ) -> Result<()> {
+    stage_camera_profile_with_photo_hires(root, tmp, model, records, microphone, camera_standby, (private_video, 0))
+}
+
+fn stage_camera_profile_with_photo_hires(
+    root: &Path,
+    tmp: &Path,
+    model: &str,
+    records: &str,
+    microphone: bool,
+    camera_standby: bool,
+    capabilities: (u8, u8),
+) -> Result<()> {
+    let (private_video, photo_hires) = capabilities;
     let lenses = camera_lens_map(model, CameraLenses::Auto, Some(records))?;
     let saved = optional(&root.join(CAM_ORIG))?.is_some();
     let source = root.join(if saved { CAM_ORIG } else { CAM });
     regular(&source)?;
     let original = fs::read(source)?;
     let input = camera::CameraMicrophone::idroid_pcm(microphone);
-    let patched = camera::configure_camera_profile_with_private_video(
+    let patched = camera::configure_camera_profile_with_photo_hires(
         &original,
         &lenses,
         model,
         input,
         camera_standby,
         private_video,
+        photo_hires,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     ensure!(
-        !model.starts_with("SM-S948") || camera::s26_movie_profile_current(&patched, private_video != 0),
-        "S26 camera profile has an invalid movie declaration"
+        !model.starts_with("SM-S948")
+            || (camera::s26_movie_profile_current(&patched, private_video != 0)
+                && camera::s26_photo_profile_current(&patched, photo_hires != 0)),
+        "S26 camera profile has an invalid camera declaration"
     );
     fs::create_dir_all(tmp.join(CAM).parent().unwrap())?;
     if !saved {
@@ -1695,6 +1771,24 @@ mod tests {
         stage_camera_profile(&root, &updated, "SM-S948B", INVENTORY, true, false).unwrap();
         assert_eq!(fs::read(updated.join(CAM)).unwrap(), output);
         assert!(!updated.join(CAM_ORIG).exists());
+    }
+
+    #[test]
+    fn camera_photo_hires_requires_exact_current_receipt() {
+        let both = "oneios-camera-photo-hires-v1 parent_hex=30 wide_hex=35 sizes=5712x4284,8160x6120";
+        assert_eq!(photo_hires_receipt(both), Some(3));
+        assert_eq!(photo_hires_receipt(&both.replace(",8160x6120", "")), Some(1));
+        assert_eq!(photo_hires_receipt(&both.replace("5712x4284,", "")), Some(2));
+        assert_eq!(photo_hires_receipt("oneios-camera-photo-hires-v1 result=none"), Some(0));
+        for invalid in [
+            both.replace("parent_hex=30", "parent_hex=3230"),
+            both.replace("wide_hex=35", "wide_hex=3536"),
+            both.replace("8160x6120", "8064x6048"),
+            format!("{both}\n{both}"),
+            both.replace("5712x4284,8160x6120", "8160x6120,5712x4284"),
+        ] {
+            assert_eq!(photo_hires_receipt(&invalid), None);
+        }
     }
 
     #[test]
@@ -2519,7 +2613,7 @@ exec "$@"
             member(&root, STAMP, old_profile.as_bytes());
             assert!(selected.installed_guest(&root).unwrap() == InstalledGuest::Stale, "{old} needs full preparation");
         }
-        assert!(selected.stamp.contains(":s26-zoom-v11="));
+        assert!(selected.stamp.contains(S26_ZOOM_PROFILE));
         for old in PREVIOUS_S26_ZOOM_PROFILES {
             member(&root, STAMP, selected.stamp.replace(S26_ZOOM_PROFILE, old).as_bytes());
             let state = selected.installed_guest(&root).unwrap();

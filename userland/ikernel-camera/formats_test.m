@@ -27,7 +27,7 @@ struct StreamState {
   bool separateVideoTransport, hasStillOutput, formatRestartPending, opening;
   uint64_t session, outputRevision;
   bool outputsChanged;
-  uint8_t role, physicalRole, zoomGroupMask, logicalRoles;
+  uint8_t role, physicalRole, zoomGroupMask, logicalRoles, photoHiresMask;
   float groupWideBase, requestedDisplay, requestedOptical, zoomFactor;
   bool front, standbyPort;
   uint16_t privateLogicalModes;
@@ -69,6 +69,22 @@ static void test_current_graph_after_open(void) {
   assert(oneios_initial_graph_locked(&s,&still,&deferred,true));
   s.properties[@"TestStrictCount"] = @0;
   assert(!oneios_initial_graph_locked(&s,&still,&deferred,true));
+}
+
+static void test_exact_hires_declaration(void) {
+  NSDictionary *a = @{@"Width":@5712,@"Height":@4284};
+  NSDictionary *b = @{@"Width":@8160,@"Height":@6120};
+  assert(oneios_photo_hires_mask(@[a,b]) == 3);
+  assert(oneios_photo_hires_mask(@[a]) == 1);
+  assert(oneios_photo_hires_mask(@[b]) == 2);
+  assert(!oneios_photo_hires_mask(@[a,a]));
+  assert(!oneios_photo_hires_mask(@[a,@{@"Width":@8160.5,@"Height":@6120}]));
+  assert(!oneios_photo_hires_mask(@[a,@{@"Width":@"8160",@"Height":@6120}]));
+  assert(!oneios_photo_hires_mask(@[a,@{@"Width":@8160,@"Height":@6120,@"Other":@YES}]));
+  assert(oneios_keep_hires_still(a,1));
+  assert(!oneios_keep_hires_still(b,1));
+  assert(!oneios_keep_hires_still(a,0));
+  assert(!oneios_photo_hires_geometry(3,4284,5712));
 }
 
 static NSDictionary *mode(int width, int height, int fps) {
@@ -682,6 +698,7 @@ static void test_standby_uhd_graph_config_is_not_physical_capability(void) {
 
 int main(void) {
   @autoreleasepool {
+    test_exact_hires_declaration();
     assert(!oneios_stream_geometry_ok(mode(16320,12240,30)));
     assert(!oneios_stream_geometry_ok((@{@"SensorWidth": @1920.5, @"SensorHeight": @1080})));
     assert(oneios_stream_geometry_ok(mode(3840,2160,120)));
