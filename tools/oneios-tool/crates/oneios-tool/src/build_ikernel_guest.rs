@@ -7023,7 +7023,7 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
             .contains("oneios_require_shared(opts, n, sizeof(opts), strict, state->sharedOfferRequested)"));
         assert!(patched_provider.contains("sharedRequired && mapped != OneIOSSharedMapped"));
         assert!(patched_provider.contains("oneios_required_image_allowed(tag, arena.epoch != 0 && (!highres || highresArena.epoch!=0), shutterPending,"));
-        assert!(patched_provider.contains("bool rawAllowed = !state->wireMovieOnly && !privateRequested;"));
+        assert!(patched_provider.contains("bool rawAllowed = !state->wireMovieOnly && !privateRequested && !highres;"));
         assert!(patched_provider.contains("if (active && sharedRequired && tag)"));
         assert!(!patched_provider.contains("oneios_shared_map_companion"));
         assert!(!patched_provider.contains("oneios_shared_companion_frame"));
