@@ -7057,6 +7057,10 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         let patched_provider = fs::read_to_string(&camera.sources[0]).unwrap();
         assert!(patched_provider.contains(r#"oneios_add_target(targets, @"V68");"#));
         assert!(patched_provider.contains("oneios_load_camera_profile"));
+        assert!(patched_provider.contains("oneios-camera-photo-hires-v2"));
+        assert!(patched_provider.contains("oneios_photo24_selected_locked(state)"));
+        assert!(patched_provider.contains("oneios_hires_applied_allowed(wide50,tag==OneIOSHighresStill"));
+
         assert!(patched_provider.contains("oneios_disable_ane_smartstyle"));
         assert!(patched_provider.contains("ModuleInfo"));
         assert!(patched_provider.contains("WhiteBalanceGain"));
