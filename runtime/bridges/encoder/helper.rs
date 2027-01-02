@@ -45,6 +45,31 @@ const CODED_CAP: usize = 8 << 20;
 /// The watchdog's lines: an open that has waited this long (ms), each.
 const WATCH_MS: [u64; 2] = [1000, 2000];
 
+#[cfg(any(target_os = "android", test))]
+fn s26_uhd24_model(model: &[u8]) -> bool {
+    model.starts_with(b"SM-S948")
+}
+
+/// The 24 FPS expansion is only for the physical S26 Ultra; ordinary 30/60
+/// qualification stays unchanged. Host builds use the stand-in test backend.
+fn native_uhd24_enabled() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        let mut model = [0 as libc::c_char; 92];
+        // SAFETY: valid NUL-terminated name and PROP_VALUE_MAX-size output.
+        let n = unsafe { libc::__system_property_get(c"ro.product.model".as_ptr(), model.as_mut_ptr()) };
+        if n <= 0 {
+            return false;
+        }
+        // SAFETY: __system_property_get NUL-terminates the property value.
+        s26_uhd24_model(unsafe { std::ffi::CStr::from_ptr(model.as_ptr()) }.to_bytes())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        true
+    }
+}
+
 fn stub_wanted() -> bool {
     !cfg!(target_os = "android") || std::env::var_os("ONEIOS_ENCODER_STUB").is_some()
 }
@@ -658,6 +683,7 @@ pub fn main() -> i32 {
     #[cfg(target_os = "android")]
     let threads = (!stub_wanted()).then(binder_threads);
     let backend = backend();
+    let uhd24_enabled = native_uhd24_enabled();
     let mut sessions: Vec<EncoderSlot> = Vec::with_capacity(HELPER_SESSIONS);
     let mut coded = vec![0u8; CODED_CAP];
     let mut payload = Vec::new();
@@ -798,12 +824,13 @@ pub fn main() -> i32 {
                 let (ok, coding) = enc.as_ref().map_or((false, 0), |e| (true, e.coding() as u32));
                 let info = enc.as_ref().and_then(|enc| enc.open_info());
                 let native = m.pts == ENC_OPEN_TERMINAL_ERRORS;
-                let timed = native && uhd_nv12_transport(input, m.b, m.c, &config);
+                let qualified = native && (config.fps != 24 || uhd24_enabled);
+                let timed = qualified && uhd_nv12_transport(input, m.b, m.c, &config);
                 if let Some(mut enc) = enc {
                     if timed {
                         enc.enable_input_timing();
                     }
-                    if native && movie_copy_eligible(input, m.b, m.c, &config) {
+                    if qualified && movie_copy_eligible(input, m.b, m.c, &config) {
                         enc.enable_movie_copy();
                     }
                     sessions.push(EncoderSlot {
@@ -814,10 +841,14 @@ pub fn main() -> i32 {
                         timing: timed.then(|| UhdFeedTiming { fps: config.fps, ..Default::default() }),
                     });
                 }
-                let raw_uhd30 = if ok && timed && config.fps == 30 { ENC_OPEN_REPLY_RAW_UHD30 } else { 0 };
+                let raw_tag = match (ok && timed, config.fps) {
+                    (true, 24) => ENC_OPEN_REPLY_RAW_UHD24,
+                    (true, 30) => ENC_OPEN_REPLY_RAW_UHD30,
+                    _ => 0,
+                };
                 send(
                     &link,
-                    EncMsg { a: u32::from(ok), b: coding, c: raw_uhd30, ..EncMsg::new(ENC_MSG_OPEN_REPLY, m.session) },
+                    EncMsg { a: u32::from(ok), b: coding, c: raw_tag, ..EncMsg::new(ENC_MSG_OPEN_REPLY, m.session) },
                     &[],
                 );
                 // The OPEN reply is not held behind the diagnostic write.
@@ -943,6 +974,16 @@ pub fn main() -> i32 {
 mod failure_tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn uhd24_model_matches_only_s26_ultra() {
+        for model in [b"SM-S948B".as_slice(), b"SM-S948U1"] {
+            assert!(s26_uhd24_model(model));
+        }
+        for model in [b"".as_slice(), b"SM-S942B", b"SM-S938B", b"Pixel 10 Pro", b"Galaxy S26 Ultra"] {
+            assert!(!s26_uhd24_model(model));
+        }
+    }
 
     #[test]
     fn fd_header_receives_ordinary_and_fragmented_offers_and_rejects_extras() {

@@ -23,10 +23,11 @@ pub const ENC_MSG_OPEN: u32 = 2;
 /// hosted virtio-media's existing behavior).
 pub const ENC_OPEN_TERMINAL_ERRORS: i64 = 1;
 /// helper -> device: session, a = 1 opened (0 refused), b = its coding ([`crate::backend::Coding`]),
-/// c = optional per-open RAW1 UHD30 support tag (zero on old helpers; old hosts ignore c)
+/// c = optional per-open RAW1 UHD24/30 support tag (zero on old helpers; old hosts ignore c)
 pub const ENC_MSG_OPEN_REPLY: u32 = 3;
-/// Exact native UHD30 session may use RAW1, only with the existing HELLO.pts RAW1 capability.
-/// Older RAW1 helpers would reject a 30fps offer, so require this affirmative tag before sending one.
+/// Exact native UHD24/30 sessions require the rate-specific affirmative OPEN tag
+/// in addition to HELLO.pts RAW1. Older RAW1 helpers would reject a new rate.
+pub const ENC_OPEN_REPLY_RAW_UHD24: u32 = u32::from_be_bytes(*b"U241");
 pub const ENC_OPEN_REPLY_RAW_UHD30: u32 = u32::from_be_bytes(*b"U301");
 /// device -> helper: session, pts (us) in pts, payload = the frame (NV12 or P010, as opened)
 pub const ENC_MSG_FEED: u32 = 4;
@@ -70,7 +71,7 @@ pub const DEC_MSG_FRAME: u32 = 18;
 pub const ENC_MSG_SET_BITRATE: u32 = 19;
 
 // Optional helper-local extension of V4 negotiated by HELLO.pts. No guest
-// protocol change. Allocate a mapping only for exact native UHD60 or explicitly acknowledged UHD30.
+// protocol change. Allocate a mapping only for exact native UHD60 or explicitly acknowledged UHD24/30.
 pub const ENC_RAW_ARENA_CAP: i64 = 0x52415731; // RAW1
 /// host -> helper, exact native session: only header with read-only SCM_RIGHTS.
 pub const ENC_MSG_RAW_OFFER: u32 = 20;

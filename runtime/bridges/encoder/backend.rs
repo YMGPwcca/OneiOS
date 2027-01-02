@@ -163,22 +163,22 @@ pub const NATIVE_UHD60_NV12_BYTES: usize = 3840 * 2160 * 3 / 2;
 /// Maximum host ingress prefix and single nonblocking direct read.
 pub const DIRECT_RAW_CHUNK: usize = 64 * 1024;
 
-/// Exact native UHD30/60 NV12 transport/measurements only; the caller must also qualify the native session.
+/// Exact native UHD24/30/60 NV12 transport/measurements only; the caller must also qualify the native session.
 /// Not a claim of Camera.app identity or supported cadence.
 pub fn uhd_nv12_transport(input: u32, width: u32, height: u32, config: &EncoderConfig) -> bool {
-    (width, height) == (3840, 2160) && recording_nv12(input, config)
+    (width, height) == (3840, 2160)
+        && recording_nv12(input, config)
+        && (matches!(config.fps, 30 | 60) || (config.fps == 24 && config.gop_frames != Some(1)))
 }
 
 fn recording_nv12(input: u32, config: &EncoderConfig) -> bool {
-    input == MEDIA_PIXFMT_NV12
-        && matches!(config.fps, 30 | 60)
-        && !matches!(config.gop_frames, Some(AIRPLAY_SCREEN_GOP | AIRPLAY_DISPLAY_AVC_GOP))
+    input == MEDIA_PIXFMT_NV12 && !matches!(config.gop_frames, Some(AIRPLAY_SCREEN_GOP | AIRPLAY_DISPLAY_AVC_GOP))
 }
 
 pub(crate) fn movie_copy_eligible(input: u32, width: u32, height: u32, config: &EncoderConfig) -> bool {
-    matches!((width, height), (1920, 1080) | (3840, 2160))
-        && config.gop_frames != Some(1)
-        && recording_nv12(input, config)
+    config.gop_frames != Some(1)
+        && (uhd_nv12_transport(input, width, height, config)
+            || ((width, height) == (1920, 1080) && matches!(config.fps, 30 | 60) && recording_nv12(input, config)))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -195,6 +195,10 @@ pub trait Session: Send {
     /// with two bytes a sample); pts in microseconds; `force_key` asks for an IDR. The backend copies what it needs:
     /// the caller may reuse the buffer at once. An errno on failure.
     fn feed(&mut self, frame: &[u8], pts_us: i64, force_key: bool) -> Result<(), i32>;
+    /// Whether the helper already admitted a RAW1 arena for this session.
+    fn direct_input_enabled(&self) -> bool {
+        false
+    }
     /// Optional host-only ingress into the negotiated RAW1 arena. A false
     /// return changes nothing and permits the caller's ordinary buffered feed.
     /// Once accepted, finish this single input or drop the session; do not feed
@@ -217,9 +221,9 @@ pub trait Session: Send {
         Err(libc::ENOTSUP)
     }
 
-    /// Diagnostic only: the helper scopes this to an exact native UHD30/60 NV12 session.
+    /// Diagnostic only: the helper scopes this to an exact native UHD24/30/60 NV12 session.
     fn enable_input_timing(&mut self) {}
-    /// Only eligible native HD/UHD 30/60 NV12 movie inputs enable a persistent copy pool.
+    /// Only eligible native HD30/60 or UHD24/30/60 NV12 movie inputs enable a persistent copy pool.
     fn enable_movie_copy(&mut self) {}
     fn input_timing(&self) -> Option<InputStageTiming> {
         None
@@ -378,7 +382,7 @@ mod tests {
                     (Some(AIRPLAY_DISPLAY_AVC_GOP), false, false),
                 ] {
                     let c = EncoderConfig { fps, gop_frames: gop, ..Default::default() };
-                    let movie_rate = matches!(fps, 30 | 60);
+                    let movie_rate = matches!(fps, 30 | 60) || (fps == 24 && w == 3840 && gop != Some(1));
                     assert_eq!(movie_copy_eligible(input, w, h, &c), copy && allow_copy && movie_rate);
                     assert_eq!(uhd_nv12_transport(input, w, h, &c), raw && allow_raw && movie_rate);
                 }

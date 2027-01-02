@@ -511,16 +511,16 @@ fn streaming_h264_through_the_helper_process() {
 }
 
 #[test]
-fn native_uhd30_60_raw_offer_exact_bytes_and_rapid_reopen() {
+fn native_uhd24_30_60_raw_offer_exact_bytes_and_rapid_reopen() {
     use std::time::Instant;
     let log = xh_core::log::Capture::start();
     let backend = HelperBackend::new(env!("CARGO_BIN_EXE_oneios-encoder"));
     let frame = vec![128u8; 3840 * 2160 * 3 / 2];
-    for (clip, fps) in [30, 60, 30].into_iter().enumerate() {
+    for (clip, fps) in [30, 60, 24, 30].into_iter().enumerate() {
         let config = EncoderConfig { fps, bitrate_bps: 100_000_000, gop_frames: Some(fps), ..Default::default() };
-        let mut enc = backend
-            .open_checked_terminal(MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 3840, 2160, &config)
-            .expect("native exact encoder");
+        let codec = if fps == 24 { MEDIA_PIXFMT_H264 } else { MEDIA_PIXFMT_HEVC };
+        let mut enc =
+            backend.open_checked_terminal(codec, MEDIA_PIXFMT_NV12, 3840, 2160, &config).expect("native exact encoder");
         // The shared lane rejects a wrong-sized descriptor locally. Legacy FEED
         // would accept a socket write then return a terminal asynchronous error.
         assert_eq!(enc.feed(&[1], 99, true), Err(libc::EINVAL), "must negotiate the exact shared lane");
@@ -564,7 +564,7 @@ fn native_uhd30_60_raw_offer_exact_bytes_and_rapid_reopen() {
     // Do not wait between clips: the next open must handle a prior raw
     // CLOSE in flight. After the last close wait for all exact release receipts.
     let start = Instant::now();
-    let receipts = [30, 60, 30]
+    let receipts = [30, 60, 24, 30]
         .into_iter()
         .enumerate()
         .map(|(i, fps)| format!("native UHD{fps} helper session {} raw arena closed sent=2 released=2", i + 1))
@@ -579,7 +579,7 @@ fn native_uhd30_60_raw_offer_exact_bytes_and_rapid_reopen() {
 }
 
 #[test]
-fn legacy_host_wire_can_ignore_new_uhd30_offer_tag() {
+fn legacy_host_wire_can_ignore_new_uhd24_30_offer_tags() {
     use onecamera::spawn::{reap_graceful, spawn_with_fd3};
     use oneencoder::link::*;
     use std::io::Read;
@@ -624,14 +624,17 @@ fn legacy_host_wire_can_ignore_new_uhd30_offer_tag() {
         .send(host, EncOpenPayload::new(input, &cfg).as_bytes())
         .unwrap();
     };
-    // Actual helper OPEN results: no UHD30 tag for HD30, HD60, UHD60, hosted, P010 or other FPS.
+    // Actual helper OPEN results: no rate tag for HD, UHD60, hosted, P010 or unqualified FPS.
     for (i, (native, width, height, input, fps)) in [
         (true, 1920, 1080, MEDIA_PIXFMT_NV12, 30),
         (true, 1920, 1080, MEDIA_PIXFMT_NV12, 60),
         (true, 3840, 2160, MEDIA_PIXFMT_NV12, 60),
         (false, 3840, 2160, MEDIA_PIXFMT_NV12, 30),
         (true, 3840, 2160, MEDIA_PIXFMT_P010, 30),
-        (true, 3840, 2160, MEDIA_PIXFMT_NV12, 24),
+        (true, 3840, 2160, MEDIA_PIXFMT_NV12, 25),
+        (true, 1920, 1080, MEDIA_PIXFMT_NV12, 24),
+        (false, 3840, 2160, MEDIA_PIXFMT_NV12, 24),
+        (true, 3840, 2160, MEDIA_PIXFMT_P010, 24),
     ]
     .into_iter()
     .enumerate()
@@ -642,29 +645,31 @@ fn legacy_host_wire_can_ignore_new_uhd30_offer_tag() {
         assert_eq!((m.type_, m.session, m.a, m.c, body.len()), (ENC_MSG_OPEN_REPLY, id, 1, 0, 0));
         EncMsg::new(ENC_MSG_CLOSE, id).send(&mut host, &[]).unwrap();
     }
-    open(8, true, 3840, 2160, MEDIA_PIXFMT_NV12, config, &mut host);
-    let (m, _) = read(&mut host);
-    assert_eq!((m.type_, m.session, m.a, m.c), (ENC_MSG_OPEN_REPLY, 8, 1, ENC_OPEN_REPLY_RAW_UHD30));
-    // Old hosts ignore c, do not send RAW_OFFER for 30, and keep inline FEED.
-    let frame = vec![128; 3840 * 2160 * 3 / 2];
-    EncMsg { pts: 123, a: 1, ..EncMsg::new(ENC_MSG_FEED, 8) }.send(&mut host, &frame).unwrap();
-    EncMsg::new(ENC_MSG_DRAIN, 8).send(&mut host, &[]).unwrap();
-    let mut pts = Vec::new();
-    loop {
-        let (m, body) = read(&mut host);
-        assert_eq!(m.session, 8);
-        match m.type_ {
-            ENC_MSG_CODED => {
-                assert!(!body.is_empty());
-                assert_eq!(m.a & 2, 0, "native coded sample must not also signal terminal EOS");
-                pts.push(m.pts);
+    for (id, fps, tag) in [(10, 24, ENC_OPEN_REPLY_RAW_UHD24), (11, 30, ENC_OPEN_REPLY_RAW_UHD30)] {
+        open(id, true, 3840, 2160, MEDIA_PIXFMT_NV12, EncoderConfig { fps, ..config }, &mut host);
+        let (m, _) = read(&mut host);
+        assert_eq!((m.type_, m.session, m.a, m.c), (ENC_MSG_OPEN_REPLY, id, 1, tag));
+        // Old hosts ignore c, do not send RAW_OFFER for 24/30, and keep inline FEED.
+        let frame = vec![128; 3840 * 2160 * 3 / 2];
+        EncMsg { pts: 123, a: 1, ..EncMsg::new(ENC_MSG_FEED, id) }.send(&mut host, &frame).unwrap();
+        EncMsg::new(ENC_MSG_DRAIN, id).send(&mut host, &[]).unwrap();
+        let mut pts = Vec::new();
+        loop {
+            let (m, body) = read(&mut host);
+            assert_eq!(m.session, id);
+            match m.type_ {
+                ENC_MSG_CODED => {
+                    assert!(!body.is_empty());
+                    assert_eq!(m.a & 2, 0, "native coded sample must not also signal terminal EOS");
+                    pts.push(m.pts);
+                }
+                ENC_MSG_EOS => break,
+                other => panic!("unexpected helper message: {other}"),
             }
-            ENC_MSG_EOS => break,
-            other => panic!("unexpected helper message: {other}"),
         }
+        assert_eq!(pts, [123]);
+        EncMsg::new(ENC_MSG_CLOSE, id).send(&mut host, &[]).unwrap();
     }
-    assert_eq!(pts, [123]);
-    EncMsg::new(ENC_MSG_CLOSE, 8).send(&mut host, &[]).unwrap();
     drop(host);
     drop(child);
 }

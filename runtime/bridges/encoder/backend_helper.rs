@@ -74,7 +74,7 @@ struct Slot {
     open_done: bool,
     /// how the helper opened it (the OPEN_REPLY's b)
     coding: Coding,
-    raw_uhd30: bool, // affirmative tag for this exact OPEN; not implied by the HELLO
+    raw_open_fps: Option<u32>, // affirmative tag for this exact OPEN; not implied by the HELLO
     ring: VecDeque<Coded>,
     got_eos: bool,
     // Sticky terminal encoder fault: no old reference pictures may follow it.
@@ -91,14 +91,22 @@ impl Slot {
     fn note_open_reply(&mut self, m: EncMsg) {
         let first = !self.open_done;
         (self.open_ok, self.open_done, self.coding) = (m.session != 0 && m.a != 0, true, Coding::from_u32(m.b));
-        self.raw_uhd30 = first
+        self.raw_open_fps = if first
             && self.terminal_errors
             && self.sink.is_none()
             && m.session == self.id
             && m.a == 1
             && m.len == 0
             && m.pts == 0
-            && m.c == ENC_OPEN_REPLY_RAW_UHD30;
+        {
+            match m.c {
+                ENC_OPEN_REPLY_RAW_UHD24 => Some(24),
+                ENC_OPEN_REPLY_RAW_UHD30 => Some(30),
+                _ => None,
+            }
+        } else {
+            None
+        };
     }
 
     fn fail(&mut self, err: i32) -> bool {
@@ -311,8 +319,8 @@ impl Shared {
                 if !st.alive() {
                     return Err(libc::EPIPE);
                 }
-                let tag = st.slot_of(id).ok_or(libc::EPIPE)?.raw_uhd30;
-                if !st.raw_capable || !(fps == 60 || (fps == 30 && tag)) {
+                let tag = st.slot_of(id).ok_or(libc::EPIPE)?.raw_open_fps;
+                if !st.raw_capable || !(fps == 60 || matches!((fps, tag), (24, Some(24)) | (30, Some(30)))) {
                     return Ok(false);
                 }
                 match st.raw.as_ref() {
@@ -1032,6 +1040,10 @@ impl Session for HelperSession {
         self.send_encoder(m, frame, "did not take a frame")
     }
 
+    fn direct_input_enabled(&self) -> bool {
+        self.raw_input
+    }
+
     fn begin_direct_input(&mut self, bytes: usize, prefix: &[u8]) -> bool {
         self.raw_input && self.shared.begin_direct(self.id, bytes, prefix)
     }
@@ -1209,7 +1221,13 @@ mod failure_tests {
     }
 
     #[test]
-    fn uhd30_requires_affirmative_open_reply_even_with_legacy_raw1_hello() {
+    fn uhd24_30_require_rate_specific_open_reply_even_with_legacy_raw1_hello() {
+        for (fps, tag, other_fps) in [(24, ENC_OPEN_REPLY_RAW_UHD24, 30), (30, ENC_OPEN_REPLY_RAW_UHD30, 24)] {
+            check_rate_specific_open_reply(fps, tag, other_fps);
+        }
+    }
+
+    fn check_rate_specific_open_reply(fps: u32, tag: u32, other_fps: u32) {
         let (shared, mut peer) = connected_peer();
         let reply = EncMsg { a: 1, ..EncMsg::new(ENC_MSG_OPEN_REPLY, 8) };
         {
@@ -1218,7 +1236,7 @@ mod failure_tests {
             st.slots[0] = Slot { used: true, id: 8, terminal_errors: true, ..Default::default() };
             st.slots[0].note_open_reply(reply);
         }
-        assert_eq!(shared.offer_raw(8, 30), Ok(false));
+        assert_eq!(shared.offer_raw(8, fps), Ok(false));
         assert!(shared.lock().raw.is_none());
         // A successful OPEN from this old helper remains compatible with ordinary FEED.
         let mut enc = HelperSession::new(&shared, 8, Coding::Eight, true);
@@ -1234,40 +1252,41 @@ mod failure_tests {
         assert!(shared.lock().raw.is_none());
 
         // Exact affirmative tag on a new native open, not a stale copy of the old reply.
-        let yes = EncMsg { a: 1, c: ENC_OPEN_REPLY_RAW_UHD30, ..EncMsg::new(ENC_MSG_OPEN_REPLY, 9) };
+        let yes = EncMsg { a: 1, c: tag, ..EncMsg::new(ENC_MSG_OPEN_REPLY, 9) };
         for bad in [
             EncMsg { a: 0, ..yes },
             EncMsg { len: 1, ..yes },
             EncMsg { pts: 1, ..yes },
-            EncMsg { c: ENC_OPEN_REPLY_RAW_UHD30 ^ 1, ..yes },
+            EncMsg { c: tag ^ 1, ..yes },
             EncMsg { session: 8, ..yes },
         ] {
             let mut st = shared.lock();
             let mut slot = Slot { used: true, id: 9, terminal_errors: true, ..Default::default() };
             slot.note_open_reply(bad);
-            assert!(!slot.raw_uhd30);
+            assert_eq!(slot.raw_open_fps, None);
             st.slots[0] = slot;
         }
-        assert_eq!(shared.offer_raw(9, 30), Ok(false));
+        assert_eq!(shared.offer_raw(9, fps), Ok(false));
         {
             let mut slot = Slot { used: true, id: 9, ..Default::default() };
             slot.note_open_reply(yes);
-            assert!(!slot.raw_uhd30, "hosted session may not opt in");
+            assert_eq!(slot.raw_open_fps, None, "hosted session may not opt in");
             slot = Slot { used: true, id: 9, terminal_errors: true, ..Default::default() };
             slot.note_open_reply(yes);
-            assert!(slot.raw_uhd30);
+            assert_eq!(slot.raw_open_fps, Some(fps));
             // The tag alone without RAW1 HELLO still cannot request an arena.
             let mut st = shared.lock();
             st.slots[0] = slot;
             st.raw_capable = false;
         }
-        assert_eq!(shared.offer_raw(9, 30), Ok(false));
+        assert_eq!(shared.offer_raw(9, fps), Ok(false));
         shared.lock().raw_capable = true;
+        assert_eq!(shared.offer_raw(9, other_fps), Ok(false), "wrong rate tag must not authorize an offer");
         let worker = shared.clone();
         let t = std::thread::spawn(move || accept_offer(peer, &worker, 9));
-        assert_eq!(shared.offer_raw(9, 30), Ok(true));
+        assert_eq!(shared.offer_raw(9, fps), Ok(true));
         t.join().unwrap();
-        assert_eq!(shared.lock().raw.as_ref().unwrap().fps, 30);
+        assert_eq!(shared.lock().raw.as_ref().unwrap().fps, fps);
     }
 
     #[test]

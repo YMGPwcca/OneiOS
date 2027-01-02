@@ -702,7 +702,7 @@ struct Conn {
     fd: OwnedFd,
     rx: Vec<u8>,
     /// First observed receive chunk of an incomplete wire packet. Only collected on a
-    /// connection with an exact native UHD30/60 session; no guest timestamps are inferred.
+    /// connection with an exact native UHD24/30/60 session; no guest timestamps are inferred.
     rx_started: Option<Instant>,
     uhd_sessions: u32,
     // Incomplete native packet reserved in this connection's encoder. No
@@ -1620,7 +1620,10 @@ impl Loop {
             cfg.fps,
             cfg.gop_frames
         );
-        let timed = uhd_nv12_transport(req.input_fourcc, req.width, req.height, &cfg);
+        // UHD24 is S26 Ultra-only, affirmed by the helper through the actual
+        // RAW1 admission. Other devices and older helpers stay on their prior path.
+        let timed = uhd_nv12_transport(req.input_fourcc, req.width, req.height, &cfg)
+            && (cfg.fps != 24 || encoder.direct_input_enabled());
         if timed {
             if let Some(c) = self.conns.get_mut(&conn) {
                 c.uhd_sessions += 1;
@@ -2273,6 +2276,11 @@ mod tests {
 
     #[test]
     fn native_raw_ingress_fragmented_fifo_fallback_disconnect_and_stop() {
+        native_raw_ingress_fixture(30, 60, 1);
+        native_raw_ingress_fixture(24, 24, 0);
+    }
+
+    fn native_raw_ingress_fixture(direct_fps: u32, fallback_fps: u32, fallback_offers: usize) {
         use oneencoder::backend::Polled;
         type Trace = Arc<Mutex<Vec<String>>>;
         struct Recorder {
@@ -2335,6 +2343,9 @@ mod tests {
                 self.record(format!("buffer:{pts}:{force}"));
                 self.output.push_back((pts, force));
                 Ok(())
+            }
+            fn direct_input_enabled(&self) -> bool {
+                self.id != 2
             }
             fn begin_direct_input(&mut self, bytes: usize, prefix: &[u8]) -> bool {
                 self.record("offer");
@@ -2437,11 +2448,11 @@ mod tests {
         let mut peers = peers.into_iter();
         let mut p = peers.next().unwrap();
         p.hello_with_backend("changing-format-test");
-        let (a, err, _) = p.open_encode(req(30));
+        let (a, err, _) = p.open_encode(req(direct_fps));
         assert_eq!(err, 0);
         let mut q = peers.next().unwrap();
         q.hello_with_backend("changing-format-test");
-        let (b, err, _) = q.open_encode(req(60));
+        let (b, err, _) = q.open_encode(req(fallback_fps));
         assert_eq!(err, 0);
         let h = head(a, 123, true);
         p.s.write_all(&h[..15]).unwrap();
@@ -2506,7 +2517,7 @@ mod tests {
                 "1:close"
             ]
         );
-        assert_eq!(events.iter().filter(|v| v.as_str() == "2:offer").count(), 1);
+        assert_eq!(events.iter().filter(|v| v.as_str() == "2:offer").count(), fallback_offers);
         assert_eq!(srv.counters.encode_fed.load(Ordering::Relaxed), 4); // includes old path wrong-size attempt; not aborted frames
     }
 
