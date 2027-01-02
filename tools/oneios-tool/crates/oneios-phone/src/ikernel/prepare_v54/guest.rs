@@ -1231,7 +1231,7 @@ fn same_camera_release(actual: &str, expected: &str) -> bool {
 }
 
 fn private_video_requested(model: &str, config: &str) -> Result<bool> {
-    Ok(super::super::session_flag(config, "ikernel-camera-private-video", false)? && model.starts_with("SM-S948"))
+    Ok(super::super::session_flag(config, "ikernel-camera-private-video", true)? && model.starts_with("SM-S948"))
 }
 
 fn private_video_markers(provider: &Path, camctl: &Path) -> Result<bool> {
@@ -1995,8 +1995,14 @@ mod tests {
         }
         assert!(private_video_requested("SM-S948B", "ikernel-camera-private-video=1\n").unwrap());
         assert!(!private_video_requested("SM-S928B", "ikernel-camera-private-video=1\n").unwrap());
-        assert!(!private_video_requested("SM-S948B", "").unwrap());
+        assert!(private_video_requested("SM-S948B", "").unwrap());
+        assert!(!private_video_requested("SM-S928B", "").unwrap());
         assert!(!private_video_requested("SM-S948B", "ikernel-camera-private-video=0\n").unwrap());
+        assert!(!private_video_requested(
+            "SM-S948B",
+            "ikernel-camera-private-video=1\nikernel-camera-private-video=0\n"
+        )
+        .unwrap());
         let base = format!("digest{S26_ZOOM_PROFILE}24C69{CAMERA_VIDEO_PROBE_STAMP}");
         let enabled = format!("{base}{CAMERA_PRIVATE_VIDEO_STAMP}");
         assert!(same_camera_release(
@@ -2032,10 +2038,12 @@ mod tests {
         member(&guest, CAMERA_PROVIDER, provider.as_bytes());
         member(&stage, "runtime/bin/camctl", marker.as_bytes());
         attest(&stage, &[&format!("{}/{CAMERA_PROVIDER}", pack::IKERNEL_GUEST), "bin/camctl"]);
-        let config = "ikernel-camera-private-video=1";
+        let config = "";
         let payload = Payload::for_root(&stage, config, "SM-S948B", "24C69", &root).unwrap();
         assert!(payload.stamp.contains(CAMERA_PRIVATE_VIDEO_STAMP));
         let release = payload.stamp.clone();
+        let explicit = Payload::for_root(&stage, "ikernel-camera-private-video=1", "SM-S948B", "24C69", &root).unwrap();
+        assert_eq!(explicit.stamp, release);
         install_metal(&root);
         exec_member(&root, CAMERA_PROVIDER, provider.as_bytes());
         use oneios_fwprep::plistx::{dict, marshal_binary, s, strs};
@@ -2167,12 +2175,17 @@ mod tests {
         run(0, &valid, None, 8, false);
         assert!(!camera::s26_movie_profile_current(&fs::read(root.join(CAM)).unwrap(), false));
         run(0, &format!("{marker} result=none"), None, 0, false);
-        let disabled = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
+        let disabled = Payload::for_root(&stage, "ikernel-camera-private-video=0", "SM-S948B", "24C69", &root).unwrap();
         assert!(!disabled.stamp.contains(CAMERA_PRIVATE_VIDEO_STAMP));
         member(&root, STAMP, disabled.stamp.as_bytes());
         manual_sync(true, true);
         assert_eq!(fs::read_to_string(root.join(STAMP)).unwrap(), disabled.stamp);
         assert!(disabled.installed_guest(&root).unwrap() == InstalledGuest::Current);
+        // An existing ordinary-only profile on the same kit must refresh now
+        // that the key is absent; explicit off was respected while present.
+        assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
+        run(0, &valid, None, 8, false);
+        assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::Current);
     }
 
     #[test]

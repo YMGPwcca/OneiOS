@@ -654,12 +654,11 @@ pub const SWITCHES: &[Switch] = &[
         phone: Phone::NotBooted,
         part: "ikernel",
         line: false,
-        warning: Some("Experimental S26 Ultra only; enable only with the matching freshly prepared guest profile. Native recording is not yet verified."),
         ..text(
-            conf("ikernel-camera-private-video", BOOL, "0", None),
+            conf("ikernel-camera-private-video", BOOL, "1", Some("0")),
             "iKernel",
-            "S26 Ultra experimental PRIVATE video",
-            "1: opt in to the experimental logical rear PRIVATE recording capture route. 0: retain ordinary camera behavior. A new switch uses the current configuration.",
+            "S26 Ultra PRIVATE video",
+            "1: automatically discover and use eligible PRIVATE video modes on S26 Ultra with a matching iOS guest. Other devices are unchanged. 0: retain ordinary camera behavior.",
         )
     },
     Switch {

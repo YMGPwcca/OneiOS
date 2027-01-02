@@ -296,7 +296,7 @@ pub struct Settings {
     pub swap_pacing: bool,
     /// ikernel-home-grid=1|0 (1): consumed by V54 guest preparation before takeover.
     pub home_grid: bool,
-    /// Explicit, experimental S26 Ultra dual-stream PRIVATE recording route (default off).
+    /// Request the S26 Ultra dual-stream PRIVATE recording route by default; exact capability gates remain.
     pub camera_private_video: bool,
     /// Preserve native island traits unless the profile selects a conventional notch.
     pub dynamic_island: bool,
@@ -389,7 +389,7 @@ impl Default for Settings {
             features: String::new(),
             swap_pacing: true,
             home_grid: true,
-            camera_private_video: false,
+            camera_private_video: true,
             dynamic_island: true,
             turnip_uncompressed: true,
             refresh_source: RefreshSource::Kms,
@@ -448,8 +448,8 @@ fn default_root(image: &str) -> String {
 }
 
 impl Settings {
-    /// Never use host environment variables to opt in. Other devices and macOS
-    /// stay on the ordinary path even if handed a configuration from S26 Ultra.
+    /// Use the session policy, never caller environment variables. Other devices and
+    /// macOS stay on the ordinary path even if handed a configuration from S26 Ultra.
     pub fn private_camera_enabled(&self, model: &str, is_macos: bool) -> bool {
         self.camera_private_video && !is_macos && model.starts_with("SM-S948")
     }
@@ -1053,11 +1053,18 @@ mod tests {
     }
 
     #[test]
-    fn private_camera_option_is_session_scoped_and_defaults_off() {
+    fn private_camera_option_defaults_on_only_for_s26_ios_and_respects_explicit_off() {
         let key = "ikernel-camera-private-video";
-        let rule = oneios_switches::switch(key).unwrap().rule();
-        let off = Settings::default();
-        assert!(!off.private_camera_enabled("SM-S948B", false));
+        let switch = oneios_switches::switch(key).unwrap();
+        let rule = switch.rule();
+        let defaults = Settings::default();
+        assert_eq!(switch.default, "1");
+        assert_eq!(switch.off, Some("0"));
+        assert!(defaults.private_camera_enabled("SM-S948B", false));
+        assert!(!defaults.private_camera_enabled("SM-S948B", true));
+        for model in ["SM-S928B", "SM-S942B", "", "other"] {
+            assert!(!defaults.private_camera_enabled(model, false));
+        }
         for (value, enabled) in
             [("0", false), ("no", false), ("false", false), ("1", true), ("yes", true), ("true", true)]
         {
@@ -1078,7 +1085,7 @@ mod tests {
         let mut rejected = Settings::default();
         assert!(oneios_switches::check(&rule, "auto").is_err());
         assert_eq!(rejected.set(key, "auto"), Err(KeyError::Bad));
-        assert_eq!(rejected, off);
+        assert_eq!(rejected, defaults);
     }
 
     #[test]

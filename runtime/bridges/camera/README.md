@@ -119,9 +119,11 @@ JPEGs); native 48MP selection and saved dimensions are not yet verified.
 
 ### Normal PRIVATE Video
 
-Set the opt-in [`ikernel-camera-private-video=1`](../../../docs/switches.md#native-ikernel-and-experimental-vms)
-only with a matching helper, host and prepared ISP. `LPV1` is separate from
-normal YUV admission. FHD and UHD 24/30/60 are exact candidates; 24 requires
+S26 Ultra iOS discovers eligible PRIVATE Video modes by default with a matching
+helper, host and prepared ISP; no manual flag is needed. An explicit
+[`ikernel-camera-private-video=0`](../../../docs/switches.md#native-ikernel-and-experimental-vms)
+retains ordinary capture. `LPV1` is separate from normal YUV admission.
+FHD and UHD 24/30/60 are exact candidates; 24 requires
 a fixed AE range and compatible advertised minimum durations for both
 outputs. `camctl --backend hal query-private-video` (and `query-private-video24`
 for the 24-specific settings-aware query) checks eligibility without capture. No

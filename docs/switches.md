@@ -174,7 +174,7 @@ to carrier state with a boot. See [cellular prerequisites and privacy](cellular.
 | `ikernel-features` | LIST | `all on` | Comma-separated `NAME` and `-NAME`, last occurrence wins. Check the [feature list](booter-native.md#idroid-features) for guest and supervisor behavior. |
 | `ikernel-realtime` | 0, 1 | `1` | Allow eligible guest FIFO 1–40 only with kernel throttling. [Return guard](native-supervision.md#full-resources-and-bounded-realtime) uses 50. Zero disables the band. GPU host stays on the fair scheduler. |
 | `ikernel-hdr` | 0, 1 | `0` | Request negotiated BT.2020 PQ or HLG on [compatible DRM connectors](hdr.md). Experimental, host-tested. |
-| `ikernel-camera-private-video` | 0, 1 | `0` | Opt in to [S26 Ultra logical rear PRIVATE Video](../runtime/bridges/camera/README.md#s26-ultra-logical-photo-and-video) with matching helper and guest preparation. Exact FHD/UHD 24/30/60 candidates only; `0` uses ordinary capture. Other devices are unchanged. |
+| `ikernel-camera-private-video` | 0, 1 | `1` (S26 Ultra iOS only) | Automatically discover [S26 Ultra logical rear PRIVATE Video](../runtime/bridges/camera/README.md#s26-ultra-logical-photo-and-video) with matching helper and guest preparation. Exact FHD/UHD 24/30/60 candidates only; `0` is an explicit ordinary-capture opt-out. Other devices are unchanged. |
 | `ikernel-gpu-engine` | reims, nativemetal | `reims` | Use Reims by default. [NativeMetal](gpu-native.md) is an explicit native choice on supported Adreno devices. Hosted release selection is separate. |
 
 Gunyah requires explicit engine selection. Stage preflight can load a module and reserve RAM.
