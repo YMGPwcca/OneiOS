@@ -2135,7 +2135,15 @@ fn host_device() {
     assert_eq!(c.pen, Pen::Auto);
     // The production iKernel switch uses this same matched host layer; explicit rollback still wins.
     let native = rig.finish_sets(Some(&props), None, &["engine=ikernel", "display=drm"]).unwrap();
-    assert_eq!(native.pen, Pen::Auto);
+    assert_eq!((native.pen, native.hz), (Pen::Auto, 120));
+    for recovery in ["display-hz=60", "hz=60"] {
+        let settings = ["engine=ikernel", "display=drm", recovery];
+        assert_eq!(rig.finish_sets(Some(&props), None, &settings).unwrap().hz, 60);
+    }
+    let native60 = rig
+        .finish_sets(Some(&props), None, &["engine=ikernel", "display=drm", "display-hz=120", "hz=60"])
+        .unwrap();
+    assert_eq!(native60.hz, 60);
     let native_off = rig.finish_sets(Some(&props), None, &["engine=ikernel", "display=drm", "pen=off"]).unwrap();
     assert_eq!(native_off.pen, Pen::Off);
     assert_eq!(c.encoder, Encoder::Auto);
@@ -2151,8 +2159,8 @@ fn host_device() {
         (Some(false), Some(false))
     );
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms, c.sensors_hz), (Some(448), 120_000, 20));
-    // hz=60 and One UI's CPU ceilings (YMGPwcca/OneiOS integration/sm8850-upstream, the SM-S948B sessions of 2026-12-07).
-    assert!(c.hz == 60 && c.clocks_top_oneui);
+    // Use native 120 Hz while retaining One UI's CPU ceilings.
+    assert!(c.hz == 120 && c.clocks_top_oneui);
     assert_eq!(c.gpu_level, GpuLevel::Deadline);
     assert!(c.s26_gpu_refresh_budget && c.s26_gpu_blob_prep);
     let fallback = rig
@@ -2161,7 +2169,7 @@ fn host_device() {
     assert_eq!(fallback.gpu_level, GpuLevel::Hold);
     assert!(!fallback.s26_gpu_refresh_budget && !fallback.s26_gpu_blob_prep);
     assert!(
-        c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, hz=60, clocks-top=oneui")
+        c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, hz=120, clocks-top=oneui")
             && c.host_line.contains("hw-backend-haptics=treble")
             && c.host_line.contains("touch-rim-mm=5")
             && c.host_line.contains("ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CAMERA_RAW=0, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"),
