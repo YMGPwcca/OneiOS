@@ -250,8 +250,9 @@ job and its backup are missing, stop and preserve the root.
 | System | v27 restores `com.apple.mobile.softwareupdated` on demand without changing Automatic Updates or requesting downloads/installation. `spaceattributiond` gets the per-app sizing device-tree condition. |
 
 Base image, overlay and session config apply in order. Default cellular restoration
-(CommCenter, mobile helper and CallKit listeners) requires `SM-S938*`, `pa3q` and `SM8750`
-together. A matched S26 Ultra needs `s26-cellular=1`. Other phones need `native-cellular=1`.
+(CommCenter, mobile helper and CallKit listeners) is automatic for matched `SM-S938*` /
+`pa3q` / `SM8750` or `SM-S948B` / `m3q` / `SM8850` on Android 17 (S26 Ultra).
+Other phones retain their existing explicit native cellular policy.
 `native-cellular=0` always disables it. A changed effective setting triggers refresh even
 with an unchanged runtime. Preparation updates three overrides while preserving unrelated
 ones, including after Data copy. The S25 Ultra migration has host checks only. After S26

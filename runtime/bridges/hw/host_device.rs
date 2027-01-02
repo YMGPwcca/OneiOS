@@ -702,6 +702,8 @@ static TABLE: [HostDevice; 27] = [
     // not a default here: session-mode=takeover turns it on (xnuhost's config), session-mode=hosted keeps it off on every
     // phone. The native-touchscreen priority (xnuhost's input::accept_touch) and the cpu-hw-trip-* exclusion (thermal)
     // already apply on every phone.
+    // pen=auto [F]: SM-S948B has sec_e-pen with hover, pressure and a side button (docs/s26.md).
+    // The reader only starts if its live evdev probe finds a stylus; pen=off remains an override.
     // haptics defaults to the AIDL vibrator HAL (`hw-backend-haptics=treble`): on the S26 Ultra's 6.12 kernel
     // sec_vibrator_inputff rejects EVIOCSFF FF_PERIODIC/FF_SINE with EINVAL (SM-S948B event6, 2026-12-16), while
     // the HAL v3 (capabilities 0x3c) plays the continuous vibration path cleanly (verified with bridgectl).
@@ -725,6 +727,7 @@ static TABLE: [HostDevice; 27] = [
         socs: &["SM8850"],
         platforms: &["canoe"],
         config: &[
+            "pen=auto",
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",
@@ -742,6 +745,8 @@ static TABLE: [HostDevice; 27] = [
             "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
             "hw-backend-haptics=treble",
             "touch-rim-mm=5",
+            "wifi-cell-if-no-wifi=1",
+            "cell-iradio=1",
         ],
         env: &[
             "ONEIOS_BRIGHT_MAX=2300",

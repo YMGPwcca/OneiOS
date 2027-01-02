@@ -692,7 +692,7 @@ pub const SWITCHES: &[Switch] = &[
         phone: Phone::NotBooted,
         line: false,
         auto: Some(
-            "Automatic in Takeover on Galaxy S25 Ultra with iKernel, and on matched S24 Ultra or S25 Ultra with hosted XNU.",
+            "Automatic in Takeover on matched Galaxy S25 Ultra or S26 Ultra with iKernel, and supported matched phones with hosted XNU.",
         ),
         ..text(
             conf("native-cellular", BOOL, "0", None),
@@ -705,13 +705,14 @@ pub const SWITCHES: &[Switch] = &[
     Switch {
         phone: Phone::NotBooted,
         line: false,
+        auto: Some("Automatic on physically matched SM-S948B (m3q / SM8850) in Takeover."),
         ..text(
-            conf("s26-cellular", BOOL, "0", None),
+            conf("s26-cellular", BOOL, "1", None),
             "Cellular",
             "Galaxy S26 Ultra: native cellular",
-            "Experimental, Takeover only on SM-S948B (m3q / SM8850): opt in to the native baseband bridge (re-run \
-             sync-v54 after changing). 0: off (default). Explicit native-cellular=0 always wins; other devices ignore \
-             this switch.",
+            "Automatically use the native baseband bridge on qualified SM-S948B (m3q / SM8850) in Takeover. \
+             0: recovery opt-out. Explicit native-cellular=0 wins; other devices ignore this switch. \
+             Re-run sync-v54 after changing the setting.",
         )
     },
     Switch {
@@ -1732,11 +1733,11 @@ mod tests {
     }
 
     #[test]
-    fn cellular_switches_are_opt_in_conf_booleans() {
+    fn cellular_switches_are_conf_booleans_with_qualified_defaults() {
         for name in ["native-cellular", "s26-cellular"] {
             let s = switch(name).unwrap_or_else(|| panic!("{name} missing from SWITCHES"));
             assert_eq!(s.place, Place::Conf);
-            assert_eq!(s.default, "0");
+            assert_eq!(s.default, if name == "s26-cellular" { "1" } else { "0" });
             assert_eq!(s.group, "Cellular");
             assert!(!s.line);
             assert!(key_named(name).is_none());
@@ -1749,6 +1750,7 @@ mod tests {
             assert!(check(&rule, "2").is_err(), "{name}=2");
         }
         assert!(switch("native-cellular").unwrap().auto.is_some());
+        assert!(switch("s26-cellular").unwrap().auto.is_some());
     }
 
     #[test]

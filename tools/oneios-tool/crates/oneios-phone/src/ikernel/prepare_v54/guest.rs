@@ -579,7 +579,10 @@ impl Payload {
     }
 
     pub(super) fn sync_cellular_overrides(&self, root: &Path) -> Result<()> {
-        if self.cellular_host == CellularHost::S25Ultra {
+        if matches!(
+            self.cellular_host,
+            CellularHost::S25Ultra | CellularHost::S26Ultra | CellularHost::S26UltraUnsupported
+        ) {
             parent_dirs(root, DISABLED)?;
             launchd::sync_cellular_overrides(root, self.native_cellular)
                 .map_err(|e| anyhow::anyhow!("native cellular overrides: {e}"))?;
@@ -808,7 +811,7 @@ impl Payload {
         if optional(&root.join(LEGACY_CELL_DATA))?.is_some() {
             return Ok(InstalledGuest::Stale);
         }
-        if self.cellular_host == CellularHost::S26Ultra
+        if matches!(self.cellular_host, CellularHost::S26Ultra | CellularHost::S26UltraUnsupported)
             && !oneios_fwprep::cache::v54_native_cellular_dual_sim_patch_is_current(root, self.native_cellular)?
         {
             return Ok(InstalledGuest::Stale);
@@ -961,7 +964,7 @@ impl Payload {
             removals.push(pack::IKERNEL_CAMERA_ZOOM);
         }
         publish(cleanup, root, &updates, &removals)?;
-        if self.cellular_host == CellularHost::S26Ultra {
+        if matches!(self.cellular_host, CellularHost::S26Ultra | CellularHost::S26UltraUnsupported) {
             let supported = oneios_fwprep::cache::sync_v54_native_cellular_dual_sim_patch(root, self.native_cellular)
                 .map_err(|e| anyhow::anyhow!("native dual-SIM capability: {e}"))?;
             if self.native_cellular && !supported {
@@ -3132,6 +3135,29 @@ exec "$@"
         assert!(companion_registration(&root, &tmp, &root, &tmp).unwrap().is_empty());
         assert!(!root.join(LS).exists());
         assert!(!tmp.join(ICON_STATES[0]).exists());
+    }
+
+    #[test]
+    fn s26_cellular_refresh_uses_qualified_default_without_user_flag() {
+        let (stage, _guard) = super::super::tests::fixture();
+        legacy_kit(&stage);
+        let load = |conf, host| Payload::load_for_host(&stage, conf, "SM-S948B", "24C69", None, host).unwrap();
+        let default = load("", CellularHost::S26Ultra);
+        let explicit = load("s26-cellular=1", CellularHost::S26Ultra);
+        let off = load("s26-cellular=0", CellularHost::S26Ultra);
+        let master_off = load("native-cellular=0", CellularHost::S26Ultra);
+        let other = load("", CellularHost::Other);
+        let unsupported = load("native-cellular=1", CellularHost::S26UltraUnsupported);
+        assert!(default.native_cellular && explicit.native_cellular);
+        assert_eq!(default.stamp, explicit.stamp);
+        assert!(
+            !off.native_cellular
+                && !master_off.native_cellular
+                && !other.native_cellular
+                && !unsupported.native_cellular
+        );
+        assert_ne!(default.stamp, off.stamp);
+        assert_eq!(off.stamp, master_off.stamp);
     }
 
     #[test]

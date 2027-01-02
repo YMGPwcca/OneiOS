@@ -3323,6 +3323,7 @@ pub fn sync_v54_cleanup_script() -> &'static str {
 enum CellularHost {
     S25Ultra,
     S26Ultra,
+    S26UltraUnsupported,
     Other,
 }
 
@@ -3341,12 +3342,21 @@ fn cellular_host(model: &str, device: &str, soc_model: &str) -> CellularHost {
     }
 }
 
+fn qualified_cellular_host(host: CellularHost, android_release: &str) -> CellularHost {
+    if host == CellularHost::S26Ultra && android_release != "17" {
+        CellularHost::S26UltraUnsupported
+    } else {
+        host
+    }
+}
+
 fn sync_native_cellular_for_host(conf: &str, host: CellularHost) -> Result<bool> {
     let native = session_flag_opt(conf, "native-cellular")?;
-    let s26 = session_flag_opt(conf, "s26-cellular")?.unwrap_or(false);
+    let s26 = session_flag_opt(conf, "s26-cellular")?.unwrap_or(true);
     Ok(match host {
         CellularHost::S25Ultra => native.unwrap_or(true),
         CellularHost::S26Ultra => s26 && native != Some(false),
+        CellularHost::S26UltraUnsupported => false,
         CellularHost::Other => native.unwrap_or(false),
     })
 }
@@ -3355,10 +3365,12 @@ fn sync_native_cellular_for_host(conf: &str, host: CellularHost) -> Result<bool>
 // same order as configured_root, without importing image identity preferences.
 const CELLULAR_SNAPSHOT: &str = r#"
 printf '@@V54_CELLULAR\t%s\t%s\t%s\n' "$(getprop ro.product.model)" "$(getprop ro.product.device)" "$(getprop ro.soc.model)"
+printf '@@V54_ANDROID_RELEASE\t%s\n' "$(getprop ro.build.version.release)"
 I=/data/local/tmp/oneios/image
 for F in "$I/xnuhost.conf" "$I/overlay/userland/xnuhost.conf"; do
     if [ -f "$F" ] && [ ! -L "$F" ]; then
-        sed -n 's/^[[:space:]]*native-cellular=/@@V54_IMAGE native-cellular=/p' "$F"
+        sed -n -e 's/^[[:space:]]*native-cellular=/@@V54_IMAGE native-cellular=/p' \
+               -e 's/^[[:space:]]*s26-cellular=/@@V54_IMAGE s26-cellular=/p' "$F"
         echo
     fi
 done
@@ -3371,9 +3383,14 @@ fn sync_native_cellular_from_snapshot(snapshot: &str, conf: &str) -> Result<bool
         (Some(model), Some(device), Some(soc), None) => cellular_host(model.trim(), device.trim(), soc.trim()),
         _ => CellularHost::Other,
     };
-    if host == CellularHost::S25Ultra {
+    let android = snapshot.lines().find_map(|line| line.strip_prefix("@@V54_ANDROID_RELEASE\t")).unwrap_or_default();
+    let host = qualified_cellular_host(host, android.trim());
+    if matches!(host, CellularHost::S25Ultra | CellularHost::S26Ultra | CellularHost::S26UltraUnsupported) {
         let mut settings = String::new();
         for line in snapshot.lines().filter_map(|line| line.strip_prefix("@@V54_IMAGE ")) {
+            if host == CellularHost::S25Ultra && !line.starts_with("native-cellular=") {
+                continue;
+            }
             settings.push_str(line);
             settings.push('\n');
         }
@@ -3394,7 +3411,14 @@ fn current_cellular_host() -> CellularHost {
             .map(|value| value.trim().to_owned())
     };
     match (property("ro.product.model"), property("ro.product.device"), property("ro.soc.model")) {
-        (Some(model), Some(device), Some(soc_model)) => cellular_host(&model, &device, &soc_model),
+        (Some(model), Some(device), Some(soc_model)) => {
+            let host = cellular_host(&model, &device, &soc_model);
+            if host == CellularHost::S26Ultra {
+                qualified_cellular_host(host, &property("ro.build.version.release").unwrap_or_default())
+            } else {
+                host
+            }
+        }
         _ => CellularHost::Other,
     }
 }
@@ -3760,7 +3784,7 @@ fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<V
 ///    `prefs.toml` (including Always-On Display + `Preferences` watchdog exemptions + clearing `SBDontLockEver`) +
 ///    `launchd.rs` disables + `ensure_own_jobs()` (`dev.idroid.dns` & `dev.idroid.installd`), and stages them back
 ///    atomically with SHA-256 verification. CommCenter defaults on for the matched S25 Ultra. The matched
-///    S26 Ultra requires `s26-cellular=1`. Elsewhere use `native-cellular=1`. Explicit `native-cellular=0` wins.
+///    S26 Ultra automatically enables matched native cellular; other phones use their existing policy. Explicit off wins.
 /// 3. Rebuilds the V54 rear groups and front camera from the saved original for HAL video, MultiCam and microphone input
 ///    and 12 MP stills. Seeds JPEG only if Camera has no saved format.
 /// 4. Optionally stages `Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/{iDroidAudio,Info.plist}` and
@@ -6007,7 +6031,7 @@ esac
     }
 
     #[test]
-    fn sync_v54_native_cellular_defaults_only_on_physically_matched_s25_ultra() {
+    fn sync_v54_native_cellular_defaults_only_on_physically_matched_s25_and_s26_ultra() {
         use CellularHost::*;
         for model in ["SM-S938B", "SM-S938U1", "sm-s938n"] {
             let host = cellular_host(model, "pa3q", "sm8750");
@@ -6035,11 +6059,11 @@ esac
         }
         let s26 = cellular_host("SM-S948B", "m3q", "SM8850");
         assert_eq!(s26, S26Ultra);
-        assert!(!sync_native_cellular_for_host("", s26).unwrap());
+        assert!(sync_native_cellular_for_host("", s26).unwrap());
         assert!(sync_native_cellular_for_host("s26-cellular=1", s26).unwrap());
         assert!(!sync_native_cellular_for_host("s26-cellular=0", s26).unwrap());
         assert!(!sync_native_cellular_for_host("native-cellular=0", s26).unwrap());
-        assert!(!sync_native_cellular_for_host("native-cellular=1", s26).unwrap());
+        assert!(sync_native_cellular_for_host("native-cellular=1", s26).unwrap());
     }
 
     #[test]
@@ -6080,10 +6104,31 @@ esac
     }
 
     #[test]
+    fn sync_v54_s26_cellular_respects_image_overlay_and_user_settings() {
+        let props = "@@V54_CELLULAR\tSM-S948B\tm3q\tSM8850\n";
+        assert!(!sync_native_cellular_from_snapshot(props, "").unwrap());
+        assert!(!sync_native_cellular_from_snapshot(&format!("{props}@@V54_ANDROID_RELEASE\t16\n"), "").unwrap());
+        assert!(!sync_native_cellular_from_snapshot(
+            &format!("{props}@@V54_ANDROID_RELEASE\t16\n"),
+            "native-cellular=1\ns26-cellular=1"
+        )
+        .unwrap());
+        let props = format!("{props}@@V54_ANDROID_RELEASE\t17\n");
+        assert!(sync_native_cellular_from_snapshot(&props, "").unwrap());
+        let image = format!("{props}@@V54_IMAGE s26-cellular=0\n");
+        assert!(!sync_native_cellular_from_snapshot(&image, "").unwrap());
+        assert!(sync_native_cellular_from_snapshot(&image, "s26-cellular=1").unwrap());
+        let overlay = format!("{image}@@V54_IMAGE s26-cellular=1\n@@V54_IMAGE native-cellular=0\n");
+        assert!(!sync_native_cellular_from_snapshot(&overlay, "").unwrap());
+        assert!(sync_native_cellular_from_snapshot(&overlay, "native-cellular=1").unwrap());
+        assert!(!sync_native_cellular_from_snapshot(&overlay, "native-cellular=1\ns26-cellular=0").unwrap());
+    }
+
+    #[test]
     fn sync_v54_reads_native_cellular_from_session_config() {
         use CellularHost::*;
         assert!(!sync_native_cellular_for_host("", Other).unwrap());
-        assert!(!sync_native_cellular_for_host(
+        assert!(sync_native_cellular_for_host(
             "# native-cellular=1\n# s26-cellular=1\nother-native-cellular=1\n",
             S26Ultra
         )
