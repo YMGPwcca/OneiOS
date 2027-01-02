@@ -307,16 +307,26 @@ int main(void) {
   assert(oneios_photo48_rebind_blocked(true,true,false,0,false));
   assert(!oneios_photo48_rebind_blocked(true,true,false,1,false));
   assert(!oneios_photo48_rebind_blocked(true,true,true,2,true));
-  assert(oneios_highres_rebind(1,2,3,0,false,true,1000)==1);
-  assert(oneios_highres_rebind(2,1,3,0,false,true,1000)==1);
-  assert(oneios_highres_rebind(1,1,3,0,false,true,1000)==0);
-  assert(oneios_highres_rebind(1,0,3,0,false,true,1000)==0);
-  assert(oneios_highres_rebind(0,2,3,0,false,true,1000)==0);
-  assert(oneios_highres_rebind(1,2,1,0,false,true,1000)==-1);
-  assert(oneios_highres_rebind(1,2,3,1,false,true,1000)==-1);
-  assert(oneios_highres_rebind(2,1,3,0,true,true,1000)==-1);
-  assert(oneios_highres_rebind(1,2,3,0,false,true,1100)==-1);
-  assert(oneios_highres_rebind(1,2,3,0,false,false,1000)==-1);
+  assert(oneios_highres_rebind(1,false,2,3,0,false,true,1000)==1);
+  assert(oneios_highres_rebind(2,false,1,3,0,false,true,1000)==1);
+  assert(oneios_highres_rebind(1,false,1,3,0,false,true,1000)==0);
+  assert(oneios_highres_rebind(1,false,0,3,0,false,true,1000)==0);
+  assert(oneios_highres_rebind(0,false,2,3,0,false,true,1000)==0);
+  assert(oneios_highres_rebind(1,false,2,1,0,false,true,1000)==-1);
+  assert(oneios_highres_rebind(1,false,2,3,1,false,true,1000)==-1);
+  assert(oneios_highres_rebind(2,false,1,3,0,true,true,1000)==-1);
+  assert(oneios_highres_rebind(1,false,2,3,0,false,true,1100)==-1);
+  assert(oneios_highres_rebind(1,false,2,3,0,false,false,1000)==-1);
+  // A genuine new native pool may restore 24MP after a permitted 12MP graph.
+  assert(oneios_highres_rebind(0,true,1,1,0,false,false,3000)==1);
+  assert(oneios_highres_rebind(0,false,1,1,0,false,false,3000)==0);
+  assert(oneios_highres_rebind(0,true,0,1,0,false,false,3000)==0); // no exact highres pool
+  assert(oneios_highres_rebind(0,true,1,0,0,false,true,1000)==-1);
+  assert(oneios_highres_rebind(0,true,1,1,1,false,true,1000)==-1);
+  assert(oneios_highres_rebind(0,true,1,1,0,true,true,1000)==-1); // queued fallback still
+  assert(oneios_highres_rebind(0,true,2,3,0,false,true,1000)==1); // same explicit 48 constraints
+  assert(oneios_highres_rebind(0,true,2,3,0,false,false,1000)==-1);
+  assert(oneios_highres_rebind(0,true,2,3,0,false,true,1100)==-1);
 
   unsigned pending=0; bool delivering=false;
   assert(oneios_highres_capture_ready(pending,delivering));
@@ -324,11 +334,14 @@ int main(void) {
   assert(!oneios_highres_capture_ready(pending,delivering));
   assert(oneios_highres_take_delivery(&pending,&delivering) && delivering && !pending);
   assert(!oneios_highres_capture_ready(pending,delivering));
+  assert(oneios_highres_rebind(0,true,1,1,pending,delivering,true,1000)==-1);
   assert(!oneios_highres_take_delivery(&pending,&delivering)); // unsolicited second frame
   oneios_highres_finish_delivery(&delivering,12,11); // old session callback
   assert(delivering && !oneios_highres_capture_ready(pending,delivering));
+  assert(oneios_highres_rebind(0,true,1,1,pending,delivering,true,1000)==-1);
   oneios_highres_finish_delivery(&delivering,12,12);
   assert(oneios_highres_capture_ready(pending,delivering)); // next shutter
+  assert(oneios_highres_rebind(0,true,1,1,pending,delivering,true,1000)==1);
 
   check_highres(5712,4284,1); check_highres(8160,6120,2);
   assert(!oneios_highres_slot_bytes(8064,6048));

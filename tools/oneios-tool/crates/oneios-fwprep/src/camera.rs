@@ -1329,6 +1329,21 @@ pub fn s26_movie_profile_current(source: &[u8], allow_private: bool) -> bool {
         if name == Some("Microphone") {
             continue;
         }
+        // Only physical Fig ports create sockets. Their separate-transport flag
+        // is required to emit the host's mandatory S26U strict NV12 request.
+        if matches!(
+            name,
+            Some(
+                "Back Camera"
+                    | "Front Camera"
+                    | "Front Ultra Wide Camera"
+                    | "Back Ultra Wide Camera"
+                    | "Back Telephoto Camera"
+            )
+        ) && d.get("iDroidSeparateVideoTransport").and_then(PlistValue::as_boolean) != Some(true)
+        {
+            return false;
+        }
         let Some(roles) = d.get("iDroidVideoModesByRole").and_then(PlistValue::as_dictionary) else { return false };
         if roles.is_empty() {
             return false;
@@ -2556,12 +2571,24 @@ pub(super) mod tests {
         // source dimensions masquerading as the native 48MP output.
         for wrong in 0..7 {
             let mut stale = unmarshal(&high).unwrap().into_dictionary().unwrap();
-            let triple = stale.get_mut("AVCaptureDevices").unwrap().as_array_mut().unwrap()
-                .iter_mut().find_map(|v| v.as_dictionary_mut().filter(|d| d["uniqueName"].as_string() == Some("Back Triple Camera"))).unwrap();
+            let triple = stale
+                .get_mut("AVCaptureDevices")
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find_map(|v| {
+                    v.as_dictionary_mut().filter(|d| d["uniqueName"].as_string() == Some("Back Triple Camera"))
+                })
+                .unwrap();
             let ms = triple.get_mut("MultiStream").unwrap().as_dictionary_mut().unwrap();
             match wrong {
-                0 => { ms.get_mut("AVCaptureSessionPresets").unwrap().as_dictionary_mut().unwrap()
-                    .insert("AVCaptureSessionPresetPhoto2592x1936".into(), dict([("DeviceFormat", s("5712x4284"))])); }
+                0 => {
+                    ms.get_mut("AVCaptureSessionPresets").unwrap().as_dictionary_mut().unwrap().insert(
+                        "AVCaptureSessionPresetPhoto2592x1936".into(),
+                        dict([("DeviceFormat", s("5712x4284"))]),
+                    );
+                }
                 1 | 2 | 5 => {
                     let formats = ms.get_mut("AVCaptureDeviceFormats").unwrap().as_dictionary_mut().unwrap();
                     if wrong == 1 {
@@ -2571,7 +2598,11 @@ pub(super) mod tests {
                     } else if wrong == 2 {
                         formats.insert("5712x4284".into(), formats["4000x3000"].clone());
                     } else {
-                        formats.get_mut("4000x3000").unwrap().as_dictionary_mut().unwrap()
+                        formats
+                            .get_mut("4000x3000")
+                            .unwrap()
+                            .as_dictionary_mut()
+                            .unwrap()
                             .insert("HighResStillImageDimensions".into(), photo::hires_sizes(3));
                     }
                 }
@@ -2580,8 +2611,11 @@ pub(super) mod tests {
                     if wrong == 3 {
                         fig.insert("Photo24".into(), fig["4000x3000"].clone());
                     } else {
-                        fig.get_mut("4000x3000").unwrap().as_dictionary_mut().unwrap()
-                            .remove(if wrong == 4 { photo::DEFAULT_HIRES_KEY } else { photo::NATIVE_48_KEY });
+                        fig.get_mut("4000x3000").unwrap().as_dictionary_mut().unwrap().remove(if wrong == 4 {
+                            photo::DEFAULT_HIRES_KEY
+                        } else {
+                            photo::NATIVE_48_KEY
+                        });
                     }
                 }
             }
@@ -2649,13 +2683,19 @@ pub(super) mod tests {
             assert_eq!(photo["Width"].as_signed_integer(), Some(4000));
             assert_eq!(photo["Height"], int(3000));
             if rear {
-                assert_eq!(photo["HighResStillImageDimensions"], photo::native_sizes(if wide || triple { 3 } else { 1 }));
+                assert_eq!(
+                    photo["HighResStillImageDimensions"],
+                    photo::native_sizes(if wide || triple { 3 } else { 1 })
+                );
             } else {
                 assert_eq!(photo["HighResStillImageDimensions"].as_array().unwrap().len(), 1);
             }
             let presets = ms["AVCaptureSessionPresets"].as_dictionary().unwrap();
             assert_eq!(presets["AVCaptureSessionPresetPhoto"].as_dictionary().unwrap()["DeviceFormat"], s("4000x3000"));
-            assert_eq!(presets["AVCaptureSessionPresetPhoto2592x1936"].as_dictionary().unwrap()["DeviceFormat"], s("4000x3000"));
+            assert_eq!(
+                presets["AVCaptureSessionPresetPhoto2592x1936"].as_dictionary().unwrap()["DeviceFormat"],
+                s("4000x3000")
+            );
             assert!(!formats.contains_key("5712x4284"));
             assert_eq!(photo["CaptureStreamFormat"], s("4000x3000"));
             let fig = ms["FigCaptureStreamFormats"].as_dictionary().unwrap();

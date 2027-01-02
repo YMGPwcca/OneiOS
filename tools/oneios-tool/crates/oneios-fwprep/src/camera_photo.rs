@@ -81,9 +81,12 @@ pub(super) fn describe_hires(device: &mut Dictionary, mask: u8) {
     let Some(formats) = ms.get_mut("AVCaptureDeviceFormats").and_then(Value::as_dictionary_mut) else { return };
     let Some(photo) = formats.get_mut(STANDARD).and_then(Value::as_dictionary_mut) else { return };
     photo.insert("HighResStillImageDimensions".into(), native_sizes(mask));
-    if let Some(row) = ms.get_mut("FigCaptureStreamFormats")
-        .and_then(Value::as_dictionary_mut).and_then(|fig| fig.get_mut(STANDARD))
-        .and_then(Value::as_dictionary_mut) {
+    if let Some(row) = ms
+        .get_mut("FigCaptureStreamFormats")
+        .and_then(Value::as_dictionary_mut)
+        .and_then(|fig| fig.get_mut(STANDARD))
+        .and_then(Value::as_dictionary_mut)
+    {
         if mask & 1 != 0 {
             row.insert(DEFAULT_HIRES_KEY.into(), default_hires_size());
         }
@@ -118,10 +121,14 @@ pub(super) fn hires_device_current(device: &Dictionary, local: u8) -> bool {
         {
             return false;
         }
-        let Some(presets) = ms.and_then(|m| m.get("AVCaptureSessionPresets")).and_then(Value::as_dictionary) else { return false };
-        if !presets.contains_key(PHOTO_PRESET) || presets.iter().any(|(name, row)| {
-            name.contains("Photo") && row.as_dictionary().and_then(|r| r.get("DeviceFormat")) != Some(&s(STANDARD))
-        }) {
+        let Some(presets) = ms.and_then(|m| m.get("AVCaptureSessionPresets")).and_then(Value::as_dictionary) else {
+            return false;
+        };
+        if !presets.contains_key(PHOTO_PRESET)
+            || presets.iter().any(|(name, row)| {
+                name.contains("Photo") && row.as_dictionary().and_then(|r| r.get("DeviceFormat")) != Some(&s(STANDARD))
+            })
+        {
             return false;
         }
         let Some(row) = fig.and_then(|f| f.get(STANDARD)).and_then(Value::as_dictionary) else { return false };
@@ -133,25 +140,36 @@ pub(super) fn hires_device_current(device: &Dictionary, local: u8) -> bool {
         }
     }
     if let Some(presets) = ms.and_then(|m| m.get("AVCaptureSessionPresets")).and_then(Value::as_dictionary) {
-        if presets.values().any(|row| row.as_dictionary().and_then(|r| r.get("DeviceFormat")) == Some(&s(LEGACY_AV_24))) {
+        if presets.values().any(|row| row.as_dictionary().and_then(|r| r.get("DeviceFormat")) == Some(&s(LEGACY_AV_24)))
+        {
             return false;
         }
     }
     if let Some(fig) = fig {
         for (name, value) in fig {
-            if name == LEGACY_FIG_24 { return false; }
+            if name == LEGACY_FIG_24 {
+                return false;
+            }
             let Some(row) = value.as_dictionary() else { continue };
             let native48 = row.get(NATIVE_48_KEY);
             if name == STANDARD && local & 2 != 0 {
-                if native48 != Some(&native_48_size()) { return false; }
+                if native48 != Some(&native_48_size()) {
+                    return false;
+                }
             } else if native48.is_some() {
                 return false;
             }
             let marker = row.get(DEFAULT_HIRES_KEY);
             if name == STANDARD && local & 1 != 0 {
-                if marker != Some(&default_hires_size()) { return false; }
-            } else if marker.is_some() || (local & 1 != 0 && name != STANDARD
-                && row.get("SensorWidth") == Some(&int(4000)) && row.get("SensorHeight") == Some(&int(3000))) {
+                if marker != Some(&default_hires_size()) {
+                    return false;
+                }
+            } else if marker.is_some()
+                || (local & 1 != 0
+                    && name != STANDARD
+                    && row.get("SensorWidth") == Some(&int(4000))
+                    && row.get("SensorHeight") == Some(&int(3000)))
+            {
                 return false;
             }
         }
@@ -162,8 +180,10 @@ pub(super) fn hires_device_current(device: &Dictionary, local: u8) -> bool {
                 continue;
             }
             let Some(row) = format.as_dictionary() else { continue };
-            if name == LEGACY_AV_24 || row.get("CaptureStreamFormat") == Some(&s(LEGACY_FIG_24))
-                || (local & 1 != 0 && row.get("Width") == Some(&int(4000)) && row.get("Height") == Some(&int(3000))) {
+            if name == LEGACY_AV_24
+                || row.get("CaptureStreamFormat") == Some(&s(LEGACY_FIG_24))
+                || (local & 1 != 0 && row.get("Width") == Some(&int(4000)) && row.get("Height") == Some(&int(3000)))
+            {
                 return false;
             }
             if let Some(sizes) = row.get("HighResStillImageDimensions") {

@@ -239,35 +239,45 @@ impl HalBackend {
         w: i32,
         h: i32,
         fps: i32,
-    ) -> Option<LogicalVideoGroup> {
-        (self.inventory_only && property(c"ro.product.model").starts_with("SM-S948")).then_some(())?;
-        let group = self.private_candidate(listed, w, h, fps)?;
+    ) -> Result<Option<LogicalVideoGroup>, &'static str> {
+        if !self.inventory_only || !property(c"ro.product.model").starts_with("SM-S948") {
+            return Ok(None);
+        }
+        let Some(group) = self.private_candidate(listed, w, h, fps) else { return Ok(None) };
         if fps == 24 {
             // New normal 24 profile rows require a positive settings-aware
             // query on the already-enumerated parent. This does not open a
             // device session, allocate buffers or begin capture. Use the
             // actual device metadata header (including its vendor ID) with
             // only the standard exact FPS session key.
-            let device = self.devices.iter().find(|(id, _)| *id == group.parent.id)?.1 as *mut AIBinder;
+            let device =
+                self.devices.iter().find(|(id, _)| *id == group.parent.id).ok_or("missing PRIVATE inventory parent")?.1
+                    as *mut AIBinder;
             let version = call(device, METHOD_INTERFACE_VERSION, "PRIVATE inventory device version", |_| {})
-                .and_then(|r| AParcelRef(r.0 .0).read_i32())?;
+                .and_then(|r| AParcelRef(r.0 .0).read_i32())
+                .ok_or("PRIVATE inventory device version query failed")?;
             if version < 3 {
-                return None;
+                return Ok(None);
             }
             let meta = call(device, DEVICE_GET_CHARACTERISTICS, "PRIVATE inventory characteristics", |_| {})
-                .and_then(|r| get_metadata(&mut AParcelRef(r.0 .0)))?;
-            let config = SplitMode::new(w, h, fps)?.config(&group.parent, &meta, 1).ok()?;
+                .and_then(|r| get_metadata(&mut AParcelRef(r.0 .0)))
+                .ok_or("PRIVATE inventory characteristics query failed")?;
+            let config =
+                SplitMode::new(w, h, fps).ok_or("invalid PRIVATE inventory tuple")?.config(&group.parent, &meta, 1)?;
+            // A successful false reply is definitive; a missing or malformed
+            // reply is inconclusive and must not be cached as unsupported.
             let supported =
                 call(device, DEVICE_STREAM_COMBINATION_WITH_SETTINGS, "PRIVATE inventory exact normal 24 query", |p| {
                     config.write(p)
                 })
-                .and_then(|r| AParcelRef(r.0 .0).read_bool());
-            if supported != Some(true) {
+                .and_then(|r| AParcelRef(r.0 .0).read_bool())
+                .ok_or("PRIVATE inventory exact normal 24 query failed")?;
+            if !supported {
                 cam_log!("hal: PRIVATE inventory exact {w}x{h}@24 query not accepted");
-                return None;
+                return Ok(None);
             }
         }
-        Some(group)
+        Ok(Some(group))
     }
     pub(super) fn private_live_candidate(
         &self,

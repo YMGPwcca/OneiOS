@@ -79,7 +79,7 @@ const OP_GROUP_ZOOM: u8 = 0x28;
 const OP_HIGHRES_PHOTO: u8 = 0x29;
 // Terminal proof that this explicitly requested Photo24 route is unavailable.
 // A new native 12MP graph/socket is required; no pixels or shutter are retried.
-const PHOTO24_FAILURE_HEADER: [u8;16] = [0,0,0,0,0,0,0,0,b'P',b'2',b'4',b'F',1,0,0,0];
+const PHOTO24_FAILURE_HEADER: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, b'P', b'2', b'4', b'F', 1, 0, 0, 0];
 const PHOTO24_FAILURE_TAG: u8 = 18;
 
 fn photo24_failure_eligible(error: i32) -> bool {
@@ -99,7 +99,11 @@ fn send_photo24_failure(peer: RawFd, header_sent: bool) {
 }
 
 fn highres_role_mask(size: (u32, u32)) -> u8 {
-    if size == onecamera::msg::HIGHRES_PHOTO_SIZES[0] { LOGICAL_REAR_ROLES } else { 1 << OC_ROLE_WIDE }
+    if size == onecamera::msg::HIGHRES_PHOTO_SIZES[0] {
+        LOGICAL_REAR_ROLES
+    } else {
+        1 << OC_ROLE_WIDE
+    }
 }
 
 fn valid_highres_zoom(size: (u32, u32), zoom: u32, required: bool) -> bool {
@@ -439,7 +443,8 @@ impl ControlStreamParser {
                             {
                                 return Err(());
                             }
-                            if start.highres.is_some_and(|size| !(start.fps.is_none()
+                            if start.highres.is_some_and(|size| {
+                                !(start.fps.is_none()
                                     && start.strict_nv12
                                     && start.shared_photo
                                     && start.photo_group
@@ -448,10 +453,14 @@ impl ControlStreamParser {
                                     && start.applied_zoom
                                     && !start.raw
                                     && !start.private
-                                    && start.role.is_some_and(|role| highres_role_mask(size) & (1u8.checked_shl(role).unwrap_or(0)) != 0)
+                                    && start.role.is_some_and(|role| {
+                                        highres_role_mask(size) & (1u8.checked_shl(role).unwrap_or(0)) != 0
+                                    })
                                     && start.size.is_none_or(|size| size == onecamera::msg::HIGHRES_PHOTO_PREVIEW)
-                                    && start.initial_group_zoom.is_some_and(|z| onecamera::msg::highres_photo_zoom_allowed(size, z))))
-                            {
+                                    && start
+                                        .initial_group_zoom
+                                        .is_some_and(|z| onecamera::msg::highres_photo_zoom_allowed(size, z)))
+                            }) {
                                 return Err(());
                             }
                             if start.applied_zoom && !(start.logical && start.feedback) {
@@ -2899,7 +2908,7 @@ fn stream_peer(
         && !raw_still
         && requested_role == role
         && highres_role_mask(onecamera::msg::HIGHRES_PHOTO_SIZES[0]) & (1u8.checked_shl(role).unwrap_or(0)) != 0
-        && session.camera.logical_photo_geometry() == Some((onecamera::msg::HIGHRES_PHOTO_PREVIEW, (4000,3000)));
+        && session.camera.logical_photo_geometry() == Some((onecamera::msg::HIGHRES_PHOTO_PREVIEW, (4000, 3000)));
     if highres.is_some_and(|size| {
         !is_s26
             || raw_still
@@ -2909,8 +2918,11 @@ fn stream_peer(
     }) {
         // No HAL Start has been issued. A legacy/unsupported Photo24 helper
         // may still have an exact ordinary logical group ready for a new graph.
-        if photo24_fallback && !session.camera.is_gone() && !session.camera.is_running()
-            && !stopped.load(Ordering::Acquire) && !peer_already_closed(peer.as_raw_fd())
+        if photo24_fallback
+            && !session.camera.is_gone()
+            && !session.camera.is_running()
+            && !stopped.load(Ordering::Acquire)
+            && !peer_already_closed(peer.as_raw_fd())
         {
             send_photo24_failure(peer.as_raw_fd(), false);
         }
@@ -2942,11 +2954,18 @@ fn stream_peer(
         0
     };
     if let Some(size) = highres {
-        if pending_group == 0 { return; }
+        if pending_group == 0 {
+            return;
+        }
         if size == onecamera::msg::HIGHRES_PHOTO_SIZES[0] {
-            logi!("ikernel: camera: oneios-camera-photo-hires-v2 requesting logical 24MP {}x{} initial zoom={:?}", size.0, size.1, initial_group_zoom);
+            logi!(
+                "ikernel: camera: oneios-camera-photo-hires-v2 requesting logical 24MP {}x{} initial zoom={:?}",
+                size.0,
+                size.1,
+                initial_group_zoom
+            );
         } else {
-            logi!("ikernel: camera: oneios-camera-photo-hires-v1 requesting Wide 1x {}x{}",size.0,size.1);
+            logi!("ikernel: camera: oneios-camera-photo-hires-v1 requesting Wide 1x {}x{}", size.0, size.1);
         }
     }
     if request_private && pending_group == 0 {
@@ -3119,8 +3138,13 @@ fn stream_peer(
         let now = Instant::now();
         // A committed logical movie owns an immutable tuple on this socket:
         // reconfiguration closes it, and pre-ACK/physical routes never debounce.
-        let endpoint_video = is_s26 && stream_start.started && header_sent && tx.logical_roles != 0
-            && tx.applied_zoom && !tx.logical_photo && requested_fps.video() == Some(60);
+        let endpoint_video = is_s26
+            && stream_start.started
+            && header_sent
+            && tx.logical_roles != 0
+            && tx.applied_zoom
+            && !tx.logical_photo
+            && requested_fps.video() == Some(60);
         if !endpoint_video {
             video_zoom_hold = None;
         }
@@ -3450,7 +3474,9 @@ fn stream_peer(
                 let cmd = cmds.remove(0);
                 if highres.is_some_and(|size| match &cmd {
                     GuestCommand::RawStill => true,
-                    GuestCommand::SelectRole(wanted) => highres_role_mask(size) & (1u8.checked_shl(*wanted).unwrap_or(0)) == 0,
+                    GuestCommand::SelectRole(wanted) => {
+                        highres_role_mask(size) & (1u8.checked_shl(*wanted).unwrap_or(0)) == 0
+                    }
                     _ => false,
                 }) {
                     peer_closed = true;
@@ -3470,7 +3496,10 @@ fn stream_peer(
                             logical_target = Some(z);
                             if endpoint_video {
                                 video_zoom_hold = video_zoom_endpoint_hold(
-                                    active_controls.zoom_ratio, z, video_zoom_hold, Instant::now(),
+                                    active_controls.zoom_ratio,
+                                    z,
+                                    video_zoom_hold,
+                                    Instant::now(),
                                 );
                             }
                         } else if send_group_zoom(&session.camera, &mut active_controls, Some(z), None).is_err() {
@@ -3886,11 +3915,16 @@ fn stream_peer(
         // A real current Start refusal or the following stopped-state error
         // proves failed Photo24, but never replays a pending shutter or changes
         // the graph in place. Synthetic failures and unknown teardown fail closed.
-        if photo24_fallback && remote_error && photo24_failure_eligible(err)
+        if photo24_fallback
+            && remote_error
+            && photo24_failure_eligible(err)
             && ((!stream_start.started && state_seq == stream_start.seq)
                 || (stream_start.started && state_seq == stream_start.seq + 1))
-            && !session.camera.is_running() && !session.camera.is_gone()
-            && !tx.is_busy() && !stopped.load(Ordering::Acquire) && !peer_already_closed(peer.as_raw_fd())
+            && !session.camera.is_running()
+            && !session.camera.is_gone()
+            && !tx.is_busy()
+            && !stopped.load(Ordering::Acquire)
+            && !peer_already_closed(peer.as_raw_fd())
         {
             session.camera.listen(None);
             send_photo24_failure(peer.as_raw_fd(), header_sent);
@@ -4063,7 +4097,9 @@ fn stream_peer(
         }
         // Dispatch a persistent tiny departure even when no preview is available
         // (e.g. a full V2 arena). Stop, newer commands and shutter ran first.
-        if endpoint_video && stream_start.started && still_deadline.is_none()
+        if endpoint_video
+            && stream_start.started
+            && still_deadline.is_none()
             && video_zoom_hold.is_some_and(|deadline| Instant::now() >= deadline)
         {
             if send_group_zoom(&session.camera, &mut active_controls, logical_target, None).is_err() {
@@ -4379,7 +4415,9 @@ fn stream_peer(
                         || frame.format != onecamera::proto::OC_FMT_NV12
                         || (frame.width, frame.height) != preview
                 })
-                || highres.is_some_and(|size| !valid_highres_zoom(size, zoom, true) || zoom != start_milli || frame.orientation != 90))
+                || highres.is_some_and(|size| {
+                    !valid_highres_zoom(size, zoom, true) || zoom != start_milli || frame.orientation != 90
+                }))
         {
             // The provider may deliver initial buffers before physical-result
             // metadata. Do not reset the original deadline or publish unknown as Wide.
@@ -6959,7 +6997,13 @@ mod tests {
             (2, OC_ROLE_TELE3, 3000, false),
         ] {
             let mut bytes = group_start_prefix(CMD_PHOTO_GROUP_AT, zoom);
-            bytes.extend([CMD_FEEDBACK, CMD_APPLIED_ZOOM, shared_nv12::DYNAMIC_REQUEST, shared_nv12::PHOTO_REQUEST, shared_nv12::STRICT_REQUEST]);
+            bytes.extend([
+                CMD_FEEDBACK,
+                CMD_APPLIED_ZOOM,
+                shared_nv12::DYNAMIC_REQUEST,
+                shared_nv12::PHOTO_REQUEST,
+                shared_nv12::STRICT_REQUEST,
+            ]);
             push_ext(&mut bytes, OP_SELECT_ROLE, &[role as u8]);
             push_ext(&mut bytes, OP_HIGHRES_PHOTO, &[code]);
             bytes.push(CMD_OPTIONS_READY);

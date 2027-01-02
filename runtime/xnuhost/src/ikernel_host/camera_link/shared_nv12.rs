@@ -126,7 +126,11 @@ impl Arena {
     }
 
     fn offer_tag(&self) -> u8 {
-        if self.count == 1 { HIGHRES_OFFER } else { OFFER }
+        if self.count == 1 {
+            HIGHRES_OFFER
+        } else {
+            OFFER
+        }
     }
     pub fn matches_epoch(&self, epoch: u64) -> bool {
         self.epoch == epoch

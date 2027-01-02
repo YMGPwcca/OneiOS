@@ -154,9 +154,12 @@ static bool oneios_highres_capture_ready(unsigned pending, bool delivering) {
 }
 // Only a bound, qualified change of highres mode may replace the immutable arena.
 // 0: no change, 1: restart, -1: refuse while busy or outside Wide1x for 48MP.
-static int oneios_highres_rebind(uint8_t current, uint8_t next, uint8_t mask,
+static int oneios_highres_rebind(uint8_t current, bool fallback12, uint8_t next, uint8_t mask,
                                  unsigned pending, bool delivering, bool wide, uint16_t milli) {
-  if ((current!=1 && current!=2) || !next || next>2 || current==next) return 0;
+  // Only an authorized live 12MP fallback may return to an actual highres
+  // binding within this row; an ordinary standalone 12MP source is unchanged.
+  if ((current!=1 && current!=2 && !(current==0 && fallback12)) ||
+      !next || next>2 || current==next) return 0;
   if (!(mask & (1u<<(next-1))) || !oneios_highres_capture_ready(pending,delivering) ||
       (next==2 && (!wide || milli!=1000))) return -1;
   return 1;

@@ -998,7 +998,14 @@ pub fn main() -> i32 {
             let mut modes = Vec::new();
             for (w, h) in [(1920, 1080), (3840, 2160)] {
                 for &fps in rates {
-                    let Some(group) = backend.private_video_inventory(wide, w, h, fps) else { continue };
+                    let group = match backend.private_video_inventory(wide, w, h, fps) {
+                        Ok(Some(group)) => group,
+                        Ok(None) => continue,
+                        Err(reason) => {
+                            eprintln!("query-private-video: {w}x{h}@{fps}: {reason}");
+                            return 1;
+                        }
+                    };
                     if !group.private_video
                         || !group.supports_exact_mode(w, h, fps)
                         || group.valid_mask() != Some(crate::msg::LOGICAL_VIDEO_REAR_ROLES)

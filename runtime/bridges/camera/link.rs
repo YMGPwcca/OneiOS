@@ -486,7 +486,9 @@ impl Camera {
     ) -> Result<(), i32> {
         if fps != 30
             || (self.logical_photo_geometry() != Some((preview, still))
-                && !(preview == msg::HIGHRES_PHOTO_PREVIEW && msg::highres_photo_zoom_allowed(still, zoom_milli) && self.supports_highres_photo(still)))
+                && !(preview == msg::HIGHRES_PHOTO_PREVIEW
+                    && msg::highres_photo_zoom_allowed(still, zoom_milli)
+                    && self.supports_highres_photo(still)))
         {
             return Err(libc::ENOTSUP);
         }
